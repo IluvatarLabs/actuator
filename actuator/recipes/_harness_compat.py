@@ -33,6 +33,7 @@ from actuator.recipes.stages import (
     StageArtifactRef,
     canonical_stage_number,
     intersect_acl_scopes,
+    is_local_mlx_harness_step,
     validate_acl_scope,
     validate_step_config,
 )
@@ -52,7 +53,7 @@ __all__ = [
 
 _OFFLINE_TRANSFORMS: frozenset[str] = frozenset({"sft", "dpo", "kto", "orpo"})
 _ON_POLICY_RL_KINDS: frozenset[str] = frozenset({"grpo", "sdpo", "harness_adapter"})
-_ON_POLICY_DISTILL_KINDS: frozenset[str] = frozenset({"sdft", "sdpo", "mopd"})
+_ON_POLICY_DISTILL_KINDS: frozenset[str] = frozenset({"self_distill", "sdft", "sdpo", "mopd"})
 _SURGERY_KINDS: frozenset[str] = frozenset({"abliterate", "steer"})
 _COMPOSITION_KINDS: frozenset[str] = frozenset({"lora_soup", "super_adapter"})
 _VERIFICATION_KINDS: frozenset[str] = frozenset(
@@ -613,6 +614,11 @@ def _normalize_recipe(recipe: Any) -> _PipelineView:
     if hasattr(recipe, "transform") and hasattr(recipe, "model"):
         doc = _as_mapping(recipe)
         transform = _as_mapping(doc.get("transform"))
+        raw_transform = getattr(recipe, "transform", None)
+        fields_set = getattr(raw_transform, "model_fields_set", None)
+        if isinstance(fields_set, (set, frozenset)) and "trsd_divergence" not in fields_set:
+            transform.pop("trsd_divergence", None)
+            doc["transform"] = transform
         kind = str(transform.get("kind") or "")
         harness = transform.get("harness") or doc.get("harness")
         raw_acl = doc.get("acl_scope")
@@ -765,19 +771,21 @@ def _step_bits(step: _StepView) -> float | None:
 
 
 def _is_restricted_acl(scope: str) -> bool:
-    return scope.startswith(("tenant:", "group:"))
+    return scope not in ("public", "public:public", "org", "org:public")
 
 
 def _acl_allows_target(source_scope: str, target_scope: str) -> bool:
     """Return True iff data/adapter at ``source_scope`` may safely enter ``target_scope``.
 
-    Lattice: ``public`` < ``org`` < ``tenant:<id>`` / ``group:<id>``.
+    Lattice: ``public`` / ``public:public`` < ``org`` / ``org:public`` < restricted scopes
+    (any other ``<namespace>:<id>`` such as ``tenant:<id>``, ``group:<id>``, ``team:<id>``,
+    ``user:<id>``, ``role:<id>``, ``dept:<id>``).
     Distinct restricted scopes are incomparable and never permitted to cross.
     """
-    if source_scope == "public":
+    if source_scope in ("public", "public:public"):
         return True
-    if source_scope == "org":
-        return target_scope != "public"
+    if source_scope in ("org", "org:public"):
+        return target_scope not in ("public", "public:public")
     return source_scope == target_scope
 
 
@@ -868,12 +876,16 @@ def _model_family(spec: str) -> tuple[str, str]:
     text = spec.strip().lower()
     for prefix in ("judge:group:", "judge:"):
         text = text.removeprefix(prefix)
+    if "?" in text:
+        text = text.split("?", 1)[0].strip()
     if "@" in text:
         text = text.rpartition("@")[0]
     for provider in _PROVIDER_PREFIXES:
         if text.startswith(provider):
             text = text[len(provider) :]
             break
+    if text.startswith("ollama:"):
+        text = text.removeprefix("ollama:")
     base = text.rsplit("/", 1)[-1].strip()
     if not base:
         return text, text
@@ -1493,18 +1505,793 @@ def check_adapter_composition(
 
 _TASK_SYNTH_PLACEHOLDER = "$task_synth"
 _TASK_SYNTH_COMPILED_PLACEHOLDER = "harbor:__task_synth__"
+_ACL_FILTER_PLACEHOLDER = "$acl_filter"
+_ACL_FILTER_COMPILED_PLACEHOLDER = "local:__acl_filter__"
+_COMPANY_BRAIN_PLACEHOLDER = "$company_brain"
+_COMPANY_BRAIN_COMPILED_PLACEHOLDER = "local:__company_brain__"
+_COMPANY_BRAIN_SKILLS_PLACEHOLDER = "$company_brain_skills"
+_DYNAMIC_DATASET_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        _TASK_SYNTH_PLACEHOLDER,
+        _TASK_SYNTH_COMPILED_PLACEHOLDER,
+        _ACL_FILTER_PLACEHOLDER,
+        _ACL_FILTER_COMPILED_PLACEHOLDER,
+        _COMPANY_BRAIN_PLACEHOLDER,
+        _COMPANY_BRAIN_COMPILED_PLACEHOLDER,
+    }
+)
+_COMPANY_BRAIN_MODES: frozenset[str] = frozenset({"brightendata", "vtr"})
+_COMPANY_BRAIN_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {"volatile", "restricted", "workflow", "procedure"}
+)
 
 
-def _step_uses_task_synth_placeholder(step: _StepView) -> bool:
-    """Whether ``step`` references the dynamic ``$task_synth`` dataset placeholder."""
+def _step_uses_placeholder(step: _StepView, placeholder: str) -> bool:
+    """Whether ``step`` references a dynamic Stage-0 dataset placeholder."""
     body = step.recipe_body
     transform = _as_mapping(body.get("transform"))
     for src in (step.config, transform, body):
         for key in ("environment", "dataset", "source", "tasks"):
             val = src.get(key)
-            if isinstance(val, str) and val.strip() == _TASK_SYNTH_PLACEHOLDER:
+            if isinstance(val, str) and val.strip() == placeholder:
                 return True
     return False
+
+
+def _step_uses_task_synth_placeholder(step: _StepView) -> bool:
+    """Whether ``step`` references the dynamic ``$task_synth`` dataset placeholder."""
+    return _step_uses_placeholder(step, _TASK_SYNTH_PLACEHOLDER)
+
+
+def _step_uses_acl_filter_placeholder(step: _StepView) -> bool:
+    """Whether ``step`` references the dynamic ``$acl_filter`` dataset placeholder."""
+    return _step_uses_placeholder(step, _ACL_FILTER_PLACEHOLDER)
+
+
+def _step_uses_company_brain_placeholder(step: _StepView) -> bool:
+    """Whether ``step`` references the dynamic ``$company_brain`` dataset placeholder."""
+    return _step_uses_placeholder(step, _COMPANY_BRAIN_PLACEHOLDER)
+
+
+def _step_uses_company_brain_skills_placeholder(step: _StepView) -> bool:
+    """Whether ``step`` needs ``skill_cards/`` from an earlier ``company_brain`` step."""
+    body = step.recipe_body
+    transform = _as_mapping(body.get("transform"))
+    for src in (step.config, transform, body):
+        for key in ("skald_skill_cards_dir", "skill_cards_dir"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip() == _COMPANY_BRAIN_SKILLS_PLACEHOLDER:
+                return True
+    skald_enabled = bool(step.config.get("skald_enabled") or transform.get("skald_enabled"))
+    explicit_dir = (
+        step.config.get("skald_skill_cards_dir")
+        or step.config.get("skill_cards_dir")
+        or transform.get("skald_skill_cards_dir")
+    )
+    return skald_enabled and not explicit_dir and _step_uses_company_brain_placeholder(step)
+
+
+def _normalize_model_identity(spec: str | None) -> str:
+    """Normalize a local path or ``owner/repo@rev`` locator to its base identity without torch."""
+    if not isinstance(spec, str) or not spec.strip():
+        return ""
+    text = spec.strip()
+    path = Path(text).expanduser()
+    if path.exists():
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path)
+    base, at, _rev = text.rpartition("@")
+    if at and base and "@" not in base and not text.startswith(("/", "./", "../", "~")):
+        return base.strip()
+    return text
+
+
+def _validate_uni_mopd_adapters_preload(
+    adapters: Sequence[Any],
+    *,
+    merge_method: str | None,
+    target_rank: int | None,
+    student_model: str | None,
+    target_acl_scope: str | None,
+) -> list[str]:
+    """Pure-Python pre-load validation for ``uni_mopd_init_adapters`` (zero torch imports)."""
+    errors: list[str] = []
+    cleaned = [str(a).strip() for a in adapters if str(a).strip()]
+    if len(cleaned) < 2:
+        errors.append(
+            f"Uni-MOPD warm-start merge requires at least 2 specialist LoRA adapters, got {len(cleaned)}."
+        )
+    method_norm = str(merge_method or "svd").strip().lower()
+    if method_norm not in ("svd", "cat"):
+        errors.append(
+            f"Uni-MOPD merge method must be 'svd' or 'cat' (never 'linear'), got {merge_method!r}."
+        )
+    if target_rank is not None and target_rank <= 0:
+        errors.append(f"uni_mopd_target_rank must be positive, got {target_rank!r}.")
+
+    existing_paths: list[Path] = []
+    missing_paths: list[str] = []
+    for raw in cleaned:
+        p = Path(raw).expanduser()
+        if p.exists():
+            existing_paths.append(p)
+        else:
+            missing_paths.append(raw)
+
+    if missing_paths:
+        errors.append(
+            "Uni-MOPD local adapter path(s) not found on disk: " + ", ".join(missing_paths) + "."
+        )
+
+    if not existing_paths:
+        return errors
+
+    from actuator.doors.adapters import (
+        AdapterCompositionError,
+        AdapterMetadata,
+        inspect_adapter,
+        validate_adapter_compatibility,
+    )
+
+    metas: list[AdapterMetadata] = []
+    for p in existing_paths:
+        try:
+            metas.append(inspect_adapter(p))
+        except AdapterCompositionError as exc:
+            errors.append(str(exc))
+
+    if len(metas) >= 2 and method_norm in ("svd", "cat"):
+        comp_errors, _ = validate_adapter_compatibility(
+            metas,
+            mode="lora_soup",
+            target_acl_scope=target_acl_scope,
+            method=method_norm,  # type: ignore[arg-type]
+            svd_rank=target_rank,
+        )
+        errors.extend(comp_errors)
+
+    student_norm = _normalize_model_identity(student_model)
+    if student_norm:
+        for meta in metas:
+            meta_base_norm = _normalize_model_identity(meta.base_model)
+            if meta_base_norm and meta_base_norm != student_norm:
+                errors.append(
+                    f"Adapter {meta.path} was trained on base model {meta.base_model!r}, "
+                    f"which does not match student model {student_model!r}."
+                )
+    return errors
+
+
+def _check_distillation_blocks(
+    step: _StepView,
+    pipeline: _PipelineView,
+    traits: _ModelTraits,
+    findings: list[CompatFinding],
+) -> None:
+    """Enforce pre-load compatibility rules for distill, sdft, self_distill, sdpo, and mopd."""
+    body = step.recipe_body
+    transform = _as_mapping(body.get("transform"))
+    training = _as_mapping(body.get("training"))
+    trainer_args = _as_mapping(body.get("trainer_args"))
+    lora_args = _as_mapping(body.get("lora_args") or step.config.get("lora_args"))
+    kind = step.kind
+    on_policy_flag = bool(
+        training.get("distill_on_policy") or step.config.get("distill_on_policy")
+    )
+    is_on_policy_distill = kind in _ON_POLICY_DISTILL_KINDS or (
+        kind == "distill" and on_policy_flag
+    )
+    engine = str(training.get("engine") or step.config.get("engine") or "").strip().lower()
+    use_vllm = training.get("use_vllm")
+    if use_vllm is None:
+        use_vllm = step.config.get("use_vllm")
+    vllm_mode = str(
+        training.get("vllm_mode") or step.config.get("vllm_mode") or ""
+    ).strip().lower()
+
+    # MOPD runtime requirements & beta support advisory
+    if kind == "mopd":
+        use_liger = bool(
+            training.get("use_liger_kernel")
+            or trainer_args.get("use_liger_kernel")
+            or step.config.get("use_liger_kernel")
+        )
+        raw_staleness = (
+            trainer_args["max_staleness"]
+            if "max_staleness" in trainer_args
+            else step.config.get("max_staleness")
+        )
+        bad_staleness = raw_staleness is not None and (
+            isinstance(raw_staleness, bool)
+            or _as_int(raw_staleness) is None
+            or (_as_int(raw_staleness) or 0) < 0
+        )
+        bad_vllm = use_vllm is False or (bool(vllm_mode) and vllm_mode != "async")
+        bad_engine = engine in ("mlx", "unsloth")
+        quant_mopd = body.get("quantization") or step.config.get("quantization")
+        bad_quant = quant_mopd is not None and str(quant_mopd).strip() != ""
+        ext_student_url = str(
+            trainer_args.get("vllm_server_base_url")
+            or step.config.get("vllm_server_base_url")
+            or ""
+        ).strip()
+        has_teacher_urls = bool(
+            transform.get("teacher_server_urls") or step.config.get("teacher_server_urls")
+        )
+        has_managed_teachers = bool(
+            transform.get("teacher_models")
+            or transform.get("teacher_model")
+            or step.config.get("teacher_models")
+            or step.config.get("teacher_model")
+        )
+        bad_ext_teachers = bool(ext_student_url) and has_managed_teachers and not has_teacher_urls
+        if use_liger or bad_staleness or bad_vllm or bad_engine or bad_quant or bad_ext_teachers:
+            reasons: list[str] = []
+            if use_liger:
+                reasons.append("use_liger_kernel: true is incompatible with AsyncDistillationTrainer")
+            if bad_staleness:
+                reasons.append(f"max_staleness must be an integer >= 0 (got {raw_staleness!r})")
+            if bad_vllm:
+                reasons.append("MOPD requires training.use_vllm: true and training.vllm_mode: async")
+            if bad_engine:
+                reasons.append(f"training.engine: {engine} does not run MOPD (use actuator or trl)")
+            if bad_quant:
+                reasons.append(
+                    f"quantization: {quant_mopd} is incompatible with MOPD (16-bit vLLM student server mismatch)"
+                )
+            if bad_ext_teachers:
+                reasons.append(
+                    "external vllm_server_base_url with teacher_models/teacher_model requires teacher_server_urls"
+                )
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="mopd_runtime_requirements",
+                    block_a="mopd",
+                    block_b="runtime",
+                    stage_ids=(step.step_id,),
+                    message="MOPD runtime constraint violated: " + "; ".join(reasons) + ".",
+                    remedy=(
+                        "Set use_liger_kernel: false, max_staleness >= 0, use_vllm: true, "
+                        "vllm_mode: async, engine: actuator or trl, drop quantization, and either "
+                        "omit vllm_server_base_url for managed servers or supply teacher_server_urls."
+                    ),
+                )
+            )
+
+        raw_beta = (
+            training.get("beta")
+            if training.get("beta") is not None
+            else (
+                trainer_args.get("beta")
+                if trainer_args.get("beta") is not None
+                else step.config.get("beta")
+            )
+        )
+        beta_val = _as_float(raw_beta)
+        raw_top_k = (
+            trainer_args.get("teacher_top_k")
+            if trainer_args.get("teacher_top_k") is not None
+            else step.config.get("teacher_top_k")
+        )
+        top_k = _as_int(raw_top_k)
+        effective_top_k = top_k if top_k is not None else 8
+        if beta_val is not None and abs(beta_val - 1.0) < 1e-9 and effective_top_k > 1:
+            findings.append(
+                CompatFinding(
+                    level="degraded",
+                    code="mopd_beta_support_advisory",
+                    block_a="mopd",
+                    block_b="beta:1.0",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"MOPD with beta=1.0 and teacher_top_k={effective_top_k} narrows "
+                        "TRL AsyncDistillationTrainer's support to the single realized token "
+                        "(width 1), ignoring teacher_top_k > 1."
+                    ),
+                    remedy=(
+                        "Use beta=0.0 (forward KL over top-k teacher logprobs) to use all "
+                        "teacher_top_k tokens, or set teacher_top_k=1 when using beta=1.0."
+                    ),
+                    overridable=True,
+                    spec_label="Degraded (Caveat)",
+                )
+            )
+
+    # SDPO rules: reward/feedback, no external harness, teacher_server constraints
+    if kind == "sdpo":
+        has_reward = bool(step.config.get("reward") or transform.get("reward"))
+        has_env = bool(step.config.get("environment") or transform.get("environment"))
+        include_fb = bool(
+            step.config.get("include_environment_feedback")
+            or trainer_args.get("include_environment_feedback")
+        )
+        skald_on = bool(step.config.get("skald_enabled") or transform.get("skald_enabled"))
+        if not (has_reward or has_env or include_fb or skald_on):
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="sdpo_requires_reward_or_feedback",
+                    block_a="sdpo",
+                    block_b="reward",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "SDPO requires a reward or environment (reward / environment), "
+                        "environment feedback (include_environment_feedback: true), or "
+                        "abstract skill cards (skald_enabled: true)."
+                    ),
+                    remedy=(
+                        "Set reward (for example 'env:math-verify'), environment, "
+                        "include_environment_feedback: true, or skald_enabled: true."
+                    ),
+                )
+            )
+        elif not (has_reward or has_env):
+            dw_raw = (
+                step.config.get("distillation_weight")
+                if step.config.get("distillation_weight") is not None
+                else trainer_args.get("distillation_weight")
+            )
+            dw_val = _as_float(dw_raw)
+            dw_eff = 1.0 if dw_val is None else dw_val
+            if abs(dw_eff - 1.0) > 1e-9:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="sdpo_feedback_only_requires_pure_distillation",
+                        block_a="sdpo",
+                        block_b="distillation_weight",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Feedback-only SDPO (without reward or environment) requires "
+                            f"distillation_weight: 1.0, got {dw_eff:g} (constant zero rewards "
+                            "would produce a degenerate policy-gradient loss)."
+                        ),
+                        remedy=(
+                            "Set distillation_weight: 1.0 for pure feedback self-distillation, "
+                            "or add reward / environment."
+                        ),
+                    )
+                )
+
+        if _step_harnesses(step, pipeline):
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="sdpo_external_harness_not_supported",
+                    block_a="sdpo",
+                    block_b="harness",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "SDPO runs single-turn on-policy self-distillation and does not "
+                        "support external agent harnesses (--harness / transform.harness)."
+                    ),
+                    remedy="Use harness_adapter or grpo for external agent harnesses, or drop harness for sdpo.",
+                )
+            )
+
+        sdpo_mode_step = str(
+            step.config.get("distillation_mode")
+            or trainer_args.get("distillation_mode")
+            or "sampled_token"
+        ).strip().lower()
+        sdpo_topk_step = (
+            step.config.get("distillation_topk")
+            if step.config.get("distillation_topk") is not None
+            else trainer_args.get("distillation_topk")
+        )
+        if sdpo_mode_step == "topk_logits" and (
+            sdpo_topk_step is None
+            or isinstance(sdpo_topk_step, bool)
+            or (_as_int(sdpo_topk_step) or 0) <= 0
+        ):
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="sdpo_topk_requires_distillation_topk",
+                    block_a="sdpo",
+                    block_b="distillation_topk",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "SDPO with distillation_mode='topk_logits' requires a positive integer "
+                        "distillation_topk (for example 100 or 16)."
+                    ),
+                    remedy=(
+                        "Set distillation_topk to a positive integer (e.g. 100), or use "
+                        "distillation_mode='sampled_token' / 'full_logits'."
+                    ),
+                )
+            )
+
+        use_teacher_server = bool(
+            step.config.get("use_teacher_server") or trainer_args.get("use_teacher_server")
+        )
+        if use_teacher_server:
+            dw_raw = (
+                step.config.get("distillation_weight")
+                if step.config.get("distillation_weight") is not None
+                else trainer_args.get("distillation_weight")
+            )
+            dw_val = _as_float(dw_raw)
+            dw_eff = 1.0 if dw_val is None else dw_val
+            tmk_eff = str(
+                step.config.get("teacher_model_kind")
+                or transform.get("teacher_model_kind")
+                or trainer_args.get("teacher_model_kind")
+                or "ema"
+            ).strip().lower()
+            dmode_eff = str(
+                step.config.get("distillation_mode")
+                or trainer_args.get("distillation_mode")
+                or "sampled_token"
+            ).strip().lower()
+            bad_ts: list[str] = []
+            if abs(dw_eff - 1.0) > 1e-9:
+                bad_ts.append(f"distillation_weight must be 1.0 (got {dw_eff:g})")
+            if tmk_eff != "live":
+                bad_ts.append(f"teacher_model_kind must be 'live' (got {tmk_eff!r})")
+            if dmode_eff not in ("sampled_token", "topk_logits"):
+                bad_ts.append(
+                    f"distillation_mode must be 'sampled_token' or 'topk_logits' (got {dmode_eff!r})"
+                )
+            if use_vllm is not True:
+                bad_ts.append("training.use_vllm must be true")
+            if vllm_mode != "server":
+                bad_ts.append(f"training.vllm_mode must be 'server' (got {vllm_mode or 'unset'!r})")
+            if bad_ts:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="sdpo_teacher_server_constraints",
+                        block_a="sdpo",
+                        block_b="use_teacher_server",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            "SDPO with use_teacher_server: true violates TRL SDPOConfig "
+                            "requirements: " + "; ".join(bad_ts) + "."
+                        ),
+                        remedy=(
+                            "Set distillation_weight: 1.0, teacher_model_kind: live, "
+                            "distillation_mode: sampled_token or topk_logits, use_vllm: true, "
+                            "and vllm_mode: server (or disable use_teacher_server)."
+                        ),
+                    )
+                )
+
+    # EMA plain-LoRA guard for sdpo / sdft / self_distill
+    if kind in ("sdft", "self_distill", "sdpo"):
+        default_tmk = "base" if (kind == "sdft" and pipeline.is_multi_step) else "ema"
+        tmk_val = str(
+            step.config.get("teacher_model_kind")
+            or transform.get("teacher_model_kind")
+            or training.get("teacher_model_kind")
+            or trainer_args.get("teacher_model_kind")
+            or default_tmk
+        ).strip().lower()
+        lora_disabled = (
+            ("lora" in body and body.get("lora") is None)
+            or step.config.get("lora") is False
+        )
+        outside = [
+            k
+            for k in ("modules_to_save", "trainable_token_indices")
+            if lora_args.get(k)
+        ]
+        if lora_args.get("use_dora") is True:
+            outside.append("use_dora")
+        if lora_args.get("bias") not in (None, "none"):
+            outside.append(f"bias: {lora_args.get('bias')}")
+        if tmk_val == "ema" and not lora_disabled and outside:
+            code = "sdpo_ema_needs_plain_lora" if kind == "sdpo" else "self_distill_ema_needs_plain_lora"
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code=code,
+                    block_a=f"{kind}:ema",
+                    block_b="lora_args",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"{kind} with teacher_model_kind: ema averages only plain LoRA adapter "
+                        f"matrices and cannot combine with lora_args ({', '.join(outside)})."
+                    ),
+                    remedy="Set teacher_model_kind: base or live, or drop those lora_args.",
+                )
+            )
+
+    # TRSD trust-region guard (on-policy distill only; hellinger incompatible with sampled_token)
+    trsd_on = bool(
+        step.config.get("trsd_trust_region")
+        or transform.get("trsd_trust_region")
+        or trainer_args.get("trsd_trust_region")
+    )
+    trsd_div = str(
+        step.config.get("trsd_divergence")
+        or transform.get("trsd_divergence")
+        or trainer_args.get("trsd_divergence")
+        or "reverse_kl"
+    ).strip().lower()
+    trsd_div_explicit = (
+        "trsd_divergence" in step.config
+        or "trsd_divergence" in transform
+        or "trsd_divergence" in trainer_args
+    )
+    if trsd_on:
+        if not is_on_policy_distill:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="trsd_requires_on_policy_distill",
+                    block_a=kind or "step",
+                    block_b="trsd_trust_region",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"trsd_trust_region applies only to on-policy distillation "
+                        f"(self_distill/sdft, sdpo, mopd, or on-policy distill), not {kind!r}."
+                    ),
+                    remedy="Disable trsd_trust_region or switch to an on-policy distillation block.",
+                )
+            )
+        elif kind in ("mopd", "distill"):
+            default_beta = 0.0 if kind == "mopd" else 1.0
+            raw_beta = (
+                training.get("beta")
+                if training.get("beta") is not None
+                else (
+                    trainer_args.get("beta")
+                    if trainer_args.get("beta") is not None
+                    else step.config.get("beta")
+                )
+            )
+            eff_beta = _as_float(raw_beta)
+            beta_val = default_beta if eff_beta is None else eff_beta
+            div_conflict: str | None = None
+            if trsd_div == "hellinger":
+                div_conflict = (
+                    f"trsd_divergence: hellinger is not supported on chunked {kind} "
+                    "(TRSD damps using the trainer's beta-controlled generalized JSD loss without "
+                    "materializing full logits)."
+                )
+            elif trsd_div == "forward_kl" and abs(beta_val - 1.0) < 1e-9:
+                div_conflict = (
+                    f"trsd_divergence: forward_kl conflicts with beta=1.0 (pure reverse KL) on "
+                    f"chunked {kind}."
+                )
+            elif trsd_div == "reverse_kl" and abs(beta_val - 0.0) < 1e-9 and trsd_div_explicit:
+                div_conflict = (
+                    f"trsd_divergence: reverse_kl conflicts with beta=0.0 (pure forward KL) on "
+                    f"chunked {kind}."
+                )
+            if div_conflict is not None:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="trsd_divergence_beta_conflict",
+                        block_a=f"{kind}:beta={beta_val:g}",
+                        block_b=f"trsd_divergence:{trsd_div}",
+                        stage_ids=(step.step_id,),
+                        message=div_conflict,
+                        remedy=(
+                            "Match trsd_divergence to training.beta (beta=0.0 for forward_kl, "
+                            "beta=1.0 for reverse_kl), or omit trsd_divergence to use jsd(beta)."
+                        ),
+                    )
+                )
+        elif trsd_div == "hellinger":
+            raw_dmode = (
+                step.config.get("distillation_mode")
+                or trainer_args.get("distillation_mode")
+            )
+            eff_dmode = (
+                str(raw_dmode).strip().lower()
+                if raw_dmode is not None
+                else ("sampled_token" if kind == "sdpo" else "topk_logits")
+            )
+            if eff_dmode == "sampled_token":
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="trsd_requires_on_policy_distill",
+                        block_a=f"{kind}:sampled_token",
+                        block_b="trsd_divergence:hellinger",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            "trsd_divergence: hellinger requires full or top-k logit support "
+                            "and cannot run with distillation_mode: sampled_token."
+                        ),
+                        remedy=(
+                            "Set distillation_mode: topk_logits or full_logits, or switch "
+                            "trsd_divergence to reverse_kl or forward_kl."
+                        ),
+                    )
+                )
+
+    # SKALD abstract skill-card teacher view guard
+    skald_enabled = bool(step.config.get("skald_enabled") or transform.get("skald_enabled"))
+    skald_dir = (
+        step.config.get("skald_skill_cards_dir")
+        or step.config.get("skill_cards_dir")
+        or transform.get("skald_skill_cards_dir")
+    )
+    skald_tilt = _as_float(
+        step.config.get("skald_tilt_init")
+        if step.config.get("skald_tilt_init") is not None
+        else transform.get("skald_tilt_init")
+    )
+    skald_adv_gate = bool(
+        step.config.get("skald_advantage_gate") or transform.get("skald_advantage_gate")
+    )
+    skald_requested = skald_enabled or bool(skald_dir) or (skald_tilt is not None and skald_tilt > 0.0) or skald_adv_gate
+    if skald_requested and kind not in ("self_distill", "sdft", "sdpo"):
+        findings.append(
+            CompatFinding(
+                level="incompatible",
+                code="skald_requires_self_distill_or_sdpo",
+                block_a=kind or "step",
+                block_b="skald",
+                stage_ids=(step.step_id,),
+                message=(
+                    f"SKALD skill-card teacher views (skald_enabled / skald_skill_cards_dir) "
+                    f"apply only to self_distill, sdft, or sdpo, not {kind!r}."
+                ),
+                remedy="Move SKALD settings onto an sdft, self_distill, or sdpo block, or disable SKALD.",
+            )
+        )
+    elif skald_adv_gate and kind != "sdpo":
+        findings.append(
+            CompatFinding(
+                level="incompatible",
+                code="skald_requires_self_distill_or_sdpo",
+                block_a=kind or "step",
+                block_b="skald_advantage_gate",
+                stage_ids=(step.step_id,),
+                message=(
+                    f"skald_advantage_gate requires group rewards from sdpo, not {kind!r}."
+                ),
+                remedy="Disable skald_advantage_gate on sdft/self_distill, or switch to sdpo.",
+            )
+        )
+    if (
+        skald_tilt is not None
+        and skald_tilt > 0.0
+        and kind in ("self_distill", "sdft", "sdpo")
+    ):
+        raw_tilt_dmode = (
+            step.config.get("distillation_mode")
+            or trainer_args.get("distillation_mode")
+        )
+        eff_tilt_dmode = (
+            str(raw_tilt_dmode).strip().lower()
+            if raw_tilt_dmode is not None
+            else ("sampled_token" if kind == "sdpo" else "topk_logits")
+        )
+        if eff_tilt_dmode == "sampled_token":
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="skald_tilt_requires_logits",
+                    block_a=f"{kind}:sampled_token",
+                    block_b="skald_tilt_init",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "skald_tilt_init > 0.0 requires token-distribution logits and cannot "
+                        "run with distillation_mode: sampled_token."
+                    ),
+                    remedy=(
+                        "Set distillation_mode: topk_logits or full_logits, or set "
+                        "skald_tilt_init: 0.0."
+                    ),
+                )
+            )
+
+    # Uni-MOPD adapter warm-start guard
+    raw_uni_adapters = (
+        step.config.get("uni_mopd_init_adapters")
+        if step.config.get("uni_mopd_init_adapters") is not None
+        else transform.get("uni_mopd_init_adapters")
+    )
+    uni_adapters = (
+        tuple(raw_uni_adapters)
+        if isinstance(raw_uni_adapters, (list, tuple))
+        else ((raw_uni_adapters,) if isinstance(raw_uni_adapters, str) and raw_uni_adapters.strip() else ())
+    )
+    if uni_adapters:
+        if not (kind == "mopd" or (kind == "distill" and on_policy_flag)):
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="uni_mopd_adapter_compat",
+                    block_a=kind or "step",
+                    block_b="uni_mopd_init_adapters",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"uni_mopd_init_adapters applies only to on-policy distill or mopd, "
+                        f"not {kind!r}."
+                    ),
+                    remedy="Enable distill_on_policy: true on distill, switch to mopd, or clear uni_mopd_init_adapters.",
+                )
+            )
+        else:
+            merge_method = (
+                step.config.get("uni_mopd_merge_method")
+                or transform.get("uni_mopd_merge_method")
+                or "svd"
+            )
+            target_rank = _as_int(
+                step.config.get("uni_mopd_target_rank")
+                if step.config.get("uni_mopd_target_rank") is not None
+                else transform.get("uni_mopd_target_rank")
+            )
+            student_model = str(body.get("model") or step.config.get("model") or pipeline.model or "").strip() or None
+            target_acl = _effective_step_acl(step, pipeline)
+            uni_errors = _validate_uni_mopd_adapters_preload(
+                uni_adapters,
+                merge_method=str(merge_method),
+                target_rank=target_rank,
+                student_model=student_model,
+                target_acl_scope=target_acl,
+            )
+            for err in uni_errors:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="uni_mopd_adapter_compat",
+                        block_a=kind,
+                        block_b="uni_mopd_init_adapters",
+                        stage_ids=(step.step_id,),
+                        message=err,
+                        remedy=(
+                            "Provide at least 2 valid same-base LoRA adapters with compatible "
+                            "ACL scopes and method 'svd' or 'cat'."
+                        ),
+                    )
+                )
+
+    # Multi-teacher local on-policy distill constraints (no off-policy, no FSDP, no VLM)
+    teacher_models = step.config.get("teacher_models") or transform.get("teacher_models")
+    if kind == "distill" and teacher_models:
+        mt_reasons: list[str] = []
+        if not on_policy_flag:
+            mt_reasons.append("off-policy distill takes a single teacher_model, not teacher_models")
+        fsdp_on = bool(
+            os.environ.get("ACCELERATE_USE_FSDP")
+            or os.environ.get("FSDP_SHARDING_STRATEGY")
+            or trainer_args.get("fsdp")
+            or trainer_args.get("fsdp_config")
+            or training.get("fsdp")
+        )
+        if fsdp_on:
+            mt_reasons.append("multi-teacher local on-policy distill does not support FSDP")
+        if traits.is_vlm:
+            mt_reasons.append("multi-teacher local on-policy distill does not support vision/VLM data")
+        if mt_reasons:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="distill_multi_teacher_constraints",
+                    block_a="distill:teacher_models",
+                    block_b="constraints",
+                    stage_ids=(step.step_id,),
+                    message="Multi-teacher distillation constraint violated: " + "; ".join(mt_reasons) + ".",
+                    remedy=(
+                        "Use on-policy text distillation on a single GPU for local teacher_models, "
+                        "or switch to mopd for multi-GPU multi-teacher distillation."
+                    ),
+                )
+            )
+
+
+def _step_company_brain_uri(step: _StepView) -> str | None:
+    """Return a ``company_brain:...`` URI referenced by ``step``, if any."""
+    body = step.recipe_body
+    transform = _as_mapping(body.get("transform"))
+    for src in (step.config, transform, body):
+        for key in ("environment", "dataset", "source", "tasks"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip().lower().startswith("company_brain:"):
+                return val.strip()
+    return None
 
 
 def _has_preceding_task_synth(
@@ -1629,13 +2416,23 @@ def _efficiency_shaper_active(step: _StepView, pipeline: _PipelineView) -> tuple
     return False, shaper_cfg
 
 
+def _find_group_judge_in_reward(reward: Any) -> str | None:
+    if not isinstance(reward, str):
+        return None
+    for part in reward.split(","):
+        entry = part.strip()
+        if entry.lower().startswith("judge:group:"):
+            return entry
+    return None
+
+
 def _extract_group_judge_model(step: _StepView, pipeline: _PipelineView) -> str | None:
     body = step.recipe_body
     transform = _as_mapping(body.get("transform"))
     for src in (step.config, transform, body):
-        reward = src.get("reward")
-        if isinstance(reward, str) and reward.strip().lower().startswith("judge:group:"):
-            return reward.strip()
+        found = _find_group_judge_in_reward(src.get("reward"))
+        if found is not None:
+            return found
         for key in ("judge_group", "group_judge"):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
@@ -1646,9 +2443,9 @@ def _extract_group_judge_model(step: _StepView, pipeline: _PipelineView) -> str 
                 if isinstance(val, str) and val.strip():
                     return val.strip()
     if not pipeline.is_multi_step and pipeline.root_doc:
-        rew = pipeline.root_doc.get("reward")
-        if isinstance(rew, str) and rew.strip().lower().startswith("judge:group:"):
-            return rew.strip()
+        found = _find_group_judge_in_reward(pipeline.root_doc.get("reward"))
+        if found is not None:
+            return found
     return None
 
 
@@ -2179,14 +2976,19 @@ def _check_hardware_kernels(
             )
         )
 
-    # 5. CUDA-only harness GRPO / coopt weight step (never supported on MLX or non-CUDA hosts)
+    # 5. CUDA-only harness GRPO / coopt weight step (MLX is allowed strictly for non-container
+    # local harness-adapter / GRPO steps without harbor: / Docker / vLLM)
     transform = _as_mapping(body.get("transform"))
     is_harness_weight_rl = (
         step.kind == "harness_adapter"
         or (step.kind == "grpo" and bool(_step_harnesses(step, pipeline)))
         or (step.kind == "coopt" and _step_modifies_weights(step))
     )
-    if is_harness_weight_rl and engine == "mlx":
+    is_local_mlx_harness = is_local_mlx_harness_step(
+        {"kind": step.kind, "config": step.config, "recipe": body},
+        top_harness=pipeline.harness,
+    )
+    if is_harness_weight_rl and not is_local_mlx_harness and engine == "mlx":
         findings.append(
             CompatFinding(
                 level="incompatible",
@@ -2195,17 +2997,18 @@ def _check_hardware_kernels(
                 block_b="engine:mlx",
                 stage_ids=(step.step_id,),
                 message=(
-                    f"Harness weight-training step {step.kind!r} cannot run on the MLX engine; "
-                    "MLX does not support external-harness GRPO or vLLM weight training."
+                    f"Harness weight-training step {step.kind!r} cannot run on the MLX engine "
+                    "with Harbor containers, co-optimization, or vLLM."
                 ),
                 remedy=(
-                    "Use frozen-weight harness_refine (gepa or skillopt) against a local "
-                    "MLX/Ollama/llama-server endpoint on Apple Silicon, or train weights on "
-                    "an NVIDIA CUDA host with engine='actuator'."
+                    "Use non-container local MLX harness_adapter on Apple Silicon, frozen-weight "
+                    "harness_refine (gepa or skillopt) against a local MLX/Ollama/llama-server "
+                    "endpoint, or train container harness RL on an NVIDIA CUDA host with "
+                    "engine='actuator'."
                 ),
             )
         )
-    if is_harness_weight_rl and effective_kind in ("cpu", "mps"):
+    if is_harness_weight_rl and not is_local_mlx_harness and effective_kind in ("cpu", "mps"):
         findings.append(
             CompatFinding(
                 level="incompatible",
@@ -2220,6 +3023,7 @@ def _check_hardware_kernels(
                 remedy=(
                     "Run frozen-weight harness_refine (gepa or skillopt) against a local "
                     "server (llama-server, Ollama, or MLX server) or API on this machine, "
+                    "use engine='mlx' with local non-container rollouts on Apple Silicon, "
                     "or run this recipe on an NVIDIA CUDA host for weight training."
                 ),
             )
@@ -2240,11 +3044,28 @@ def _check_hardware_kernels(
         )
     )
     if is_multi_gpu_distill:
+        step_trainer_args = _as_mapping(step.recipe_body.get("trainer_args"))
+        ext_student_url = str(
+            step_trainer_args.get("vllm_server_base_url")
+            or step.config.get("vllm_server_base_url")
+            or ""
+        ).strip()
+        has_teacher_urls = bool(
+            transform.get("teacher_server_urls") or step.config.get("teacher_server_urls")
+        )
+        mopd_ext_or_partitioned = (
+            (bool(ext_student_url) and has_teacher_urls)
+            or bool(
+                os.environ.get("ACTUATOR_TRAINING_STAGE")
+                and os.environ.get("ACTUATOR_VLLM_SERVER")
+            )
+        )
+        min_gpus = 1 if mopd_ext_or_partitioned else 2
         too_few_gpus = effective_kind in ("cpu", "mps") or (
             hw is not None
             and hw.kind == "cuda"
             and hw.gpu_count is not None
-            and hw.gpu_count < 2
+            and hw.gpu_count < min_gpus
         )
         if too_few_gpus:
             findings.append(
@@ -2256,8 +3077,8 @@ def _check_hardware_kernels(
                     stage_ids=(step.step_id,),
                     message=(
                         f"Multi-server on-policy distillation ({step.kind}) requires at "
-                        f"least 2 NVIDIA CUDA GPUs for dedicated student and teacher rollout "
-                        f"servers; target host is {host_label}."
+                        f"least {min_gpus} NVIDIA CUDA GPU(s) for dedicated student and teacher "
+                        f"rollout servers; target host is {host_label}."
                     ),
                     remedy=(
                         "Run on a host with 2 or more CUDA GPUs, or switch to single-GPU "
@@ -2272,10 +3093,13 @@ def _check_hardware_kernels(
         or transform.get("execution_mode")
         or ""
     ).strip().lower()
+    trainer_args = _as_mapping(body.get("trainer_args"))
     has_external_vllm = bool(
         training.get("vllm_server_base_url")
+        or trainer_args.get("vllm_server_base_url")
         or step.config.get("vllm_server_base_url")
         or body.get("vllm_server_base_url")
+        or os.environ.get("ACTUATOR_VLLM_SERVER")
     )
     needs_two_gpu_async = (
         not is_multi_gpu_distill
@@ -2633,7 +3457,7 @@ def _harness_task_set_specs(
             raw = str(step.config.get("dataset") or "").strip()
             if (
                 raw
-                and raw not in (_TASK_SYNTH_PLACEHOLDER, _TASK_SYNTH_COMPILED_PLACEHOLDER)
+                and raw not in _DYNAMIC_DATASET_PLACEHOLDERS
                 and not raw.startswith(("vf:", "env:"))
             ):
                 found.append(raw if raw.startswith("harbor:") else f"harbor:{raw}")
@@ -2642,7 +3466,7 @@ def _harness_task_set_specs(
         transform = _as_mapping(step.recipe_body.get("transform"))
         for key in ("environment", "dataset"):
             raw = str(transform.get(key) or step.config.get(key) or "").strip()
-            if raw.startswith("harbor:") and raw != _TASK_SYNTH_COMPILED_PLACEHOLDER:
+            if raw.startswith("harbor:") and raw not in _DYNAMIC_DATASET_PLACEHOLDERS:
                 found.append(raw)
         for spec in dict.fromkeys(found):
             specs.setdefault(spec, []).append(step.step_id)
@@ -2837,12 +3661,15 @@ def check_compatibility(
     if pipeline.is_multi_step or len(enabled_steps) > 1:
         _check_canonical_ordering(enabled_steps, findings)
 
-    # Rule 2b: "$task_synth" dynamic placeholder requires an earlier enabled task_synth step.
+    # Rule 2b: "$task_synth", "$acl_filter", "$company_brain", and "$company_brain_skills"
+    # require earlier enabled producers.
     seen_task_synth = False
+    seen_acl_filter = False
+    seen_company_brain = False
+    latest_company_brain_mode: str | None = None
     for step in enabled_steps:
         if step.kind == "task_synth":
             seen_task_synth = True
-            continue
         if _step_uses_task_synth_placeholder(step) and not seen_task_synth:
             findings.append(
                 CompatFinding(
@@ -2861,6 +3688,86 @@ def check_compatibility(
                     ),
                 )
             )
+        if _step_uses_acl_filter_placeholder(step) and not seen_acl_filter:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="acl_filter_order",
+                    block_a=step.kind or "step",
+                    block_b="acl_filter",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"Step {step.step_id!r} ({step.kind}) references '$acl_filter', "
+                        "which requires an earlier enabled acl_filter step in the pipeline."
+                    ),
+                    remedy=(
+                        "Add an enabled acl_filter step before this step, or point dataset "
+                        "at a local JSONL file."
+                    ),
+                )
+            )
+        if _step_uses_company_brain_placeholder(step) and not seen_company_brain:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="company_brain_order",
+                    block_a=step.kind or "step",
+                    block_b="company_brain",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"Step {step.step_id!r} ({step.kind}) references '$company_brain', "
+                        "which requires an earlier enabled company_brain step in the pipeline."
+                    ),
+                    remedy=(
+                        "Add an enabled company_brain step before this step, or point dataset "
+                        "at an exported consolidation_rows.jsonl file."
+                    ),
+                )
+            )
+        if _step_uses_company_brain_skills_placeholder(step):
+            if not seen_company_brain:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="company_brain_skills_order",
+                        block_a=step.kind or "step",
+                        block_b="company_brain",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) requires skill cards from "
+                            "'$company_brain_skills', which needs an earlier enabled company_brain "
+                            "step in the pipeline."
+                        ),
+                        remedy=(
+                            "Add an enabled company_brain step (mode: brightendata) before this "
+                            "step, or point skald_skill_cards_dir at a local directory."
+                        ),
+                    )
+                )
+            elif latest_company_brain_mode == "vtr":
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="company_brain_skills_unavailable_in_vtr",
+                        block_a=step.kind or "step",
+                        block_b="company_brain:vtr",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) requests '$company_brain_skills', "
+                            "but the preceding company_brain step runs mode='vtr' which removes "
+                            "skill_cards/ instead of exporting them."
+                        ),
+                        remedy=(
+                            "Switch the company_brain step to mode='brightendata' to emit "
+                            "skill_cards/, or disable SKALD."
+                        ),
+                    )
+                )
+        if step.kind == "acl_filter":
+            seen_acl_filter = True
+        if step.kind == "company_brain":
+            seen_company_brain = True
+            latest_company_brain_mode = str(step.config.get("mode") or "brightendata").strip().lower()
 
     if check_task_sets:
         _check_harness_task_sets(enabled_steps, pipeline, findings)
@@ -2871,8 +3778,10 @@ def check_compatibility(
     has_judge_group_step = "judge_group" in enabled_kinds
     verdict_judges = _extract_verdict_judges(enabled_steps, pipeline)
 
-    # Collect restricted source scopes from Stage 0 steps (e.g., company_brain / qualify / capture).
+    # Collect restricted source scopes and produced ACL scopes from Stage 0 steps
+    # (e.g., company_brain / acl_filter / qualify / capture).
     restricted_source_steps: list[tuple[str, str, bool]] = []  # (step_id, scope, weight_eligible)
+    produced_acl_by_step: dict[str, tuple[str, str]] = {}  # step_id -> (kind, produced_scope)
     for step in enabled_steps:
         step_acl = _effective_step_acl(step, pipeline)
         if step_acl is not None:
@@ -2887,10 +3796,24 @@ def check_compatibility(
                         block_b="acl_scope",
                         stage_ids=(step.step_id,),
                         message=f"Step {step.step_id!r}: {exc}",
-                        remedy="Use 'public', 'org', 'tenant:<id>', or 'group:<id>'.",
+                        remedy="Use 'public', 'org', or '<namespace>:<id>' (e.g. 'org:public', 'team:ml', 'tenant:acme').",
                     )
                 )
                 step_acl = None
+        if step.kind in ("company_brain", "acl_filter"):
+            raw_produced = (
+                step.config.get("target_acl_scope")
+                or step.config.get("source_acl_scope")
+                or step_acl
+            )
+            if raw_produced is not None:
+                try:
+                    produced_acl_by_step[step.step_id] = (
+                        step.kind,
+                        validate_acl_scope(str(raw_produced)),
+                    )
+                except ValueError:
+                    pass
         if step.kind in ("company_brain", "acl_filter", "capture", "qualify") and step_acl and _is_restricted_acl(step_acl):
             eligible = bool(step.config.get("weight_eligible") is True)
             restricted_source_steps.append((step.step_id, step_acl, eligible))
@@ -2941,6 +3864,115 @@ def check_compatibility(
                         ),
                     )
                 )
+
+        if step.kind in ("company_brain", "acl_filter"):
+            cb_mode = str(step.config.get("mode") or "brightendata").strip().lower()
+            if cb_mode not in _COMPANY_BRAIN_MODES:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="invalid_company_brain_mode",
+                        block_a=step.kind,
+                        block_b="mode",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) set unsupported mode {cb_mode!r}; "
+                            "expected 'brightendata' or 'vtr'."
+                        ),
+                        remedy="Use mode='brightendata' (default safe split) or mode='vtr'.",
+                    )
+                )
+            for acl_key in ("source_acl_scope", "target_acl_scope"):
+                raw_scope_val = step.config.get(acl_key)
+                if raw_scope_val is not None:
+                    try:
+                        validate_acl_scope(str(raw_scope_val))
+                    except ValueError as exc:
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="invalid_acl_scope",
+                                block_a=step.kind,
+                                block_b=acl_key,
+                                stage_ids=(step.step_id,),
+                                message=f"Step {step.step_id!r}: {exc}",
+                                remedy=(
+                                    "Use 'public', 'org', 'org:public', 'tenant:<id>', "
+                                    "'group:<id>', 'team:<id>', 'user:<id>', or 'role:<id>'."
+                                ),
+                            )
+                        )
+            if step.kind == "company_brain":
+                raw_cls = step.config.get("classification")
+                cls_norm = str(raw_cls).strip().lower() if raw_cls is not None else None
+                if cls_norm is not None and cls_norm not in _COMPANY_BRAIN_CLASSIFICATIONS:
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="invalid_company_brain_classification",
+                            block_a="company_brain",
+                            block_b="classification",
+                            stage_ids=(step.step_id,),
+                            message=(
+                                f"Step {step.step_id!r} (company_brain) set unsupported "
+                                f"classification {raw_cls!r}; expected one of "
+                                "'volatile', 'restricted', 'workflow', or 'procedure'."
+                            ),
+                            remedy=(
+                                "Set classification to 'workflow' or 'procedure' for cleared "
+                                "shared procedures, or 'volatile'/'restricted' for retrieval-only facts."
+                            ),
+                        )
+                    )
+                if (
+                    cb_mode == "brightendata"
+                    and cls_norm in ("volatile", "restricted")
+                    and step.config.get("weight_eligible") is True
+                ):
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="volatile_not_weight_eligible",
+                            block_a="company_brain",
+                            block_b="weight_eligible",
+                            stage_ids=(step.step_id,),
+                            message=(
+                                f"Step {step.step_id!r} (company_brain, mode='brightendata') "
+                                f"cannot mark classification={cls_norm!r} as weight_eligible=true: "
+                                "volatile and restricted facts must stay in the ACL-pre-filtered "
+                                "retrieval store, never baked into shared model weights."
+                            ),
+                            remedy=(
+                                "Remove weight_eligible: true (keep volatile/restricted facts in "
+                                "retrieval), or classify cleared org-wide SOPs as 'workflow' or "
+                                "'procedure'."
+                            ),
+                        )
+                    )
+                if cb_mode == "vtr":
+                    est_tokens = _as_int(step.config.get("write_cost_tokens")) or 100_000_000
+                    findings.append(
+                        CompatFinding(
+                            level="degraded",
+                            code="company_brain_vtr_write_cost",
+                            block_a="company_brain",
+                            block_b="vtr",
+                            stage_ids=(step.step_id,),
+                            message=(
+                                f"Step {step.step_id!r} enables opt-in Route-to-Remember (vtr) "
+                                f"factual OPSD mode (~{est_tokens:,}-token write cost) which "
+                                "requires authenticated per-principal ACL pre-filtering, isolated "
+                                "KV-prefix caching, and rebuild revocation via "
+                                "`actuator company-brain revoke <doc_sha>`."
+                            ),
+                            remedy=(
+                                "Use default mode='brightendata' to keep volatile/restricted facts "
+                                "in retrieval and bake only cleared workflows/procedures into weights, "
+                                "or confirm the write-cost and revocation lifecycle before running vtr."
+                            ),
+                            overridable=True,
+                        )
+                    )
 
         if step.kind in ("harness_refine", "coopt"):
             refl_model = str(
@@ -3389,11 +4421,93 @@ def check_compatibility(
             dataset_str = str(
                 step.config.get("dataset") or transform.get("dataset") or ""
             ).strip().lower()
-            from_company_brain = dataset_str.startswith("company_brain:")
+            cb_uri = _step_company_brain_uri(step)
+            from_company_brain = dataset_str.startswith("company_brain:") or cb_uri is not None
+
+            valid_pipeline_acl: str | None = None
+            if pipeline.acl_scope is not None:
+                try:
+                    valid_pipeline_acl = validate_acl_scope(pipeline.acl_scope)
+                except ValueError:
+                    valid_pipeline_acl = None
 
             effective_target = target_acl or (
-                "org" if shared_adapter else (step_acl or pipeline.acl_scope or "org")
+                "org" if shared_adapter else (step_acl or valid_pipeline_acl or "org")
             )
+
+            # Enforce produced ACL scope from preceding company_brain / acl_filter steps
+            # whenever this training step consumes $company_brain, $acl_filter, company_brain:*,
+            # or an explicit StageArtifactRef from one of those producers.
+            latest_cb_before: tuple[str, str, str] | None = None
+            latest_acl_before: tuple[str, str, str] | None = None
+            for prev in prior_steps:
+                prod_entry = produced_acl_by_step.get(prev.step_id)
+                if prod_entry is None:
+                    continue
+                if prev.kind == "company_brain":
+                    latest_cb_before = (prev.step_id, prod_entry[0], prod_entry[1])
+                elif prev.kind == "acl_filter":
+                    latest_acl_before = (prev.step_id, prod_entry[0], prod_entry[1])
+
+            consumed_producers: list[tuple[str, str, str]] = []
+            if _step_uses_company_brain_placeholder(step) and latest_cb_before is not None:
+                consumed_producers.append(latest_cb_before)
+            if _step_uses_acl_filter_placeholder(step) and latest_acl_before is not None:
+                consumed_producers.append(latest_acl_before)
+            if from_company_brain:
+                if latest_cb_before is not None:
+                    consumed_producers.append(latest_cb_before)
+                if cb_uri is not None:
+                    uri_suffix = cb_uri.split(":", 1)[1].strip()
+                    if uri_suffix:
+                        try:
+                            uri_scope = validate_acl_scope(uri_suffix)
+                            consumed_producers.append((cb_uri, "company_brain", uri_scope))
+                        except ValueError:
+                            pass
+            for ref in step.inputs.values():
+                ref_step: str | None = None
+                if isinstance(ref, Mapping) and ref.get("from_step"):
+                    ref_step = str(ref["from_step"]).strip()
+                else:
+                    attr_from = getattr(ref, "from_step", None)
+                    if attr_from:
+                        ref_step = str(attr_from).strip()
+                if ref_step and ref_step in produced_acl_by_step:
+                    p_kind, p_scope = produced_acl_by_step[ref_step]
+                    consumed_producers.append((ref_step, p_kind, p_scope))
+
+            seen_leaks: set[tuple[str, str]] = set()
+            for prod_id, prod_kind, prod_scope in consumed_producers:
+                if not _acl_allows_target(prod_scope, effective_target):
+                    leak_key = (prod_id, prod_scope)
+                    if leak_key in seen_leaks:
+                        continue
+                    seen_leaks.add(leak_key)
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="acl_scope_leak",
+                            block_a=prod_kind,
+                            block_b=step.kind,
+                            stage_ids=(
+                                (prod_id, step.step_id)
+                                if prod_id in produced_acl_by_step
+                                else (step.step_id,)
+                            ),
+                            message=(
+                                f"Step {step.step_id!r} ({step.kind}, target acl_scope="
+                                f"{effective_target!r}) consumes {prod_kind} output produced at "
+                                f"narrower/incompatible ACL scope {prod_scope!r} (from {prod_id!r}), "
+                                "which would leak restricted data across ACL boundaries."
+                            ),
+                            remedy=(
+                                f"Scope step {step.step_id!r} (or the pipeline) to "
+                                f"acl_scope={prod_scope!r}, or narrow the upstream {prod_kind} "
+                                f"target_acl_scope to match {effective_target!r}."
+                            ),
+                        )
+                    )
 
             # Check explicit source_acl -> target_acl flow
             if (
@@ -3516,11 +4630,32 @@ def check_compatibility(
         # Rules 12, 13, 16 (hardware kernels): CUDA harness GRPO, multi-GPU distill, NVFP4/FP8/MLX
         _check_hardware_kernels(step, pipeline, hw, findings)
 
-        # Rule 14: judge:group: vs Verdict same family & deterministic verifier caveat
+        # Rule 14: judge:group: vs Verdict & Policy same-family guards + deterministic verifier caveat
         train_judge = _extract_group_judge_model(step, pipeline)
         if train_judge is not None or step.kind == "judge_group":
             if train_judge is not None:
                 t_norm, t_family = _model_family(train_judge)
+                if step_model:
+                    p_norm, p_family = _model_family(step_model)
+                    if t_norm == p_norm or (t_family and t_family == p_family):
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="judge_group_same_family_as_policy",
+                                block_a="judge_group",
+                                block_b="policy_model",
+                                stage_ids=(step.step_id,),
+                                message=(
+                                    f"Training group judge {train_judge!r} shares model "
+                                    f"family {t_family!r} with policy model {step_model!r}, "
+                                    "risking self-judging reward collapse."
+                                ),
+                                remedy=(
+                                    "Select a group judge from a different model family than "
+                                    "the policy being trained."
+                                ),
+                            )
+                        )
                 for verdict_step_id, v_judge in verdict_judges:
                     v_norm, v_family = _model_family(v_judge)
                     if t_norm == v_norm or (t_family and t_family == v_family):
@@ -3676,6 +4811,9 @@ def check_compatibility(
                     spec_label="Degraded (Caveat)",
                 )
             )
+
+        # Rule 15e: distill, sdft, self_distill, sdpo, mopd pre-load guards
+        _check_distillation_blocks(step, pipeline, traits, findings)
 
         # Rule 16: QLoRA x QAT
         quantization = str(body.get("quantization") or step.config.get("quantization") or "").strip().lower()

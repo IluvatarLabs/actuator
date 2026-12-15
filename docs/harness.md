@@ -35,6 +35,9 @@ pip install "actuator-train[cuda,rl,harness]"
 
 # Linux (CPU or GPU), improving the harness only
 pip install "actuator-train[harness]"
+
+# Standalone 4-dialect local BYO-agent capture proxy (Linux, macOS, or Windows)
+pip install "actuator-train[proxy]"
 ```
 
 `[harness]` holds the agent-task runner (`[harbor]`), the tool-call safety guard (`[safeagents]`) and the harness optimizers (`[optimize]`). It cannot be installed in the same environment as the Unsloth engine (`[unsloth]`), whose pinned libraries conflict with the safety guard's.
@@ -43,7 +46,7 @@ pip install "actuator-train[harness]"
 
 ## 2. Start From a Recipe
 
-Five ready-made recipes cover the common cases. Each one names its model (`Qwen/Qwen3-4B`), its harness (Pi), a pinned task set, and every step in order.
+Eleven ready-made recipes under `harness/` cover container-based Harbor pipelines, offline trace repair and skill consolidation, native Apple Silicon MLX harness-adapter RL, local trace-to-task synthesis, the two-layer Company Brain split, and Stage-1 Company Brain weight consolidation via SDFT + SKALD.
 
 ```bash
 actuator recipes list --category harness
@@ -56,6 +59,12 @@ actuator recipes list --category harness
 | `harness/harness-adapter-local-1gpu` | Trains a 4-bit adapter inside Pi; one card takes turns serving the model and training it | Linux + one 24 GB NVIDIA card + Docker 28+ |
 | `harness/harness-adapter-multi-2gpu` | Trains one adapter inside Pi and one inside OpenCode, then joins them into one adapter judged in both | Linux + two NVIDIA cards + Docker 28+ |
 | `harness/coopt-alternating` | Improves Pi and trains the model in turns for 2 rounds, and also trains the model alone on the same rollout budget so the Verdict can say whether doing both beat doing either | Linux + two 24 GB NVIDIA cards (or one 48 GB) + Docker 28+ |
+| `harness/proxy-trace-repair` | Imports captured agent traces, strips secrets, rewrites failing assistant turns into `prompt`+`completion` rows (zero loss on prefix turns), and fine-tunes a LoRA adapter | 1× 16–24 GB CUDA GPU or Apple Silicon Mac (16 GB+ unified memory) |
+| `harness/sleep-skillopt-offline` | Clusters recurring failure signatures across captured traces offline and proposes bounded 300–1500 token skill updates behind leakage scans and optional Semantic Floor gating | Linux, macOS, or Windows (CPU or GPU, no Docker) |
+| `harness/mlx-harness-adapter-mac` | Trains a 4-bit affine LoRA harness adapter natively on Apple Silicon unified memory using MLX clipped GRPO, zero-copy base-reference KL, and chunked LM-head logprobs | Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory, no Docker) |
+| `harness/trace-to-tasks-synth` | Converts Claude Code, Codex, Pi, OpenCode, or ATIF traces into 4-control verified Harbor task bundles (`repair`, `build`, `extend`) | Any CPU (Docker 28+ optional for container verification) |
+| `harness/company-brain-safe-split` | Ingests mixed-ACL docs into SQLite retrieval and consolidates only cleared `weight_eligible` org-wide workflows/procedures into skill cards and training rows | Any CPU (zero GPU, zero Docker) |
+| `harness/company-brain-sdft-skald` | Chains Stage-0 `company_brain` (`brightendata`) rows (`$company_brain`) and skill cards (`$company_brain_skills`) into Stage-1 `sdft` (`teacher_model_kind: base`) with SKALD abstract skill-card teacher views and built-in held-out/canary checks | Linux + one 24 GB NVIDIA card (no Docker) |
 
 Check one, then run it:
 
@@ -285,6 +294,93 @@ print(verdict.status, verdict.summary)
 
 # Combine adapters
 actuator.merge(mode="super_adapter", adapters=["runs/pi/export-adapter", "runs/opencode/export-adapter"], out="runs/both")
+
+# Load captured traces across 8 formats, run localized single-turn repair, or offline SkillOpt-Sleep
+from actuator.harness.skillopt_sleep import SkillOptSleepConfig
+from actuator.harness.trace_repair import TraceRepairConfig
+
+traces = actuator.load_traces("runs/proxy/traces.sqlite")
+repair = actuator.repair_traces(
+    traces,
+    "runs/repaired.jsonl",
+    config=TraceRepairConfig(require_weight_eligible=True),
+)
+sleep_out = actuator.run_skillopt_sleep(
+    traces=traces,
+    surface=surface,
+    split=split,
+    out_dir="runs/sleep",
+    config=SkillOptSleepConfig(proposal_only=True),
+)
 ```
 
 `actuator.evaluate(..., harness=NAME)` runs the exact same `judge_in_harness` path as `actuator eval --harness`: it resolves run folders, exported delivery bundles, adapters, and harness patches; automatically starts vLLM and loads the adapter on Linux + NVIDIA (or uses `llm_url`); runs pre-spend platform, harness-pin, and endpoint refusals; and supports clean `SIGTERM` cancellation, `k_attempts`, `reasoning_effort`, `effort_frontier="full"`, `harness_patch`, and `strict_gate=True`. To score rollouts you already collected without starting containers, pass `base_rollouts` and `candidate_rollouts` (and optional `effort_frontier_arms`).
+
+---
+
+## 10. Local Capture Proxy, Offline Trace Repair, MLX Harness RL & Opt-In Co-Opt Blocks
+
+### Standalone 4-Dialect Capture Proxy (`actuator proxy`)
+
+Record sessions from any agent you already run — across **OpenAI Chat Completions**, **OpenAI Responses**, **Anthropic Messages**, and **Google Gemini** (`alt=sse` and JSON) — into a local, `0600`-permissioned SQLite WAL store with unconditional pre-write secret redaction, per-request DNS-pinned SSRF protection, a default-deny route allowlist, and optional `--guard` (`atif-scan`) enforcement:
+
+```bash
+pip install "actuator-train[proxy]"
+actuator proxy start --upstream http://127.0.0.1:8000 --db runs/proxy/traces.sqlite --acl-scope org
+actuator proxy status --db runs/proxy/traces.sqlite
+actuator proxy export --db runs/proxy/traces.sqlite --format jsonl --out runs/proxy/traces.jsonl
+actuator proxy inspect --db runs/proxy/traces.sqlite --limit 10
+```
+
+Whenever a request or response body, URL, or header requires secret redaction or exceeds the body cap, captured `prompt_token_ids`, `completion_token_ids`, and `logprobs` are dropped so redacted secrets can never survive in token-ID form.
+
+### Localized Single-Turn Trace Repair & Offline SkillOpt-Sleep
+
+`actuator.load_traces()` auto-detects 8 trace formats (`proxy_sqlite`, `proxy_jsonl`, `atif`, `sitrep`, `claude_code`, `codex`, `opencode`, `pi_hermes`) while intersecting session ACL scopes and fail-closed `weight_eligible` flags:
+
+- **`trace_repair` → `trace_sft` (`recipes/catalog/harness/proxy-trace-repair.yaml`):** Localizes each failing assistant turn (backtracking from tool errors to the preceding assistant turn), rewrites that single turn with a reflection model, verifies the continuation (`verification_mode: verified` by default), and writes TRL/MLX-native conversational `prompt`+`completion` JSONL so SFT applies zero loss to the student prefix and trains strictly on the rewritten turn (capped at `<=400` repaired and `<=50` passing rows).
+- **`skillopt_sleep` (`recipes/catalog/harness/sleep-skillopt-offline.yaml`):** Clusters recurring failure signatures across offline traces with strict `train`/`dev`/`test` isolation and benchmark-hint leakage scanning, proposing bounded 300–1500 token updates under `skills/` behind the Semantic Floor and dev promotion gate (runs on Linux, macOS, or Windows with no Docker required).
+
+### Native Apple Silicon MLX Harness-Adapter RL & Relative Group Judge
+
+- **Apple Silicon MLX (`recipes/catalog/harness/mlx-harness-adapter-mac.yaml`):** Runs clipped GRPO on 4-bit affine LoRA adapters (`quantization: affine4|4bit|8bit`) natively on Apple Silicon unified memory with chunked LM-head log-probabilities (`mx.checkpoint`), zero-copy base-reference KL via adapter toggling (refusing DoRA), and non-container local `env:*` rollouts (no Docker required).
+- **Position-debiased relative group judge (`judge:group:<model>`):** Scores groups of completions jointly across circular permutations to cancel ordering bias. Compatibility checks run pre-spend to refuse same-family Policy/Verdict judging and prevent stacking `judge:group:` with efficiency shaping without a deterministic verifier.
+
+### Opt-In Modular Co-Optimization Blocks (`actuator/harness/blocks/`)
+
+Five research co-optimization blocks ship as independent, pure-stdlib, opt-in modules (`enabled=False` by default, zero overhead when omitted): `GUARD` (directional regret, soft-HURT guardrail, and rejection ledger), `RRSI` (annealed exploration budget, stall redirect, overfit critic, and harness pruner), `Brightendata` (4-stage static → counterexample → paired-verify → noise-calibrated dev rule gate), `CoEvo-RSI` (training-only failure attribution with grader-verdict isolation), and `EDG` (minimal-harness ablation adapter).
+
+---
+
+## 11. Stage-1 On-Policy Distillation and Weight-Memory Consolidation
+
+Actuator exposes four composable Stage-1 on-policy distillation blocks (`sdft`, `sdpo`, on-policy `distill`, and `mopd`) backed by TRL `>=1.19,<1.20` — runnable either standalone (`actuator train` / single-stage YAML) or as steps inside a `steps:` pipeline alongside `company_brain` and `eval_heldout`:
+
+| Block / Goal | Trainer & Teacher | Hardware | Starter Recipe |
+| --- | --- | --- | --- |
+| **`sdft`** (`--goal self-distill`, `sdft`) | TRL `SDFTTrainer` with `teacher_model_kind: ema\|base\|live` + optional `SKALD` abstract skill-card teacher views (`$company_brain_skills`) | 1× 24 GB NVIDIA CUDA GPU (no Docker) | `harness/company-brain-sdft-skald`, `distill/self-distill-1gpu` |
+| **`sdpo`** (`--goal sdpo`) | TRL `SDPOTrainer` on verifiable rewards, built-in environments, or environment feedback with `teacher_model_kind: ema\|base\|live` and optional `SKALD` | 1× 24 GB NVIDIA CUDA GPU (no Docker) | `distill/sdpo-verifiable-math-1gpu` |
+| **On-policy `distill`** (`training.distill_on_policy: true`) | TRL `DistillationTrainer` (chunked divergence loss) with single `teacher_model` or named `teacher_models` (`teacher_id` routing) + optional `Uni-MOPD` merge init | 1× 24 GB+ NVIDIA CUDA GPU | `distill/uni-mopd-local-1gpu` |
+| **`mopd`** (`--goal mopd`) | TRL `AsyncDistillationTrainer` with managed loopback student + teacher vLLM servers (or external `teacher_server_urls`) and runtime LoRA hot-reload | 2+ NVIDIA CUDA GPUs (16-bit weights, `actuator-train[cuda,rl]`) | `distill/mopd-async-2gpu` |
+
+### Weight-Memory Consolidation (`sdft` + `SKALD`)
+
+Chain a Stage-0 `company_brain` (`mode: brightendata`) step into a Stage-1 `sdft` step via `dataset: "$company_brain"` and `skald_skill_cards_dir: "$company_brain_skills"` (`recipes/catalog/harness/company-brain-sdft-skald.yaml`). Using `teacher_model_kind: base` switches off the LoRA adapter to score answers with the frozen base model (zero extra teacher VRAM), while `SKALD` validates every Markdown skill card fail-closed against symlink escapes, ACL scope widening, `weight_eligible: false`, embedded secrets, revoked documents, and benchmark/verifier hint leakage, strips explicit answers, and injects the concise procedural card into the teacher's `privileged_context` while the student learns to execute the workflow directly from the prompt alone. See [Two-Layer Company Brain](company-brain.md) for the full pipeline example.
+
+### Verifiable-Reward Self-Distillation (`sdpo`)
+
+`sdpo` runs single-turn on-policy self-distillation from deterministic verifiers (`environment: env:math-verify`, `reward: ...`), environment feedback (`include_environment_feedback: true`), or `SKALD` skill cards (`skald_enabled: true`, optional `skald_advantage_gate: true`). With `teacher_model_kind: ema` (the default), the moving-average LoRA teacher is kept isolated from exports and persisted as `teacher_ema.safetensors` inside checkpoints for clean resume. Because `SDPOTrainer` is single-turn, pairing `sdpo` with external multi-turn harnesses (`--harness`) is refused pre-load — use `grpo` or `harness_adapter` for multi-turn container rollouts.
+
+### Multi-Teacher Local On-Policy `distill`, `Uni-MOPD` Warm-Start & Async `mopd`
+
+- **Multi-teacher routing (`teacher_models`):** On-policy `distill` and `mopd` accept a named map (`teacher_models: {general: ..., reasoning: ...}`) routed per row by a `teacher_id` dataset column (every split is validated pre-train against the declared map keys).
+- **Training-free `Uni-MOPD` warm-start (`uni_mopd_init_adapters`):** Pass two or more compatible specialist LoRA adapter directories before on-policy `distill` or `mopd`. Actuator validates base model, pinned revision, and ACL scope purely from metadata before loading weights, then merges them on CPU via exact task-vector `svd` (default, projecting to `uni_mopd_target_rank` or `lora.r`) or `cat` (`linear` is refused).
+- **Multi-server async `mopd` (`>= 2` NVIDIA CUDA GPUs):** Requires 16-bit weights (`quantization` omitted), `training.use_vllm: true`, `training.vllm_mode: async`, and `engine: actuator|trl` (cleanly refused on `< 2` GPUs, CPU, macOS/MLX, `use_liger_kernel: true`, or `unsloth`). On 2 GPUs, GPU 0 runs the trainer while GPU 1 hosts the loopback student and teacher vLLM servers with split memory budgets; on 3+ GPUs, student and teacher servers get dedicated GPUs. To use already-running teacher vLLM servers instead, pass `transform.teacher_server_urls` — Actuator probes `/health` and `/v1/models` pre-spend to verify `max_model_len` strictly exceeds the student's context length while refusing redirects and link-local/metadata hosts. Use `training.beta: 0.0` (forward KL) to consume all `trainer_args.teacher_top_k` teacher logprobs (`beta: 1.0` narrows support to the single realized token).
+
+### Opt-In `TRSD` Trust-Region Stabilizer
+
+Set `transform.trsd_trust_region: true` (off by default, zero runtime overhead when disabled) on `self_distill`/`sdft`, `sdpo`, on-policy `distill`, or `mopd` to bound per-sample divergence at `transform.trsd_epsilon` (default `0.5`) without extra model forward passes:
+
+- On `SDFT` and `SDPO` with `trainer_args.distillation_mode: full_logits` or `topk_logits`, sequences whose divergence exceeds `trsd_epsilon` project the teacher distribution onto the exponential-family geodesic (`reverse_kl`, `forward_kl`, or `hellinger`), leaving sequences within the trust region bit-for-bit unchanged.
+- On `sampled_token`, chunked `DistillationTrainer`, and packed `AsyncDistillationTrainer`, `TRSD` applies detached per-sequence (or per-packed-segment) divergence damping `min(1.0, epsilon / max(D_i, 1e-8))` without materializing full vocabulary logits (`trsd_divergence: hellinger` is refused on `sampled_token` and chunked/async modes).
+- Optional `transform.skald_tilt_init > 0.0` applies annealed exponential tilting to teacher logits under `full_logits`/`topk_logits` (refused under `sampled_token`).

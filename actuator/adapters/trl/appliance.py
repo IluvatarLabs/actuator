@@ -515,7 +515,7 @@ def _normalize_hub_dataset(recipe: ApplianceRecipe, dataset: Any) -> Any:
             dataset = dataset.rename_column("question", "prompt")
         return dataset
 
-    if kind == "self_distill":
+    if kind in ("self_distill", "sdpo", "mopd"):
         if "prompt" not in cols and "question" in cols:
             dataset = dataset.rename_column("question", "prompt")
         return dataset
@@ -550,7 +550,12 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
     if path is not None:
         rows = list(_read_file(recipe, path)[0])  # refuses a file with no rows
         ds = _thinking(recipe, _as_chat(recipe, _dataset(rows, recipe=recipe)))
-        return _decoded(_normalize_vlm_image_columns(ds, kind=recipe.transform.kind))
+        ds = _decoded(_normalize_vlm_image_columns(ds, kind=recipe.transform.kind))
+        if recipe.transform.kind == "mopd":
+            from actuator.adapters.trl.distill import normalize_mopd_dataset
+
+            return normalize_mopd_dataset(ds)
+        return ds
     from actuator.data.rows import load_hub
 
     ds = _as_chat(recipe, _normalize_hub_dataset(recipe, load_hub(recipe.transform.dataset)))
@@ -569,7 +574,12 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
                 ds = _dataset(mix_replay_dataset(list(ds), list(replay_src), ratio, seed=seed))
         else:
             ds = _dataset(mix_replay_dataset(list(ds), replay_src, ratio, seed=seed))
-    return _decoded(_normalize_vlm_image_columns(_thinking(recipe, ds), kind=recipe.transform.kind))
+    ds = _decoded(_normalize_vlm_image_columns(_thinking(recipe, ds), kind=recipe.transform.kind))
+    if recipe.transform.kind == "mopd":
+        from actuator.adapters.trl.distill import normalize_mopd_dataset
+
+        return normalize_mopd_dataset(ds)
+    return ds
 
 
 def _dataset(rows: list[Any], *, recipe: ApplianceRecipe | None = None) -> Any:
@@ -749,7 +759,19 @@ def trains_at_default(tokenizer: Any, template: Any, asked: bool) -> bool:
     )
 
 
-_FRAMED_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "simpo", "grpo", "reward", "self_distill")
+_FRAMED_KINDS = (
+    "sft",
+    "distill",
+    "dpo",
+    "kto",
+    "orpo",
+    "simpo",
+    "grpo",
+    "reward",
+    "self_distill",
+    "sdpo",
+    "mopd",
+)
 """Every training kind whose text-prompt rows :func:`frames_as_chat` frames as chat turns when the
 model has a chat template (and most prompts do not already carry that template's markup)."""
 
@@ -1879,13 +1901,243 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     )
     if problem:
         raise FlowError(f"{problem} Nothing was run.")
+
+    from actuator.adapters.trl.distill import (
+        _require_trl_119_feature,
+        _trl_supports_async_distill_lora_sync,
+        _trl_supports_multi_teacher_distill,
+        _trl_supports_sdpo,
+        validate_uni_mopd_adapters,
+    )
     from actuator.recipes.schema import resolve_distill_teacher
 
-    teacher = resolve_distill_teacher(recipe.transform.teacher_model, recipe.model)
-    if recipe.transform.kind != "distill" or teacher is None:
+    kind = recipe.transform.kind
+    settings = recipe.trainer_settings
+    transform = recipe.transform
+
+    if kind == "sdpo":
+        _require_trl_119_feature("SDPOTrainer", _trl_supports_sdpo)
+        if transform.reward is None and transform.environment is None:
+            dw_raw = recipe.trainer_args.get("distillation_weight")
+            dw_val = 1.0 if dw_raw is None else float(dw_raw)
+            if abs(dw_val - 1.0) > 1e-9:
+                raise FlowError(
+                    "Feedback-only SDPO (without transform.reward or transform.environment) "
+                    f"requires distillation_weight=1.0, got {dw_val:g}. "
+                    "Set trainer_args.distillation_weight: 1.0 or add transform.reward / "
+                    "transform.environment. Nothing was run."
+                )
+        sdpo_mode_pre = str(
+            recipe.trainer_args.get("distillation_mode") or "sampled_token"
+        ).strip().lower()
+        sdpo_topk_pre = recipe.trainer_args.get("distillation_topk")
+        if sdpo_mode_pre == "topk_logits" and (
+            sdpo_topk_pre is None
+            or isinstance(sdpo_topk_pre, bool)
+            or not isinstance(sdpo_topk_pre, int)
+            or sdpo_topk_pre <= 0
+        ):
+            raise FlowError(
+                "transform.kind: sdpo with distillation_mode='topk_logits' requires a positive "
+                "integer trainer_args.distillation_topk (for example 100 or 16). Nothing was run."
+            )
+
+    if kind in ("sdpo", "self_distill"):
+        eff_mode = str(
+            recipe.trainer_args.get("distillation_mode")
+            or getattr(transform, "distillation_mode", None)
+            or ("sampled_token" if kind == "sdpo" else "topk_logits")
+        ).strip().lower()
+        if (
+            bool(getattr(transform, "trsd_trust_region", False))
+            and str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl").strip().lower()
+            == "hellinger"
+            and eff_mode == "sampled_token"
+        ):
+            raise FlowError(
+                f"transform.trsd_divergence='hellinger' is not supported with {kind} "
+                "distillation_mode='sampled_token'; use 'reverse_kl' or set "
+                "trainer_args.distillation_mode to 'topk_logits' or 'full_logits'. "
+                "Nothing was run."
+            )
+        if float(getattr(transform, "skald_tilt_init", 0.0) or 0.0) > 0.0 and eff_mode == "sampled_token":
+            raise FlowError(
+                f"transform.skald_tilt_init > 0.0 is not supported with {kind} "
+                "distillation_mode='sampled_token' (tilting requires distribution logits); "
+                "set trainer_args.distillation_mode to 'topk_logits' or 'full_logits', or set "
+                "transform.skald_tilt_init: 0.0. Nothing was run."
+            )
+
+    if kind == "mopd":
+        _require_trl_119_feature(
+            "AsyncDistillationTrainer (MOPD) with adapter-only vLLM sync",
+            _trl_supports_async_distill_lora_sync,
+        )
+        if importlib.util.find_spec("aiohttp") is None:
+            raise FlowError(
+                "transform.kind: mopd requires aiohttp>=3.9 for TRL's async rollout worker, "
+                f"which is not installed here. Install with {install_command('rl')}. "
+                "Nothing was run."
+            )
+        if importlib.util.find_spec("vllm") is None:
+            raise FlowError(
+                "transform.kind: mopd requires vLLM for asynchronous student and teacher serving, "
+                f"which is not installed here. Install with {install_command('vllm')}. "
+                "Nothing was run."
+            )
+        if settings.use_liger_kernel or bool(recipe.trainer_args.get("use_liger_kernel", False)):
+            raise FlowError(
+                "transform.kind: mopd requires training.use_liger_kernel: false "
+                "(TRL's AsyncDistillationTrainer does not support Liger kernels). Nothing was run."
+            )
+        if importlib.util.find_spec("kernels") is None:
+            raise FlowError(
+                "transform.kind: mopd requires the Hugging Face `kernels` package "
+                "(TRL's AsyncDistillationTrainer loads Hub flash-attn3/flash-attn4 kernels "
+                "for padding-free packed distillation; bare `flash_attn` is not sufficient). "
+                f"Install with `uv pip install kernels` or {install_command('cuda')}. Nothing was run."
+            )
+        if (
+            torch.cuda.is_available()
+            and not getattr(torch.version, "hip", None)
+            and torch.cuda.device_count() > 0
+        ):
+            oldest = min(
+                torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())
+            )
+            if oldest < (9, 0):
+                raise FlowError(
+                    "transform.kind: mopd uses TRL AsyncDistillationTrainer's Hub "
+                    "flash-attn3/flash-attn4 kernels, which require Hopper or newer NVIDIA GPUs "
+                    f"(CUDA compute capability >= 9.0), and this GPU is SM {oldest[0]}.{oldest[1]}. "
+                    "Use local on-policy distillation (transform.kind: distill with "
+                    "training.distill_on_policy: true) on older GPUs. Nothing was run."
+                )
+
+    skald_cards_dir = getattr(transform, "skald_skill_cards_dir", None)
+    skald_dir_clean = skald_cards_dir.strip() if isinstance(skald_cards_dir, str) else ""
+    if (
+        (bool(getattr(transform, "skald_enabled", False)) or bool(skald_dir_clean))
+        and skald_dir_clean
+        and not skald_dir_clean.startswith("$")
+        and skald_dir_clean != "__company_brain_skills__"
+    ):
+        from actuator.harness.skald import load_and_validate_skill_cards
+
+        load_and_validate_skill_cards(
+            skald_dir_clean,
+            target_acl_scope=getattr(transform, "acl_scope", None),
+        )
+
+    uni_mopd_adapters = getattr(transform, "uni_mopd_init_adapters", ()) or ()
+    if uni_mopd_adapters:
+        uni_method = str(getattr(transform, "uni_mopd_merge_method", "svd") or "svd").strip().lower()
+        uni_rank = getattr(transform, "uni_mopd_target_rank", None)
+        if uni_rank is None and recipe.lora is not None:
+            uni_rank = int(recipe.lora.r)
+        validate_uni_mopd_adapters(
+            uni_mopd_adapters,
+            expected_base_model=str(recipe.model),
+            target_acl_scope=getattr(transform, "acl_scope", None),
+            method=uni_method,
+            svd_rank=uni_rank if uni_method == "svd" else None,
+        )
+
+    if (
+        kind == "mopd"
+        or (kind == "distill" and bool(getattr(settings, "distill_on_policy", False)))
+    ) and bool(getattr(transform, "trsd_trust_region", False)):
+        from actuator.adapters.trl.trsd import resolve_chunked_trsd_divergence
+
+        trsd_div = str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl")
+        explicit_div = (
+            "trsd_divergence" in getattr(transform, "model_fields_set", ())
+            or "trsd_divergence" in recipe.trainer_args
+        )
+        default_beta = 0.0 if kind == "mopd" else 1.0
+        raw_beta = (
+            settings.beta if settings.beta is not None else recipe.trainer_args.get("beta")
+        )
+        eff_beta = default_beta if raw_beta is None else float(raw_beta)
+        try:
+            resolve_chunked_trsd_divergence(trsd_div, eff_beta, explicit=explicit_div)
+        except ValueError as exc:
+            raise FlowError(f"{exc} Nothing was run.") from exc
+
+    if kind in ("distill", "mopd"):
+        mt_map = getattr(transform, "teacher_models", None)
+        if (
+            isinstance(mt_map, Mapping)
+            and len(mt_map) >= 2
+            and isinstance(transform.dataset, str)
+            and transform.dataset.strip()
+            and not transform.dataset.strip().startswith("$")
+        ):
+            from actuator.data.rows import DataRefusal, _iter_raw
+            from actuator.recipes.pipeline import local_dataset_path
+
+            try:
+                local_ds = local_dataset_path(transform.dataset)
+            except FlowError:
+                local_ds = None
+            if (
+                local_ds is not None
+                and local_ds.is_file()
+                and local_ds.suffix.lower() in (".jsonl", ".json", ".parquet", ".csv")
+            ):
+                inspected_cols: set[str] | None = None
+                if local_ds.suffix.lower() == ".parquet":
+                    try:
+                        import pyarrow.parquet as pq
+
+                        inspected_cols = set(pq.ParquetFile(local_ds).schema_arrow.names)
+                    except (ImportError, OSError, ValueError):
+                        inspected_cols = None
+                if inspected_cols is None:
+                    try:
+                        first_row = next(_iter_raw(local_ds), None)
+                    except (DataRefusal, OSError):
+                        first_row = None
+                    if isinstance(first_row, Mapping):
+                        inspected_cols = {str(k) for k in first_row}
+                if inspected_cols is not None and "teacher_id" not in inspected_cols:
+                    raise FlowError(
+                        f"Multi-teacher {kind} (transform.teacher_models with {len(mt_map)} "
+                        f"teachers) requires a 'teacher_id' column in local dataset {local_ds} "
+                        f"matching keys {list(mt_map)}; found columns {sorted(inspected_cols)}. "
+                        "Add a 'teacher_id' column or switch to single transform.teacher_model. "
+                        "Nothing was run."
+                    )
+
+    teachers_to_check: list[tuple[str, str]] = []
+    if kind in ("distill", "mopd"):
+        teacher_models_map = getattr(transform, "teacher_models", None)
+        if isinstance(teacher_models_map, Mapping) and teacher_models_map:
+            if kind == "distill":
+                _require_trl_119_feature(
+                    "Multi-teacher on-policy DistillationTrainer (transform.teacher_models)",
+                    _trl_supports_multi_teacher_distill,
+                )
+            for tid, raw_teacher in teacher_models_map.items():
+                resolved_teacher = resolve_distill_teacher(str(raw_teacher), recipe.model)
+                if resolved_teacher is not None:
+                    teachers_to_check.append((f"transform.teacher_models.{tid}", resolved_teacher))
+        elif transform.teacher_model is not None:
+            resolved_teacher = resolve_distill_teacher(transform.teacher_model, recipe.model)
+            if resolved_teacher is not None:
+                teachers_to_check.append(("transform.teacher_model", resolved_teacher))
+
+    teachers_to_check = [
+        (label, t_id)
+        for label, t_id in teachers_to_check
+        if not (
+            t_id == recipe.model
+            and (recipe.tokenizer is None or recipe.tokenizer == recipe.model)
+        )
+    ]
+    if not teachers_to_check:
         return
-    if teacher == recipe.model and (recipe.tokenizer is None or recipe.tokenizer == recipe.model):
-        return
+
     def vocabulary(
         key: str, tokenizer_id: str, model_id: str, **shared: Any
     ) -> tuple[dict[str, int], int] | None:
@@ -1911,13 +2163,16 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     # teacher's do not, since model_args describe the trained model.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     student = vocabulary("model", recipe.tokenizer or recipe.model, recipe.model, **shared)
-    taught = vocabulary("transform.teacher_model", teacher, teacher)
-    if student is not None and taught is not None and student != taught:
-        raise FlowError(
-            f"transform.teacher_model: {teacher!r} has a different tokenizer vocabulary or "
-            f"vocab_size from the student {recipe.model!r}. Distillation here is token-level "
-            f"KL and does not implement cross-tokenizer distillation. Nothing was run."
-        )
+    if student is None:
+        return
+    for label, teacher_id in teachers_to_check:
+        taught = vocabulary(label, teacher_id, teacher_id)
+        if taught is not None and student != taught:
+            raise FlowError(
+                f"{label}: {teacher_id!r} has a different tokenizer vocabulary or "
+                f"vocab_size from the student {recipe.model!r}. Distillation here is token-level "
+                f"KL and does not implement cross-tokenizer distillation. Nothing was run."
+            )
 
 
 def _refuse_image_rows(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
@@ -2339,6 +2594,9 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
 
                 allowed_fields |= {f.name for f in fields(AsyncGRPOConfig)}
                 config_label = f"{config.__name__}/AsyncGRPOConfig"
+        elif recipe.transform.kind == "mopd":
+            # Launcher-consumed vLLM server sizing overrides (filtered out before AsyncDistillationConfig).
+            allowed_fields |= {"vllm_max_model_length", "vllm_gpu_memory_utilization"}
         problem = trainer_args_problem(checked_trainer, allowed_fields, config=config_label)
         if problem:
             raise FlowError(f"{problem}. Nothing was run.")
@@ -2390,6 +2648,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             ("training.padding_free", settings.padding_free),
             ("training.activation_offloading", settings.activation_offloading),
             ("training.expandable_segments", settings.expandable_segments),
+            ("transform.kind: mopd", recipe.transform.kind == "mopd"),
         )
         if on
     ]
@@ -2465,6 +2724,8 @@ _CONFIGS = {
     "sft": ("trl", "SFTConfig"),
     "distill": ("trl", "SFTConfig"),
     "self_distill": ("trl.experimental.sdft", "SDFTConfig"),
+    "sdpo": ("trl.experimental.sdpo", "SDPOConfig"),
+    "mopd": ("trl.experimental.async_distillation", "AsyncDistillationConfig"),
     "dpo": ("trl", "DPOConfig"),
     "kto": ("trl", "KTOConfig"),
     "orpo": ("trl.experimental.orpo", "ORPOConfig"),
@@ -2485,9 +2746,15 @@ def _config_class(recipe: ApplianceRecipe) -> Any:
     module, name = ("trl", "DistillationConfig") if on_policy else _CONFIGS[kind]
     try:
         return getattr(importlib.import_module(module), name)
-    except ImportError:
+    except (ImportError, AttributeError):
         if module.startswith("trl.experimental."):
-            return getattr(importlib.import_module("trl"), name)
+            try:
+                return getattr(importlib.import_module("trl"), name)
+            except (ImportError, AttributeError):
+                if kind in ("sdpo", "mopd", "self_distill"):
+                    from actuator.adapters.trl.distill import _require_trl_119_feature
+
+                    _require_trl_119_feature(f"{kind} ({name})", False)
         raise
 
 
@@ -3312,7 +3579,7 @@ def _model_options(recipe: ApplianceRecipe) -> dict[str, Any]:
     dtype = appliance_dtype(recipe)
     if dtype is not None:
         options["dtype"] = getattr(torch, dtype)
-    elif recipe.lora is None:
+    elif recipe.lora is None and recipe.trainer_settings.route_flagged is None:
         options["dtype"] = torch.float32
     return options
 
@@ -3582,10 +3849,13 @@ def build_trainer(
         on_policy = kind == "distill" and bool(settings.distill_on_policy)
         if kind == "dpo":
             trainer = _dpo(recipe, model, tokenizer, dataset, output_dir, budget, images=images)
-        elif kind in ("kto", "orpo", "simpo", "grpo", "reward", "self_distill") or on_policy:
+        elif (
+            kind in ("kto", "orpo", "simpo", "grpo", "reward", "self_distill", "sdpo", "mopd")
+            or on_policy
+        ):
             from actuator.adapters.trl.methods import build_method_trainer
 
-            select = settings.select_best and not tasks and not harness
+            select = settings.select_best and not tasks and not harness and kind != "mopd"
             trainer = build_method_trainer(
                 recipe,
                 model,
@@ -3680,6 +3950,21 @@ def build_trainer(
             "experts_in_4bit": settings.experts_in_4bit,
             "moe_chunk_size": settings.moe_chunk_size,
             "ple_cpu_offload": settings.ple_cpu_offload,
+            **(
+                {"trsd": dict(trainer.actuator_trsd)}
+                if isinstance(getattr(trainer, "actuator_trsd", None), Mapping)
+                else {}
+            ),
+            **(
+                {"skald": dict(trainer.actuator_skald)}
+                if isinstance(getattr(trainer, "actuator_skald", None), Mapping)
+                else {}
+            ),
+            **(
+                {"uni_mopd": dict(trainer.actuator_uni_mopd)}
+                if isinstance(getattr(trainer, "actuator_uni_mopd", None), Mapping)
+                else {}
+            ),
         }
         trainer.actuator_train_kwargs = train_kwargs(recipe)
         trainer.actuator_scratch = workdir.name
@@ -3842,6 +4127,9 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     holding = _experts_in_4bit() if experts and packing is None else contextlib.nullcontext()
     with packing or holding:
         model = loader.from_pretrained(source, revision=revision, **options)
+    from actuator.adapters.loading import bind_hybrid_kernels
+
+    bind_hybrid_kernels(model)
     if ple_offload_active:
         from actuator.adapters.trl.fastpath.moe import ensure_ple_on_cpu
 
@@ -3961,15 +4249,18 @@ def _tokenizer(recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True) 
 
 def synced_to_vllm(recipe: ApplianceRecipe) -> bool:
     """Whether the model this run loads is the one vLLM's copy is synced from while it trains, so
-    it loads as the class its checkpoint declares (``loading.loaders``' ``declared``): GRPO, or
-    on-policy distillation (``training.distill_on_policy``), with ``training.use_vllm``, on the
-    trl and actuator engines. The unsloth engine loads its model and builds its vLLM itself
-    (:func:`actuator.adapters.trl.unsloth.load`). Asked by :func:`_classes` and by the merge in a
-    process of its own (``methods.merge_onto_base``), whose base loads as the run's model did."""
+    it loads as the class its checkpoint declares (``loading.loaders``' ``declared``): GRPO, SDPO,
+    self-distillation, MOPD, or on-policy distillation (``training.distill_on_policy``), with
+    ``training.use_vllm`` (or always for ``mopd``), on the trl and actuator engines. The unsloth
+    engine loads its model and builds its vLLM itself (:func:`actuator.adapters.trl.unsloth.load`).
+    Asked by :func:`_classes` and by the merge in a process of its own
+    (``methods.merge_onto_base``), whose base loads as the run's model did."""
     settings = recipe.trainer_settings
     kind = recipe.transform.kind
-    samples = kind == "grpo" or (kind == "distill" and bool(settings.distill_on_policy))
-    return samples and bool(settings.use_vllm) and settings.engine != "unsloth"
+    samples = kind in ("grpo", "self_distill", "sdpo", "mopd") or (
+        kind == "distill" and bool(settings.distill_on_policy)
+    )
+    return (kind == "mopd" or (samples and bool(settings.use_vllm))) and settings.engine != "unsloth"
 
 
 def has_image_columns(dataset: Any) -> bool:
@@ -4412,9 +4703,19 @@ def _assistant_only_loss(
     declared = recipe.trainer_settings.assistant_only_loss
     if declared is False:
         return False
+    first_row = dataset[0]
+    if (
+        declared is None
+        and isinstance(first_row, Mapping)
+        and "prompt" in first_row
+        and "completion" in first_row
+    ):
+        # Conversational prompt+completion rows (such as trace_repair output) rely on TRL's
+        # completion_only_loss=True to mask the entire prompt (including earlier assistant turns).
+        return False
     why_not = None
     template = tokenizer.chat_template
-    if not is_conversational(dataset[0]):
+    if not is_conversational(first_row):
         why_not = (
             "the rows are not conversations (messages), and TRL masks the assistant's turns "
             "in conversations only"
@@ -4822,6 +5123,9 @@ def generate_with(
     from transformers import ProcessorMixin
 
     from actuator.adapters.inference.transformers import generate_rows
+    from actuator.adapters.loading import bind_hybrid_kernels
+
+    bind_hybrid_kernels(model)
 
     if isinstance(tokenizer, ProcessorMixin):
         tokenizer = tokenizer.tokenizer
@@ -5101,6 +5405,26 @@ def _prepare_circuit_breaker(recipe: ApplianceRecipe) -> tuple[Any, Any, Any, li
         peft_cfg, base_model, decoder_layers, allowed_layers, max_layer_cap=max_cb_layer
     )
     model = get_peft_model(base_model, peft_cfg)
+    if (
+        settings.device != "cpu"
+        and not getattr(base_model, "hf_device_map", None)
+        and not getattr(base_model, "is_loaded_in_4bit", False)
+        and not getattr(base_model, "is_loaded_in_8bit", False)
+    ):
+        import torch
+
+        target_device: Any = None
+        if settings.device == "mps":
+            if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+                target_device = torch.device("mps")
+        elif torch.cuda.is_available():
+            target_device = torch.device("cuda", torch.cuda.current_device())
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            target_device = torch.device("mps")
+        if target_device is not None:
+            model = model.to(target_device)
+            if getattr(base_model, "use_kernels", False) and hasattr(base_model, "set_use_kernels"):
+                base_model.set_use_kernels(True)
     cb_rows, retain_rows = build_circuit_breaker_dataset(
         recipe.transform.dataset,
         retain_path=recipe.transform.retain_dataset,
@@ -5411,6 +5735,14 @@ def run_single_process(
             trainer.train(**train_kwargs(recipe))
             _phase(run_dir, "train", "done")
             training = {**read_back(trainer, recipe.transform.kind), **launch_read_back(trainer)}
+            for meta_attr, key in (
+                ("actuator_trsd", "trsd"),
+                ("actuator_skald", "skald"),
+                ("actuator_uni_mopd", "uni_mopd"),
+            ):
+                meta_val = getattr(trainer, meta_attr, None)
+                if isinstance(meta_val, Mapping):
+                    training[key] = dict(meta_val)
             if control_session.attached or safety_anchor_obj is not None:
                 control_summary = (
                     dict(control_session.state_dict()) if control_session.attached else {}
@@ -5806,7 +6138,11 @@ def _save_single_process_artifact(
 
     if has_graft_branches(model):
         if getattr(trainer, "optimizer", None) is not None:
+            if hasattr(trainer.optimizer, "zero_grad"):
+                trainer.optimizer.zero_grad(set_to_none=True)
             trainer.optimizer.state.clear()
+            if hasattr(trainer.optimizer, "param_groups"):
+                trainer.optimizer.param_groups.clear()
         fold_info = fold_graft_branches(model)
         base["graft_fold"] = fold_info
 

@@ -95,15 +95,46 @@ __all__ = [
 ]
 
 _SELF_DISTILL_ALIASES = frozenset({"self-distill", "self_distill", "sdft", "opsd"})
-_GOAL_MAP = {**GOAL_KINDS, "simpo": "simpo", "circuit-breaker": "circuit_breaker", "es": "es"}
+_GOAL_MAP = {
+    **GOAL_KINDS,
+    "sdpo": "sdpo",
+    "mopd": "mopd",
+    "simpo": "simpo",
+    "circuit-breaker": "circuit_breaker",
+    "es": "es",
+    "embed": "embed",
+    "rerank": "rerank",
+}
 GOALS = tuple(
-    dict.fromkeys(("auto", *GOAL_KINDS, "simpo", "circuit-breaker", "es", "self-distill", "sdft", "opsd"))
-)  # --goal: auto, data step goals, self-distillation, simpo, es, circuit-breaker
+    dict.fromkeys(
+        (
+            "auto",
+            *GOAL_KINDS,
+            "sdpo",
+            "mopd",
+            "simpo",
+            "circuit-breaker",
+            "es",
+            "embed",
+            "rerank",
+            "self-distill",
+            "sdft",
+            "opsd",
+        )
+    )
+)  # --goal: auto, data step goals, self-distillation, sdpo, mopd, simpo, es, embed, rerank, circuit-breaker
 _CIRCUIT_BREAKER_STEPS = 80
 _CIRCUIT_BREAKER_STEPS_WHY = "80 optimizer steps for LoRA Circuit Breaker representation rerouting"
 _ES_STEPS = 100
 _ES_STEPS_WHY = "100 ES generations (default Evolution Strategies budget; pass --steps N to override)"
-_AUTO = {"preference": "dpo", "unpaired-preference": "kto", "prompt-only": "grpo", "tasks": "grpo"}
+_AUTO = {
+    "preference": "dpo",
+    "unpaired-preference": "kto",
+    "prompt-only": "grpo",
+    "tasks": "grpo",
+    "retrieval-pairs": "embed",
+    "scored-pairs": "rerank",
+}
 """--goal auto: the data step's shape -> the method; every other shape trains SFT."""
 _RULE = (
     "a reward -> RL (GRPO), preference pairs -> DPO, unpaired labels -> "
@@ -192,6 +223,8 @@ _PLAIN_SHAPE = {
     "unpaired-preference": "answers labelled good or bad",
     "prompt-only": "prompts without answers",
     "tasks": "tasks played in containers (a container task set)",
+    "retrieval-pairs": "search queries with matching passages",
+    "scored-pairs": "query-document pairs with relevance scores",
 }
 _PLAIN_GOAL = {
     "sft": "learning from examples",
@@ -199,8 +232,12 @@ _PLAIN_GOAL = {
     "simpo": "learning from preference pairs without a reference model",
     "distill": "learning from a teacher model",
     "self-distill": "learning from hints in your examples",
+    "sdpo": "on-policy self-distillation with feedback or rewards",
+    "mopd": "async multi-server on-policy distillation (2+ CUDA GPUs)",
     "reward": "learning to score answers (a reward model)",
     "es": "Evolution Strategies (ES)",
+    "embed": "learning text embeddings (search & retrieval)",
+    "rerank": "learning to rerank search results",
     "circuit-breaker": "hardening safety guardrails (circuit breaker)",
 }
 GOAL_WORDS = {"auto": "chosen from your examples", **_PLAIN_GOAL}
@@ -390,17 +427,23 @@ def compile_train(
             "--goal distill. Distillation trains toward a frozen teacher (pass --distill-teacher "
             "self to distill from the frozen base model). Nothing was written."
         )
+    if effective_goal == "mopd" and not raw_teacher:
+        raise ActuatorRefusal(
+            "--goal mopd without --teacher: pass --teacher <model> (or write a recipe with "
+            "transform.teacher_models / transform.teacher_server_urls). Nothing was written."
+        )
     if typed_distill_teacher is not None and effective_goal != "distill":
         raise ActuatorRefusal(
             f"--goal {effective_goal} with --distill-teacher: --distill-teacher is required by "
             f"--goal distill and used by nothing else. Distillation trains toward a frozen teacher "
             f"(pass --distill-teacher self to distill from the frozen base model). Nothing was written."
         )
-    if args.teacher and effective_goal not in ("distill", "auto"):
+    if args.teacher and effective_goal not in ("distill", "mopd", "embed", "auto"):
         raise ActuatorRefusal(
-            f"--goal {effective_goal} with --teacher: --teacher is used with --goal distill (learn "
-            f"from the teacher's answers), or on prompts alone (--goal auto, which trains GRPO) "
-            f"together with --teacher-weight, for GRPO guided by the teacher. Nothing was written."
+            f"--goal {effective_goal} with --teacher: --teacher is used with --goal distill or "
+            f"--goal mopd (learn from a teacher), --goal embed (guide model for GISTEmbedLoss), "
+            f"or on prompts alone (--goal auto, which trains GRPO) together with --teacher-weight. "
+            f"Nothing was written."
         )
     raw_weight = getattr(args, "teacher_weight", None)
     if raw_weight is not None and not (
@@ -464,6 +507,22 @@ def compile_train(
     es_batch_size = getattr(args, "es_batch_size", None)
     es_reward_shaping = getattr(args, "es_reward_shaping", None)
     es_max_tokens = getattr(args, "es_max_tokens", None)
+    embed_loss = getattr(args, "embed_loss", None)
+    matryoshka_dims = getattr(args, "matryoshka_dims", None)
+    embed_mini_batch = getattr(args, "embed_mini_batch", None)
+    query_prefix = getattr(args, "query_prefix", None)
+    document_prefix = getattr(args, "document_prefix", None)
+    embed_flags_given = [
+        flag
+        for flag, val in (
+            ("--embed-loss", embed_loss),
+            ("--matryoshka-dims", matryoshka_dims),
+            ("--embed-mini-batch", embed_mini_batch),
+            ("--query-prefix", query_prefix),
+            ("--document-prefix", document_prefix),
+        )
+        if val not in (None, False, "")
+    ]
     es_flags_given = [
         flag
         for flag, val in (
@@ -731,7 +790,7 @@ def compile_train(
         rows = Validated(path=Path(managed_env), sha256="", shape="tasks", rows=[])
         tasks = True
         images = False
-        kind = "es" if goal == "es" else "grpo"
+        kind = "es" if goal == "es" else ("sdpo" if goal == "sdpo" else "grpo")
         trl_rows: str | None = (
             None
             if kind == "es"
@@ -774,7 +833,7 @@ def compile_train(
         kind = (
             "self_distill"
             if is_self_distill
-            else ("es" if goal == "es" else "grpo")
+            else ("es" if goal == "es" else ("sdpo" if goal == "sdpo" else "grpo"))
             if managed_env is not None
             else (goal or _AUTO.get(rows.shape, "sft"))
         )
@@ -785,6 +844,8 @@ def compile_train(
         trl_rows = (
             None
             if (kind == "es" and not images)
+            else "embedding and reranker fine-tuning runs on PyTorch/SentenceTransformers rather than mlx-lm"
+            if kind in ("embed", "rerank")
             else "interactive RL environments run on TRL rather than mlx-lm"
             if (tasks or managed_env is not None)
             else "multimodal image rows train through TRL's vision path rather than mlx-lm"
@@ -835,6 +896,16 @@ def compile_train(
             f"{', '.join(es_flags_given)} apply only to --goal es (or --method es), not "
             f"{kind!r}. Pass --goal es or leave out those flags. Nothing was written."
         )
+    if embed_flags_given and kind not in ("embed", "rerank"):
+        raise ActuatorRefusal(
+            f"{', '.join(embed_flags_given)} apply only to --goal embed or --goal rerank, not "
+            f"{kind!r}. Pass --goal embed / --goal rerank or leave out those flags. Nothing was written."
+        )
+    if matryoshka_dims not in (None, "") and kind == "rerank":
+        raise ActuatorRefusal(
+            "--matryoshka-dims applies only to bi-encoder embeddings (--goal embed), "
+            "not cross-encoder rerankers (--goal rerank). Nothing was written."
+        )
     if kind == "circuit_breaker" and eval_mode == "fast":
         safety_audit = True
     teacher_weight = getattr(args, "teacher_weight", None)
@@ -842,11 +913,15 @@ def compile_train(
     rubric_mode = getattr(args, "rubric_mode", None)
     reward_normalization = getattr(args, "reward_normalization", None)
     allow_high_lr = bool(getattr(args, "allow_high_lr", False))
-    if args.teacher and kind not in ("distill", "grpo"):
+    if (
+        args.teacher
+        and kind not in ("distill", "mopd", "grpo")
+        and not (kind == "embed" and embed_loss == "gist")
+    ):
         raise ActuatorRefusal(
-            f"--teacher is used with distillation (--goal distill) or with GRPO on prompts alone "
-            f"(--goal auto with --teacher-weight), and this data trains {kind}. Leave out "
-            f"--teacher, or pass --goal distill. Nothing was written."
+            f"--teacher is used with distillation (--goal distill or --goal mopd) or with GRPO on "
+            f"prompts alone (--goal auto with --teacher-weight), and this data trains {kind}. "
+            f"Leave out --teacher, or pass --goal distill. Nothing was written."
         )
     if args.teacher and kind == "grpo" and teacher_weight is None:
         # As 0.2.5: --teacher alone means learning from the teacher's answers, never a GRPO
@@ -857,11 +932,11 @@ def compile_train(
             f"the teacher, also pass --teacher-weight (for example 0.1); otherwise leave out "
             f"--teacher. Nothing was written."
         )
-    if teacher_model_kind_arg is not None and kind != "self_distill":
+    if teacher_model_kind_arg is not None and kind not in ("self_distill", "sdpo"):
         raise ActuatorRefusal(
             f"--teacher-model-kind {teacher_model_kind_arg} is only used with --goal self-distill "
-            f"(not {kind}). Leave out --teacher-model-kind or pass --goal self-distill. "
-            f"Nothing was written."
+            f"or --goal sdpo (not {kind}). Leave out --teacher-model-kind or pass --goal "
+            f"self-distill / --goal sdpo. Nothing was written."
         )
     if teacher_weight is not None and kind != "grpo":
         raise ActuatorRefusal(
@@ -1105,6 +1180,13 @@ def compile_train(
             )
         use_lora = es_use_lora
         export_mode = explicit_export_mode or ("adapter" if use_lora else "merged")
+    elif kind in ("embed", "rerank"):
+        es_use_lora = False
+        embed_lora_typed = any(
+            key.startswith("lora.") or key == "lora_args" for key in typed
+        )
+        use_lora = (not full) and (embed_lora_typed or bool(chosen("quantization")))
+        export_mode = explicit_export_mode or ("adapter" if use_lora else "merged")
     else:
         es_use_lora = False
         use_lora = not full
@@ -1192,7 +1274,7 @@ def compile_train(
         if (kind == "distill" and self_teacher)
         else (
             _model("teacher", str(raw_teacher), head, unpinned)
-            if raw_teacher and kind in ("distill", "grpo")
+            if raw_teacher and kind in ("distill", "grpo", "embed")
             else None
         )
     )
@@ -1254,7 +1336,7 @@ def compile_train(
     # answers by: the check has nothing to score, so no example is held back for it (rows are
     # held back only where they are judged), as a recipe's run decides (pipeline._unjudged).
     unjudged = (
-        (on_policy or kind == "self_distill")
+        (on_policy or kind in ("self_distill", "sdpo", "mopd"))
         and rows.shape == "prompt-only"
         and not reward
         and eval_mode != "none"
@@ -1318,10 +1400,33 @@ def compile_train(
             # fewer than heldout.MIN_SPLIT_ROWS distinct, held back beside a tenth (indeterminate)
             unseen = typed_unseen if typed_unseen is not None else SPLIT_DEFAULTS["unseen"]
             shares = [unseen] * len(sources)
-        each = [
-            split(src.rows, shape=src.shape, seed=seed, dev=dev, unseen=share)
-            for src, share in zip(sources, shares, strict=True)
-        ]
+        each = []
+        for src, share in zip(sources, shares, strict=True):
+            embed_group_by = (
+                "query"
+                if kind in ("embed", "rerank")
+                and src.rows
+                and all(
+                    isinstance(r, Mapping) and str(r.get("query") or "").strip()
+                    for r in src.rows
+                )
+                else None
+            )
+            eff_share = share
+            if embed_group_by is not None:
+                n_groups = len({str(r["query"]).strip() for r in src.rows})
+                if n_groups >= 10 and round(n_groups * eff_share) < MIN_HELDOUT_ROWS:
+                    eff_share = min(0.3, MIN_HELDOUT_ROWS / n_groups)
+            each.append(
+                split(
+                    src.rows,
+                    shape=src.shape,
+                    seed=seed,
+                    dev=dev,
+                    unseen=eff_share,
+                    group_by=embed_group_by,
+                )
+            )
         fractions = {"dev": dev, "unseen": unseen}
         if len(sources) == 1:
             return sources[0], each[0], None, fractions
@@ -1402,12 +1507,27 @@ def compile_train(
                 f"transform.temperature={temperature}: "
                 + ("on-policy sampling temperature" if on_policy else "logit distillation temperature")
             )
+        elif kind == "mopd":
+            if teacher is not None:
+                document["transform"]["teacher_model"] = teacher
+                comments.append(
+                    f"transform.teacher_model={teacher}: typed --teacher for MOPD teacher server"
+                )
+            document["transform"]["temperature"] = _ON_POLICY_TEMPERATURE
+            comments.append(
+                f"transform.temperature={_ON_POLICY_TEMPERATURE}: MOPD rollout sampling temperature"
+            )
         elif kind == "grpo" and teacher is not None:
             document["transform"]["teacher_model"] = teacher
             comments.append(
                 f"transform.teacher_model={teacher}: typed --teacher for GRPO advantage-level guidance"
             )
-        if kind == "self_distill":
+        elif kind == "embed" and teacher is not None:
+            document["transform"]["teacher_model"] = teacher
+            comments.append(
+                f"transform.teacher_model={teacher}: typed --teacher guide model for GIST embedding loss"
+            )
+        if kind in ("self_distill", "sdpo"):
             from actuator.adapters.trl.self_distill import DEFAULT_TEACHER
 
             tmk = teacher_model_kind_arg or DEFAULT_TEACHER
@@ -1417,14 +1537,13 @@ def compile_train(
                 + (
                     "typed --teacher-model-kind"
                     if teacher_model_kind_arg is not None
-                    else "a moving average of the trained weights scores the answers beside the "
-                    "hint, the paper's teacher (base: the original weights; live: the trained "
-                    "weights themselves)"
+                    else "a moving average of the trained weights scores the answers "
+                    "(base: the original weights; live: the trained weights themselves)"
                 )
             )
             document["transform"]["temperature"] = _ON_POLICY_TEMPERATURE
             comments.append(
-                f"transform.temperature={_ON_POLICY_TEMPERATURE}: self-distillation sampling temperature"
+                f"transform.temperature={_ON_POLICY_TEMPERATURE}: on-policy sampling temperature"
             )
         if teacher_weight is not None:
             document["transform"]["teacher_weight"] = float(teacher_weight)
@@ -1506,12 +1625,30 @@ def compile_train(
                 f"master_weights={es_doc['master_weights']})"
             )
 
+        if kind in ("embed", "rerank"):
+            embed_doc: dict[str, Any] = {
+                "loss": embed_loss or "auto",
+                "mini_batch_size": embed_mini_batch if embed_mini_batch is not None else 16,
+            }
+            if matryoshka_dims not in (None, ""):
+                embed_doc["matryoshka_dims"] = matryoshka_dims
+            if query_prefix:
+                embed_doc["query_prefix"] = query_prefix
+            if document_prefix:
+                embed_doc["document_prefix"] = document_prefix
+            document["transform"]["embed"] = embed_doc
+            comments.append(
+                f"transform.embed: {kind} (loss={embed_doc['loss']}"
+                + (f", matryoshka_dims={matryoshka_dims}" if matryoshka_dims else "")
+                + ")"
+            )
+
         for key, (value, why) in _ALWAYS.items():
-            if key == "control" and (engine == "mlx" or kind == "es"):
+            if key == "control" and (engine == "mlx" or kind in ("es", "embed", "rerank")):
                 comments.append(
                     "control: omitted on MLX engine"
                     if engine == "mlx"
-                    else "control: omitted on ES (backpropagation-free)"
+                    else f"control: omitted on {kind}"
                 )
                 continue
             _put(document, key, dict(value) if isinstance(value, Mapping) else value)
@@ -1548,10 +1685,14 @@ def compile_train(
                 "control.preserve.project_conflicts=True: A-GEM gradient conflict projection requested via --agem"
             )
         defaults = training_defaults(kind, lora=use_lora, on_policy=on_policy)
+        typed_trainer_args = typed.get("trainer_args") or {}
         for key, (value, why) in defaults.items():
-            if key not in typed:
-                _put(document, key, value)
-                comments.append(f"{key}={value}: default chosen because {why}")
+            if key in typed:
+                continue
+            if key.startswith("trainer_args.") and key.removeprefix("trainer_args.") in typed_trainer_args:
+                continue
+            _put(document, key, value)
+            comments.append(f"{key}={value}: default chosen because {why}")
         if full:
             comments.append(f"lora: not written: {FULL_FINETUNING_WHY}")
         elif kind == "es" and not use_lora:
@@ -1628,6 +1769,14 @@ def compile_train(
                 "(bitsandbytes' nf4, the paged 8-bit optimizer, Liger), which this engine does "
                 "not take"
             )
+        if kind in ("embed", "rerank"):
+            for skip_key in (
+                "training.use_liger_kernel",
+                "training.padding_free",
+                "training.expandable_segments",
+                "training.gradient_checkpointing",
+            ):
+                mine.pop(skip_key, None)
         _put_named(
             document, comments, mine, names, typed, kind, engine, available, warned, images=images
         )
@@ -1670,8 +1819,10 @@ def compile_train(
         if defer_colocated_vllm and document.get("training", {}).get("vllm_mode") != "async":
             _fit_vllm(document, comments, typed, machine, gpus)
         mode = "vllm_importance_sampling_mode"
-        if document.get("training", {}).get("vllm_mode") == "async" and mode not in (
-            document.get("trainer_args") or {}
+        if (
+            kind == "grpo"
+            and document.get("training", {}).get("vllm_mode") == "async"
+            and mode not in (document.get("trainer_args") or {})
         ):
             comments.append(
                 f"trainer_args.{mode}: defaults to {ASYNC_IMPORTANCE_SAMPLING_MODE} under async vLLM"
@@ -1858,9 +2009,20 @@ def compile_train(
 
     def written(split_: tuple, evals: list[str]) -> dict[str, Any]:
         mixed, parts, record, fractions = split_
+        embed_group_by = (
+            "query"
+            if kind in ("embed", "rerank")
+            and mixed.rows
+            and all(
+                isinstance(r, Mapping) and str(r.get("query") or "").strip()
+                for r in mixed.rows
+            )
+            else None
+        )
         return write_split(
             mixed, parts, folder, source=source, seed=seed, fractions=fractions,
             evals=evals, columns=columns, mix=record, system_prompt=system_prompt,
+            group_by=embed_group_by,
         )
 
     record: dict[str, Any] | None = None

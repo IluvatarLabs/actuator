@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import math
 import os
@@ -211,6 +212,10 @@ def parse_judge_spec(spec: str) -> JudgeConfig:
       ``?mode=binary&timeout=30&max_concurrency=8&base_url=...&rubric=...``
     """
     raw = spec.strip()
+    if raw.startswith("judge:group:"):
+        from actuator.probes.group_judge import parse_group_judge_spec
+
+        return parse_group_judge_spec(raw)
     if raw.startswith("judge:"):
         raw = raw.removeprefix("judge:").strip()
     if not raw:
@@ -572,10 +577,8 @@ def _stdlib_post_json(
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
         detail = ""
-        try:
+        with contextlib.suppress(Exception):
             detail = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:  # noqa: BLE001
-            pass
         raise _HTTPErrorInfo(int(exc.code), f"HTTP {exc.code}: {detail or exc.reason}") from exc
 
 
@@ -871,5 +874,12 @@ class LLMJudge:
 
 
 def judge_reward(spec: str, *, transport: TransportFn | None = None) -> Callable[..., list[float | None]]:
-    """Construct a TRL-compatible LLM-as-a-judge reward function from ``judge:<spec>``."""
+    """Construct a TRL-compatible LLM-as-a-judge reward function from ``judge:<spec>``.
+
+    Intercepts ``judge:group:<spec>`` and delegates to :func:`actuator.probes.group_judge.group_judge_reward`.
+    """
+    if spec.strip().startswith("judge:group:"):
+        from actuator.probes.group_judge import group_judge_reward
+
+        return group_judge_reward(spec, transport=transport)
     return LLMJudge.from_spec(spec, transport=transport).as_reward_func()

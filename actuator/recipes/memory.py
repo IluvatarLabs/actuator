@@ -220,6 +220,8 @@ class Settings:
     """Optional merge-aware LoRA mode (for example ``bf16``), disabling ``fused_lora``."""
     moe_router: str | None = None
     """Optional MoE router policy (``freeze`` excludes routers from ``all-linear``; ``train`` keeps them)."""
+    graft_branch_width: int = 0
+    """``training.graft_branch_width`` (>0 when ``training.route_flagged`` is active; 0 otherwise)."""
 
 
 @dataclass(frozen=True)
@@ -321,7 +323,7 @@ def least_batch(kind: str) -> int:
 def refittable(kind: str, trainer_args: Mapping[str, Any] | None) -> bool:
     """Whether dividing the per-device batch by a whole factor and multiplying accumulation by it
     preserves rows per optimizer step (and GRPO generation groups)."""
-    if kind == "es":
+    if kind in ("es", "embed", "rerank"):
         return False
     return not (kind == "grpo" and (trainer_args or {}).get("steps_per_generation") is not None)
 
@@ -997,9 +999,13 @@ def _activation_terms(
         working += shape.max_linear_numel() * (width + 4)
     if s.kind == "reward":
         loss = 0
+    elif s.kind == "mopd" or (s.kind == "distill" and s.on_policy):
+        # TRL 1.19 DistillationTrainer (_chunked_divergence_loss) and AsyncDistillationTrainer
+        # compute divergence in fixed token chunks without materializing full (B, C, V) logits.
+        loss = 5 * LOSS_CHUNK * shape.vocab * 4
     elif s.kind == "distill":
         loss = DISTILL_BYTES * tokens * shape.vocab
-    elif s.kind == "self_distill":
+    elif s.kind in ("self_distill", "sdpo"):
         loss = SELF_DISTILL_BYTES * tokens * shape.vocab
     elif _liger_loss(s):
         loss = 0
@@ -1028,6 +1034,57 @@ def _es_activation_terms(shape: _Shape, s: Settings, width: int) -> int:
     return kv_cache + max_layer_fp32
 
 
+_TWO_LAYER_MLP_MODEL_TYPES = frozenset(
+    {
+        "gpt2",
+        "gpt_neo",
+        "gpt_neox",
+        "gptj",
+        "opt",
+        "bloom",
+        "falcon",
+        "phi",
+        "mpt",
+        "codegen",
+        "santacoder",
+    }
+)
+
+
+def _graft_branch_projections(
+    config: Mapping[str, Any] | None,
+    leaves: Sequence[tuple[str, int]] | None = None,
+) -> int:
+    """Projections per GRAFT MLP branch: 3 for gated SwiGLU/GeGLU, 2 for dense 2-layer MLP."""
+    if leaves:
+        leaf_names = {name.rpartition(".")[2] for name, _ in leaves}
+        if leaf_names & {"gate_proj", "w1", "w3"}:
+            return 3
+        if leaf_names & {"fc1", "c_fc", "dense_h_to_4h"}:
+            return 2
+    if config is not None:
+        text = _text_config(config)
+        model_type = str(text.get("model_type") or config.get("model_type") or "").strip().lower()
+        if model_type in _TWO_LAYER_MLP_MODEL_TYPES:
+            return 2
+    return 3
+
+
+def _graft_branch_params(
+    layers: int,
+    hidden: int,
+    branch_width: int,
+    *,
+    config: Mapping[str, Any] | None = None,
+    leaves: Sequence[tuple[str, int]] | None = None,
+) -> int:
+    """Exact trainable parameter count across GRAFT's ``retain_branch`` + ``forget_branch``."""
+    if branch_width <= 0:
+        return 0
+    projs = _graft_branch_projections(config, leaves=leaves)
+    return 2 * projs * layers * hidden * branch_width
+
+
 def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     """Estimate memory terms in bytes for ``config`` under ``s``.
 
@@ -1041,6 +1098,7 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     if shape.stored4 and not s.lora:
         raise Unavailable("the checkpoint is stored in 4 bits, where only a LoRA adapter trains")
     is_mlx = s.engine == "mlx"
+    is_graft = (not s.lora) and s.graft_branch_width > 0
     dtype = s.dtype or shape.dtype
     width = _BYTES[dtype]
     experts_4bit = s.experts_in_4bit if s.lora else False
@@ -1053,11 +1111,20 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     adapters = (
         s.lora_r * shape.adapter_features(s, experts_held4=experts_unadapted) if s.lora else 0
     )
-    trainable = adapters if s.lora else shape.parameters
+    graft_params = (
+        _graft_branch_params(shape.layers, shape.hidden, s.graft_branch_width, config=config)
+        if is_graft
+        else 0
+    )
+    trainable = adapters if s.lora else (graft_params if is_graft else shape.parameters)
     if is_mlx:
         trained_width = 4 if s.lora else width
+    elif s.lora:
+        trained_width = 2 if linear4 else 4
+    elif is_graft:
+        trained_width = 4 if dtype == "float16" else width
     else:
-        trained_width = (2 if linear4 else 4) if s.lora else width
+        trained_width = width
     base = _base(
         shape, width, base4, sharded=False, packed_mxfp4=packed, experts_4bit=experts_4bit
     )
@@ -1068,13 +1135,20 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     leaves = _layout_leaves(shape, reward)
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
     eight = (not is_mlx) and s.optim is not None and "8bit" in s.optim
-    weights_bytes = base + adapters * trained_width + saved * width
+    weights_bytes = base + (adapters + graft_params) * trained_width + saved * width
     if s.kind == "es":
         gradients = 0
         optimizer = 0
         activations = _es_activation_terms(shape, s, width)
         during = 0
         loss = 0
+    elif is_graft:
+        # GRAFT freezes base weights and trains only retain_branch + forget_branch MLP sub-branches,
+        # holding routed (.grad) + pre-routing (_graft_pre_grad) gradients and float32
+        # SplitMomentAdamW (exp_avg + exp_avg_sq = 8 B/param) states on branch params only.
+        gradients = 2 * trainable * trained_width
+        optimizer = trainable * 8
+        activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
     else:
         gradients = trainable * trained_width + saved * width
         optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
@@ -1089,7 +1163,7 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         int(shape.dense_linear / shape.layers * (_per_4bit(base4) if linear4 else width))
         + int(shape.expert_params / shape.layers * width)
     )
-    unit = unit_linear + adapters // shape.layers * trained_width
+    unit = unit_linear + (adapters + graft_params) // shape.layers * trained_width
     head = shape.vocab * shape.hidden * width
     gathered = max(during + 2 * unit, loss + head + unit) - max(during, loss)
     parted = (
@@ -1415,6 +1489,7 @@ def _counted_estimate(
             "bits, which hides the shapes the adapter's size is counted from"
         )
     is_mlx = s.engine == "mlx"
+    is_graft = (not s.lora) and s.graft_branch_width > 0
     dtype = s.dtype or c.dtype
     width = _BYTES[dtype]
     experts_4bit = s.experts_in_4bit if s.lora else False
@@ -1424,11 +1499,22 @@ def _counted_estimate(
     experts_held4 = (experts_4bit is True) or (experts_4bit is None and base4 is not None)
     unadapted = experts_held4 and not c.stored4 and (not packed or s.vllm)
     adapters = s.lora_r * _adapted(c, s, unadapted) if s.lora else 0
-    trainable = adapters if s.lora else c.parameters
+    graft_params = (
+        _graft_branch_params(
+            c.layers, c.hidden, s.graft_branch_width, config=config, leaves=c.leaves
+        )
+        if is_graft
+        else 0
+    )
+    trainable = adapters if s.lora else (graft_params if is_graft else c.parameters)
     if is_mlx:
         trained_width = 4 if s.lora else width
+    elif s.lora:
+        trained_width = 2 if linear4 else 4
+    elif is_graft:
+        trained_width = 4 if dtype == "float16" else width
     else:
-        trained_width = (2 if linear4 else 4) if s.lora else width
+        trained_width = width
     per = _per_4bit(base4)
     held = _held4(c, base4, sharded=False, experts_4bit=experts_4bit)
     sharded = _held4(c, base4, sharded=True, experts_4bit=experts_4bit)
@@ -1437,7 +1523,7 @@ def _counted_estimate(
     leaves = [(name, n) for name, n in c.leaves if not (reward and name.endswith("lm_head"))]
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
     eight = (not is_mlx) and s.optim is not None and "8bit" in s.optim
-    weights_bytes = base + adapters * trained_width + saved * width
+    weights_bytes = base + (adapters + graft_params) * trained_width + saved * width
     whole = c.parameters * width
     overhead, after = _outside(
         s,
@@ -1455,6 +1541,15 @@ def _counted_estimate(
         else:
             activations = max((n for _, n in leaves), default=0) * 4
         during, loss = 0, 0
+    elif is_graft:
+        gradients = 2 * trainable * trained_width
+        optimizer = trainable * 8
+        if shape is not None:
+            activations, during, loss = _activation_terms(
+                shape, s, width, quantized=base4 is not None
+            )
+        else:
+            activations, during, loss = None, 0, 0
     else:
         gradients = trainable * trained_width + saved * width
         optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
@@ -1467,7 +1562,7 @@ def _counted_estimate(
         else:
             activations, during, loss = None, 0, 0
     layer_bytes = (sharded * per + (c.quantizable - sharded) * width) / c.layers
-    unit = int(layer_bytes) + adapters // c.layers * trained_width
+    unit = int(layer_bytes) + (adapters + graft_params) // c.layers * trained_width
     head = c.vocab * c.hidden * width
     gathered_floor = max(2 * unit, head + unit)
     gathered = (
@@ -1500,8 +1595,11 @@ def _counted_estimate(
 
 
 def _liger_loss(s: Settings) -> bool:
-    return s.use_liger_kernel and s.kind in _CHUNKED and not (
-        s.kind == "sft" and s.engine == "actuator"
+    return (
+        s.use_liger_kernel
+        and s.graft_branch_width <= 0
+        and s.kind in _CHUNKED
+        and not (s.kind == "sft" and s.engine == "actuator")
     )
 
 
@@ -1515,6 +1613,10 @@ the run ``--low-memory`` starts."""
 
 def low_keys(s: Settings) -> dict[str, Any]:
     """``--low-memory``'s levers that are off under ``s`` and applicable to its method/engine."""
+    if s.graft_branch_width > 0:
+        # GRAFT requires unquantized 16-bit base weights, forbids use_liger_kernel, and always
+        # trains branch parameters with SplitMomentAdamW, so none of --low-memory's levers apply.
+        return {}
     if s.kind == "es":
         if not s.lora or s.quantization is not None:
             return {}
@@ -1635,6 +1737,12 @@ def settings_of(
             f"(training.per_device_train_batch_size), which the estimate does not read; without "
             f"them the other terms are no bound on the peak"
         )
+    is_graft = bool(t.route_flagged)
+    graft_branch_width = (
+        int(t.graft_branch_width)
+        if getattr(t, "graft_branch_width", None) is not None
+        else 128
+    ) if is_graft else 0
     if t.dtype is not None:
         dtype = t.dtype
     elif t.engine == "mlx":
@@ -1647,11 +1755,24 @@ def settings_of(
         here = device or ("cuda" if hardware.detect().kind == "cuda" else "cpu")
         dtype = run_dtype(
             None, t.device or here, fast_bfloat16=hardware.processor_bfloat16()
-        ) or (None if (recipe.lora is not None or kind == "es") else "float32")
+        ) or (None if (recipe.lora is not None or kind == "es" or is_graft) else "float32")
     lora = recipe.lora is not None
     passed = dict(recipe.lora_args) if lora else {}
     teacher = 0
-    if kind in ("distill", "grpo") and recipe.transform.teacher_model is not None:
+    if kind == "mopd":
+        # Teacher model(s) run on dedicated external/managed teacher vLLM server(s), never on the training GPU.
+        teacher = 0
+    elif kind == "distill" and recipe.transform.teacher_models:
+        seen_teachers: set[str] = set()
+        for spec in recipe.transform.teacher_models.values():
+            if spec in seen_teachers:
+                continue
+            seen_teachers.add(spec)
+            teacher_cfg = (
+                read_config(spec) if read_hub else read_config(spec, read_hub=False)
+            )
+            teacher += weights(teacher_cfg)
+    elif kind in ("distill", "grpo") and recipe.transform.teacher_model is not None:
         teacher_cfg = (
             read_config(recipe.transform.teacher_model)
             if read_hub
@@ -1659,16 +1780,16 @@ def settings_of(
         )
         teacher = weights(teacher_cfg)
     scorers = 0
-    if kind in ("grpo", "es"):
+    if kind in ("grpo", "es", "sdpo"):
         for item in (recipe.transform.reward or "").split(","):
             head, equals, _weight = item.rpartition("=")
             entry = (head if equals else item).strip()
             if entry.startswith("rm:") and entry.removeprefix("rm:").strip():
                 scorers += _reward_model(entry.removeprefix("rm:").strip(), read_hub=read_hub)
     grpo_beta = recipe.effective_grpo_beta() if kind == "grpo" else 0.0
-    # Full-weight self-distillation scores with a frozen copy for the base and ema teachers
+    # Full-weight self-distillation / SDPO scores with a frozen copy for the base and ema teachers
     # (adapters.trl.self_distill); under LoRA they are the adapter switched off or a second one.
-    self_distill_copy = kind == "self_distill" and (
+    self_distill_copy = kind in ("self_distill", "sdpo") and (
         getattr(recipe.transform, "teacher_model_kind", None) or "ema"
     ) in ("base", "ema")
     reference = (
@@ -1707,7 +1828,7 @@ def settings_of(
         kind=kind,
         reference=reference,
         teacher=teacher,
-        on_policy=kind in ("grpo", "es", "self_distill")
+        on_policy=kind in ("grpo", "es", "self_distill", "sdpo", "mopd")
         or (kind == "distill" and t.distill_on_policy),
         reward_model=scorers,
         engine=t.engine,
@@ -1720,6 +1841,7 @@ def settings_of(
         experts_in_4bit=t.experts_in_4bit,
         lora_merge_aware=getattr(t, "lora_merge_aware", None),
         moe_router=getattr(t, "moe_router", None),
+        graft_branch_width=graft_branch_width,
     )
 
 
@@ -1759,7 +1881,11 @@ _METHOD_WORDS = {
     "orpo": "ORPO",
     "simpo": "SimPO",
     "grpo": "GRPO",
+    "sdpo": "SDPO",
+    "mopd": "MOPD",
     "es": "Evolution Strategies",
+    "embed": "embedding fine-tuning",
+    "rerank": "reranker fine-tuning",
     "distill": "distillation",
     "self_distill": "self-distillation",
     "reward": "reward-model training",
@@ -1770,7 +1896,13 @@ _METHOD_WORDS = {
 def basis(s: Settings) -> str:
     """What an estimate under ``s`` is of, in words."""
     method = (
-        ("full-parameter" if s.kind == "es" else "full fine-tuning")
+        (
+            "full-parameter"
+            if s.kind == "es"
+            else f"GRAFT (branch width {s.graft_branch_width})"
+            if s.graft_branch_width > 0
+            else "full fine-tuning"
+        )
         if not s.lora
         else "QLoRA"
         if s.quantization

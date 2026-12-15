@@ -167,6 +167,26 @@ def _hub_kernels_active(model: Any) -> bool:
     return bool(getattr(base, "use_kernels", False) or getattr(model, "use_kernels", False))
 
 
+_TREE_ATTN_IMPLEMENTATIONS: frozenset[str] = frozenset({"tree_fa3"})
+_HUB_FLASH_ATTN_PREFIXES: tuple[str, ...] = (
+    "kernels-community/flash-attn",
+    "kernels-community/aiter-flash-attn",
+)
+
+
+def _is_hub_flash_attn(loaded_attn: str | None) -> bool:
+    return bool(loaded_attn and loaded_attn.startswith(_HUB_FLASH_ATTN_PREFIXES))
+
+
+def _loaded_attn_implementation(model: Any) -> str | None:
+    if model is None:
+        return None
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    config = getattr(base, "config", None)
+    loaded = getattr(config, "_attn_implementation", None)
+    return str(loaded) if loaded is not None else None
+
+
 def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
     """Why ``part`` is not installed for ``recipe`` in this process, or ``None``.
 
@@ -237,6 +257,35 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
             f"disabled while training.fp8_training ({settings.fp8_training}) requires "
             "16-aligned token dimensions in torch._scaled_mm"
         )
+    loaded_attn = _loaded_attn_implementation(model)
+    if loaded_attn in _TREE_ATTN_IMPLEMENTATIONS:
+        if part == "fast_attention":
+            return (
+                f"the model is loaded with TRL's prefix-trie tree attention ({loaded_attn!r}); "
+                "keeping TRL's tree attention instead of Actuator's attention hook"
+            )
+        if part == "compile_layers":
+            return (
+                f"disabled while TRL's prefix-trie tree attention ({loaded_attn!r}) is active "
+                "(tree attention kernels do not trace cleanly under torch.compile)"
+            )
+    transform_kind = getattr(getattr(recipe, "transform", None), "kind", None)
+    if transform_kind == "mopd" or _is_hub_flash_attn(loaded_attn):
+        if part == "fast_attention":
+            if _is_hub_flash_attn(loaded_attn):
+                return (
+                    f"the model is loaded with Hub FlashAttention ({loaded_attn!r}); "
+                    "keeping Hub FlashAttention instead of Actuator's attention hook"
+                )
+            return (
+                "TRL's AsyncDistillationTrainer (mopd) requires Hub FlashAttention for packed "
+                "rows; keeping Hub FlashAttention instead of Actuator's attention hook"
+            )
+        if part == "compile_layers":
+            return (
+                "disabled while TRL's AsyncDistillationTrainer / Hub FlashAttention packed rows "
+                "are active (Hub FlashAttention kernels do not trace cleanly under torch.compile)"
+            )
     sharded = launch_engine()
     if sharded == "FSDP2":
         if part not in FSDP2_ACTIVE_PARTS:

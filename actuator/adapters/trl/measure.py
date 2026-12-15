@@ -454,7 +454,7 @@ def _load(
     refused, plainly."""
     import torch
 
-    from actuator.adapters.loading import full_precision
+    from actuator.adapters.loading import bind_hybrid_kernels, full_precision
     from actuator.errors import ActuatorRefusal
     from actuator.recipes.schema import hub_source
 
@@ -477,6 +477,7 @@ def _load(
     else:
         if template is not None:
             model = _cloned(model, encoder, template)
+        bind_hybrid_kernels(model)
         return model
     spread = _spread(loader, source, revision, options, template=template, tokenizer=encoder)
     if spread is None:
@@ -484,7 +485,9 @@ def _load(
             f"{source} does not fit the GPUs this run uses and this computer's memory together, "
             f"so it cannot be measured. Use a smaller model, or a computer with more memory."
         )
-    return spread.eval()
+    spread = spread.eval()
+    bind_hybrid_kernels(spread)
+    return spread
 
 
 def _spread(
@@ -1085,6 +1088,7 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
     empty lists there)."""
     import asyncio
     import inspect
+    import math
 
     from transformers import TrainerState
     from trl import is_conversational
@@ -1120,8 +1124,12 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
         if inspect.isawaitable(scores):  # TRL also takes async reward functions
             scores = asyncio.run(scores)
         for index, score in enumerate(scores):
-            if score is not None:
-                totals[index] += float(weight) * float(score)
+            if score is None:
+                continue
+            numeric = float(score)
+            if not math.isfinite(numeric):
+                continue
+            totals[index] += float(weight) * numeric
     return totals
 
 
@@ -1898,6 +1906,9 @@ def generate_in_process(
     """
     if not rows:
         return [], []
+    from actuator.adapters.loading import bind_hybrid_kernels
+
+    bind_hybrid_kernels(model)
     target_device = device or _model_device(model)
     with _eval_context(model, use_adapter=use_adapter):
         texts, eos_stopped, _settings = _greedy_detailed(
@@ -1945,7 +1956,10 @@ def score_in_process(
       generates ``examples`` greedy side-by-side completions with exact EOS
       termination flags (``answers_eos``) for the generation sanity gate.
     """
+    from actuator.adapters.loading import bind_hybrid_kernels
     from actuator.eval.heldout import METRICS, PAIRWISE, HeldoutScore, pass_at_k
+
+    bind_hybrid_kernels(model)
 
     if isinstance(heldout_rows, Mapping):
         plan = dict(heldout_rows)

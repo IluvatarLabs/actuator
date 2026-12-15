@@ -1,0 +1,92 @@
+# Company Brain Weight Consolidation via SDFT + SKALD Skill Cards (1 GPU, 4-bit)
+# End-to-end two-layer Company Brain consolidation pipeline:
+#   1. Stage 0 (company_brain): ingests mixed-ACL organization documents into an ACL-pre-filtered
+#      SQLite retrieval store and exports ONLY explicitly cleared, weight_eligible org:public
+#      workflows and procedures into consolidation_rows.jsonl ($company_brain) and skill_cards/
+#      ($company_brain_skills), keeping volatile and restricted facts strictly in retrieval.
+#   2. Stage 1 (sdft): runs on-policy self-distillation (TRL SDFTTrainer) anchored to the frozen
+#      base model (teacher_model_kind: base, zero extra teacher VRAM) with SKALD abstract skill-card
+#      teacher views ($company_brain_skills) so the teacher sees concise procedural guidance while
+#      the student learns to perform workflows without needing the skill cards in context, followed
+#      by built-in fast held-out evaluation and canary checks on the delivered adapter.
+#
+# Preview and run:
+#   actuator run recipes/catalog/harness/company-brain-sdft-skald.yaml --dry-run
+#   actuator run recipes/catalog/harness/company-brain-sdft-skald.yaml
+
+run:
+  id: company-brain-sdft-skald
+  seed: 42
+
+model: Qwen/Qwen3-4B
+acl_scope: org:public
+
+steps:
+  - id: company_brain_split
+    kind: company_brain
+    config:
+      source: ./examples/company_brain/procedural-sops.jsonl
+      mode: brightendata
+      target_acl_scope: org:public
+      scrub_secrets: true
+
+  - id: consolidate_sdft
+    kind: sdft
+    inputs:
+      dataset:
+        from_step: company_brain_split
+        artifact: company_brain_dataset
+    config:
+      dataset: "$company_brain"
+      teacher_model_kind: base
+      skald_enabled: true
+      skald_skill_cards_dir: "$company_brain_skills"
+      skald_max_chars: 2000
+    recipe:
+      quantization: nf4
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: self_distill
+        dataset: "$company_brain"
+        teacher_model_kind: base
+        temperature: 1.0
+        skald_enabled: true
+        skald_skill_cards_dir: "$company_brain_skills"
+        skald_max_chars: 2000
+        trsd_trust_region: false
+      budget:
+        steps: 40
+      training:
+        engine: actuator
+        learning_rate: 1.0e-5
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 512
+        enable_thinking: false
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 2
+        optim: paged_adamw_8bit
+        gradient_checkpointing: true
+        expandable_segments: true
+        save_steps: 20
+        save_total_limit: 2
+      eval:
+        mode: fast
+        heldout_fraction: 0.1
+        generation_samples: 8
+        canary: true
+        strict_gate: false
+      control:
+        safety:
+          nan_guard: true
+          zclip: true
+      export:
+        format: adapter
+
+deliver: consolidate_sdft
+report: runs/company-brain-sdft-skald/

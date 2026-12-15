@@ -28,6 +28,7 @@ because their prompt alone fills it (``methods.pairs_within``, stamped on the tr
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from actuator.audit.evidence import digest_bytes
@@ -186,11 +187,13 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         training["distill_weight"] = distill.start_weight
         if getattr(distill, "self_distill", False):
             training["self_distill"] = True
-    elif hasattr(args, "teacher_model_kind"):  # SDFTConfig (adapters.trl.self_distill)
+    elif hasattr(args, "teacher_model_kind"):  # SDFTConfig / SDPOConfig
         training["teacher_model_kind"] = args.teacher_model_kind
         training["temperature"] = args.temperature
     elif hasattr(args, "beta"):
         training["beta"] = args.beta
+        if method in ("mopd", "distill") and hasattr(args, "temperature"):
+            training["temperature"] = args.temperature
     for key in ("assistant_only_loss", "use_vllm", "vllm_mode"):  # where the config has them
         if hasattr(args, key):
             training[key] = getattr(args, key)
@@ -337,6 +340,16 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         training["experts_in_4bit"] = loaded["experts_in_4bit"]
     if loaded.get("ple_cpu_offload"):
         training["ple_cpu_offload"] = True
+    for key, attr in (
+        ("trsd", "actuator_trsd"),
+        ("skald", "actuator_skald"),
+        ("uni_mopd", "actuator_uni_mopd"),
+    ):
+        val = loaded.get(key)
+        if not isinstance(val, Mapping):
+            val = getattr(trainer, attr, None)
+        if isinstance(val, Mapping):
+            training[key] = dict(val)
     return training
 
 

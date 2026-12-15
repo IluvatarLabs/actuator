@@ -680,6 +680,24 @@ def _trial_error(etype: str, message: str) -> tuple[str, bool]:
     return f"{etype}: {' '.join(detail.split())[:500]}", etype not in _TASK_ERROR_TYPES
 
 
+def _clear_harbor_build_locks() -> None:
+    """Clear Harbor 0.25's class-level ``DockerEnvironment._image_build_locks``.
+
+    Harbor 0.25 caches ``asyncio.Lock`` objects by environment name without keying by event loop,
+    so a second ``asyncio.run()`` batch in the same process (for example, mutant verification after
+    4-control hygiene) raises ``RuntimeError: ... is bound to a different event loop``.
+    """
+    if importlib.util.find_spec("harbor") is None:
+        return
+    try:
+        from harbor.environments.docker.docker import DockerEnvironment
+    except Exception:
+        return
+    locks = getattr(DockerEnvironment, "_image_build_locks", None)
+    if isinstance(locks, dict):
+        locks.clear()
+
+
 def _run_native_batch(
     jobs: Sequence[tuple[int, Path, str]],
     *,
@@ -738,8 +756,10 @@ def _run_native_batch(
                     _CONTAINER_LIMITS, run_id=run_id, run_network=network
                 ),
             )
+            _clear_harbor_build_locks()
             _run_async(_all(isolated, overlay))
         finally:
+            _clear_harbor_build_locks()
             cleanup_run_containers(run_id, staged)
             shutil.rmtree(staged, ignore_errors=True)
 

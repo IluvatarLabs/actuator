@@ -227,6 +227,25 @@ print(verdict.status, verdict.summary)
 
 # Join two adapters trained in different harnesses into one
 actuator.merge(mode="super_adapter", adapters=["runs/pi/export-adapter", "runs/opencode/export-adapter"], out="runs/both")
+
+# Offline traces, localized single-turn repair, SkillOpt-Sleep, and relative group judging
+from actuator.harness.skillopt_sleep import SkillOptSleepConfig
+from actuator.harness.trace_repair import TraceRepairConfig
+
+traces = actuator.load_traces("runs/proxy/traces.sqlite")
+repaired = actuator.repair_traces(
+    traces,
+    "runs/repaired.jsonl",
+    config=TraceRepairConfig(require_weight_eligible=True),
+)
+sleep_out = actuator.run_skillopt_sleep(
+    traces=traces,
+    surface=surface,
+    split=split,
+    out_dir="runs/sleep",
+    config=SkillOptSleepConfig(proposal_only=True),
+)
+group_reward = actuator.group_judge_reward("judge:group:claude-sonnet-5-5")
 ```
 
 `actuator.evaluate(..., harness=NAME)` runs the exact same `judge_in_harness` path as `actuator eval --harness`: it resolves run folders, exported delivery bundles (`bundle_manifest.json`), adapters, and harness patches; starts vLLM and loads the adapter automatically on Linux + NVIDIA (or connects to `llm_url`); runs pre-spend platform, harness-pin, and endpoint refusals; and supports clean `SIGTERM` cancellation, `k_attempts` (default `3`), `reasoning_effort` (`off`, `on`, `low`, `medium`, `high`, `xhigh`), `effort_frontier="full"`, `harness_patch`, and `strict_gate=True`. To score rollouts already collected without starting containers, pass `base_rollouts` and `candidate_rollouts` (with optional `effort_frontier_arms`). Everything else, including what each part of the Verdict means, is in the [Agent Harnesses guide](harness.md).
@@ -394,4 +413,40 @@ Persistent episodic memory is also available on the local chat CLI (opt-in via `
 
 ```bash
 actuator chat runs/support-bot --memory runs/chat-memory.jsonl --memory-window 6
+```
+
+### Compressed KV Cache (`CompressedKVCache`, `--kv-cache`)
+
+For long local generations where the KV cache would otherwise crowd GPU or system memory, Actuator provides an opt-in, model-agnostic compressed KV cache (`int4` or `int3`, off by default with zero overhead). Full-attention keys and values outside the native-precision attention sink (first 4 tokens) and recent tail (newest 64 tokens) are centered and diagonally whitened per channel, rotated with a deterministic per-layer orthogonal Walsh-Hadamard transform, and bit-packed per token. On hybrid or multimodal decoder models, sliding-window and linear-attention layers keep their native cache layers while full-attention decoder layers compress cleanly (encoder-decoder and cross-attention architectures are refused cleanly). On CUDA GPUs, single-token decode runs through fused zero-point-factored Triton Split-K kernels; on CPU, Apple Silicon MPS, masked/batched passes, non-power-of-two head dimensions, or layers with sliding-window / logit-softcap / learned-sink / position-bias modifiers, it falls back transparently to PyTorch dequantization with SDPA or exact eager attention (and exact unquantized storage for asymmetric K/V shapes).
+
+| Mode | Full-Attention KV Memory | Pros | Cons |
+| --- | --- | --- | --- |
+| Unset *(default)* | `1.0x` (full BF16/FP16) | Fastest decode latency and exact native precision. | Highest KV memory footprint on long contexts. |
+| `int4` | `~3.8x` smaller on long contexts | Near-lossless long-context recall and logits across dense GQA models; best default when VRAM is tight. | Modest prefill/decode compute overhead on CUDA vs. full-precision SDPA; slower on CPU/MPS fallback. |
+| `int3` | `~5.0x` smaller on long contexts | Lowest KV memory footprint (3 bits/value bit-plane packing with Gaussian RMS clipping) for maximum context length. | Slightly higher quantization noise than `int4` and extra bit-plane unpack work on decode. |
+
+```bash
+# Local CLI chat with 4-bit (or 3-bit) compressed KV cache
+actuator chat runs/support-bot --kv-cache int4
+actuator chat runs/support-bot --compare --kv-cache int3
+```
+
+```python
+import actuator
+
+# RunResult.chat(...) opt-in flag
+reply = run.chat("Summarize the attached report.", kv_cache="int4")
+
+# Direct Hugging Face Transformers usage (zero-torch until instantiated)
+from actuator import CompressedKVCache
+
+cache = CompressedKVCache.for_model(model, "int4")  # or "int3"
+output_ids = model.generate(
+    input_ids,
+    past_key_values=cache,
+    cache_implementation=None,
+    use_cache=True,
+    max_new_tokens=256,
+)
+print(f"Resident KV: {cache.resident_kv_mib():.1f} MiB ({cache.compression_ratio():.2f}x)")
 ```

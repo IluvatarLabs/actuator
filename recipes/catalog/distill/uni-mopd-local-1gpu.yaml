@@ -1,0 +1,85 @@
+# Local On-Policy Distillation with Optional Multi-Teacher & Uni-MOPD Warm-Start (1 GPU, 4-bit)
+# Runs out of the box with a single teacher (Qwen/Qwen3-8B) on HuggingFaceH4/no_robots using
+# TRL DistillationTrainer (chunked divergence loss, reverse KL beta=1.0).
+#
+# Multi-teacher routing (when your dataset carries a `teacher_id` column):
+#   Replace `teacher_model` below with a named map matching your dataset's `teacher_id` values:
+#     teacher_models:
+#       general: Qwen/Qwen3-8B
+#       reasoning: Qwen/Qwen3-14B
+#
+# Optional training-free Uni-MOPD warm-start:
+#   To initialize the student LoRA by uniformly merging two or more compatible same-base specialist
+#   adapters via exact CPU SVD projection before on-policy distillation, populate
+#   transform.uni_mopd_init_adapters with their local directories:
+#     uni_mopd_init_adapters:
+#       - runs/specialist-general/adapter
+#       - runs/specialist-reasoning/adapter
+#     uni_mopd_merge_method: svd
+#
+# Run:
+#   actuator run recipes/catalog/distill/uni-mopd-local-1gpu.yaml --dry-run
+#   actuator run recipes/catalog/distill/uni-mopd-local-1gpu.yaml
+
+run:
+  id: uni-mopd-local-1gpu
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: distill
+  dataset: HuggingFaceH4/no_robots
+  teacher_model: Qwen/Qwen3-8B
+  # For multi-teacher routing on datasets with a `teacher_id` column, swap teacher_model for:
+  # teacher_models:
+  #   general: Qwen/Qwen3-8B
+  #   reasoning: Qwen/Qwen3-14B
+  temperature: 1.0
+  trsd_trust_region: false
+  uni_mopd_init_adapters: []
+  uni_mopd_merge_method: svd
+
+budget:
+  steps: 60
+
+training:
+  engine: actuator
+  distill_on_policy: true
+  beta: 1.0
+  learning_rate: 1.0e-5
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 1024
+  enable_thinking: false
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  expandable_segments: true
+  save_steps: 20
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/uni-mopd-local-1gpu/

@@ -127,6 +127,11 @@ const WORDS: Record<string, string> = {
   efficiency_shaping: "Reward shorter solutions",
   reflection_model: "Reflection model",
   reflection_api_base: "Reflection model's server",
+  embed_loss: "Embedding / reranker loss",
+  matryoshka_dims: "Matryoshka dimensions",
+  embed_mini_batch: "GradCache mini-batch size",
+  query_prefix: "Query prefix",
+  document_prefix: "Document prefix",
   // The other kinds of run, on their setup pages. A name written as `<kind>.<name>` is that flag's
   // word where it means something else than it does in training.
   "abliterate.engine": "Method",
@@ -293,6 +298,11 @@ const HELP: Record<string, string> = {
   efficiency_shaping: "On tasks the agent already solves, rewards solving them in fewer steps; failed attempts are not penalized.",
   reflection_model: "Required to improve the harness: a second model that reads what went wrong on practice tasks and suggests changes. A Claude or OpenAI model needs its API key set where Actuator starts; a model served on this computer, through Ollama (ollama/<name>) or any OpenAI-compatible server, needs none.",
   reflection_api_base: "The address of the OpenAI-compatible server the reflection model runs on (for example http://localhost:8000/v1). Leave it empty for Claude, OpenAI or Ollama.",
+  embed_loss: "Contrastive or ranking loss for embedding or reranker training (auto picks MNRL for retrieval pairs, CoSENT for scored similarity pairs, or BCE for cross-encoder rerankers).",
+  matryoshka_dims: "Comma-separated truncation dimensions (for example 64,128,256,512) so one embedding model supports smaller, faster vectors without retraining.",
+  embed_mini_batch: "Mini-batch size used with GradCache (cached_mnrl) to train with large effective in-batch negative pools in small GPU memory.",
+  query_prefix: "Optional text prepended to every query before encoding (for example 'query: ' for prefix-conditioned embedding models).",
+  document_prefix: "Optional text prepended to every positive or negative document before encoding (for example 'passage: ' for prefix-conditioned embedding models).",
   // Refusal removal.
   "abliterate.engine": "Actuator's own refusal removal, or Heretic, a separate tool. Actuator's is the default and tries a range of settings to change the model's other answers as little as possible.",
   mode: "Over-refusal calibration (default without For Experts) removes false refusals on benign requests while keeping harmful refusals intact. Full refusal removal and user-defined topic surgery require Allow Refusal Removal in Settings -> For Experts.",
@@ -469,6 +479,8 @@ const ES_REWARD_SHAPING_LABELS: Record<string, string> = {
 export function goalWords(goal: TrainOption | undefined, value: string): string {
   if (value === "es") return "Evolution Strategies (ES)";
   if (value === "simpo") return "SimPO (reference-free preference)";
+  if (value === "embed") return "Embeddings (semantic search & retrieval)";
+  if (value === "rerank") return "Reranker (cross-encoder relevance)";
   const said = goal?.choice_words?.[value];
   if (said) return said[0].toUpperCase() + said.slice(1);
   if (value === "circuit-breaker" || value === "circuit_breaker") return "Circuit breaker (safety guardrails)";
@@ -496,6 +508,7 @@ const GROUP_WORDS: Record<string, string> = {
   "evolution strategies (--goal es / --method es)": "Evolution Strategies",
   "agent harness & co-optimization": "Agent tasks and harness",
   "agent harness & co-optimization (opt-in; requires GRPO or Harbor task environment)": "Agent tasks and harness",
+  "embeddings & rerankers (--goal embed / --goal rerank)": "Embeddings and rerankers",
   "recipe keys": "Training details",
 };
 

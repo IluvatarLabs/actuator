@@ -9,6 +9,9 @@ The grammar is a comma-separated list of entries, each optionally followed by
 - ``rm:<id>@<revision>``: a reward model, a sequence classifier with one output, at its pinned
   revision (or ``rm:<directory>``, such as a reward run's ``export-native``), scoring each
   prompt and completion as TRL scores a reward model;
+- ``judge:group:<model_or_spec>``: a position-debiased relative group LLM judge
+  (:mod:`actuator.probes.group_judge`) grading all ``G`` rollouts of a prompt side by side
+  across ``permutations >= 2`` orderings;
 - ``judge:<model_or_spec>``: an LLM-as-a-judge grader (:mod:`actuator.probes.judge`) calling any
   OpenAI-compatible endpoint (local vLLM, Ollama ``judge:ollama/<model>``, or BYO API key),
   with async batched grading, structured score/rubric parsing, retries, and token accounting;
@@ -116,6 +119,14 @@ def spec_problem(spec: str) -> str | None:
     except ValueError as exc:
         return f"transform.reward: {exc}."
     for entry, _weight in entries:
+        if entry.startswith("judge:group:"):
+            from actuator.probes.group_judge import parse_group_judge_spec
+
+            try:
+                parse_group_judge_spec(entry)
+            except ValueError as exc:
+                return f"transform.reward: {exc}."
+            continue
         if entry.startswith("judge:"):
             try:
                 parse_judge_spec(entry)
@@ -219,7 +230,7 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
         elif entry.startswith("env:"):
             problem = _environment_problem(entry, rows)
         elif (
-            entry.startswith(("rm:", "judge:"))
+            entry.startswith(("rm:", "judge:group:", "judge:"))
             or _file_entry(entry) is not None
         ):
             continue
@@ -331,6 +342,11 @@ def reward_functions(
     modules: dict[Path, Any] = {}
     funcs: list[Any] = []
     for entry, _weight in entries:
+        if entry.startswith("judge:group:"):
+            from actuator.probes.group_judge import group_judge_reward
+
+            funcs.append(group_judge_reward(entry))
+            continue
         if entry.startswith("judge:"):
             from actuator.probes.judge import judge_reward
 
@@ -433,9 +449,10 @@ def _entries(spec: str) -> list[tuple[str, float | None]]:
                 f"{spec!r} has an empty entry; name each reward once, separated by commas, "
                 f"for example gsm8k-mini,trl:think_format_reward=0.5"
             )
-        # Entries with a query string (e.g. judge:model?mode=binary&weight=0.5) keep
-        # query '=' pairs intact; optional `weight=` in the query acts as the reward weight.
-        if stripped.startswith("judge:") and "?" in stripped:
+        # Entries with a query string (e.g. judge:group:model?permutations=2 or
+        # judge:model?mode=binary&weight=0.5) keep query '=' pairs intact; optional `weight=`
+        # in the query acts as the reward weight.
+        if stripped.startswith(("judge:group:", "judge:")) and "?" in stripped:
             target, query = stripped.split("?", 1)
             pairs = urllib.parse.parse_qsl(query, keep_blank_values=False)
             weight: float | None = None

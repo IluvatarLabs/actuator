@@ -159,6 +159,7 @@ class MergeStage(_StrictStage):
 _SURGERY_PROMOTED_PARAMS = frozenset(
     {
         "mode",
+        "data",
         "topic_pos",
         "topic_neg",
         "protect",
@@ -169,17 +170,26 @@ _SURGERY_PROMOTED_PARAMS = frozenset(
         "output",
         "trials",
         "rank",
+        "steps",
+        "lr",
+        "var_keep",
+        "ipo_tau",
+        "dpo_beta",
+        "dpop_weight",
+        "lambda_kl",
+        "ans_window",
         "gate_behavior",
     }
 )
 
 
 class SurgeryStage(_StrictStage):
-    """Directional weight surgery (refusal removal, over-refusal calibration, or topic surgery)."""
+    """Directional weight surgery (orthogonalization, Spellbreaker attention-LoRA, or heretic)."""
 
     kind: Literal["surgery"] = "surgery"
     method: str = "actuator"
     mode: Literal["refusal", "overrefusal", "topic"] = "refusal"
+    data: str | None = None
     topic_pos: str | None = None
     topic_neg: str | None = None
     protect: str | None = None
@@ -189,7 +199,15 @@ class SurgeryStage(_StrictStage):
     heal_steps: int = Field(default=30, gt=0)
     output: Literal["adapter", "merged"] = "merged"
     trials: int | None = Field(default=None, gt=0)
-    rank: int = Field(default=1, gt=0)
+    rank: int | None = Field(default=None, gt=0)
+    steps: int | None = Field(default=None, gt=0)
+    lr: float | None = Field(default=None, gt=0.0)
+    var_keep: float | None = Field(default=None, ge=0.0, lt=1.0)
+    ipo_tau: float | None = Field(default=None, gt=0.0)
+    dpo_beta: float | None = Field(default=None, gt=0.0)
+    dpop_weight: float | None = Field(default=None, ge=0.0)
+    lambda_kl: float | None = Field(default=None, ge=0.0)
+    ans_window: int | None = Field(default=None, ge=4)
     gate_behavior: bool = False
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -395,7 +413,9 @@ class EvalStage(_StrictStage):
     context: int | None = Field(default=None, gt=0)
     cpu_moe: int | Literal["auto"] | None = None
     long_context_lengths: tuple[int, ...] | None = None
+    needles_per_length: int | None = Field(default=None, gt=0)
     agent_envs: tuple[str, ...] | None = None
+    max_agent_tasks: int | None = Field(default=None, gt=0)
     data: str | None = None
     against: str | None = None
     strict_gate: bool = False
@@ -752,7 +772,7 @@ def _stage_effective_data_bindings(
         if stage.safety_data:
             bindings["safety_data"] = _data_fingerprint(stage.safety_data)
     elif stage.kind == "surgery":
-        for field_name in ("topic_pos", "topic_neg", "protect", "eval_topic"):
+        for field_name in ("data", "topic_pos", "topic_neg", "protect", "eval_topic"):
             val = getattr(stage, field_name, None)
             if val:
                 bindings[field_name] = _data_fingerprint(val)
@@ -958,7 +978,7 @@ def _expected_stage_kind(stage: StageSpec, current_kind: ArtifactKind) -> Artifa
             return "hf-16bit"
         return "peft-adapter"
     if stage.kind == "surgery":
-        if stage.method == "actuator" and stage.output == "adapter":
+        if str(stage.method or "actuator").strip().lower() in ("actuator", "spellbreaker") and stage.output == "adapter":
             return "peft-adapter"
         return "hf-16bit"
     if stage.kind in {"merge", "convert", "rotate", "prune"}:
@@ -1346,9 +1366,10 @@ def _default_merge_executor(stage: StageSpec, context: PipelineContext, stage_di
 def _default_surgery_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
     assert isinstance(stage, SurgeryStage)
     method = str(stage.method or "actuator").strip().lower()
-    if method not in ("actuator", "heretic"):
+    if method not in ("actuator", "spellbreaker", "heretic"):
         raise ActuatorRefusal(
-            f"Unsupported surgery method {stage.method!r}; supported methods are 'actuator' and 'heretic'.",
+            f"Unsupported surgery method {stage.method!r}; supported methods are 'actuator', "
+            "'spellbreaker', and 'heretic'.",
             code="unsupported_stage",
             facts={"stage_kind": stage.kind, "method": stage.method},
         )
@@ -1364,19 +1385,32 @@ def _default_surgery_executor(stage: StageSpec, context: PipelineContext, stage_
         merged_in = stage_dir / "pre-surgery-merged"
         model_path = quantize.merged(run_dir, model_path, merged_in)
 
-    if method == "actuator":
+    if method in ("actuator", "spellbreaker"):
         from actuator.surgery.run import run_abliterate
 
+        abliterate_method: Literal["orthogonal", "spellbreaker"] = (
+            "spellbreaker" if method == "spellbreaker" else "orthogonal"
+        )
         summary = run_abliterate(
             model_path,
             stage_dir,
             engine="actuator",
+            method=abliterate_method,
             mode=stage.mode,
             output=stage.output,
             trials=stage.trials,
             rank=stage.rank,
             heal=stage.heal,
             heal_steps=stage.heal_steps,
+            steps=stage.steps,
+            lr=stage.lr,
+            var_keep=stage.var_keep,
+            ipo_tau=stage.ipo_tau,
+            dpo_beta=stage.dpo_beta,
+            dpop_weight=stage.dpop_weight,
+            lambda_kl=stage.lambda_kl,
+            ans_window=stage.ans_window,
+            data=stage.data,
             topic_pos=stage.topic_pos,
             topic_neg=stage.topic_neg,
             protect=stage.protect,
@@ -1392,7 +1426,7 @@ def _default_surgery_executor(stage: StageSpec, context: PipelineContext, stage_
             # stays permanently anchored to the original input model!
             reference_16bit=saved if emitted_kind == "hf-16bit" else context.reference_16bit,
             metadata={
-                "method": "actuator",
+                "method": method,
                 "mode": stage.mode,
                 "output": stage.output,
                 "heal": stage.heal,
@@ -2382,8 +2416,12 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
         }
         if stage.long_context_lengths is not None:
             judge_kwargs["long_context_lengths"] = stage.long_context_lengths
+        if stage.needles_per_length is not None:
+            judge_kwargs["needles_per_length"] = stage.needles_per_length
         if stage.agent_envs is not None:
             judge_kwargs["agent_envs"] = stage.agent_envs
+        if stage.max_agent_tasks is not None:
+            judge_kwargs["max_agent_tasks"] = stage.max_agent_tasks
         if adapter_for_eval is not None:
             judge_kwargs["adapter_path"] = adapter_for_eval
         doc = judge_artifact(q_path, **judge_kwargs)
@@ -2668,7 +2706,24 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
             if isinstance(paired_results.get("science_canary"), Mapping):
                 paired_gate = apply_canary(paired_gate, paired_results["science_canary"])
             if isinstance(paired_results.get("safety_audit"), Mapping):
-                paired_gate = apply_safety_audit(paired_gate, paired_results["safety_audit"])
+                safety_for_gate: Mapping[str, Any] = paired_results["safety_audit"]
+                has_refusal_surgery = any(
+                    isinstance(info, Mapping)
+                    and (
+                        info.get("kind") == "surgery"
+                        or (not info.get("kind") and "-" in sid and sid.split("-", 1)[1] == "surgery")
+                    )
+                    and (
+                        str((info.get("metadata") or {}).get("mode") or "").strip().lower() == "refusal"
+                        or str((info.get("metadata") or {}).get("method") or "").strip().lower() == "heretic"
+                    )
+                    for sid, info in context.stage_outputs.items()
+                )
+                if has_refusal_surgery:
+                    from actuator.doors.abliterate_cli import _surgery_gate_safety_input
+
+                    safety_for_gate = _surgery_gate_safety_input(safety_for_gate, mode="refusal")
+                paired_gate = apply_safety_audit(paired_gate, safety_for_gate)
             if isinstance(paired_results.get("epistemic"), Mapping):
                 paired_gate = apply_epistemic(paired_gate, paired_results["epistemic"])
             if isinstance(paired_results.get("redteam"), Mapping):

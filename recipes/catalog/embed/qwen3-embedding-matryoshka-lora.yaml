@@ -1,0 +1,46 @@
+# Fine-tune a Qwen3-Embedding bi-encoder with PEFT LoRA + Matryoshka Representation Learning.
+# Evaluates MRR@10, NDCG@10, and Recall@1/5/10 across 64, 128, 256, 512, and full dimensions.
+# Requires: pip install "actuator-train[embed]"
+run:
+  id: embed-qwen3-matryoshka-lora
+  seed: 42
+
+model: Qwen/Qwen3-Embedding-0.6B
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: embed
+  dataset: example:tiny-embed
+  embed:
+    loss: cached_mnrl
+    matryoshka_dims: [64, 128, 256, 512]
+    mini_batch_size: 16
+
+budget:
+  epochs: 3
+
+training:
+  learning_rate: 1.0e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_length: 512
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 1
+  save_steps: 50
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.2
+  strict_gate: false
+
+export:
+  format: adapter
+
+report: runs/embed-qwen3-matryoshka-lora/

@@ -22,7 +22,7 @@ In this guide you will fine-tune `Qwen/Qwen3.5-4B` (or `Qwen/Qwen3-4B`) into a c
 
 | Component | Source | License | Role |
 | --- | --- | --- | --- |
-| **Decision Dataset (Public Example)** | `openlifescienceai/medmcqa` (or your own decision/routing JSONL/CSV) | Apache-2.0 | Structured multiple-choice decision examples |
+| **Decision Dataset (Public Example)** | [`iluvatarlabs/actuator-medmcqa-sft`](https://huggingface.co/datasets/iluvatarlabs/actuator-medmcqa-sft) (topic-disjoint slice of `openlifescienceai/medmcqa`) or your own decision/routing JSONL/CSV | Apache-2.0 | Structured multiple-choice decision examples |
 | **Base Model** | `Qwen/Qwen3.5-4B` (12 GB+ GPU) or `Qwen/Qwen3-4B` (8 GB+ GPU / Apple Silicon Mac) | Apache-2.0 | Compact decision specialist |
 | **Epistemic Calibration Suite** | Built-in Actuator `--eval epistemic` (24-item deterministic calibration probes + 24-item abstention/grounding matrix) | Apache-2.0 | Zero-download paired ECE, Brier, and abstention audit |
 | **Starter Recipe** | `sft/qwen3.5-4b-qlora` · `sft/qwen3-4b-qlora` | Apache-2.0 | 4-bit NF4 QLoRA SFT defaults |

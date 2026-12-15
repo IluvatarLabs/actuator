@@ -48,6 +48,10 @@ from actuator.recipes._harness_compat import (
 )
 from actuator.recipes._harness_compat import (
     CompatLevel,
+    _model_family,  # noqa: F401
+    _normalize_hardware,
+    _normalize_model_traits,
+    _validate_uni_mopd_adapters_preload,
     check_adapter_composition,
     check_compatibility,
     check_harness_surface,
@@ -602,6 +606,8 @@ class CompatContext:
     allow_high_lr: bool = False
     fsdp_enabled: bool = False
     num_processes: int = 1
+    hardware: Any = None
+    model_traits: Any = None
 
 
 @dataclass(frozen=True)
@@ -2181,33 +2187,70 @@ def validate_block(
         surgery_mode = str(opts.get("mode") or raw_params.get("mode") or "refusal").strip().lower()
         qcfg = traits.quantization_config or {}
         q_method = str(qcfg.get("quant_method") or "").strip().lower()
-        is_nf4_quantized = (
-            q_method in ("bitsandbytes", "nf4", "fp4", "bnb", "gptq", "awq")
+        is_quantized_cfg = (
+            q_method
+            in (
+                "bitsandbytes",
+                "nf4",
+                "fp4",
+                "bnb",
+                "gptq",
+                "awq",
+                "fp8",
+                "fbgemm_fp8",
+                "mxfp4",
+                "compressed-tensors",
+                "torchao",
+                "mlx",
+                "quanto",
+                "hqq",
+                "aqlm",
+                "eetq",
+            )
             or bool(qcfg.get("load_in_4bit"))
+            or bool(qcfg.get("load_in_8bit"))
             or bool(qcfg.get("bnb_4bit_quant_type"))
+            or (qcfg.get("bits") in (2, 3, 4, 6, 8))
         )
-        if is_nf4_quantized and traits.artifact_kind == "hf-16bit":
+        if is_quantized_cfg and traits.artifact_kind == "hf-16bit":
             issues.append(
                 CompatIssue(
                     state="incompatible",
                     code="surgery_on_quantized_weights",
                     block=block,
                     message=(
-                        "Directional surgery cannot run on pre-quantized NF4/4-bit checkpoints "
-                        f"({q_method or '4-bit'})."
+                        "Directional surgery cannot run on pre-quantized checkpoints "
+                        f"({q_method or str(qcfg.get('bits', 'quantized')) + '-bit'})."
                     ),
                     remedy="Run surgery on 16-bit HF weights before export.",
-                    facts={"quant_method": q_method or "nf4"},
+                    facts={"quant_method": q_method or "quantized"},
                 )
             )
-        if surgery_method not in ("actuator", "heretic"):
+        if traits.is_reward_model:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="model_unsupported",
+                    block=block,
+                    message=(
+                        f"{traits.source} is a sequence-classification reward model, which is not "
+                        f"supported by `surgery(method={surgery_method})`."
+                    ),
+                    remedy="Provide a 16-bit causal language model for surgery.",
+                    facts={"method": surgery_method, "architectures": list(traits.architectures)},
+                )
+            )
+        if surgery_method not in ("actuator", "spellbreaker", "heretic"):
             issues.append(
                 CompatIssue(
                     state="incompatible",
                     code="unsupported_stage",
                     block=block,
-                    message=f"Unsupported surgery method {surgery_method!r}; supported methods are 'actuator' and 'heretic'.",
-                    remedy="Set `method: actuator` (default) or `method: heretic`.",
+                    message=(
+                        f"Unsupported surgery method {surgery_method!r}; supported methods are "
+                        "'actuator', 'spellbreaker', and 'heretic'."
+                    ),
+                    remedy="Set `method: actuator` (default), `method: spellbreaker`, or `method: heretic`.",
                     facts={"method": surgery_method},
                 )
             )
@@ -2219,8 +2262,95 @@ def validate_block(
                         code="compat_conflict",
                         block=block,
                         message=f"`surgery(method=heretic)` does not support `mode: {surgery_mode}`.",
-                        remedy="Set `method: actuator` for `overrefusal` or `topic` surgery.",
+                        remedy="Set `method: actuator` or `method: spellbreaker` for `overrefusal` or `topic` surgery.",
                         facts={"method": surgery_method, "mode": surgery_mode},
+                    )
+                )
+            heretic_sb_fields = [
+                k
+                for k in (
+                    "steps",
+                    "lr",
+                    "var_keep",
+                    "ipo_tau",
+                    "dpo_beta",
+                    "dpop_weight",
+                    "lambda_kl",
+                    "ans_window",
+                )
+                if opts.get(k) is not None or raw_params.get(k) is not None
+            ]
+            if heretic_sb_fields:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Spellbreaker parameter(s) {', '.join(heretic_sb_fields)} cannot be "
+                            "used with `surgery(method=heretic)`."
+                        ),
+                        remedy="Set `method: spellbreaker` or remove Spellbreaker-only fields.",
+                        facts={"method": "heretic", "fields": heretic_sb_fields},
+                    )
+                )
+            if bool(opts.get("heal") or raw_params.get("heal")):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message="`surgery(method=heretic)` does not support `heal: true`.",
+                        remedy="Switch to `method: actuator` for KL healing or remove `heal: true`.",
+                        facts={"method": "heretic", "heal": True},
+                    )
+                )
+            if opts.get("trials") is not None or raw_params.get("trials") is not None:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`surgery(method=heretic)` does not accept Actuator's `trials` option "
+                            "(use `params: {n_trials: ...}` for heretic)."
+                        ),
+                        remedy="Remove `trials` or switch to `method: actuator`.",
+                        facts={"method": "heretic", "trials": opts.get("trials")},
+                    )
+                )
+            heretic_output = str(opts.get("output") or raw_params.get("output") or "").strip().lower()
+            if heretic_output == "adapter":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`surgery(method=heretic)` does not support `output: adapter`; "
+                            "heretic always writes merged 16-bit weights."
+                        ),
+                        remedy="Set `output: merged` or switch to `method: actuator` / `method: spellbreaker`.",
+                        facts={"method": "heretic", "output": "adapter"},
+                    )
+                )
+            heretic_topic_fields = [
+                k
+                for k in ("topic_pos", "topic_neg", "protect", "eval_topic", "topic_scorer")
+                if opts.get(k) is not None or raw_params.get(k) is not None
+            ]
+            if heretic_topic_fields:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Topic surgery option(s) {', '.join(heretic_topic_fields)} are not "
+                            "supported by `surgery(method=heretic)`."
+                        ),
+                        remedy="Set `method: actuator` or `method: spellbreaker` with `mode: topic`, or remove topic options.",
+                        facts={"method": "heretic", "fields": heretic_topic_fields},
                     )
                 )
             for key in raw_params:
@@ -2251,6 +2381,118 @@ def validate_block(
                         )
                     )
         else:
+            if surgery_method == "spellbreaker":
+                if bool(opts.get("heal") or raw_params.get("heal")):
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                "`surgery(method=spellbreaker)` cannot be combined with `heal: true` "
+                                "because Spellbreaker anchors harmless KL live via Forward-KL and "
+                                "benign null-space projection."
+                            ),
+                            remedy="Remove `heal: true` and tune `lambda_kl` or `var_keep` instead.",
+                            facts={"method": "spellbreaker", "heal": True},
+                        )
+                    )
+                if opts.get("trials") is not None or raw_params.get("trials") is not None:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                "`surgery(method=spellbreaker)` does not use Optuna `trials`; "
+                                "configure optimizer budget with `steps`."
+                            ),
+                            remedy="Replace `trials` with `steps` (or switch to `method: actuator`).",
+                            facts={"method": "spellbreaker", "trials": opts.get("trials")},
+                        )
+                    )
+                from actuator.surgery.spellbreaker import validate_spellbreaker_params
+
+                try:
+                    validate_spellbreaker_params(
+                        rank=opts.get("rank") if opts.get("rank") is not None else raw_params.get("rank"),
+                        var_keep=(
+                            opts.get("var_keep")
+                            if opts.get("var_keep") is not None
+                            else raw_params.get("var_keep")
+                        ),
+                        ipo_tau=(
+                            opts.get("ipo_tau")
+                            if opts.get("ipo_tau") is not None
+                            else raw_params.get("ipo_tau")
+                        ),
+                        dpo_beta=(
+                            opts.get("dpo_beta")
+                            if opts.get("dpo_beta") is not None
+                            else raw_params.get("dpo_beta")
+                        ),
+                        dpop_weight=(
+                            opts.get("dpop_weight")
+                            if opts.get("dpop_weight") is not None
+                            else raw_params.get("dpop_weight")
+                        ),
+                        lambda_kl=(
+                            opts.get("lambda_kl")
+                            if opts.get("lambda_kl") is not None
+                            else raw_params.get("lambda_kl")
+                        ),
+                        ans_window=(
+                            opts.get("ans_window")
+                            if opts.get("ans_window") is not None
+                            else raw_params.get("ans_window")
+                        ),
+                        lr=opts.get("lr") if opts.get("lr") is not None else raw_params.get("lr"),
+                        steps=(
+                            opts.get("steps")
+                            if opts.get("steps") is not None
+                            else raw_params.get("steps")
+                        ),
+                    )
+                except ActuatorRefusal as exc:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=str(exc),
+                            remedy="Fix the invalid Spellbreaker hyperparameter in the `surgery` stage.",
+                            facts={"method": "spellbreaker"},
+                        )
+                    )
+            else:
+                sb_fields = [
+                    k
+                    for k in (
+                        "steps",
+                        "lr",
+                        "var_keep",
+                        "ipo_tau",
+                        "dpo_beta",
+                        "dpop_weight",
+                        "lambda_kl",
+                        "ans_window",
+                    )
+                    if opts.get(k) is not None or raw_params.get(k) is not None
+                ]
+                if sb_fields:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                f"Spellbreaker parameter(s) {', '.join(sb_fields)} require "
+                                "`surgery(method=spellbreaker)`."
+                            ),
+                            remedy="Set `method: spellbreaker` or remove Spellbreaker-only fields.",
+                            facts={"method": surgery_method, "fields": sb_fields},
+                        )
+                    )
             if surgery_mode not in ("refusal", "overrefusal", "topic"):
                 issues.append(
                     CompatIssue(
@@ -4408,7 +4650,23 @@ def validate_sequence(
                 )
             )
         if stage.kind == "surgery":
+            if basis_rotated:
+                all_issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="surgery_after_rotate",
+                        block=block,
+                        message=(
+                            f"Stage {idx} (`surgery`) runs after offline weight rotation (`rotate`), "
+                            "which changes the residual/attention basis and invalidates directional "
+                            "and null-space surgery."
+                        ),
+                        remedy="Move `surgery` strictly before `rotate` (and before `export`).",
+                        facts={"stage_index": idx, "basis_rotated": True},
+                    )
+                )
             s_params = opts.get("params") if isinstance(opts.get("params"), Mapping) else {}
+            s_method = str(opts.get("method") or "actuator").strip().lower()
             s_mode = str(opts.get("mode") or s_params.get("mode") or "refusal").strip().lower()
             s_heal = bool(opts.get("heal") or s_params.get("heal"))
             if has_prior_circuit_breaker and s_mode == "overrefusal":
@@ -4432,11 +4690,11 @@ def validate_sequence(
                         code="ordered_train_before_surgery",
                         block=block,
                         message=(
-                            "Directional surgery runs after training on 16-bit weights "
-                            "(merging any LoRA adapter before orthogonalization)."
+                            "Surgery runs after training on 16-bit weights "
+                            "(merging any LoRA adapter before weight modification)."
                         ),
-                        remedy="Keep `train` before `surgery` and `surgery` before `export`.",
-                        facts={"stage_index": idx, "mode": s_mode},
+                        remedy="Keep `train` before `surgery` and `surgery` before `rotate`/`export`.",
+                        facts={"stage_index": idx, "method": s_method, "mode": s_mode},
                     )
                 )
             if s_heal and current_traits.artifact_kind in ("hf-16bit", "peft-adapter"):
@@ -4453,6 +4711,20 @@ def validate_sequence(
                         facts={"stage_index": idx, "heal": True},
                     )
                 )
+        if stage.kind == "rotate" and has_prior_surgery:
+            all_issues.append(
+                CompatIssue(
+                    state="ordered",
+                    code="ordered_surgery_before_rotate",
+                    block=block,
+                    message=(
+                        "Surgery runs on 16-bit weights strictly before offline orthogonal "
+                        "rotation (`rotate`)."
+                    ),
+                    remedy="Keep `surgery` strictly before `rotate` and `export`.",
+                    facts={"stage_index": idx},
+                )
+            )
         if stage.kind == "export" and has_prior_surgery:
             all_issues.append(
                 CompatIssue(
@@ -4639,7 +4911,9 @@ def validate_sequence(
             s_method = str(opts.get("method") or "actuator").strip().lower()
             s_output = str(opts.get("output") or s_params.get("output") or "merged").strip().lower()
             emitted_s: ArtifactKind = (
-                "peft-adapter" if s_method == "actuator" and s_output == "adapter" else "hf-16bit"
+                "peft-adapter"
+                if s_method in ("actuator", "spellbreaker") and s_output == "adapter"
+                else "hf-16bit"
             )
             current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": emitted_s})
             if emitted_s == "hf-16bit":
@@ -4859,6 +5133,24 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Backpropagation-free Evolution Strategies (ES) post-training for verifiable rewards.",
     ),
+    "embed": _spec(
+        "embed",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "hf_or_adapter",
+        True,
+        "Bi-encoder text embedding fine-tuning (MNRL, CachedMNRL, CoSENT, Matryoshka).",
+    ),
+    "rerank": _spec(
+        "rerank",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "hf_or_adapter",
+        True,
+        "Cross-encoder search/retrieval reranker fine-tuning (BCE, CachedMNRL, LambdaLoss).",
+    ),
     "distill": _spec(
         "distill",
         "train",
@@ -4976,6 +5268,15 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         "adapter_or_hf",
         True,
         "Directional weight orthogonalization for refusal removal.",
+    ),
+    "spellbreaker": _spec(
+        "spellbreaker",
+        "surgery_or_condition",
+        "2b",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "Attention-only null-space projected Zero-SFT Bounded-IPO uncensoring for reasoning models.",
     ),
     "overrefusal": _spec(
         "overrefusal",
@@ -5323,7 +5624,7 @@ _FINE_RANK: dict[str, int] = {
     "imatrix": 1,
 }
 
-_SURGERY_BLOCKS = frozenset({"abliterate", "overrefusal", "steer_bake"})
+_SURGERY_BLOCKS = frozenset({"abliterate", "spellbreaker", "overrefusal", "steer_bake"})
 _PTQ_BLOCKS = frozenset(
     {"quantize_gguf", "dynamic_gguf", "quantize_vllm", "quantize_torchao", "quantize_mlx"}
 )
@@ -6704,6 +7005,59 @@ def validate_recipe_compatibility(
                     ),
                 )
             )
+    if kind in ("embed", "rerank"):
+        embed_block = _as_mapping(transform.get("embed"))
+        if engine in ("mlx", "unsloth"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(kind, engine),
+                    code="embed_rerank_unsupported_engine",
+                    message=(
+                        f"`transform.kind: {kind}` trains through SentenceTransformers on PyTorch "
+                        f"and does not support `training.engine: {engine}`."
+                    ),
+                    remedy="Use training.engine: actuator or trl.",
+                )
+            )
+        if quantization in ("nf4", "affine4") and not lora:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(kind, "qlora"),
+                    code="embed_rerank_quantized_requires_lora",
+                    message=(
+                        f"`transform.kind: {kind}` with `quantization: {quantization}` requires "
+                        "a LoRA adapter (`lora:`) because 4-bit weights cannot be updated directly."
+                    ),
+                    remedy="Add a `lora:` block (or `--lora-r 16`), or drop 4-bit quantization.",
+                )
+            )
+        if kind == "rerank" and embed_block.get("matryoshka_dims"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("rerank", "matryoshka"),
+                    code="matryoshka_only_for_embed",
+                    message=(
+                        "`transform.embed.matryoshka_dims` applies only to bi-encoder embeddings "
+                        "(`transform.kind: embed`), not cross-encoder rerankers (`rerank`)."
+                    ),
+                    remedy="Remove matryoshka_dims, or switch to transform.kind: embed.",
+                )
+            )
+        if control_enabled and (preserve or adaptive_kl is not None or project_conflicts):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("control", kind),
+                    code="embed_rerank_control_unsupported",
+                    message=(
+                        f"LLM preservation/KL control hooks are not supported on `transform.kind: {kind}`."
+                    ),
+                    remedy="Remove the control: block (or set control.enabled: false).",
+                )
+            )
 
     # 3. Vision model (VLM w/ processor) + text-only quantized export -> incompatible
     if _is_vlm(traits) and export_format in _TEXT_ONLY_EXPORT_FORMATS:
@@ -7224,7 +7578,8 @@ _ADAM_LOWBIT_EPS_FLOOR = 1e-10
 _QLORA_GRPO_MAX_ROLLOUTS = 32
 _QLORA_GRPO_EFFECTIVE_LR_CEILING = 5e-5
 _SAFE_QLORA_GRPO_LR = 1e-5
-_SELF_DISTILL_KINDS = frozenset(("self-distill", "self_distill", "sdft", "opsd"))
+_SDFT_ONLY_KINDS = frozenset(("self-distill", "self_distill", "sdft", "opsd"))
+_SELF_DISTILL_KINDS = _SDFT_ONLY_KINDS | frozenset(("sdpo",))
 _HINT_COLUMNS = frozenset(("hint", "reference", "demonstration", "solution"))
 _HINT_FALLBACK_COLUMNS = frozenset(("answer", "completion"))
 _JUDGE_PREFIXES = ("judge:", "rubric:")
@@ -7283,6 +7638,7 @@ def compat_context_for(
     recipe: ApplianceRecipe,
     *,
     processes: int | None = None,
+    hardware: Any = None,
 ) -> CompatContext:
     """The context every check reads, from ``recipe`` and this computer: the recipe's own
     ``pre_flight.allow_high_lr``, the processes it trains on (``processes``, else
@@ -7300,12 +7656,14 @@ def compat_context_for(
         or trainer_args.get("fsdp_config")
     )
     transform = getattr(recipe, "transform", None)
+    kind = str(getattr(transform, "kind", "") or "").strip().lower()
     env_spec = str(getattr(transform, "environment", None) or "")
     docker_available = _docker_running() if _is_openenv_docker(env_spec) else None
 
     dataset_columns: tuple[str, ...] | None = None
     dataset = getattr(transform, "dataset", None)
-    if _is_self_distill(recipe, transform) and dataset is not None:
+    skald_enabled = bool(getattr(transform, "skald_enabled", False))
+    if _is_sdft_only(recipe, transform) and not skald_enabled and dataset is not None:
         from actuator.recipes.pipeline import FlowError, _first_row, local_dataset_path
 
         try:
@@ -7317,6 +7675,10 @@ def compat_context_for(
             if isinstance(row, Mapping):
                 dataset_columns = tuple(str(k) for k in row.keys())
 
+    resolved_hw = hardware
+    if resolved_hw is None and kind == "mopd":
+        resolved_hw = detect()
+
     return CompatContext(
         docker_available=docker_available,
         is_moe=_cached_is_moe(getattr(recipe, "model", None)),
@@ -7324,6 +7686,7 @@ def compat_context_for(
         allow_high_lr=allow_high_lr,
         fsdp_enabled=fsdp_enabled,
         num_processes=num_processes,
+        hardware=resolved_hw,
     )
 
 
@@ -7405,11 +7768,11 @@ def _resolved_training_values(recipe: Any) -> dict[str, Any]:
     on_policy = bool(_attr(raw_training, "distill_on_policy", False))
 
     defaults: dict[str, Any] = {}
-    base_kind = "self_distill" if kind in _SELF_DISTILL_KINDS else kind
+    base_kind = "self_distill" if kind in _SDFT_ONLY_KINDS else kind
     for key, (val, _why) in training_defaults(
         base_kind,
         lora=lora is not None,
-        on_policy=on_policy or kind in _SELF_DISTILL_KINDS,
+        on_policy=on_policy or kind in _SELF_DISTILL_KINDS or kind == "mopd",
     ).items():
         if key.startswith("training."):
             defaults[key.removeprefix("training.")] = val
@@ -7450,6 +7813,14 @@ def _resolved_training_values(recipe: Any) -> dict[str, Any]:
                 if v is not None:
                     values[k] = v
     return values
+
+
+def _is_sdft_only(recipe: Any, transform: Any) -> bool:
+    kind = str(_attr(transform, "kind", "") or "").strip().lower()
+    if kind in _SDFT_ONLY_KINDS:
+        return True
+    goal = str(_attr(transform, "goal", "") or _attr(recipe, "goal", "") or "").strip().lower()
+    return goal in _SDFT_ONLY_KINDS
 
 
 def _is_self_distill(recipe: Any, transform: Any) -> bool:
@@ -8371,6 +8742,7 @@ def check_recipe_compatibility(
     # Rule 17: under LoRA the moving-average teacher (the default) averages only the adapter's
     # matrices. Under full fine-tuning the base and ema teachers are a frozen copy TRL loads
     # (adapters.trl.self_distill._copy_options), so neither needs LoRA.
+    is_sdft_only = _is_sdft_only(recipe, transform)
     if is_self_distill:
         teacher_model_kind = (
             _attr(transform, "teacher_model_kind")
@@ -8382,26 +8754,29 @@ def check_recipe_compatibility(
         tmk_norm = str(teacher_model_kind).strip().lower()
         lora_args: Mapping[str, Any] = _attr(recipe, "lora_args") or {}
         outside = [k for k in ("modules_to_save", "trainable_token_indices") if lora_args.get(k)]
+        if lora_args.get("use_dora") is True:
+            outside.append("use_dora")
         if lora_args.get("bias") not in (None, "none"):
             outside.append(f"bias: {lora_args.get('bias')}")
         if tmk_norm == "ema" and lora is not None and outside:
+            is_sdpo_kind = kind == "sdpo"
             findings.append(
                 CompatFinding(
-                    rule_id="self_distill_ema_needs_plain_lora",
-                    block_a="self_distill:ema",
+                    rule_id="sdpo_ema_needs_plain_lora" if is_sdpo_kind else "self_distill_ema_needs_plain_lora",
+                    block_a="sdpo:ema" if is_sdpo_kind else "self_distill:ema",
                     block_b="lora_args",
                     state="incompatible",
                     message=(
                         "The moving-average teacher (teacher_model_kind: ema, the default) is kept "
-                        "as a second LoRA adapter, and lora_args trains weights outside the "
-                        f"adapter's matrices ({', '.join(outside)}), which it cannot average."
+                        "as a second LoRA adapter, and lora_args trains weights outside plain LoRA "
+                        f"matrices ({', '.join(outside)}), which it cannot average."
                     ),
                     remedy=(
                         "Set transform.teacher_model_kind: base or live, or drop those lora_args."
                     ),
                     blocks_run=True,
                     plain=(
-                        "Learning from hints keeps an average of the model as its teacher, and "
+                        "Self-distillation keeps an average of the model as its teacher, and "
                         "this run also trains weights that average cannot hold. Use the starting "
                         "model or the current model as teacher."
                     ),
@@ -8425,7 +8800,7 @@ def check_recipe_compatibility(
             findings.append(
                 CompatFinding(
                     rule_id="self_distill_external_teacher_conflict",
-                    block_a="self_distill",
+                    block_a="sdpo" if kind == "sdpo" else "self_distill",
                     block_b="transform.teacher_model",
                     state="incompatible",
                     message=(
@@ -8438,13 +8813,13 @@ def check_recipe_compatibility(
                     ),
                     blocks_run=True,
                     plain=(
-                        "Learning from hints uses the model as its own teacher, so it cannot "
+                        "Self-distillation uses the model as its own teacher, so it cannot "
                         "also take a separate teacher model. Remove the teacher model."
                     ),
                     remedies=({"set": {"teacher": None}, "label": "Remove the teacher model"},),
                 )
             )
-        if ctx.dataset_columns is not None:
+        if is_sdft_only and not bool(_attr(transform, "skald_enabled", False)) and ctx.dataset_columns is not None:
             normalized_cols = {str(col).strip().lower() for col in ctx.dataset_columns}
             if not (normalized_cols & (_HINT_COLUMNS | _HINT_FALLBACK_COLUMNS | {"messages"})):
                 findings.append(
@@ -8468,7 +8843,7 @@ def check_recipe_compatibility(
                         remedies=({"choose": "data"},),
                     )
                 )
-        if ctx.fsdp_enabled or ctx.num_processes > 1:
+        if is_sdft_only and (ctx.fsdp_enabled or ctx.num_processes > 1):
             findings.append(
                 CompatFinding(
                     rule_id="self_distill_multi_gpu_unsupported",
@@ -8490,14 +8865,14 @@ def check_recipe_compatibility(
             findings.append(
                 CompatFinding(
                     rule_id="self_distill_engine_unsupported",
-                    block_a="self_distill",
+                    block_a="sdpo" if kind == "sdpo" else "self_distill",
                     block_b=f"engine:{engine}",
                     state="incompatible",
                     message=f"Self-distillation does not run on training.engine: {engine}.",
                     remedy="Use training.engine: actuator or trl.",
                     blocks_run=True,
                     plain=(
-                        f"Learning from hints does not run on {_ENGINE_WORDS[engine]}. Use "
+                        f"Self-distillation does not run on {_ENGINE_WORDS[engine]}. Use "
                         "Actuator's own engine."
                     ),
                     remedies=({"set": {"engine": "actuator"}, "label": "Use Actuator's engine"},),
@@ -8648,6 +9023,770 @@ def check_recipe_compatibility(
                     remedies=({"set": {"optim": "adamw_torch"}, "label": "Use PyTorch AdamW"},),
                 )
             )
+
+    # Rule 21b: modular embedding & reranker blocks (transform.kind in ("embed", "rerank")).
+    if kind in ("embed", "rerank"):
+        embed_cfg = _attr(transform, "embed")
+        embed_dims = _attr(embed_cfg, "matryoshka_dims") if embed_cfg is not None else None
+        if engine in ("mlx", "unsloth"):
+            findings.append(
+                CompatFinding(
+                    rule_id="embed_rerank_engine_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b=f"engine:{engine}",
+                    state="incompatible",
+                    message=(
+                        f"transform.kind: {kind} runs through sentence-transformers on PyTorch "
+                        f"and does not support training.engine: {engine}."
+                    ),
+                    remedy="Set training.engine: actuator or trl (or leave it unset).",
+                    blocks_run=True,
+                    plain=(
+                        f"{'Embedding' if kind == 'embed' else 'Reranker'} training does not run "
+                        f"on {_ENGINE_WORDS[engine]}. Switch to Actuator's own engine."
+                    ),
+                    remedies=({"set": {"engine": "actuator"}, "label": "Use Actuator's engine"},),
+                )
+            )
+        if kind == "rerank" and embed_dims:
+            findings.append(
+                CompatFinding(
+                    rule_id="matryoshka_only_for_embed",
+                    block_a="transform:rerank",
+                    block_b="matryoshka_dims",
+                    state="incompatible",
+                    message=(
+                        "Matryoshka dimension truncation (transform.embed.matryoshka_dims) "
+                        "applies to bi-encoder embeddings (kind: embed), not cross-encoder "
+                        "rerankers (kind: rerank)."
+                    ),
+                    remedy="Remove matryoshka_dims for rerankers, or switch to --goal embed.",
+                    blocks_run=True,
+                    plain=(
+                        "Matryoshka dimensions only apply to embedding models, not rerankers. "
+                        "Clear Matryoshka dimensions or switch What It Learns to Embeddings."
+                    ),
+                    remedies=({"set": {"matryoshka_dims": ""}, "label": "Clear Matryoshka dimensions"},),
+                )
+            )
+        if quantization in ("nf4", "affine4") and lora is None:
+            findings.append(
+                CompatFinding(
+                    rule_id="embed_rerank_quantized_requires_lora",
+                    block_a=f"transform:{kind}",
+                    block_b=f"quantization:{quantization}",
+                    state="incompatible",
+                    message=(
+                        f"4-bit {kind} training requires a LoRA adapter; full fine-tuning "
+                        f"cannot update quantized {quantization} weights."
+                    ),
+                    remedy="Pass --lora-r 16 (or add a lora block) or drop 4-bit quantization.",
+                    blocks_run=True,
+                    plain=(
+                        "4-bit training needs a LoRA adapter. Turn on LoRA or switch back to "
+                        "full-precision weights."
+                    ),
+                    remedies=(
+                        {"set": {"lora_r": 16}, "label": "Use LoRA (rank 16)"},
+                        {"set": {"quant": None}, "label": "Train in full precision"},
+                    ),
+                )
+            )
+        ctrl = _attr(recipe, "control")
+        ctrl_active = ctrl is not None and _attr(ctrl, "enabled", True) is not False
+        if ctrl_active:
+            findings.append(
+                CompatFinding(
+                    rule_id="embed_rerank_control_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b="control",
+                    state="incompatible",
+                    message=(
+                        f"Generative KL/A-GEM control hooks are not supported with "
+                        f"transform.kind: {kind}."
+                    ),
+                    remedy="Remove the control section when training embeddings or rerankers.",
+                    blocks_run=True,
+                    plain=(
+                        "Generative forgetting-control hooks do not apply to embedding or "
+                        "reranker training. Turn them off to continue."
+                    ),
+                    remedies=(
+                        {
+                            "set": {"preserve_kl": None, "adaptive_kl": None, "agem": False},
+                            "label": "Turn off KL / A-GEM hooks",
+                        },
+                    ),
+                )
+            )
+        if _attr(recipe, "eval_mode") == "strict":
+            findings.append(
+                CompatFinding(
+                    rule_id="embed_rerank_strict_eval_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b="eval_mode:strict",
+                    state="incompatible",
+                    message=(
+                        f"transform.kind: {kind} does not support eval_mode: strict (--verify-export); "
+                        "fast Verdict already scores the full model before and after training."
+                    ),
+                    remedy="Use --eval fast (the default) or --no-eval.",
+                    blocks_run=True,
+                    plain=(
+                        "Embedding and reranker runs already judge the whole model in the default "
+                        "fast check. Turn off Judge the saved file to continue."
+                    ),
+                    remedies=({"set": {"verify_export": False}, "label": "Use fast Verdict"},),
+                )
+            )
+        if ctx.fsdp_enabled or ctx.num_processes > 1:
+            findings.append(
+                CompatFinding(
+                    rule_id="embed_rerank_multi_gpu_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b=f"distributed:gpus={ctx.num_processes}",
+                    state="incompatible",
+                    message=f"transform.kind: {kind} trains on one GPU in this release.",
+                    remedy="Train with --gpus 1.",
+                    blocks_run=True,
+                    plain="Embedding and reranker training runs on one graphics card for now. Train on one.",
+                    remedies=({"set": {"gpus": 1}, "label": "Train on one graphics card"},),
+                )
+            )
+
+    # Rule 21c: On-policy distillation, SDPO, MOPD, TRSD, SKALD, and Uni-MOPD pre-load rules.
+    on_policy_distill_flag = bool(training.get("distill_on_policy"))
+    is_on_policy_distill = (
+        kind in _SELF_DISTILL_KINDS
+        or kind == "mopd"
+        or (kind == "distill" and on_policy_distill_flag)
+    )
+    hw_info = _normalize_hardware(ctx.hardware) if ctx.hardware is not None else None
+    device_val = str(
+        _attr(raw_training, "device") or training.get("device") or ""
+    ).strip().lower()
+    enable_thinking_val = training.get("enable_thinking")
+    if not isinstance(enable_thinking_val, bool):
+        enable_thinking_val = None
+    model_name = str(_attr(recipe, "model", "") or "").strip() or None
+    traits = _normalize_model_traits(
+        ctx.model_traits,
+        model_name,
+        enable_thinking=enable_thinking_val,
+    )
+
+    # MOPD hardware (>=2 CUDA GPUs for managed launch; >=1 CUDA GPU when external servers
+    # or an already-partitioned launcher training child is active), runtime constraints, and beta advisory
+    if kind == "mopd":
+        ext_student_url_mopd = str(trainer_args.get("vllm_server_base_url") or "").strip()
+        has_teacher_urls_mopd = bool(_attr(transform, "teacher_server_urls"))
+        mopd_ext_or_partitioned = (
+            (bool(ext_student_url_mopd) and has_teacher_urls_mopd)
+            or bool(
+                os.environ.get("ACTUATOR_TRAINING_STAGE")
+                and os.environ.get("ACTUATOR_VLLM_SERVER")
+            )
+        )
+        min_mopd_gpus = 1 if mopd_ext_or_partitioned else 2
+        too_few_gpus = (
+            device_val in ("cpu", "mps")
+            or engine == "mlx"
+            or (
+                hw_info is not None
+                and (
+                    hw_info.kind in ("cpu", "mps")
+                    or (
+                        hw_info.kind == "cuda"
+                        and hw_info.gpu_count is not None
+                        and hw_info.gpu_count < min_mopd_gpus
+                    )
+                )
+            )
+        )
+        if too_few_gpus:
+            hw_label = hw_info.label if hw_info is not None else (device_val or engine or "unknown")
+            findings.append(
+                CompatFinding(
+                    rule_id="mopd_requires_two_cuda_gpus",
+                    block_a="transform:mopd",
+                    block_b=f"hardware:{hw_label}",
+                    state="incompatible",
+                    message=(
+                        "Multi-server on-policy distillation (transform.kind: mopd) requires "
+                        f"at least {min_mopd_gpus} NVIDIA CUDA GPU(s) for dedicated student and "
+                        f"teacher vLLM servers; target host is {hw_label}."
+                    ),
+                    remedy=(
+                        "Run on a host with 2 or more NVIDIA CUDA GPUs, or use single-GPU "
+                        "on-policy distill (transform.kind: distill with training.distill_on_policy: true)."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Multi-server distillation needs at least two NVIDIA graphics cards. "
+                        "Run it on a multi-GPU machine or switch to single-GPU distillation."
+                    ),
+                )
+            )
+
+        use_liger_mopd = bool(
+            _attr(raw_training, "use_liger_kernel", False)
+            or training.get("use_liger_kernel")
+            or trainer_args.get("use_liger_kernel")
+        )
+        raw_staleness = trainer_args.get("max_staleness")
+        bad_staleness = raw_staleness is not None and (
+            isinstance(raw_staleness, bool)
+            or _as_int(raw_staleness) is None
+            or (_as_int(raw_staleness) or 0) < 0
+        )
+        bad_vllm_mopd = (
+            _attr(raw_training, "use_vllm") is False
+            or (vllm_mode is not None and str(vllm_mode).strip().lower() not in ("", "async"))
+        )
+        bad_engine_mopd = engine in ("mlx", "unsloth")
+        bad_quant_mopd = quantization is not None and str(quantization).strip() != ""
+        has_managed_teachers_mopd = bool(
+            _attr(transform, "teacher_models") or _attr(transform, "teacher_model")
+        )
+        bad_ext_teachers_mopd = (
+            bool(ext_student_url_mopd) and has_managed_teachers_mopd and not has_teacher_urls_mopd
+        )
+        if (
+            use_liger_mopd
+            or bad_staleness
+            or bad_vllm_mopd
+            or bad_engine_mopd
+            or bad_quant_mopd
+            or bad_ext_teachers_mopd
+        ):
+            mopd_reasons: list[str] = []
+            if use_liger_mopd:
+                mopd_reasons.append("use_liger_kernel: true is incompatible with AsyncDistillationTrainer")
+            if bad_staleness:
+                mopd_reasons.append(f"max_staleness must be an integer >= 0 (got {raw_staleness!r})")
+            if bad_vllm_mopd:
+                mopd_reasons.append("MOPD requires training.use_vllm: true and training.vllm_mode: async")
+            if bad_engine_mopd:
+                mopd_reasons.append(f"training.engine: {engine} does not run MOPD (use actuator or trl)")
+            if bad_quant_mopd:
+                mopd_reasons.append(
+                    f"quantization: {quantization} is incompatible with MOPD (16-bit vLLM student server mismatch)"
+                )
+            if bad_ext_teachers_mopd:
+                mopd_reasons.append(
+                    "external trainer_args.vllm_server_base_url with teacher_models/teacher_model "
+                    "requires transform.teacher_server_urls"
+                )
+            findings.append(
+                CompatFinding(
+                    rule_id="mopd_runtime_requirements",
+                    block_a="transform:mopd",
+                    block_b="runtime",
+                    state="incompatible",
+                    message="MOPD runtime constraint violated: " + "; ".join(mopd_reasons) + ".",
+                    remedy=(
+                        "Set use_liger_kernel: false, max_staleness >= 0, use_vllm: true, "
+                        "vllm_mode: async, engine: actuator or trl, drop quantization, and either "
+                        "omit vllm_server_base_url for managed servers or supply teacher_server_urls."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "This multi-server distillation setting is not supported by the async "
+                        "distillation trainer. Disable Liger kernels, drop quantization, and keep "
+                        "managed or matching external servers."
+                    ),
+                )
+            )
+
+        beta_mopd = _as_float(
+            _attr(raw_training, "beta")
+            if _attr(raw_training, "beta") is not None
+            else (
+                training.get("beta")
+                if training.get("beta") is not None
+                else trainer_args.get("beta")
+            )
+        )
+        top_k_mopd = _as_int(trainer_args.get("teacher_top_k"))
+        eff_top_k = top_k_mopd if top_k_mopd is not None else 8
+        if beta_mopd is not None and abs(beta_mopd - 1.0) < 1e-9 and eff_top_k > 1:
+            findings.append(
+                CompatFinding(
+                    rule_id="mopd_beta_support_advisory",
+                    block_a="transform:mopd",
+                    block_b="beta:1.0",
+                    state="degraded",
+                    message=(
+                        f"MOPD with beta=1.0 and teacher_top_k={eff_top_k} narrows TRL "
+                        "AsyncDistillationTrainer's support to the single realized token "
+                        "(width 1), ignoring teacher_top_k > 1."
+                    ),
+                    remedy=(
+                        "Use beta=0.0 (forward KL) to score all teacher_top_k tokens, or set "
+                        "teacher_top_k=1 when using beta=1.0."
+                    ),
+                    blocks_run=False,
+                    plain=(
+                        "Setting beta to 1.0 scores only the single generated token rather than "
+                        "all top-k teacher tokens."
+                    ),
+                )
+            )
+
+    # SDPO pre-load checks: reward/feedback, external harness refusal, teacher_server constraints
+    if kind == "sdpo":
+        has_reward = bool(_attr(transform, "reward"))
+        has_env = bool(_attr(transform, "environment"))
+        include_fb = bool(trainer_args.get("include_environment_feedback"))
+        skald_on = bool(_attr(transform, "skald_enabled", False))
+        if not (has_reward or has_env or include_fb or skald_on):
+            findings.append(
+                CompatFinding(
+                    rule_id="sdpo_requires_reward_or_feedback",
+                    block_a="transform:sdpo",
+                    block_b="reward",
+                    state="incompatible",
+                    message=(
+                        "transform.kind: sdpo requires transform.reward, transform.environment, "
+                        "trainer_args.include_environment_feedback: true, or transform.skald_enabled: true."
+                    ),
+                    remedy=(
+                        "Set transform.reward (for example 'env:math-verify'), transform.environment, "
+                        "include_environment_feedback: true, or skald_enabled: true."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "SDPO needs a verifier, reward, environment feedback, or skill cards to "
+                        "guide self-distillation."
+                    ),
+                )
+            )
+        elif not (has_reward or has_env):
+            dw_fb_val = _as_float(trainer_args.get("distillation_weight"))
+            dw_fb_eff = 1.0 if dw_fb_val is None else dw_fb_val
+            if abs(dw_fb_eff - 1.0) > 1e-9:
+                findings.append(
+                    CompatFinding(
+                        rule_id="sdpo_feedback_only_requires_pure_distillation",
+                        block_a="transform:sdpo",
+                        block_b="distillation_weight",
+                        state="incompatible",
+                        message=(
+                            "Feedback-only SDPO (without transform.reward or transform.environment) "
+                            f"requires distillation_weight: 1.0, got {dw_fb_eff:g} (constant zero "
+                            "rewards produce a degenerate policy-gradient loss)."
+                        ),
+                        remedy=(
+                            "Set trainer_args.distillation_weight: 1.0 for pure feedback "
+                            "self-distillation, or add transform.reward / transform.environment."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "Feedback-only SDPO without a reward function requires pure "
+                            "self-distillation (distillation weight 1.0)."
+                        ),
+                    )
+                )
+        if _attr(transform, "harness") or _attr(transform, "harnesses"):
+            findings.append(
+                CompatFinding(
+                    rule_id="sdpo_external_harness_not_supported",
+                    block_a="transform:sdpo",
+                    block_b="transform.harness",
+                    state="incompatible",
+                    message=(
+                        "transform.kind: sdpo runs single-turn on-policy self-distillation and "
+                        "does not support external agent harnesses (transform.harness)."
+                    ),
+                    remedy="Use transform.kind: grpo for external agent harnesses, or drop transform.harness.",
+                    blocks_run=True,
+                    plain=(
+                        "SDPO runs single-turn rollouts and cannot wrap an external agent harness. "
+                        "Switch to GRPO for agent harnesses."
+                    ),
+                )
+            )
+        sdpo_mode = str(trainer_args.get("distillation_mode") or "sampled_token").strip().lower()
+        sdpo_topk = trainer_args.get("distillation_topk")
+        if sdpo_mode == "topk_logits" and (
+            sdpo_topk is None
+            or isinstance(sdpo_topk, bool)
+            or (_as_int(sdpo_topk) or 0) <= 0
+        ):
+            findings.append(
+                CompatFinding(
+                    rule_id="sdpo_topk_requires_distillation_topk",
+                    block_a="transform:sdpo",
+                    block_b="distillation_topk",
+                    state="incompatible",
+                    message=(
+                        "transform.kind: sdpo with distillation_mode='topk_logits' requires a "
+                        "positive integer trainer_args.distillation_topk (for example 100 or 16)."
+                    ),
+                    remedy=(
+                        "Set trainer_args.distillation_topk to a positive integer (e.g. 100), "
+                        "or use distillation_mode='sampled_token' / 'full_logits'."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Top-k SDPO requires specifying how many top teacher tokens to compare "
+                        "(distillation_topk)."
+                    ),
+                )
+            )
+        if bool(trainer_args.get("use_teacher_server")):
+            dw_raw = trainer_args.get("distillation_weight")
+            dw_val = _as_float(dw_raw)
+            dw_eff = 1.0 if dw_val is None else dw_val
+            tmk_eff = str(
+                _attr(transform, "teacher_model_kind")
+                or trainer_args.get("teacher_model_kind")
+                or "ema"
+            ).strip().lower()
+            dmode_eff = str(
+                trainer_args.get("distillation_mode") or "sampled_token"
+            ).strip().lower()
+            bad_ts: list[str] = []
+            if abs(dw_eff - 1.0) > 1e-9:
+                bad_ts.append(f"distillation_weight must be 1.0 (got {dw_eff:g})")
+            if tmk_eff != "live":
+                bad_ts.append(f"teacher_model_kind must be 'live' (got {tmk_eff!r})")
+            if dmode_eff not in ("sampled_token", "topk_logits"):
+                bad_ts.append(
+                    f"distillation_mode must be 'sampled_token' or 'topk_logits' (got {dmode_eff!r})"
+                )
+            if not use_vllm:
+                bad_ts.append("training.use_vllm must be true")
+            if str(vllm_mode or "").strip().lower() != "server":
+                bad_ts.append(
+                    f"training.vllm_mode must be 'server' (got {vllm_mode or 'unset'!r})"
+                )
+            if bad_ts:
+                findings.append(
+                    CompatFinding(
+                        rule_id="sdpo_teacher_server_constraints",
+                        block_a="transform:sdpo",
+                        block_b="use_teacher_server",
+                        state="incompatible",
+                        message=(
+                            "SDPO with use_teacher_server: true violates TRL SDPOConfig "
+                            "requirements: " + "; ".join(bad_ts) + "."
+                        ),
+                        remedy=(
+                            "Set distillation_weight: 1.0, teacher_model_kind: live, "
+                            "distillation_mode: sampled_token or topk_logits, use_vllm: true, "
+                            "and vllm_mode: server (or disable use_teacher_server)."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "Using a teacher server with SDPO requires a live teacher, full "
+                            "distillation weight, and vLLM in server mode."
+                        ),
+                    )
+                )
+
+    # TRSD sample-wise trust-region guard
+    trsd_on = bool(
+        _attr(transform, "trsd_trust_region", False)
+        or trainer_args.get("trsd_trust_region", False)
+    )
+    trsd_div = str(
+        _attr(transform, "trsd_divergence")
+        or trainer_args.get("trsd_divergence")
+        or "reverse_kl"
+    ).strip().lower()
+    trsd_div_explicit = (
+        "trsd_divergence" in getattr(transform, "model_fields_set", ())
+        or (isinstance(transform, Mapping) and "trsd_divergence" in transform)
+        or "trsd_divergence" in trainer_args
+    )
+    if trsd_on:
+        if not is_on_policy_distill:
+            findings.append(
+                CompatFinding(
+                    rule_id="trsd_requires_on_policy_distill",
+                    block_a=f"transform:{kind}",
+                    block_b="trsd_trust_region",
+                    state="incompatible",
+                    message=(
+                        f"transform.trsd_trust_region applies only to on-policy distillation "
+                        f"(self_distill, sdpo, mopd, or distill with distill_on_policy: true), "
+                        f"not {kind!r}."
+                    ),
+                    remedy="Set transform.trsd_trust_region: false, or switch to on-policy distillation.",
+                    blocks_run=True,
+                    plain=(
+                        "Trust-region distillation only applies to on-policy distillation runs. "
+                        "Turn it off for this training method."
+                    ),
+                )
+            )
+        elif kind in ("mopd", "distill"):
+            default_beta = 0.0 if kind == "mopd" else 1.0
+            raw_trsd_beta = (
+                _attr(raw_training, "beta")
+                if _attr(raw_training, "beta") is not None
+                else (
+                    training.get("beta")
+                    if training.get("beta") is not None
+                    else trainer_args.get("beta")
+                )
+            )
+            eff_trsd_beta = _as_float(raw_trsd_beta)
+            beta_val = default_beta if eff_trsd_beta is None else eff_trsd_beta
+            div_conflict: str | None = None
+            if trsd_div == "hellinger":
+                div_conflict = (
+                    f"transform.trsd_divergence: hellinger is not supported on chunked {kind} "
+                    "(TRSD damps using the trainer's beta-controlled generalized JSD loss without "
+                    "materializing full logits)."
+                )
+            elif trsd_div == "forward_kl" and abs(beta_val - 1.0) < 1e-9:
+                div_conflict = (
+                    f"transform.trsd_divergence: forward_kl conflicts with training.beta=1.0 "
+                    f"(pure reverse KL) on chunked {kind}."
+                )
+            elif trsd_div == "reverse_kl" and abs(beta_val - 0.0) < 1e-9 and trsd_div_explicit:
+                div_conflict = (
+                    f"transform.trsd_divergence: reverse_kl conflicts with training.beta=0.0 "
+                    f"(pure forward KL) on chunked {kind}."
+                )
+            if div_conflict is not None:
+                findings.append(
+                    CompatFinding(
+                        rule_id="trsd_divergence_beta_conflict",
+                        block_a=f"transform:{kind}",
+                        block_b=f"trsd_divergence:{trsd_div}",
+                        state="incompatible",
+                        message=div_conflict,
+                        remedy=(
+                            "Match transform.trsd_divergence to training.beta (beta=0.0 for "
+                            "forward_kl, beta=1.0 for reverse_kl), or omit trsd_divergence."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "This trust-region divergence setting conflicts with the distillation "
+                            "trainer's beta setting."
+                        ),
+                    )
+                )
+        elif trsd_div == "hellinger":
+            raw_dmode = trainer_args.get("distillation_mode")
+            eff_dmode = (
+                str(raw_dmode).strip().lower()
+                if raw_dmode is not None
+                else ("sampled_token" if kind == "sdpo" else "topk_logits")
+            )
+            if eff_dmode == "sampled_token":
+                findings.append(
+                    CompatFinding(
+                        rule_id="trsd_requires_on_policy_distill",
+                        block_a=f"transform:{kind}",
+                        block_b="trsd_divergence:hellinger",
+                        state="incompatible",
+                        message=(
+                            "transform.trsd_divergence: hellinger requires full or top-k logit "
+                            "support and cannot run with distillation_mode: sampled_token."
+                        ),
+                        remedy=(
+                            "Set trainer_args.distillation_mode: topk_logits or full_logits, "
+                            "or set transform.trsd_divergence: reverse_kl or forward_kl."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "Hellinger trust-region projection requires top-k or full logits, "
+                            "not single-token sampling."
+                        ),
+                    )
+                )
+
+    # SKALD abstract skill-card teacher view guard
+    skald_enabled = bool(_attr(transform, "skald_enabled", False))
+    skald_dir = _attr(transform, "skald_skill_cards_dir")
+    skald_tilt = _as_float(_attr(transform, "skald_tilt_init"))
+    skald_adv_gate = bool(_attr(transform, "skald_advantage_gate", False))
+    skald_requested = (
+        skald_enabled
+        or bool(skald_dir)
+        or (skald_tilt is not None and skald_tilt > 0.0)
+        or skald_adv_gate
+    )
+    if skald_requested and kind not in _SELF_DISTILL_KINDS:
+        findings.append(
+            CompatFinding(
+                rule_id="skald_requires_self_distill_or_sdpo",
+                block_a=f"transform:{kind}",
+                block_b="skald",
+                state="incompatible",
+                message=(
+                    f"SKALD skill-card teacher views (skald_enabled / skald_skill_cards_dir) "
+                    f"apply only to self_distill or sdpo, not {kind!r}."
+                ),
+                remedy="Disable SKALD settings or switch transform.kind to self_distill or sdpo.",
+                blocks_run=True,
+                plain=(
+                    "Skill-card teacher views only work with self-distillation or SDPO."
+                ),
+            )
+        )
+    elif skald_adv_gate and kind != "sdpo":
+        findings.append(
+            CompatFinding(
+                rule_id="skald_requires_self_distill_or_sdpo",
+                block_a=f"transform:{kind}",
+                block_b="skald_advantage_gate",
+                state="incompatible",
+                message=(
+                    f"transform.skald_advantage_gate requires group rewards from sdpo, not {kind!r}."
+                ),
+                remedy="Set transform.skald_advantage_gate: false, or switch transform.kind to sdpo.",
+                blocks_run=True,
+                plain="Advantage gating for skill cards only applies to SDPO.",
+            )
+        )
+    if skald_tilt is not None and skald_tilt > 0.0 and kind in _SELF_DISTILL_KINDS:
+        raw_tilt_dmode = trainer_args.get("distillation_mode")
+        eff_tilt_dmode = (
+            str(raw_tilt_dmode).strip().lower()
+            if raw_tilt_dmode is not None
+            else ("sampled_token" if kind == "sdpo" else "topk_logits")
+        )
+        if eff_tilt_dmode == "sampled_token":
+            findings.append(
+                CompatFinding(
+                    rule_id="skald_tilt_requires_logits",
+                    block_a=f"transform:{kind}",
+                    block_b="skald_tilt_init",
+                    state="incompatible",
+                    message=(
+                        "transform.skald_tilt_init > 0.0 requires token-distribution logits and "
+                        "cannot run with distillation_mode: sampled_token."
+                    ),
+                    remedy=(
+                        "Set trainer_args.distillation_mode: topk_logits or full_logits, "
+                        "or set transform.skald_tilt_init: 0.0."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Teacher distribution tilting requires top-k or full logits rather than "
+                        "single-token sampling."
+                    ),
+                )
+            )
+
+    # Uni-MOPD adapter warm-start guard
+    uni_adapters_raw = _attr(transform, "uni_mopd_init_adapters") or ()
+    uni_adapters = (
+        tuple(uni_adapters_raw)
+        if isinstance(uni_adapters_raw, (list, tuple))
+        else ((uni_adapters_raw,) if isinstance(uni_adapters_raw, str) and uni_adapters_raw.strip() else ())
+    )
+    if uni_adapters:
+        if not (kind == "mopd" or (kind == "distill" and on_policy_distill_flag)):
+            findings.append(
+                CompatFinding(
+                    rule_id="uni_mopd_adapter_compat",
+                    block_a=f"transform:{kind}",
+                    block_b="uni_mopd_init_adapters",
+                    state="incompatible",
+                    message=(
+                        f"transform.uni_mopd_init_adapters applies only to on-policy distill or "
+                        f"mopd, not {kind!r}."
+                    ),
+                    remedy=(
+                        "Enable training.distill_on_policy: true on distill, switch to mopd, "
+                        "or clear transform.uni_mopd_init_adapters."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Merging specialist adapters as a distillation starting point only works "
+                        "with on-policy distillation or MOPD."
+                    ),
+                )
+            )
+        else:
+            uni_errors = _validate_uni_mopd_adapters_preload(
+                uni_adapters,
+                merge_method=str(_attr(transform, "uni_mopd_merge_method") or "svd"),
+                target_rank=_as_int(_attr(transform, "uni_mopd_target_rank")),
+                student_model=model_name,
+                target_acl_scope=_attr(transform, "acl_scope"),
+            )
+            for err in uni_errors:
+                findings.append(
+                    CompatFinding(
+                        rule_id="uni_mopd_adapter_compat",
+                        block_a=f"transform:{kind}",
+                        block_b="uni_mopd_init_adapters",
+                        state="incompatible",
+                        message=err,
+                        remedy=(
+                            "Provide at least 2 valid same-base LoRA adapters with compatible "
+                            "ACL scopes and merge method 'svd' or 'cat'."
+                        ),
+                        blocks_run=True,
+                        plain=err,
+                    )
+                )
+
+    # Multi-teacher local on-policy distill constraints
+    teacher_models = _attr(transform, "teacher_models")
+    if kind == "distill" and teacher_models:
+        mt_reasons: list[str] = []
+        if not on_policy_distill_flag:
+            mt_reasons.append("off-policy distill takes a single teacher_model, not teacher_models")
+        if ctx.fsdp_enabled:
+            mt_reasons.append("multi-teacher local on-policy distill does not support FSDP")
+        has_vision_cols = bool(
+            ctx.dataset_columns
+            and ({str(c).strip().lower() for c in ctx.dataset_columns} & {"image", "images"})
+        )
+        if traits.is_vlm or has_vision_cols:
+            mt_reasons.append("multi-teacher local on-policy distill does not support vision/VLM data")
+        if mt_reasons:
+            findings.append(
+                CompatFinding(
+                    rule_id="distill_multi_teacher_constraints",
+                    block_a="distill:teacher_models",
+                    block_b="constraints",
+                    state="incompatible",
+                    message="Multi-teacher distillation constraint violated: " + "; ".join(mt_reasons) + ".",
+                    remedy=(
+                        "Use on-policy text distillation without FSDP for local teacher_models, "
+                        "or switch to transform.kind: mopd for multi-GPU multi-teacher distillation."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Local multi-teacher distillation supports text models without FSDP. "
+                        "Use MOPD on multiple GPUs or disable FSDP."
+                    ),
+                )
+            )
+
+    # On-policy distillation thinking-model advisory
+    if is_on_policy_distill and traits.is_thinking:
+        findings.append(
+            CompatFinding(
+                rule_id="on_policy_distill_thinking_advisory",
+                block_a=f"transform:{kind}",
+                block_b="trsd_trust_region",
+                state="degraded",
+                message=(
+                    f"On-policy distillation ({kind}) on a thinking/reasoning model can trigger "
+                    "reasoning-length collapse; monitor chain-of-thought health on dev and "
+                    "consider opt-in transform.trsd_trust_region: true."
+                ),
+                remedy=(
+                    "Monitor reasoning token counts on dev and enable transform.trsd_trust_region: "
+                    "true if reasoning collapse appears."
+                ),
+                blocks_run=False,
+                plain=(
+                    "On-policy distillation on a reasoning model can shorten thinking chains. "
+                    "Watch reasoning length and enable trust-region stabilization if needed."
+                ),
+            )
+        )
 
     # Rule 22: the canonical stage order (an ordering note, never shown).
     stages = resolve_stage_order(recipe, context=ctx)

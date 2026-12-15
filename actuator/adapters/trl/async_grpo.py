@@ -4957,6 +4957,19 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
                 self._coordinator.unload_all_loras()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Sleep-mode vLLM LoRA unload ignored error: %s", exc)
+        request_cancel = getattr(self.bridge, "request_cancel", None)
+        if callable(request_cancel):
+            try:
+                request_cancel()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Harbor bridge request_cancel ignored error: %s", exc)
+        cleanup_active = getattr(self.bridge, "cleanup_active_batches", None)
+        if callable(cleanup_active):
+            try:
+                cleanup_active()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Harbor active batch cleanup ignored error: %s", exc)
+            return
         run_id = getattr(self.bridge, "run_id", None)
         if run_id:
             try:

@@ -1,0 +1,37 @@
+# Fine-tune a cross-encoder search reranker with paired query-grouped NDCG@10 / MRR@10 Verdict.
+# Requires: pip install "actuator-train[embed]"
+run:
+  id: rerank-bge-cross-encoder
+  seed: 42
+
+model: BAAI/bge-reranker-base
+
+transform:
+  kind: rerank
+  dataset: example:tiny-rerank
+  embed:
+    loss: bce
+
+budget:
+  epochs: 3
+
+training:
+  learning_rate: 2.0e-5
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_length: 512
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 1
+  save_steps: 50
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.25
+  strict_gate: false
+
+export:
+  format: merged
+
+report: runs/rerank-bge-cross-encoder/

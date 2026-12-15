@@ -1879,6 +1879,15 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
         "pairwise_accuracy": (
             "how often each ranks the chosen answer above the rejected one", "better", "worse"
         ),
+        "mrr@10": (
+            "how high each ranks the relevant document in search results (MRR@10)", "higher", "lower"
+        ),
+        "ndcg@10": (
+            "how accurately each orders candidate documents by relevance (NDCG@10)", "higher", "lower"
+        ),
+        "similarity": (
+            "how closely each matches the target similarity labels", "closer", "further"
+        ),
     }
     counted = {
         entry.get("probe"): dict(entry.get("statistics") or {})

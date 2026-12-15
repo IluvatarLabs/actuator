@@ -25,7 +25,7 @@ In this guide you will train a grounded literature QA model in two composable st
 
 | Component | Source | License | Role |
 | --- | --- | --- | --- |
-| **Biomedical Literature QA** | `qiaojin/PubMedQA` (`pqa_artificial` / `pqa_labeled`) | **MIT** | Real biomedical abstracts, questions, long answers, and `yes`/`no`/`maybe` decisions |
+| **Biomedical Literature QA** | [`iluvatarlabs/actuator-pubmedqa-sft`](https://huggingface.co/datasets/iluvatarlabs/actuator-pubmedqa-sft) (PMID-disjoint slice of `qiaojin/PubMedQA`) or raw `qiaojin/PubMedQA` (`pqa_artificial` / `pqa_labeled`) | **MIT** | Real biomedical abstracts, questions, long answers, and `yes`/`no`/`maybe` decisions |
 | **Provenance Verifier** | Built-in `env:sci-provenance` (pure Python stdlib, zero external deps) | Apache-2.0 | Deterministic citation, DOI/PMID, numeric-drift, and abstention reward |
 | **Base Model** | `Qwen/Qwen3-4B` (8–12 GB+ GPU or 16 GB Apple Silicon Mac for SFT) | Apache-2.0 | Grounded literature specialist |
 | **Starter Recipe** | `science/lit-qa-grounded-sft` | Apache-2.0 | Grounded scientific SFT baseline (`--canary science`) |

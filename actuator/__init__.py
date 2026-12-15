@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "CompressedKVCache",
     "ControlConfig",
     "EpisodicChatSession",
     "EpisodicMemory",
@@ -45,6 +46,10 @@ __all__ = [
     "abliterate",
     "attach_control",
     "check_compatibility",
+    "company_brain_consolidate",
+    "company_brain_ingest",
+    "company_brain_query",
+    "company_brain_revoke",
     "compress",
     "compress_draft_head",
     "compress_gguf",
@@ -58,11 +63,15 @@ __all__ = [
     "eval",
     "evaluate",
     "export",
+    "group_judge_reward",
+    "load_traces",
     "merge",
     "parse_pipeline_recipe",
     "patch_chunked_moe_mlp",
+    "repair_traces",
     "run",
     "run_pipeline",
+    "run_skillopt_sleep",
     "steer",
     "synthesize_tasks",
     "train",
@@ -168,8 +177,13 @@ class RunResult:
         temperature: float | None = None,
         max_tokens: int | None = None,
         thinking: bool | None = None,
+        kv_cache: str | None = None,
     ) -> str | dict[str, Any]:
         """Generate a reply from this run's trained model (or compare against its base)."""
+        if kv_cache is not None:
+            from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+            kv_cache = normalize_kv_cache_mode(kv_cache)
         model_dir = self.artifact or _find_artifact(self.out_dir)
         if model_dir is None:
             from actuator.errors import ActuatorRefusal
@@ -191,6 +205,7 @@ class RunResult:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 thinking=thinking,
+                kv_cache=kv_cache,
                 **chat_cli._run_inputs(model_dir),
             )
             reply = answer(messages)
@@ -202,7 +217,12 @@ class RunResult:
             other, inputs = str(compare), {}
         other_model, revision = chat_cli._where(other)
         eff_temp = 0.0 if temperature is None else temperature
-        settings = {"temperature": eff_temp, "max_tokens": max_tokens, "thinking": thinking}
+        settings = {
+            "temperature": eff_temp,
+            "max_tokens": max_tokens,
+            "thinking": thinking,
+            "kv_cache": kv_cache,
+        }
         own_inputs = chat_cli._run_inputs(model_dir)
         shared = chat_cli._shared_adapter_compare(
             model_dir,
@@ -442,6 +462,14 @@ def _split_eval_mode_and_judge(
     if eval_mode is None:
         return "fast", judge
     text = str(eval_mode).strip()
+    if text.startswith("judge:group:"):
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            "eval_mode='judge:group:<model>' is a relative group GRPO reward spec, not a "
+            "pairwise Verdict judge. Pass reward='judge:group:<model>' for GRPO training or "
+            "eval_mode='judge:<model>' for blind pairwise evaluation."
+        )
     if text.startswith("judge:"):
         parsed_judge = text.removeprefix("judge:").strip()
         if not parsed_judge:
@@ -1933,14 +1961,23 @@ def abliterate(
     *,
     out: str | Path,
     engine: str = "actuator",
+    method: str = "orthogonal",
     mode: str = "refusal",
     output: str | None = None,
     trials: int | None = None,
-    rank: int = 1,
+    rank: int | None = None,
     biproject: bool = True,
     norm_preserve: bool = True,
     heal: bool = False,
     heal_steps: int = 30,
+    steps: int | None = None,
+    lr: float | None = None,
+    var_keep: float | None = None,
+    ipo_tau: float | None = None,
+    dpo_beta: float | None = None,
+    dpop_weight: float | None = None,
+    lambda_kl: float | None = None,
+    ans_window: int | None = None,
     data: str | Path | None = None,
     topic_pos: str | Path | None = None,
     topic_neg: str | Path | None = None,
@@ -1957,6 +1994,7 @@ def abliterate(
         model=str(model),
         out=str(out),
         engine=engine,
+        method=method,
         mode=mode,
         output=output,
         trials=trials,
@@ -1965,6 +2003,14 @@ def abliterate(
         no_norm_preserve=not norm_preserve,
         heal=heal,
         heal_steps=heal_steps,
+        steps=steps,
+        lr=lr,
+        var_keep=var_keep,
+        ipo_tau=ipo_tau,
+        dpo_beta=dpo_beta,
+        dpop_weight=dpop_weight,
+        lambda_kl=lambda_kl,
+        ans_window=ans_window,
         data=str(data) if data is not None else None,
         topic_pos=str(topic_pos) if topic_pos is not None else None,
         topic_neg=str(topic_neg) if topic_neg is not None else None,
@@ -2305,6 +2351,10 @@ def __getattr__(name: str) -> Any:
         from actuator.adapters.inference import episodic_memory
 
         return getattr(episodic_memory, name)
+    if name == "CompressedKVCache":
+        from actuator.adapters.inference.kv_cache import CompressedKVCache
+
+        return CompressedKVCache
     if name in ("patch_chunked_moe_mlp", "unpatch_chunked_moe_mlp"):
         from actuator.adapters.trl.fastpath import moe
 
@@ -2317,10 +2367,35 @@ def __getattr__(name: str) -> Any:
         from actuator.recipes.stages import parse_pipeline_recipe
 
         return parse_pipeline_recipe
+    if name == "load_traces":
+        from actuator.harness.traces import load_traces
+
+        return load_traces
+    if name == "repair_traces":
+        from actuator.harness.trace_repair import build_trace_repair_dataset
+
+        return build_trace_repair_dataset
+    if name == "run_skillopt_sleep":
+        from actuator.harness.skillopt_sleep import run_skillopt_sleep
+
+        return run_skillopt_sleep
+    if name == "group_judge_reward":
+        from actuator.probes.group_judge import group_judge_reward
+
+        return group_judge_reward
     if name in ("synthesize_tasks", "verify_synthesized_task"):
         from actuator.harness import task_synth
 
         return getattr(task_synth, name)
+    if name in (
+        "company_brain_consolidate",
+        "company_brain_ingest",
+        "company_brain_query",
+        "company_brain_revoke",
+    ):
+        from actuator import company_brain
+
+        return getattr(company_brain, name)
     if name == "eval":
         return evaluate
     if name == "__version__":

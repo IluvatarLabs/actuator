@@ -20,6 +20,7 @@ from typing import Any
 
 __all__ = [
     "MXFP4",
+    "bind_hybrid_kernels",
     "dequantized",
     "full_precision",
     "holds_processor",
@@ -29,6 +30,23 @@ __all__ = [
     "trains",
     "unquantized",
 ]
+
+_HYBRID_KERNEL_SPECS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    (
+        "torch_chunk_gated_delta_rule",
+        "fla.ops.gated_delta_rule",
+        ("chunk_gated_delta_rule",),
+        "fla",
+    ),
+    (
+        "torch_recurrent_gated_delta_rule",
+        "fla.ops.gated_delta_rule",
+        ("recurrent_gated_delta_rule", "fused_recurrent_gated_delta_rule"),
+        "fla",
+    ),
+    ("causal_conv1d_fn", "causal_conv1d", ("causal_conv1d_fn",), "causal_conv1d"),
+    ("causal_conv1d_update", "causal_conv1d", ("causal_conv1d_update",), "causal_conv1d"),
+)
 
 MXFP4 = "mxfp4"
 """The ``quant_method`` of a checkpoint stored in MXFP4 (transformers' ``QuantizationMethod.MXFP4``),
@@ -47,6 +65,10 @@ def loader_names(kind: str | None, *, images: bool = False) -> tuple[str, str]:
     ``AutoTokenizer``."""
     if images:
         return "AutoModelForImageTextToText", "AutoProcessor"
+    if kind == "embed":
+        return "SentenceTransformer", "AutoTokenizer"
+    if kind == "rerank":
+        return "CrossEncoder", "AutoTokenizer"
     model = "AutoModelForSequenceClassification" if kind == "reward" else "AutoModelForCausalLM"
     return model, "AutoTokenizer"
 
@@ -322,6 +344,266 @@ def _say_hub_kernels_skipped(why: BaseException) -> None:
         print(line, flush=True)
 
 
+def _kernel_uses_package(fn: Any, package: str) -> bool:
+    """Return True if *fn* (or a wrapper/closure it delegates to) invokes *package*."""
+    stack, seen = [fn], set()
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        replaced = getattr(cur, "actuator_replaced", None)
+        if replaced is not None:
+            stack.append(replaced)
+        forward = getattr(cur, "forward", None)
+        if forward is not None and hasattr(forward, "__func__"):
+            stack.append(forward.__func__)
+        func = getattr(cur, "__func__", cur)
+        mod = getattr(func, "__module__", "") or ""
+        if mod.split(".")[0] == package:
+            return True
+        for cell in getattr(func, "__closure__", None) or ():
+            try:
+                inner = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(inner) and not isinstance(inner, type):
+                stack.append(inner)
+    return False
+
+
+def _make_kernel_wrapper(original: Any, impl: Any) -> Any:
+    """Wrap *impl* with transformers-compatible kwarg filtering while keeping *impl* reachable."""
+    import functools
+    import inspect
+
+    sig = inspect.signature(impl)
+    param_names = list(sig.parameters)
+    accepts_var_kw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    applicable_params = frozenset(param_names)
+    pos4_is_seq_idx = (
+        len(param_names) >= 4
+        and param_names[3] == "seq_idx"
+        and "activation" in applicable_params
+    )
+
+    @functools.wraps(original)
+    def _bound_kernel(*args: Any, **kwargs: Any) -> Any:
+        if callable(original):
+            first_tensor = next(
+                (a for a in args if hasattr(a, "is_cuda")),
+                next((v for v in kwargs.values() if hasattr(v, "is_cuda")), None),
+            )
+            if first_tensor is not None and not first_tensor.is_cuda:
+                return original(*args, **kwargs)
+        if (
+            pos4_is_seq_idx
+            and len(args) == 4
+            and isinstance(args[3], str)
+            and "activation" not in kwargs
+        ):
+            kwargs = {**kwargs, "activation": args[3]}
+            args = args[:3]
+        if not accepts_var_kw:
+            kwargs = {k: v for k, v in kwargs.items() if k in applicable_params}
+        return impl(*args, **kwargs)
+
+    _bound_kernel._actuator_kernel_bound = True  # type: ignore[attr-defined]
+    return _bound_kernel
+
+
+def _model_uses_cuda(model: Any) -> bool:
+    """Return True unless *model* is explicitly placed exclusively on non-CUDA devices."""
+    if model is None:
+        try:
+            import torch
+        except ImportError:
+            return False
+        return bool(torch.cuda.is_available())
+    device_map = getattr(model, "hf_device_map", None)
+    if isinstance(device_map, dict) and device_map:
+        return any(
+            isinstance(dev, int) or str(dev).startswith("cuda")
+            for dev in device_map.values()
+        )
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        saw_real_device = False
+        for param in params_fn():
+            dev_type = getattr(getattr(param, "device", None), "type", None)
+            if dev_type == "cuda":
+                return True
+            if dev_type and dev_type != "meta":
+                saw_real_device = True
+        if saw_real_device:
+            return False
+    dev = getattr(model, "device", None)
+    if dev is not None:
+        return str(dev).startswith("cuda")
+    return True
+
+
+def _candidate_hybrid_modules(model: Any = None) -> list[Any]:
+    """Return already-loaded modeling modules that declare hybrid linear-attention kernels."""
+    import sys
+
+    names: set[str] = set()
+    if model is not None:
+        names.add(type(model).__module__)
+        modules_fn = getattr(model, "modules", None)
+        if callable(modules_fn):
+            for sub in modules_fn():
+                mod_name = type(sub).__module__
+                if mod_name and not mod_name.startswith(("torch.", "peft.")):
+                    names.add(mod_name)
+    for mod_name in list(sys.modules):
+        if mod_name.startswith("transformers.models."):
+            names.add(mod_name)
+
+    kernel_attrs = tuple(spec[0] for spec in _HYBRID_KERNEL_SPECS)
+    found: list[Any] = []
+    for mod_name in sorted(names):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and any(hasattr(mod, attr) for attr in kernel_attrs):
+            found.append(mod)
+    return found
+
+
+def _bind_hybrid_modules(
+    model: Any = None,
+    *,
+    fla_ready: bool,
+    conv_ready: bool,
+) -> dict[str, str]:
+    """Upgrade any already-loaded hybrid modeling module still pointing at pure-PyTorch fallbacks."""
+    import importlib
+
+    if not (fla_ready or conv_ready) or not _model_uses_cuda(model):
+        return {}
+    modules = _candidate_hybrid_modules(model)
+    if not modules:
+        return {}
+
+    bound: dict[str, str] = {}
+    resolved_cache: dict[tuple[str, tuple[str, ...]], Any] = {}
+
+    def _resolve_impl(pkg_mod: str, attr_names: tuple[str, ...]) -> Any:
+        key = (pkg_mod, attr_names)
+        if key in resolved_cache:
+            return resolved_cache[key]
+        impl = None
+        try:
+            loaded = importlib.import_module(pkg_mod)
+            for attr_name in attr_names:
+                cand = getattr(loaded, attr_name, None)
+                if callable(cand):
+                    impl = cand
+                    break
+        except Exception:  # noqa: BLE001 - optional fast kernel package
+            impl = None
+        resolved_cache[key] = impl
+        return impl
+
+    for mod in modules:
+        mod_name = getattr(mod, "__name__", "")
+        for attr, pkg_mod, impl_names, package in _HYBRID_KERNEL_SPECS:
+            if not hasattr(mod, attr):
+                continue
+            if package == "fla" and not fla_ready:
+                continue
+            if package == "causal_conv1d" and not conv_ready:
+                continue
+            current = getattr(mod, attr)
+            if _kernel_uses_package(current, package):
+                bound[f"{mod_name}.{attr}"] = f"{package}:active"
+                continue
+            if not callable(current):
+                continue
+            # Preserve an existing fastpath.deltanet wrapper if already installed; otherwise
+            # replace the pure-PyTorch fallback global with the fast kernel wrapper.
+            if hasattr(current, "actuator_replaced"):
+                continue
+            impl = _resolve_impl(pkg_mod, impl_names)
+            if impl is None:
+                continue
+            setattr(mod, attr, _make_kernel_wrapper(current, impl))
+            bound[f"{mod_name}.{attr}"] = f"{impl.__module__}.{impl.__qualname__}"
+    return bound
+
+
+def _ensure_optional_hybrid_packages() -> tuple[bool, bool]:
+    """Pre-import ``fla.ops.gated_delta_rule`` and ``causal_conv1d`` when available on CUDA."""
+    import importlib
+    import importlib.util
+    import warnings
+
+    fla_ready = False
+    conv_ready = False
+
+    try:
+        from transformers.utils import is_flash_linear_attention_available
+    except ImportError:
+        is_flash_linear_attention_available = None
+
+    if is_flash_linear_attention_available is not None and is_flash_linear_attention_available():
+        try:
+            rule = importlib.import_module("fla.ops.gated_delta_rule")
+        except Exception as why:  # noqa: BLE001 - any failure of an optional kernel: the torch rule runs
+            warnings.warn(
+                f"flash-linear-attention is installed but its gated-delta rule did not import "
+                f"({type(why).__name__}: {why}), so a hybrid model's linear-attention layers run "
+                f"transformers' own rule, several times slower.",
+                stacklevel=3,
+            )
+        else:
+            # Generation's one-token step asks for recurrent_gated_delta_rule, which fla 0.4 names
+            # fused_recurrent_gated_delta_rule with the same signature and return value (output, final_state).
+            # Alias it under the name transformers expects.
+            if not hasattr(rule, "recurrent_gated_delta_rule") and hasattr(
+                rule, "fused_recurrent_gated_delta_rule"
+            ):
+                rule.recurrent_gated_delta_rule = rule.fused_recurrent_gated_delta_rule
+            fla_ready = True
+
+    try:
+        from transformers.utils import is_causal_conv1d_available
+    except ImportError:
+        is_causal_conv1d_available = None
+
+    if (
+        is_causal_conv1d_available is not None
+        and is_causal_conv1d_available()
+        and importlib.util.find_spec("causal_conv1d") is not None
+    ):
+        try:
+            importlib.import_module("causal_conv1d")
+        except Exception:  # noqa: BLE001 - optional package; pure-PyTorch conv1d fallback remains active
+            conv_ready = False
+        else:
+            conv_ready = True
+
+    return fla_ready, conv_ready
+
+
+def bind_hybrid_kernels(model: Any = None) -> dict[str, str]:
+    """Ensure fast ``fla`` and ``causal_conv1d`` kernels are bound for hybrid DeltaNet models.
+
+    Safe and idempotent: works both before a hybrid modeling module is imported (making
+    optional packages findable to transformers' import-time decorators) and after a hybrid
+    model is already loaded (upgrading any pure-PyTorch fallback globals on loaded Gated
+    DeltaNet modules on CUDA). Returns a mapping of ``<module>.<attr>`` to bound kernel name
+    (empty when no hybrid module is loaded, on non-CUDA devices, or when optional packages
+    are not installed).
+    """
+    _patch_kernels_telemetry()
+    _hub_kernels_where_asked()
+    _run_without_failed_hub_kernels()
+    fla_ready, conv_ready = _ensure_optional_hybrid_packages()
+    return _bind_hybrid_modules(model, fla_ready=fla_ready, conv_ready=conv_ready)
+
+
 def _original_kernels() -> None:
     """Make optional kernels findable and fix ``DO_NOT_TRACK=1`` compatibility before
     transformers imports a model's file.
@@ -331,40 +613,10 @@ def _original_kernels() -> None:
     2. Loads every model with Hub kernels off unless its load names ``use_kernels``
        (:func:`_hub_kernels_where_asked`), and runs a model that asked for them without them, and
        says so once, where one cannot load (:func:`_run_without_failed_hub_kernels`).
-    3. Imports ``fla.ops.gated_delta_rule`` when ``flash-linear-attention`` is available on CUDA
-       so hybrid linear-attention models discover the fast kernels instead of the pure-PyTorch
-       fallback."""
-    import importlib
-    import warnings
-
-    _patch_kernels_telemetry()
-    _hub_kernels_where_asked()
-    _run_without_failed_hub_kernels()
-
-    try:
-        from transformers.utils import is_flash_linear_attention_available
-    except ImportError:
-        return
-
-    if not is_flash_linear_attention_available():
-        return
-    try:
-        rule = importlib.import_module("fla.ops.gated_delta_rule")
-    except Exception as why:  # noqa: BLE001 - any failure of an optional kernel: the torch rule runs
-        warnings.warn(
-            f"flash-linear-attention is installed but its gated-delta rule did not import "
-            f"({type(why).__name__}: {why}), so a hybrid model's linear-attention layers run "
-            f"transformers' own rule, several times slower.",
-            stacklevel=2,
-        )
-        return
-    # Generation's one-token step asks for recurrent_gated_delta_rule, which fla 0.4 names
-    # fused_recurrent_gated_delta_rule with the same signature and return value (output, final_state).
-    # Alias it under the name transformers expects.
-    if not hasattr(rule, "recurrent_gated_delta_rule") and hasattr(
-        rule, "fused_recurrent_gated_delta_rule"
-    ):
-        rule.recurrent_gated_delta_rule = rule.fused_recurrent_gated_delta_rule
+    3. Imports ``fla.ops.gated_delta_rule`` and ``causal_conv1d`` when available on CUDA and
+       rebinds any already-loaded hybrid Gated DeltaNet modules so linear-attention layers use
+       fast kernels during both training and verdict generation."""
+    bind_hybrid_kernels(None)
 
 
 def dequantized(config: Any) -> dict[str, Any]:

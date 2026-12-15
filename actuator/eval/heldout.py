@@ -167,6 +167,8 @@ METRICS: dict[str, str] = {
     "unpaired-preference": "margin",
     "prompt-only": "reward",
     TASKS: TASK_REWARD,
+    "retrieval-pairs": "mrr@10",
+    "scored-pairs": "ndcg@10",
 }
 """The data step's row shape (``actuator.data.rows.SHAPES``) -> the measure its methods train."""
 
@@ -174,7 +176,14 @@ PAIRWISE = "pairwise_accuracy"
 """The reward model's measure (``transform.kind: reward``), on preference rows."""
 
 HIGHER_IS_BETTER = {
-    "nll": False, "margin": True, "reward": True, PAIRWISE: True, TASK_REWARD: True,
+    "nll": False,
+    "margin": True,
+    "reward": True,
+    PAIRWISE: True,
+    TASK_REWARD: True,
+    "mrr@10": True,
+    "ndcg@10": True,
+    "similarity": True,
 }
 
 TRACES_FILENAME = "heldout_traces.jsonl"
@@ -550,13 +559,34 @@ def _unseen(dataset: str | None) -> Any:
 
 def _sampled(rows: Any) -> tuple[str, list[dict[str, Any]]]:
     """``(shape, rows)`` of validated rows, at most :data:`MAX_ROWS` of them (a seeded sample,
-    in file order)."""
+    in file order). Preserves whole query groups for ``retrieval-pairs`` and ``scored-pairs`` so
+    reranker NDCG@10 / MRR@10 groups are never shattered."""
     import random
 
     kept = rows.rows
     if len(kept) > MAX_ROWS:
-        chosen = sorted(random.Random(SAMPLE_SEED).sample(range(len(kept)), MAX_ROWS))
-        kept = [kept[index] for index in chosen]
+        if rows.shape in ("retrieval-pairs", "scored-pairs") and all(
+            isinstance(r, Mapping) and str(r.get("query") or "").strip() for r in kept
+        ):
+            by_query: dict[str, list[int]] = {}
+            for idx, r in enumerate(kept):
+                by_query.setdefault(str(r["query"]).strip(), []).append(idx)
+            q_keys = list(by_query.keys())
+            rng = random.Random(SAMPLE_SEED)
+            rng.shuffle(q_keys)
+            chosen_idx: list[int] = []
+            for q in q_keys:
+                group = by_query[q]
+                if chosen_idx and len(chosen_idx) + len(group) > MAX_ROWS:
+                    continue
+                chosen_idx.extend(group)
+                if len(chosen_idx) >= MAX_ROWS:
+                    break
+            chosen_idx.sort()
+            kept = [kept[index] for index in chosen_idx]
+        else:
+            chosen = sorted(random.Random(SAMPLE_SEED).sample(range(len(kept)), MAX_ROWS))
+            kept = [kept[index] for index in chosen]
     return rows.shape, list(kept)
 
 
@@ -681,6 +711,13 @@ def plan(recipe: Any) -> dict[str, Any] | None:
             "tasks": found.tasks,
             "content": found.content,
             "settings": play_settings(recipe),
+        }
+    if shape in ("retrieval-pairs", "scored-pairs") or recipe.transform.kind in ("embed", "rerank"):
+        metric = "ndcg@10" if recipe.transform.kind == "rerank" else METRICS.get(shape, "mrr@10")
+        return {
+            "metric": metric,
+            "shape": shape,
+            "rows": rows,
         }
     from actuator.adapters.trl.appliance import (
         _kept_as_written,
@@ -827,6 +864,8 @@ def question(row: Mapping[str, Any]) -> Any:
     prompt, or the turns before a conversation's last answer; a text row asks nothing."""
     if "prompt" in row:
         return row["prompt"]
+    if "query" in row:
+        return row["query"]
     if "messages" in row:
         return _before_answer(row["messages"])[0]
     return ""
@@ -834,7 +873,7 @@ def question(row: Mapping[str, Any]) -> Any:
 
 def prompt_text(row: Mapping[str, Any]) -> str:
     """What a row asks, as text (:func:`question`); a text row's whole text."""
-    if "prompt" not in row and "messages" not in row:
+    if "prompt" not in row and "messages" not in row and "query" not in row:
         return str(row.get("text", ""))
     return _text(question(row))
 
@@ -854,6 +893,12 @@ def _reference_answer(row: Mapping[str, Any]) -> str | None:
     one in the user's data."""
     if "chosen" in row:
         return _text(row["chosen"])
+    if "positive" in row:
+        return _text(row["positive"])
+    if "document" in row:
+        if "label" in row and float(row["label"]) <= 0.0:
+            return None
+        return _text(row["document"])
     if "completion" in row:
         if "label" in row and not row["label"]:
             return None

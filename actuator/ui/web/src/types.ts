@@ -660,6 +660,11 @@ export interface CatalogRecipe {
   environment?: string;
   quantization?: string;
   reward?: string;
+  embed_loss?: string;
+  matryoshka_dims?: string;
+  embed_mini_batch?: number;
+  lora_r?: number;
+  lora_alpha?: number;
   min_vram_gb?: number;
   /** The computer it is written for, in the catalog's words. */
   hardware?: string;

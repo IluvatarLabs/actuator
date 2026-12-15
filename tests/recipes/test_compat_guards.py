@@ -132,7 +132,7 @@ def test_check_compatibility_is_pure_and_accepts_all_recipe_types() -> None:
 
 
 def test_unshipped_blocks_refused_by_default_and_disabled_ignored() -> None:
-    for kind in ("capture", "trace_sft", "trace_repair", "qat", "rotate", "draft_head", "mopd"):
+    for kind in ("capture", "qat", "rotate", "draft_head", "judge_group", "joint_evo2"):
         assert kind in UNSHIPPED_BLOCK_KINDS
         pipe = PipelineRecipe(model="Qwen/Qwen3-4B", steps=(StepSpec(id="s0", kind=kind),))
         rep = check_compatibility(pipe, strict_unshipped=True)
@@ -147,7 +147,7 @@ def test_unshipped_blocks_refused_by_default_and_disabled_ignored() -> None:
     pipe_disabled = PipelineRecipe(
         model="Qwen/Qwen3-4B",
         steps=(
-            StepSpec(id="off", kind="trace_sft", enabled=False),
+            StepSpec(id="off", kind="capture", enabled=False),
             StepSpec(id="eval", kind="eval_heldout"),
         ),
     )
@@ -941,8 +941,8 @@ def test_judge_group_family_and_degraded_caveats() -> None:
     assert rep_on.ok
     assert "on_policy_distill_thinking_advisory" in _degraded_codes(rep_on)
 
-    for kind in ("sdft", "sdpo"):
-        pipe_op = PipelineRecipe(model="Qwen/Qwen3-4B", steps=(StepSpec(id="d", kind=kind),))
+    for kind, cfg in (("sdft", {}), ("sdpo", {"reward": "env:math-verify"})):
+        pipe_op = PipelineRecipe(model="Qwen/Qwen3-4B", steps=(StepSpec(id="d", kind=kind, config=cfg),))
         rep_op = check_compatibility(
             pipe_op, model_traits={"is_thinking": True}, strict_unshipped=False
         )

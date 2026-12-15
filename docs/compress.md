@@ -238,7 +238,7 @@ actuator run compress/local-agent-8gb --model Qwen/Qwen3-8B --data cal.jsonl --e
 
 In Python, call `actuator.check_compatibility(...)` on a list of block names, a recipe/pipeline dict, or `format="gguf"` export kwargs.
 
-Eleven preconfigured compression recipes ship in `recipes/catalog/compress/` (part of the 72-recipe catalog across 9 categories):
+Eleven preconfigured compression recipes ship in `recipes/catalog/compress/` (part of the 77-recipe catalog across 10 categories; see also the [Two-Layer Company Brain guide](company-brain.md) for ACL-filtered workflow training):
 
 | Recipe | Target | Summary |
 | --- | --- | --- |

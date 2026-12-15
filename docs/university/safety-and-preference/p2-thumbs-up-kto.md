@@ -31,6 +31,8 @@ Validate the file and confirm KTO schema mapping before touching the GPU (if you
 actuator data validate feedback_log.jsonl --method kto
 ```
 
+> **Want a ready-to-run public starter slice?** Use [`iluvatarlabs/actuator-helpsteer3-kto`](https://huggingface.co/datasets/iluvatarlabs/actuator-helpsteer3-kto) (CC-BY-4.0, 2,999 train / 300 test rows) in place of `feedback_log.jsonl`.
+
 ---
 
 ## Step 2: Train KTO With Blind Pairwise Win-Rate Evaluation

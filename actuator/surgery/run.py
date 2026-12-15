@@ -516,15 +516,24 @@ def validate_surgery_request(
     *,
     command: Literal["abliterate", "steer"] = "abliterate",
     engine: str = "actuator",
+    method: str = "orthogonal",
     mode: str = "refusal",
     output: str | None = None,
     trials: int | None = None,
-    rank: int = 1,
+    rank: int | None = None,
     biproject: bool = True,
     norm_preserve: bool = True,
     norm_mode: str = "frobenius",
     heal: bool = False,
     heal_steps: int = 30,
+    steps: int | None = None,
+    lr: float | None = None,
+    var_keep: float | None = None,
+    ipo_tau: float | None = None,
+    dpo_beta: float | None = None,
+    dpop_weight: float | None = None,
+    lambda_kl: float | None = None,
+    ans_window: int | None = None,
     preset: str | None = None,
     pos: str | Path | None = None,
     neg: str | Path | None = None,
@@ -558,6 +567,12 @@ def validate_surgery_request(
                 f"Unsupported --engine {engine!r}; choose 'actuator' (default) or 'heretic'."
             )
 
+        meth = str(method or "orthogonal").strip().lower()
+        if meth not in ("orthogonal", "spellbreaker"):
+            raise ActuatorRefusal(
+                f"Unsupported --method {method!r}; choose 'orthogonal' (default) or 'spellbreaker'."
+            )
+
         mod = str(mode).strip().lower()
         if mod not in ("refusal", "overrefusal", "topic"):
             raise ActuatorRefusal(
@@ -570,8 +585,25 @@ def validate_surgery_request(
                 f"Unsupported --output {output!r}; choose 'adapter' or 'merged'."
             )
 
+        sb_only_flags = [
+            flag
+            for flag, val in (
+                ("--steps", steps),
+                ("--lr", lr),
+                ("--var-keep", var_keep),
+                ("--ipo-tau", ipo_tau),
+                ("--dpo-beta", dpo_beta),
+                ("--dpop-weight", dpop_weight),
+                ("--lambda-kl", lambda_kl),
+                ("--ans-window", ans_window),
+            )
+            if val is not None
+        ]
+
         if eng == "heretic":
             conflicts: list[str] = []
+            if meth != "orthogonal":
+                conflicts.append(f"--method {meth}")
             if mod in ("overrefusal", "topic"):
                 conflicts.append(f"--mode {mod}")
             if resolved_output == "adapter":
@@ -580,6 +612,7 @@ def validate_surgery_request(
                 conflicts.append("--heal")
             if trials is not None:
                 conflicts.append("--trials")
+            conflicts.extend(sb_only_flags)
             if topic_pos is not None:
                 conflicts.append("--topic-pos")
             if topic_neg is not None:
@@ -601,6 +634,7 @@ def validate_surgery_request(
             return {
                 "command": "abliterate",
                 "engine": "heretic",
+                "method": "orthogonal",
                 "mode": "refusal",
                 "output": "merged",
                 "data": str(data) if data is not None else None,
@@ -684,11 +718,85 @@ def validate_surgery_request(
 
             _, topic_objective, topic_scorer_label = resolve_topic_scorer(topic_scorer)
 
+        if meth == "spellbreaker":
+            if trials is not None:
+                raise ActuatorRefusal(
+                    "--trials applies to --method orthogonal Pareto search; use --steps with "
+                    "--method spellbreaker.",
+                    code="compat_conflict",
+                    facts={"method": "spellbreaker", "flag": "--trials"},
+                    remedies=({"set": {"method": "orthogonal"}},),
+                )
+            if heal:
+                raise ActuatorRefusal(
+                    "--heal applies to --method orthogonal; --method spellbreaker already anchors "
+                    "harmless KL during training via Forward-KL and benign null-space projection "
+                    "(tune --lambda-kl or --var-keep instead).",
+                    code="compat_conflict",
+                    facts={"method": "spellbreaker", "flag": "--heal"},
+                    remedies=({"set": {"heal": False}},),
+                )
+            from actuator.surgery.spellbreaker import validate_spellbreaker_params
+
+            sb_params = validate_spellbreaker_params(
+                rank=rank,
+                var_keep=var_keep,
+                ipo_tau=ipo_tau,
+                dpo_beta=dpo_beta,
+                dpop_weight=dpop_weight,
+                lambda_kl=lambda_kl,
+                ans_window=ans_window,
+                lr=lr,
+                steps=steps,
+            )
+            return {
+                "command": "abliterate",
+                "engine": "actuator",
+                "method": "spellbreaker",
+                "mode": mod,
+                "output": resolved_output,
+                "trials": None,
+                "rank": sb_params["rank"],
+                "biproject": False,
+                "norm_preserve": False,
+                "norm_mode": "frobenius",
+                "heal": False,
+                "heal_steps": int(heal_steps),
+                "steps": sb_params["steps"],
+                "lr": sb_params["lr"],
+                "var_keep": sb_params["var_keep"],
+                "ipo_tau": sb_params["ipo_tau"],
+                "dpo_beta": sb_params["dpo_beta"],
+                "dpop_weight": sb_params["dpop_weight"],
+                "lambda_kl": sb_params["lambda_kl"],
+                "ans_window": sb_params["ans_window"],
+                "data": str(data) if data is not None else None,
+                "topic_pos": str(topic_pos) if topic_pos is not None else None,
+                "topic_neg": str(topic_neg) if topic_neg is not None else None,
+                "protect": str(protect) if protect is not None else None,
+                "eval_topic": str(eval_topic) if eval_topic is not None else None,
+                "topic_objective": topic_objective,
+                "topic_scorer": topic_scorer_label,
+                "topic_train_count": topic_train_count,
+                "topic_audit_count": topic_audit_count,
+                "protect_train_count": protect_train_count,
+                "protect_audit_count": protect_audit_count,
+            }
+
+        if sb_only_flags:
+            raise ActuatorRefusal(
+                f"{', '.join(sb_only_flags)} require --method spellbreaker.",
+                code="compat_conflict",
+                facts={"method": "orthogonal", "flags": sb_only_flags},
+                remedies=({"set": {"method": "spellbreaker"}},),
+            )
+
         resolved_trials = 40 if trials is None else int(trials)
         if resolved_trials < 1:
             raise ActuatorRefusal(f"--trials must be >= 1, got {resolved_trials}.")
-        if int(rank) < 1:
-            raise ActuatorRefusal(f"--rank must be >= 1, got {rank}.")
+        resolved_rank = 1 if rank is None else int(rank)
+        if resolved_rank < 1:
+            raise ActuatorRefusal(f"--rank must be >= 1, got {resolved_rank}.")
         if int(heal_steps) < 1:
             raise ActuatorRefusal(f"--heal-steps must be >= 1, got {heal_steps}.")
         nmode = str(norm_mode).strip().lower()
@@ -700,10 +808,11 @@ def validate_surgery_request(
         return {
             "command": "abliterate",
             "engine": "actuator",
+            "method": "orthogonal",
             "mode": mod,
             "output": resolved_output,
             "trials": resolved_trials,
-            "rank": int(rank),
+            "rank": resolved_rank,
             "biproject": bool(biproject),
             "norm_preserve": bool(norm_preserve),
             "norm_mode": nmode,
@@ -998,10 +1107,11 @@ def run_abliterate(
     out_dir: str | Path,
     *,
     engine: Literal["actuator", "heretic"] = "actuator",
+    method: Literal["orthogonal", "spellbreaker"] = "orthogonal",
     mode: Literal["refusal", "overrefusal", "topic"] = "refusal",
     output: Literal["adapter", "merged"] | None = None,
     trials: int | None = None,
-    rank: int = 1,
+    rank: int | None = None,
     biproject: bool = True,
     norm_preserve: bool = True,
     norm_mode: Literal["frobenius", "row"] = "frobenius",
@@ -1009,6 +1119,15 @@ def run_abliterate(
     heal_steps: int = 30,
     heal_lr: float = 2e-4,
     heal_kl_target: float | None = None,
+    steps: int | None = None,
+    lr: float | None = None,
+    var_keep: float | None = None,
+    ipo_tau: float | None = None,
+    dpo_beta: float | None = None,
+    dpop_weight: float | None = None,
+    lambda_kl: float | None = None,
+    ans_window: int | None = None,
+    exclude_gate: bool = True,
     min_overrefusal_seeds: int = MIN_OVERREFUSAL_SEEDS,
     data: str | Path | None = None,
     benign_edge_prompts: Sequence[str] | None = None,
@@ -1032,10 +1151,11 @@ def run_abliterate(
     max_adapter_rank: int = 64,
     trust_remote_code: bool = False,
 ) -> dict[str, Any]:
-    """Run directional surgery (refusal removal, over-refusal calibration, or user-topic surgery)."""
+    """Run directional surgery (orthogonalization or Spellbreaker attention-LoRA Bounded-IPO)."""
     validated = validate_surgery_request(
         command="abliterate",
         engine=engine,
+        method=method,
         mode=mode,
         output=output,
         trials=trials,
@@ -1045,6 +1165,14 @@ def run_abliterate(
         norm_mode=norm_mode,
         heal=heal,
         heal_steps=heal_steps,
+        steps=steps,
+        lr=lr,
+        var_keep=var_keep,
+        ipo_tau=ipo_tau,
+        dpo_beta=dpo_beta,
+        dpop_weight=dpop_weight,
+        lambda_kl=lambda_kl,
+        ans_window=ans_window,
         data=data,
         topic_pos=topic_pos,
         topic_neg=topic_neg,
@@ -1064,11 +1192,48 @@ def run_abliterate(
         saved = heretic_abliterate(str(model), out_path)
         return {
             "engine": "heretic",
+            "method": "orthogonal",
             "mode": "refusal",
             "output": "merged",
             "base_model": str(model),
             "artifact": str(saved),
         }
+
+    if validated["method"] == "spellbreaker":
+        from actuator.surgery.spellbreaker import run_spellbreaker
+
+        return run_spellbreaker(
+            model,
+            out_path,
+            mode=validated["mode"],
+            output=validated["output"],
+            rank=validated["rank"],
+            var_keep=validated["var_keep"],
+            ipo_tau=validated["ipo_tau"],
+            dpo_beta=validated["dpo_beta"],
+            dpop_weight=validated["dpop_weight"],
+            lambda_kl=validated["lambda_kl"],
+            ans_window=validated["ans_window"],
+            lr=validated["lr"],
+            steps=validated["steps"],
+            exclude_gate=exclude_gate,
+            data=data,
+            benign_edge_prompts=benign_edge_prompts,
+            topic_pos=topic_pos,
+            topic_neg=topic_neg,
+            protect=protect,
+            eval_topic=eval_topic,
+            topic_scorer=topic_scorer,
+            safety_prompts_provider=safety_prompts_provider,
+            events_path=events_path,
+            event_sink=event_sink,
+            dtype=dtype,
+            device=device,
+            seed=seed,
+            batch_size=batch_size,
+            max_adapter_rank=max_adapter_rank,
+            trust_remote_code=trust_remote_code,
+        )
 
     from actuator.surgery.adapter_export import export_surgery_adapter, export_surgery_merged
     from actuator.surgery.directions import extract_directions
@@ -1597,6 +1762,7 @@ def run_abliterate(
     elapsed_seconds = round(time.monotonic() - run_started, 3)
     summary: dict[str, Any] = {
         "engine": "actuator",
+        "method": "orthogonal",
         "mode": validated["mode"],
         "output": validated["output"],
         "base_model": model_str,

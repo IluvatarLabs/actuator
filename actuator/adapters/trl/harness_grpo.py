@@ -379,13 +379,41 @@ def get_harness_async_grpo_trainer_class() -> type[Any]:
     if _TRAINER_CLASS_CACHE is not None:
         return _TRAINER_CLASS_CACHE
 
+    import inspect
+
     from accelerate.utils import is_peft_model
-    from trl.experimental.async_grpo import AsyncGRPOTrainer
-    from trl.experimental.async_grpo import async_grpo_trainer as trl_async_grpo
-    from trl.trainer.utils import patch_chunked_lm_head
+
+    try:
+        from trl.trainer import async_grpo_trainer as trl_async_grpo
+    except ImportError:
+        from trl.experimental.async_grpo import async_grpo_trainer as trl_async_grpo
+    import trl.trainer.utils as trl_trainer_utils
+
+    AsyncGRPOTrainer = trl_async_grpo.AsyncGRPOTrainer
+    patch_chunked_lm_head = getattr(trl_trainer_utils, "patch_chunked_lm_head", None)
+    has_tree_attention = hasattr(trl_async_grpo, "TREE_ATTENTION")
+    accepts_rollout_worker = (
+        "rollout_worker" in inspect.signature(AsyncGRPOTrainer.__init__).parameters
+    )
+
+    _loop_cls_override: Any = None
+    _base_rollout_loop = getattr(trl_async_grpo, "AsyncRolloutLoop", None)
+    if not accepts_rollout_worker and _base_rollout_loop is not None:
+        class _HarnessRolloutLoop(_base_rollout_loop):  # type: ignore[valid-type,misc]
+            """Marker loop satisfying TRL 1.19's reward-source check when Actuator supplies its worker."""
+
+            async def generate_one(self, *args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError(
+                    "External harness rollouts are driven by HarborOpenEnvRolloutWorker."
+                )
+
+        _loop_cls_override = _HarnessRolloutLoop
 
     class HarnessAsyncGRPOTrainer(AsyncGRPOTrainer):
         """Non-pausing multi-LoRA ``AsyncGRPOTrainer`` for shared-vLLM harness RL."""
+
+        if _loop_cls_override is not None:
+            loop_cls = _loop_cls_override
 
         def __init__(
             self,
@@ -421,21 +449,106 @@ def get_harness_async_grpo_trainer_class() -> type[Any]:
                 saved_peft_cfg.inference_mode = False
                 kwargs["peft_config"] = saved_peft_cfg
 
-            # TRL 1.14.2 AsyncGRPOTrainer rejects use_liger_kernel=True because it already
-            # uses patch_chunked_lm_head; normalize that flag cleanly while preserving
-            # chunked logprob computation.
+            # TRL AsyncGRPOTrainer rejects use_liger_kernel=True because it already computes
+            # chunked / fused LM-head logprobs without full logit allocation.
             train_args = kwargs.get("args")
             if train_args is None and len(args) >= 3:
                 train_args = args[2]
             if train_args is not None and getattr(train_args, "use_liger_kernel", False):
                 logger.info(
-                    "Clearing use_liger_kernel on AsyncGRPOConfig; chunked LM head "
+                    "Clearing use_liger_kernel on AsyncGRPOConfig; chunked/fused LM head "
                     "(chunk_size=%d) computes per-token logprobs without full logit allocation.",
                     self._chunk_size,
                 )
                 train_args.use_liger_kernel = False
 
-            super().__init__(*args, **kwargs)
+            custom_worker = (
+                kwargs.pop("rollout_worker", None) if not accepts_rollout_worker else None
+            )
+            # HarborOpenEnvRolloutWorker captures chosen-token logprobs (not top-K sampler
+            # distributions); under TRL 1.19's default score_centering=True, empty sampler_ids
+            # would bypass PPO/GRPO ratio clipping. Force clipped GRPO (score_centering=False).
+            if (
+                custom_worker is not None
+                and train_args is not None
+                and getattr(train_args, "score_centering", False)
+            ):
+                logger.info(
+                    "Disabling score_centering on AsyncGRPOConfig so external-harness rollouts "
+                    "use clipped PPO/GRPO loss instead of unclipped importance-weighted loss."
+                )
+                train_args.score_centering = False
+
+            explicit_attn: str | None = None
+            if train_args is not None and isinstance(
+                getattr(train_args, "model_init_kwargs", None), dict
+            ):
+                raw_attn = train_args.model_init_kwargs.pop("attn_implementation", None)
+                if raw_attn is not None and str(raw_attn).strip():
+                    if has_tree_attention:
+                        logger.warning(
+                            "Ignoring model_init_kwargs['attn_implementation']=%r under TRL "
+                            "tree-packed AsyncGRPOTrainer so TREE_ATTENTION (%s) stays active.",
+                            raw_attn,
+                            getattr(trl_async_grpo, "TREE_ATTENTION", "tree_fa3"),
+                        )
+                    else:
+                        explicit_attn = str(raw_attn).strip()
+
+            # On TRL < 1.19 (no TREE_ATTENTION), AsyncGRPOTrainer.__init__ hardcodes
+            # attn_implementation="kernels-community/flash-attn3" which only supports SM 8.0/9.0
+            # and fails on SM 8.6 / SM 12.0 or offline. Never clobber TRL 1.19's TREE_ATTENTION.
+            def _resolve_async_attn(default_attn: Any) -> Any:
+                if has_tree_attention or default_attn != "kernels-community/flash-attn3":
+                    return default_attn
+                if explicit_attn is not None:
+                    return explicit_attn
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        major, minor = torch.cuda.get_device_capability()
+                        offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in (
+                            "1",
+                            "true",
+                            "yes",
+                        )
+                        if offline or (major, minor) not in ((8, 0), (9, 0)):
+                            return "sdpa"
+                except (ImportError, RuntimeError, AttributeError):
+                    return "sdpa"
+                return default_attn
+
+            orig_create = getattr(trl_async_grpo, "create_model_from_path", None)
+            orig_worker_cls = getattr(trl_async_grpo, "AsyncRolloutWorker", None)
+            patch_create = callable(orig_create) and not has_tree_attention
+            patch_worker = (
+                custom_worker is not None
+                and not accepts_rollout_worker
+                and orig_worker_cls is not None
+            )
+            if patch_create:
+                def _actuator_create_model_from_path(*c_args: Any, **c_kwargs: Any) -> Any:
+                    resolved_attn = _resolve_async_attn(c_kwargs.get("attn_implementation"))
+                    if resolved_attn is not None:
+                        c_kwargs["attn_implementation"] = resolved_attn
+                    return orig_create(*c_args, **c_kwargs)
+
+                trl_async_grpo.create_model_from_path = _actuator_create_model_from_path
+            if patch_worker:
+                # Bind custom_worker directly inside TRL 1.19's rank-0 worker construction so
+                # TRL never requires aiohttp or leaks unused mp.Queue/Value/Event handles.
+                trl_async_grpo.AsyncRolloutWorker = lambda *_a, **_kw: custom_worker
+            try:
+                super().__init__(*args, **kwargs)
+            finally:
+                if patch_create:
+                    trl_async_grpo.create_model_from_path = orig_create
+                if patch_worker:
+                    trl_async_grpo.AsyncRolloutWorker = orig_worker_cls
+            if custom_worker is not None and self.accelerator.is_main_process:
+                self.rollout_worker = custom_worker
+                self.rollout_queue = custom_worker.rollout_buffer
             if resolved_init_adapter is not None and is_peft_model(self.model):
                 from peft import load_peft_weights, set_peft_model_state_dict
 
@@ -460,7 +573,7 @@ def get_harness_async_grpo_trainer_class() -> type[Any]:
             ):
                 self.rollout_worker._loop_kwargs["lora_name"] = self._lora_name
 
-            if self._chunk_size != 8192:
+            if self._chunk_size != 8192 and callable(patch_chunked_lm_head):
                 base_model = (
                     self.model.get_base_model() if is_peft_model(self.model) else self.model
                 )
@@ -473,7 +586,23 @@ def get_harness_async_grpo_trainer_class() -> type[Any]:
 
         def _init_lora_sync(self, model: Any) -> bool:
             self._lora_name = self._custom_vllm_lora_name
-            return super()._init_lora_sync(model)
+            try:
+                return super()._init_lora_sync(model)
+            except Exception as exc:
+                # vLLM 0.30.0 GET /server_info calls collect_env -> `uv pip list`
+                # and can return HTTP 500 when VIRTUAL_ENV or uv is missing from
+                # PATH (e.g. non-login shells / desktop / systemd). Fall back
+                # cleanly once the vLLM server itself is ready and PEFT is active.
+                if not is_peft_model(model):
+                    raise
+                self.vllm_client.wait_for_server_ready()
+                logger.warning(
+                    "vLLM /server_info probe failed (%s); falling back to PEFT adapter-only "
+                    "sync for '%s' after confirming server readiness.",
+                    exc,
+                    self._lora_name,
+                )
+                return True
 
         def _load_lora_with_retry(self, lora_name: str, adapter_dir: str) -> None:
             try:

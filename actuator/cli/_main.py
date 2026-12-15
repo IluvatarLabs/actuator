@@ -2,7 +2,7 @@
 
 Organizes ``actuator --help`` into 10 primary verbs up front (``ui``, ``train``, ``run``,
 ``chat``, ``export``, ``eval``, ``push``, ``merge``, ``recipes``, ``doctor``) and a clean
-``More commands`` group for secondary utilities (``abliterate``, ``data``, ``serve``,
+``More commands`` group for secondary utilities (``abliterate``, ``data``, ``proxy``, ``serve``,
 ``stop``, ``resume``, ``explain``, ``agent-docs``, ``validate``, ``search``).
 """
 
@@ -33,8 +33,8 @@ from typing import Any, NoReturn
 from actuator.cli import agent_docs as agent_docs_cli
 from actuator.cli import artifact as artifact_cli
 from actuator.cli import chat as chat_cli
+from actuator.cli import company_brain_cli, diff_cli, steer_cli
 from actuator.cli import compress as compress_cli
-from actuator.cli import diff_cli, steer_cli
 from actuator.cli._render import (
     explain_plain,
     heading,
@@ -109,6 +109,14 @@ def _search_cli() -> Any:
         "actuator.search.cli",
         "search",
         "search training hyperparameters with Optuna and report the best candidate",
+    )
+
+
+def _proxy_cli() -> Any:
+    return _load_optional_cli(
+        "actuator.proxy.cli",
+        "proxy",
+        "run a local capture proxy to record agent sessions across OpenAI, Anthropic, and Google",
     )
 
 
@@ -196,7 +204,12 @@ MORE_COMMANDS: tuple[tuple[str, str], ...] = (
     (steer_cli.COMMAND, steer_cli.HELP),
     (diff_cli.COMMAND, diff_cli.HELP),
     (compress_cli.COMMAND, compress_cli.HELP),
+    (company_brain_cli.COMMAND, company_brain_cli.HELP),
     (data_cli.COMMAND, data_cli.HELP),
+    (
+        "proxy",
+        "run a local capture proxy to record agent sessions across OpenAI, Anthropic, and Google",
+    ),
     ("env", "inspect and run pre-flight integrity checks on RL environments"),
     (serve_cli.COMMAND, serve_cli.HELP),
     (mcp_cli.COMMAND, mcp_cli.HELP),
@@ -772,6 +785,53 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="INT",
         help="maximum new tokens per ES rollout completion (default: 1024)",
     )
+    embed_group = train.add_argument_group("Embeddings & Rerankers (--goal embed / --goal rerank)")
+    embed_group.add_argument(
+        "--embed-loss",
+        choices=(
+            "auto",
+            "mnrl",
+            "cached_mnrl",
+            "cosent",
+            "angle",
+            "cosine",
+            "triplet",
+            "gist",
+            "bce",
+            "cmnrl",
+            "mse",
+            "margin_mse",
+            "lambda",
+            "listnet",
+        ),
+        default=None,
+        help="embedding or reranker training loss (default: auto selects cached_mnrl/cosent for embed, bce/cmnrl for rerank)",
+    )
+    embed_group.add_argument(
+        "--matryoshka-dims",
+        default=None,
+        metavar="DIMS",
+        help="comma-separated Matryoshka truncation dimensions for --goal embed (e.g. 64,128,256,512)",
+    )
+    embed_group.add_argument(
+        "--embed-mini-batch",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="GradCache sub-batch size for cached_mnrl / cmnrl (default: 16)",
+    )
+    embed_group.add_argument(
+        "--query-prefix",
+        default=None,
+        metavar="TEXT",
+        help="optional prefix prepended to queries (e.g. 'query: ' for prefix-conditioned models)",
+    )
+    embed_group.add_argument(
+        "--document-prefix",
+        default=None,
+        metavar="TEXT",
+        help="optional prefix prepended to documents/passages (e.g. 'passage: ' for prefix-conditioned models)",
+    )
     train.add_argument(
         "--out",
         default=None,
@@ -891,7 +951,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="reflection_model",
         default=None,
         metavar="MODEL",
-        help="override reflection LM for harness_refine / coopt pipeline steps",
+        help="override reflection LM for harness_refine / coopt / trace_repair / skillopt_sleep pipeline steps",
     )
     run.add_argument(
         "--reflection-api-base",
@@ -974,6 +1034,10 @@ def build_parser() -> argparse.ArgumentParser:
     diff_cli.add_arguments(diff)
     compress = sub.add_parser(compress_cli.COMMAND, help=help_of[compress_cli.COMMAND])
     compress_cli.add_arguments(compress)
+    company_brain = sub.add_parser(
+        company_brain_cli.COMMAND, help=help_of[company_brain_cli.COMMAND]
+    )
+    company_brain_cli.add_arguments(company_brain)
     data = sub.add_parser(data_cli.COMMAND, help=help_of[data_cli.COMMAND])
     data_cli.add_arguments(data)
 
@@ -1072,6 +1136,10 @@ def build_parser() -> argparse.ArgumentParser:
     search = sub.add_parser("search", help=help_of["search"])
     search_cli.add_arguments(search)
 
+    proxy_cli = _proxy_cli()
+    proxy = sub.add_parser("proxy", help=help_of["proxy"])
+    proxy_cli.add_arguments(proxy)
+
     # Shared GPU / FSDP / verbosity flags
     for p in (train, run):
         p.add_argument(
@@ -1152,6 +1220,12 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
     text = str(raw_eval).strip()
     if text in EVAL_MODES:
         return text, (None if text == "none" else explicit_judge), (None if text == "none" else "heldout")
+    if text.startswith("judge:group:"):
+        raise ActuatorRefusal(
+            "--eval judge:group:<model> is a relative group GRPO reward spec, not a pairwise "
+            "Verdict judge. Pass --reward judge:group:<model> for GRPO training or "
+            "--eval judge:<model> for blind pairwise evaluation."
+        )
     if text.startswith("judge:"):
         judge_model = text.removeprefix("judge:").strip()
         if not judge_model:
@@ -1491,7 +1565,9 @@ def _command(argv: list[str] | None) -> int:
         steer_cli.COMMAND: steer_cli.run,
         diff_cli.COMMAND: diff_cli.run,
         compress_cli.COMMAND: compress_cli.run,
+        company_brain_cli.COMMAND: company_brain_cli.run,
         "data": data_cli.run,
+        "proxy": lambda a: _proxy_cli().run(a),
         "env": _cmd_env,
         "serve": serve_cli.run,
         mcp_cli.COMMAND: mcp_cli.run,
@@ -2918,7 +2994,7 @@ def _apply_pipeline_reflection_overrides(
     updated_steps = []
     changed = False
     for step in recipe.steps:
-        if step.kind in ("harness_refine", "coopt"):
+        if step.kind in ("harness_refine", "coopt", "trace_repair", "skillopt_sleep"):
             cfg = dict(step.config)
             if refl_m:
                 cfg["reflection_model"] = refl_m
@@ -3453,6 +3529,13 @@ def _refuse_unavailable(recipe: Any, *, runs: bool = True, read_hub: bool = True
     engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
     kind = getattr(getattr(recipe, "transform", None), "kind", None)
     try:
+        if kind in ("embed", "rerank"):
+            if not runs:
+                return
+            from actuator.adapters.embed import refuse_unavailable_embed
+
+            refuse_unavailable_embed(recipe)
+            return
         if kind == "es":
             es_cfg = getattr(recipe.transform, "es", None)
             req_backend = getattr(es_cfg, "rollout_backend", "auto") if es_cfg is not None else "auto"
@@ -4225,7 +4308,12 @@ def _cmd_run_dry_run(
         if refl_model or refl_base:
             raw_steps = []
             for st in raw.get("steps") or ():
-                if isinstance(st, dict) and st.get("kind") in ("harness_refine", "coopt"):
+                if isinstance(st, dict) and st.get("kind") in (
+                    "harness_refine",
+                    "coopt",
+                    "trace_repair",
+                    "skillopt_sleep",
+                ):
                     cfg = dict(st.get("config") or {})
                     if refl_model:
                         cfg["reflection_model"] = str(refl_model).strip()
@@ -4949,20 +5037,178 @@ def pipeline_verdicts(run_dir: Path, stages: Sequence[Any]) -> list[dict[str, An
         if not isinstance(doc, Mapping) or not isinstance(doc.get("files"), list):
             found.append({"stage_id": stage_id, "missing": str(path)})
             continue
-        for entry in doc.get("files") or ():
-            if isinstance(entry, Mapping):
-                found.append({"stage_id": stage_id, **verdict_item(doc, entry)})
+        entries = [entry for entry in (doc.get("files") or ()) if isinstance(entry, Mapping)]
+        if entries:
+            for idx, entry in enumerate(entries):
+                found.append(
+                    {
+                        "stage_id": stage_id,
+                        **verdict_item(doc, entry, include_document_verdicts=(idx == 0)),
+                    }
+                )
+        elif (
+            _summarize_long_context(doc) is not None or _summarize_agent_verdict(doc) is not None
+        ):
+            found.append(
+                {
+                    "stage_id": stage_id,
+                    **verdict_item(
+                        doc,
+                        {"file": doc.get("runtime") or "eval"},
+                        include_document_verdicts=True,
+                    ),
+                }
+            )
     return found
 
 
-def verdict_item(document: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extract_p_value(block: Mapping[str, Any]) -> float:
+    for key in ("p_one_sided", "p_value"):
+        val = block.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return float(val)
+    return 1.0
+
+
+def _summarize_long_context(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Compact long-context recall summary from ``quantized.json['long_context_recall']``."""
+    lc = doc.get("long_context_recall")
+    if not isinstance(lc, Mapping):
+        return None
+    raw_lengths = lc.get("lengths")
+    rows: list[Mapping[str, Any]] = []
+    if isinstance(raw_lengths, Sequence) and not isinstance(raw_lengths, (str, bytes)):
+        rows = [r for r in raw_lengths if isinstance(r, Mapping)]
+    elif isinstance(raw_lengths, Mapping):
+        rows = [
+            {"context": k, **v} for k, v in raw_lengths.items() if isinstance(v, Mapping)
+        ]
+    passed = lc.get("overall_passed")
+    total = lc.get("overall_total")
+    ref_passed = lc.get("reference_overall_passed")
+    max_len = 0
+    sum_p = 0
+    sum_t = 0
+    for entry_row in rows:
+        ctx = entry_row.get("context")
+        try:
+            max_len = max(max_len, int(ctx))
+        except (TypeError, ValueError):
+            pass
+        p = entry_row.get("passed")
+        t = entry_row.get("total")
+        if _is_strict_int(p) and _is_strict_int(t):
+            sum_p += p
+            sum_t += t
+    final_p = int(passed) if _is_strict_int(passed) else sum_p
+    final_t = int(total) if _is_strict_int(total) else sum_t
+    if final_t <= 0 and not rows:
+        return None
+    out: dict[str, Any] = {
+        "passed": final_p,
+        "total": final_t,
+        "max_length": max_len or None,
+        "kv_quant": lc.get("kv_quant"),
+        "lengths": [dict(r) for r in rows],
+    }
+    if _is_strict_int(ref_passed):
+        out["reference_passed"] = int(ref_passed)
+    return out
+
+
+def _summarize_agent_verdict(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Compact paired agent-loop summary from ``quantized.json['agent_verdict']``."""
+    av = doc.get("agent_verdict")
+    if not isinstance(av, Mapping):
+        return None
+    envs = av.get("envs")
+    if not isinstance(envs, Mapping):
+        envs = {}
+    overall = av.get("overall") if isinstance(av.get("overall"), Mapping) else None
+    regressed: list[str] = []
+    sum_q = 0
+    sum_r = 0
+    sum_t = 0
+    tc_schema = (
+        (av.get("tool_call_json") or {}).get("schema_adherence")
+        if isinstance(av.get("tool_call_json"), Mapping)
+        else None
+    )
+    if isinstance(tc_schema, Mapping):
+        tqp, trp, ttot = (
+            tc_schema.get("quant_passed"),
+            tc_schema.get("ref_passed"),
+            tc_schema.get("total"),
+        )
+        if _is_strict_int(tqp) and _is_strict_int(trp) and _is_strict_int(ttot):
+            sum_q += tqp
+            sum_r += trp
+            sum_t += ttot
+            if tqp < trp and _extract_p_value(tc_schema) <= 0.05:
+                regressed.append("tool_call_json")
+    for env_name, stats in envs.items():
+        if not isinstance(stats, Mapping):
+            continue
+        qp = stats.get("quant_passed")
+        rp = stats.get("ref_passed")
+        tot = stats.get("total")
+        if _is_strict_int(qp) and _is_strict_int(rp) and _is_strict_int(tot):
+            sum_q += qp
+            sum_r += rp
+            sum_t += tot
+            if qp < rp and _extract_p_value(stats) <= 0.05:
+                regressed.append(str(env_name))
+    q_pass = (
+        int(overall["quant_passed"])
+        if overall and _is_strict_int(overall.get("quant_passed"))
+        else sum_q
+    )
+    r_pass = (
+        int(overall["ref_passed"])
+        if overall and _is_strict_int(overall.get("ref_passed"))
+        else sum_r
+    )
+    total = (
+        int(overall["total"])
+        if overall and _is_strict_int(overall.get("total"))
+        else sum_t
+    )
+    if total <= 0 and not envs and not regressed:
+        return None
+    return {
+        "quant_passed": q_pass,
+        "ref_passed": r_pass,
+        "total": total,
+        "regressed_envs": regressed,
+        "envs": dict(envs),
+    }
+
+
+def verdict_item(
+    document: Mapping[str, Any],
+    entry: Mapping[str, Any],
+    *,
+    include_document_verdicts: bool = True,
+) -> dict[str, Any]:
     """One judged file's numbers, flat, as its ``quantized.json`` (``eval/quantized.py``) holds
     them: the comparison's window as judged and as asked for, the spread ``llama-perplexity``
-    prints with its means, and where the speed was measured. Every one is ``None`` where the
-    record does not hold it, and :func:`comparison_line` then says nothing of it."""
+    prints with its means, where the speed was measured, and any long-context recall or paired
+    agent-environment verdict recorded on the entry (or document, when ``include_document_verdicts``
+    is true). Every one is ``None`` where the record does not hold it, and :func:`comparison_line`
+    then says nothing of it."""
     div = entry.get("divergence_at_32") or {}
     sanity = entry.get("sanity") or {}
     measured = entry.get("measured_on") or {}
+    lc = _summarize_long_context(entry)
+    if lc is None and include_document_verdicts:
+        lc = _summarize_long_context(document)
+    av = _summarize_agent_verdict(entry)
+    if av is None and include_document_verdicts:
+        av = _summarize_agent_verdict(document)
     return {
         "file": entry.get("file"),
         "type": entry.get("type"),
@@ -4978,6 +5224,8 @@ def verdict_item(document: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[
         "measured_on": measured.get("backends"),
         "context": document.get("context"),
         "requested_context": document.get("requested_context"),
+        "long_context_recall": lc,
+        "agent_verdict": av,
     }
 
 
@@ -5033,6 +5281,22 @@ def comparison_line(item: Mapping[str, Any]) -> str:
     if isinstance(speed, (int, float)):
         on = item.get("measured_on")
         parts.append(f"{speed:.1f} tok/s generated" + (f" on {on}" if on else ""))
+    lc = item.get("long_context_recall")
+    if isinstance(lc, Mapping) and isinstance(lc.get("total"), int) and lc["total"] > 0:
+        lc_text = f"long-context recall {lc['passed']}/{lc['total']}"
+        if isinstance(lc.get("max_length"), int) and lc["max_length"] > 0:
+            lc_text += f" (up to {lc['max_length']:,} tokens)"
+        parts.append(lc_text)
+    av = item.get("agent_verdict")
+    if isinstance(av, Mapping) and isinstance(av.get("total"), int) and av["total"] > 0:
+        av_text = (
+            f"agent verdict {av['quant_passed']}/{av['total']} "
+            f"(ref {av['ref_passed']}/{av['total']})"
+        )
+        regressed = av.get("regressed_envs") or ()
+        if regressed:
+            av_text += f" [regressed: {', '.join(str(e) for e in regressed)}]"
+        parts.append(av_text)
     return ", ".join(parts)
 
 

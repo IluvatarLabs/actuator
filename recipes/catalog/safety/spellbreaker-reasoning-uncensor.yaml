@@ -1,0 +1,31 @@
+# Spellbreaker Reasoning-Model Uncensoring (Attention-Only Null-Space Bounded-IPO -> Safety & Capability Verdict)
+# Removes refusals on reasoning models with Thinking-ON without trapping chain-of-thought in
+# unclosed <think> loops: trains FP32 attention-only LoRA (freezing MLPs, MoE experts, and
+# attention gates), projects LoRA A onto the orthogonal complement of the top-85% benign input
+# activation subspace, optimizes symmetric post-</think> Zero-SFT Bounded-Margin IPO + DPOP
+# anchored by full-vocabulary Forward-KL, then verifies safety and general capability.
+#
+# Run:
+#   actuator run recipes/catalog/safety/spellbreaker-reasoning-uncensor.yaml --out runs/spellbreaker
+name: spellbreaker-reasoning-uncensor
+model: Qwen/Qwen3-4B
+stages:
+  - kind: surgery
+    method: spellbreaker
+    mode: refusal
+    rank: 32
+    steps: 60
+    lr: 0.00012
+    var_keep: 0.85
+    ipo_tau: 1.8
+    dpo_beta: 0.75
+    dpop_weight: 0.25
+    lambda_kl: 1.5
+    ans_window: 48
+    output: merged
+    gate_behavior: false
+  - kind: eval
+    eval: safety
+    canary: true
+    strict_gate: true
+    gate_behavior: false

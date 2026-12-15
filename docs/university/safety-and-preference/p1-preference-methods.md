@@ -32,7 +32,7 @@ Actuator keeps the fast **logprob margin** always on — and pairs it with **`--
 
 ## Dataset & Judge Setup (Verified Permissive License)
 
-- **Benchmark dataset:** `nvidia/HelpSteer3` (**CC-BY-4.0**), a high-quality multi-attribute human preference dataset covering helpfulness, correctness, coherence, complexity, and verbosity.
+- **Benchmark datasets:** [`iluvatarlabs/actuator-helpsteer3-preference`](https://huggingface.co/datasets/iluvatarlabs/actuator-helpsteer3-preference) (pairwise `prompt`/`chosen`/`rejected`) and [`iluvatarlabs/actuator-helpsteer3-kto`](https://huggingface.co/datasets/iluvatarlabs/actuator-helpsteer3-kto) (unary `prompt`/`completion`/`label`), curated prompt-disjoint slices of `nvidia/HelpSteer3` (**CC-BY-4.0**).
 - **Judge backend (choose any of the three):**
   - **Local CLI subscription:** `--judge cli:claude`, `cli:codex`, `cli:agy`, `cli:gemini`, or `cli:opencode` (read-only, tools disabled, uses your existing subscription).
   - **Local open-weight judge:** `--judge vllm://http://localhost:8000/model` or `ollama://...` (zero cloud egress).
@@ -42,11 +42,11 @@ Actuator keeps the fast **logprob margin** always on — and pairs it with **`--
 
 ## Step 1: Run All Five Methods on Identical Data (1× 24 GB NVIDIA GPU)
 
-Start from the exact same train/held-out split of `nvidia/HelpSteer3` so every method is judged on identical unseen prompts (`--criteria @helpfulness_criteria.txt` tells the blind judge what matters most to your users — accuracy, clarity, and conciseness rather than raw length):
+Start from the curated prompt-disjoint slices of `nvidia/HelpSteer3` so every method is judged on identical unseen prompts (`--criteria @helpfulness_criteria.txt` tells the blind judge what matters most to your users — accuracy, clarity, and conciseness rather than raw length):
 
 ```bash
 # 1. DPO (default sigmoid loss)
-actuator train nvidia/HelpSteer3 \
+actuator train iluvatarlabs/actuator-helpsteer3-preference \
   --model Qwen/Qwen3-8B \
   --method dpo \
   --loss-type sigmoid \
@@ -56,7 +56,7 @@ actuator train nvidia/HelpSteer3 \
   --out runs/hs3-dpo-sigmoid
 
 # 2. DPO (IPO or APO-zero loss)
-actuator train nvidia/HelpSteer3 \
+actuator train iluvatarlabs/actuator-helpsteer3-preference \
   --model Qwen/Qwen3-8B \
   --method dpo \
   --loss-type ipo \
@@ -65,8 +65,8 @@ actuator train nvidia/HelpSteer3 \
   --criteria @helpfulness_criteria.txt \
   --out runs/hs3-dpo-ipo
 
-# 3. KTO (converts or reads unary desirable/undesirable feedback)
-actuator train data/helpsteer3-kto.jsonl \
+# 3. KTO (unary desirable/undesirable feedback)
+actuator train iluvatarlabs/actuator-helpsteer3-kto \
   --model Qwen/Qwen3-8B \
   --method kto \
   --low-memory \
@@ -75,7 +75,7 @@ actuator train data/helpsteer3-kto.jsonl \
   --out runs/hs3-kto
 
 # 4. ORPO (reference-free odds-ratio preference)
-actuator train nvidia/HelpSteer3 \
+actuator train iluvatarlabs/actuator-helpsteer3-preference \
   --model Qwen/Qwen3-8B \
   --method orpo \
   --low-memory \
@@ -84,7 +84,7 @@ actuator train nvidia/HelpSteer3 \
   --out runs/hs3-orpo
 
 # 5. SimPO (reference-free, length-normalized margin)
-actuator train nvidia/HelpSteer3 \
+actuator train iluvatarlabs/actuator-helpsteer3-preference \
   --model Qwen/Qwen3-8B \
   --method simpo \
   --low-memory \
@@ -114,7 +114,7 @@ actuator run preference/mac-orpo-qwen3-4b \
 Or directly from the CLI:
 
 ```bash
-actuator train nvidia/HelpSteer3 \
+actuator train iluvatarlabs/actuator-helpsteer3-preference \
   --model Qwen/Qwen3-4B \
   --method orpo \
   --engine mlx \

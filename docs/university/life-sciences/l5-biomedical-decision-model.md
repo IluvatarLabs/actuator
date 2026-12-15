@@ -24,7 +24,7 @@ In this guide you will train a compact `Qwen/Qwen3.5-4B` (or `Qwen/Qwen3-4B`) bi
 
 | Component | Source | License | Role |
 | --- | --- | --- | --- |
-| **Biomedical Multiple-Choice QA** | `openlifescienceai/medmcqa` | **Apache-2.0** | Biomedical exam questions, four options, answers, and explanations |
+| **Biomedical Multiple-Choice QA** | [`iluvatarlabs/actuator-medmcqa-sft`](https://huggingface.co/datasets/iluvatarlabs/actuator-medmcqa-sft) (topic-disjoint slice of `openlifescienceai/medmcqa`) or full `openlifescienceai/medmcqa` | **Apache-2.0** | Biomedical exam questions, four options, answers, and explanations |
 | **12 Clean Permissive Public Sources** | `openFDA MAUDE`, `FDA enforcement & drug labels`, `ClinicalTrials.gov`, `Open Targets`, `CIViC`, `PubMedQA`, `Evidence Inference`, `PHEE`, `DDXPlus`, `OnSIDES`, `BioNLI`, `Chia` | **Public domain / MIT / CC-BY-4.0** | Permissive non-PHI biomedical sources (BioDecision v2 source table) — zero credentialed PHI |
 | **External Research-Only Bundle *(Download yourself)*** | `lighteternal/biodecision-v2-data` | **Research-only ("other" license on HF card)** | **Download yourself** for non-commercial evaluation only; never bundled as an Actuator default |
 | **Epistemic Calibration Suite** | Built-in `--eval epistemic` + `--canary science` | Apache-2.0 | Zero-download paired ECE, Brier score, abstention matrix, and scientific canary |

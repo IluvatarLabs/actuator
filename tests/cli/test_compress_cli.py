@@ -462,3 +462,109 @@ def test_gguf_tool_needs_masked_f16_and_calibration_budget_and_ram_fit() -> None
             actual_total_bytes=4 * 1024**3,
         )
     assert exc_ram.value.code == "budget_infeasible"
+
+
+def test_eval_stage_longctx_fields_and_pipeline_explain_verdicts(tmp_path: Path) -> None:
+    """EvalStage accepts needles_per_length/max_agent_tasks and explain surfaces long-context/agent verdicts."""
+    from actuator.cli._main import comparison_line, pipeline_verdicts
+    from actuator.recipes.sequence import EvalStage
+
+    stage = EvalStage(
+        eval="quantized,long-context,agent-env",
+        runtime="mlx",
+        long_context_lengths=[2048, 4096],
+        needles_per_length=2,
+        agent_envs=["json-schema"],
+        max_agent_tasks=4,
+    )
+    assert stage.needles_per_length == 2
+    assert stage.max_agent_tasks == 4
+
+    run_dir = tmp_path / "pipe_run"
+    eval_dir = run_dir / "02-eval"
+    eval_dir.mkdir(parents=True)
+    # Standalone long-context + agent-env eval (files=[]) still yields a pipeline verdict item.
+    doc = {
+        "schema": "actuator.quantized/v1",
+        "runtime": "mlx",
+        "files": [],
+        "long_context_recall": {
+            "runtime": "mlx",
+            "kv_quant": None,
+            "lengths": [
+                {"context": 2048, "passed": 2, "total": 2, "reference_passed": 2},
+                {"context": 4096, "passed": 2, "total": 2, "reference_passed": 2},
+            ],
+            "overall_passed": 4,
+            "overall_total": 4,
+            "reference_overall_passed": 4,
+        },
+        "agent_verdict": {
+            "runtime": "mlx",
+            "envs": {
+                "json-schema": {
+                    "quant_passed": 3,
+                    "ref_passed": 4,
+                    "total": 4,
+                    "p_one_sided": 0.04,
+                }
+            },
+            "overall": {"quant_passed": 3, "ref_passed": 4, "total": 4, "p_one_sided": 0.04},
+        },
+    }
+    (eval_dir / "quantized.json").write_text(json.dumps(doc), encoding="utf-8")
+    verdicts = pipeline_verdicts(run_dir, [{"stage_id": "02-eval", "kind": "eval"}])
+    assert len(verdicts) == 1
+    assert verdicts[0]["long_context_recall"]["passed"] == 4
+    assert verdicts[0]["long_context_recall"]["max_length"] == 4096
+    assert verdicts[0]["agent_verdict"]["regressed_envs"] == ["json-schema"]
+    line = comparison_line(verdicts[0])
+    assert "long-context recall 4/4 (up to 4,096 tokens)" in line
+    assert "agent verdict 3/4 (ref 4/4) [regressed: json-schema]" in line
+
+    # Multi-file quantized.json attaches top-level long-context/agent verdicts only to file 0,
+    # and p_one_sided=None falls back cleanly to p_value without TypeError.
+    multi_dir = tmp_path / "multi_run" / "02-eval"
+    multi_dir.mkdir(parents=True)
+    multi_doc = {
+        "schema": "actuator.quantized/v1",
+        "runtime": "gguf",
+        "files": [
+            {"file": "model-q4_k_m.gguf", "kld_mean": 0.02},
+            {"file": "model-q8_0.gguf", "kld_mean": 0.001},
+        ],
+        "long_context_recall": {
+            "lengths": [{"context": 2048, "passed": 2, "total": 2}],
+            "overall_passed": 2,
+            "overall_total": 2,
+        },
+        "agent_verdict": {
+            "tool_call_json": {
+                "schema_adherence": {
+                    "quant_passed": 2,
+                    "ref_passed": 4,
+                    "total": 4,
+                    "p_one_sided": None,
+                    "p_value": 0.03,
+                }
+            },
+            "envs": {},
+        },
+    }
+    (multi_dir / "quantized.json").write_text(json.dumps(multi_doc), encoding="utf-8")
+    multi_verdicts = pipeline_verdicts(tmp_path / "multi_run", [{"stage_id": "02-eval", "kind": "eval"}])
+    assert len(multi_verdicts) == 2
+    assert multi_verdicts[0]["long_context_recall"]["passed"] == 2
+    assert multi_verdicts[0]["agent_verdict"]["regressed_envs"] == ["tool_call_json"]
+    assert multi_verdicts[1]["long_context_recall"] is None
+    assert multi_verdicts[1]["agent_verdict"] is None
+
+    # Empty files + empty dicts emits no ghost verdict item.
+    empty_dir = tmp_path / "empty_run" / "02-eval"
+    empty_dir.mkdir(parents=True)
+    (empty_dir / "quantized.json").write_text(
+        json.dumps({"files": [], "long_context_recall": {}, "agent_verdict": {}}),
+        encoding="utf-8",
+    )
+    assert pipeline_verdicts(tmp_path / "empty_run", [{"stage_id": "02-eval", "kind": "eval"}]) == []
+

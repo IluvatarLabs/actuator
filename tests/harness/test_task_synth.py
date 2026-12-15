@@ -1731,3 +1731,44 @@ def test_nits_nested_yield_alt_name_collision_async_and_docker_scores(
     assert verdict.alt_valid_score == 0.9999998
     assert verdict.noop_score == 0.0
     assert verdict.wrong_score == 0.0
+
+
+def test_task_toml_omits_prebuilt_docker_image_so_dockerfile_builds(tmp_path: Path) -> None:
+    """Harbor 0.25 skips building environment/Dockerfile when [environment] docker_image is set."""
+    trace_file = _write_claude_code_repair_trace(tmp_path / "claude_repair.jsonl")
+    report = synthesize_tasks(
+        trace_file, tmp_path / "out", verify_mode="static", base_image="python:3.12-slim"
+    )
+    assert len(report.passed_task_ids) == 1
+    task_dir = Path(report.tasks_dir) / report.passed_task_ids[0]
+    cfg = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    assert "docker_image" not in cfg.get("environment", {})
+    assert cfg.get("metadata", {}).get("base_image") == "python:3.12-slim"
+    dockerfile = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert dockerfile.startswith("FROM python:3.12-slim\n")
+    assert "COPY workspace/ /workspace/" in dockerfile
+
+
+def test_clear_harbor_build_locks_clears_stale_loop_locks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clearing Harbor's class-level build locks prevents cross-loop RuntimeError in batch 2."""
+    import asyncio
+    import sys
+    import types
+
+    from actuator.harness import hygiene as hygiene_mod
+
+    fake_docker_cls = type("DockerEnvironment", (), {"_image_build_locks": {"t1": asyncio.Lock()}})
+    fake_harbor_pkg = types.ModuleType("harbor")
+    fake_env_pkg = types.ModuleType("harbor.environments")
+    fake_docker_pkg = types.ModuleType("harbor.environments.docker")
+    fake_docker_mod = types.ModuleType("harbor.environments.docker.docker")
+    fake_docker_mod.DockerEnvironment = fake_docker_cls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "harbor", fake_harbor_pkg)
+    monkeypatch.setitem(sys.modules, "harbor.environments", fake_env_pkg)
+    monkeypatch.setitem(sys.modules, "harbor.environments.docker", fake_docker_pkg)
+    monkeypatch.setitem(sys.modules, "harbor.environments.docker.docker", fake_docker_mod)
+    monkeypatch.setattr(hygiene_mod.importlib.util, "find_spec", lambda name: object())
+
+    assert len(fake_docker_cls._image_build_locks) == 1
+    hygiene_mod._clear_harbor_build_locks()
+    assert fake_docker_cls._image_build_locks == {}

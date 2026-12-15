@@ -1,0 +1,60 @@
+{"query": "How do I reset my hardware security key?", "document": "Open Account Settings, select Security Keys, revoke the lost token, and register a replacement FIDO2 key.", "label": 1.0}
+{"query": "How do I reset my hardware security key?", "document": "Security keys use public-key cryptography to resist phishing attacks on login pages.", "label": 0.0}
+{"query": "How do I reset my hardware security key?", "document": "To update your billing address, open Invoice Preferences and edit the street field.", "label": 0.0}
+{"query": "What is the SLA uptime guarantee for enterprise workspaces?", "document": "Enterprise workspaces include a 99.95% monthly uptime SLA with automated failover across three zones.", "label": 1.0}
+{"query": "What is the SLA uptime guarantee for enterprise workspaces?", "document": "Enterprise workspaces support custom branding and unlimited guest collaborators.", "label": 0.0}
+{"query": "What is the SLA uptime guarantee for enterprise workspaces?", "document": "Starter plans include 5 GB of storage and community forum support.", "label": 0.0}
+{"query": "How long are audit logs retained by default?", "document": "Security and API audit logs are retained for 365 days in immutable storage with JSONL export.", "label": 1.0}
+{"query": "How long are audit logs retained by default?", "document": "Audit logs record every login, permission change, and token creation event.", "label": 0.0}
+{"query": "How long are audit logs retained by default?", "document": "Preview builds expire after 14 days unless pinned by a maintainer.", "label": 0.0}
+{"query": "How do I rotate a compromised webhook signing secret?", "document": "Generate a secondary signing secret in Webhooks, deploy it to your receiver, then expire the compromised primary secret.", "label": 1.0}
+{"query": "How do I rotate a compromised webhook signing secret?", "document": "Webhooks deliver JSON event notifications over HTTPS whenever jobs finish.", "label": 0.0}
+{"query": "How do I rotate a compromised webhook signing secret?", "document": "API requests are rate-limited to 1,200 requests per minute per organization.", "label": 0.0}
+{"query": "Can I restrict API tokens to read-only access?", "document": "Create a scoped personal access token with only the read:reports permission enabled to block writes.", "label": 1.0}
+{"query": "Can I restrict API tokens to read-only access?", "document": "API tokens authenticate requests via the Authorization Bearer HTTP header.", "label": 0.0}
+{"query": "Can I restrict API tokens to read-only access?", "document": "Dark mode can be toggled from local display preferences.", "label": 0.0}
+{"query": "How does SSO role mapping work with Okta?", "document": "Map Okta SAML group claims to workspace roles under Identity Provider Settings for automatic role assignment.", "label": 1.0}
+{"query": "How does SSO role mapping work with Okta?", "document": "Okta and Entra ID are supported identity providers for enterprise workspaces.", "label": 0.0}
+{"query": "How does SSO role mapping work with Okta?", "document": "Annual billing receives a 15% discount compared to monthly invoices.", "label": 0.0}
+{"query": "How do I enable IP allowlisting for production databases?", "document": "Add CIDR blocks under Network Access Control to restrict database connections to approved egress gateways.", "label": 1.0}
+{"query": "How do I enable IP allowlisting for production databases?", "document": "Production databases run automated vacuuming and index health checks overnight.", "label": 0.0}
+{"query": "How do I enable IP allowlisting for production databases?", "document": "Workspace slugs must be between 3 and 48 lowercase characters.", "label": 0.0}
+{"query": "Why did my CSV import fail with encoding error?", "document": "Convert the file to UTF-8 without BOM before uploading, because Windows-1252 bytes are rejected.", "label": 1.0}
+{"query": "Why did my CSV import fail with encoding error?", "document": "CSV files store tabular rows separated by commas with an optional header line.", "label": 0.0}
+{"query": "Why did my CSV import fail with encoding error?", "document": "Image thumbnails are resized to 512 pixels on the longest edge.", "label": 0.0}
+{"query": "How do I configure automatic database backups?", "document": "Enable daily snapshots in Storage Settings and pick a 7 to 90 day retention window for point-in-time recovery.", "label": 1.0}
+{"query": "How do I configure automatic database backups?", "document": "Connection pooling reduces TCP handshake overhead for serverless workloads.", "label": 0.0}
+{"query": "How do I configure automatic database backups?", "document": "HTTP requests on port 80 redirect to HTTPS automatically.", "label": 0.0}
+{"query": "How do I verify webhook signatures in Python?", "document": "Compute HMAC-SHA256 over the raw request body with your signing secret and compare via hmac.compare_digest.", "label": 1.0}
+{"query": "How do I verify webhook signatures in Python?", "document": "Webhook retries use exponential backoff for up to 24 hours on 5xx responses.", "label": 0.0}
+{"query": "How do I verify webhook signatures in Python?", "document": "JSON serialization sorts keys when sort_keys=True is passed.", "label": 0.0}
+{"query": "How do I recover a soft-deleted project?", "document": "Open Organization Trash within 30 days of deletion and click Restore Project to recover all branches.", "label": 1.0}
+{"query": "How do I recover a soft-deleted project?", "document": "Project owners can archive finished projects to clean up the active sidebar.", "label": 0.0}
+{"query": "How do I recover a soft-deleted project?", "document": "Profile avatars accept PNG or JPEG images up to 2 MB.", "label": 0.0}
+{"query": "How do I troubleshoot 429 too many requests errors?", "document": "Inspect the Retry-After response header, add jittered exponential backoff, and batch reads via bulk endpoints.", "label": 1.0}
+{"query": "How do I troubleshoot 429 too many requests errors?", "document": "HTTP 401 responses indicate a missing or expired bearer authorization token.", "label": 0.0}
+{"query": "How do I troubleshoot 429 too many requests errors?", "document": "Gzip compression reduces text and JSON HTTP response payload sizes.", "label": 0.0}
+{"query": "How do I pin a specific container base image digest?", "document": "Reference the immutable sha256 digest after @ in your Dockerfile FROM line so rebuilds never pull drifting tags.", "label": 1.0}
+{"query": "How do I pin a specific container base image digest?", "document": "Multi-stage Docker builds omit build compilers from the final runtime image.", "label": 0.0}
+{"query": "How do I pin a specific container base image digest?", "document": "DNS round-robin balances connections across healthy backend IP addresses.", "label": 0.0}
+{"query": "How do I prevent SQL injection in dynamic filters?", "document": "Bind all user inputs with parameterized query placeholders and validate column names against a strict allowlist.", "label": 1.0}
+{"query": "How do I prevent SQL injection in dynamic filters?", "document": "Composite B-tree indexes speed up queries filtering on leftmost prefix columns.", "label": 0.0}
+{"query": "How do I prevent SQL injection in dynamic filters?", "document": "URL query strings are percent-encoded before HTTP transmission.", "label": 0.0}
+{"query": "How do I isolate untrusted user code execution?", "document": "Run scripts in rootless containers with --network none, dropped capabilities, read-only rootfs, and cgroup limits.", "label": 1.0}
+{"query": "How do I isolate untrusted user code execution?", "document": "Syntax highlighting parses source code into styled display tokens.", "label": 0.0}
+{"query": "How do I isolate untrusted user code execution?", "document": "Git tags mark immutable commits for release traceability.", "label": 0.0}
+{"query": "How do I configure CORS safely for a web frontend?", "document": "Return an explicit allowlist of trusted origins in Access-Control-Allow-Origin rather than wildcarding credentials.", "label": 1.0}
+{"query": "How do I configure CORS safely for a web frontend?", "document": "Browsers send OPTIONS preflight requests before non-simple cross-origin calls.", "label": 0.0}
+{"query": "How do I configure CORS safely for a web frontend?", "document": "Keep-alive headers reuse TCP connections across HTTP requests.", "label": 0.0}
+{"query": "How do I prevent cache stampedes on hot keys?", "document": "Use single-flight request coalescing with probabilistic early refresh so only one worker recomputes expiring keys.", "label": 1.0}
+{"query": "How do I prevent cache stampedes on hot keys?", "document": "In-memory LRU caches evict the least-recently-used key when full.", "label": 0.0}
+{"query": "How do I prevent cache stampedes on hot keys?", "document": "Lockfiles record exact cryptographic hashes for resolved packages.", "label": 0.0}
+{"query": "How do I optimize vector search recall and latency?", "document": "Tune HNSW ef_search and M on a held-out query benchmark and evaluate Matryoshka dimension truncation before compressing.", "label": 1.0}
+{"query": "How do I optimize vector search recall and latency?", "document": "Cosine similarity computes the dot product of unit-normalized embeddings.", "label": 0.0}
+{"query": "How do I optimize vector search recall and latency?", "document": "Parquet files store columnar values with dictionary encoding.", "label": 0.0}
+{"query": "How do I trace a slow request across distributed services?", "document": "Propagate W3C traceparent headers through every RPC and inspect span durations in the distributed tracing waterfall.", "label": 1.0}
+{"query": "How do I trace a slow request across distributed services?", "document": "Health check endpoints return HTTP 200 without hitting heavy downstream databases.", "label": 0.0}
+{"query": "How do I trace a slow request across distributed services?", "document": "Email digests summarize weekly usage totals every Monday morning.", "label": 0.0}
+{"query": "How do I manage graceful shutdown for HTTP servers?", "document": "Catch SIGTERM, stop accepting new connections, drain in-flight requests up to 30 seconds, then flush logs and exit.", "label": 1.0}
+{"query": "How do I manage graceful shutdown for HTTP servers?", "document": "TCP port binding fails with EADDRINUSE if another process already listens on the port.", "label": 0.0}
+{"query": "How do I manage graceful shutdown for HTTP servers?", "document": "Structured JSON logs include request_id fields for easier filtering.", "label": 0.0}

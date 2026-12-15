@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (72 total across 9 categories: 55 training, preference, RL/ES, safety, science & distillation + 11 compression/quantization + 6 agent-harness pipelines) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (84 total across 10 categories: 62 training, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines) across **33M to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -115,6 +115,7 @@ template until a held-out run shows it beats the catalog recipe.
 | [arete-values-sft-vs-dpo.yaml](safety/arete-values-sft-vs-dpo.yaml) | `Qwen/Qwen3-8B` | Values alignment pipeline | 16 GB | Paired SFT/DPO behavioral calibration and audit |
 | [topic-abliterate-protected.yaml](safety/topic-abliterate-protected.yaml) | `Qwen/Qwen3-8B` | `--mode topic --protect` | 24 GB | Removes refusals on a user-defined topic while protecting another (16-bit surgery + KL healing) |
 | [company-policy-alignment.yaml](safety/company-policy-alignment.yaml) | `Qwen/Qwen3-8B` | Policy SFT + DPO + behavioral audit | 16 GB | Domain policy alignment with separated Performance & Behavior gates |
+| [spellbreaker-reasoning-uncensor.yaml](safety/spellbreaker-reasoning-uncensor.yaml) | `Qwen/Qwen3-4B` | `--method spellbreaker` | 16 GB | Reasoning-model uncensoring via attention-only LoRA, benign null-space projection, and symmetric post-`</think>` Zero-SFT Bounded-IPO + Forward-KL |
 
 ## Scientific AI (`science/`)
 
@@ -136,6 +137,19 @@ template until a held-out run shows it beats the catalog recipe.
 | [distill-on-policy-14b-to-4b.yaml](distill/distill-on-policy-14b-to-4b.yaml) | `Qwen3-4B` ← `Qwen3-14B` | On-policy JSD | 48 GB | Student samples via vLLM; frozen teacher scores logits |
 | [distill-qlora-8b-to-3b.yaml](distill/distill-qlora-8b-to-3b.yaml) | `Llama-3.2-3B` ← `Llama-3.1-8B` | Off-policy QLoRA | 24 GB | Supervised + teacher KL on a single 24 GB card |
 | [self-distill-1gpu.yaml](distill/self-distill-1gpu.yaml) | `Qwen3-4B` ← itself with the hint in view (`ema`/`base`/`live`) | Learn from hints (self-distillation) | 24 GB | TRL's SDFT trainer on one GPU: no second teacher model, no reward |
+| [sdpo-verifiable-math-1gpu.yaml](distill/sdpo-verifiable-math-1gpu.yaml) | `Qwen3-4B` ← itself (`ema`) with verifier feedback | On-policy SDPO | 24 GB | Verifiable `env:math-verify` self-distilled policy optimization on one GPU with isolated EMA adapter |
+| [uni-mopd-local-1gpu.yaml](distill/uni-mopd-local-1gpu.yaml) | `Qwen3-4B` ← `Qwen3-8B` (or named `teacher_models`) | Local on-policy distill / Uni-MOPD | 24 GB | Chunked on-policy distillation on one GPU (switchable to multi-teacher `teacher_models`) with optional exact CPU SVD specialist adapter merge warm-start |
+| [mopd-async-2gpu.yaml](distill/mopd-async-2gpu.yaml) | `Qwen3-4B` ← `Qwen3-8B` teacher server(s) | Async MOPD (`AsyncDistillationTrainer`) | 24 GB × 2+ | Managed loopback student + teacher vLLM servers, runtime LoRA hot-reload, automatic multi-GPU partitioning |
+
+## Embeddings & Rerankers (`embed/`)
+
+Requires the optional `actuator-train[embed]` extra (`sentence-transformers>=6.0`). Every run performs query-grouped splitting (zero query leakage across train and held-out sets) and seals a paired before/after **MRR@10 / NDCG@10 / Recall@k** Verdict (plus per-dimension **Matryoshka** scores when configured). See the [Embeddings & Rerankers guide](../../docs/embed.md).
+
+| Recipe | Model | Method | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [bge-small-mnrl.yaml](embed/bge-small-mnrl.yaml) | `BAAI/bge-small-en-v1.5` | Bi-encoder (`embed`, MNRL) | 4 GB | Full-weight contrastive retrieval + Matryoshka (`64,128,256,384`) + `NO_DUPLICATES` |
+| [qwen3-embedding-matryoshka-lora.yaml](embed/qwen3-embedding-matryoshka-lora.yaml) | `Qwen/Qwen3-Embedding-0.6B` | Bi-encoder (`embed`, GradCache LoRA) | 8 GB | `CachedMultipleNegativesRankingLoss` large-batch negatives + Matryoshka LoRA |
+| [bge-reranker-cross-encoder.yaml](embed/bge-reranker-cross-encoder.yaml) | `BAAI/bge-reranker-base` | Cross-encoder (`rerank`, BCE) | 6 GB | Relevance reranking with query-grouped NDCG@10, MRR@10 & AUROC Verdict |
 
 ## Modular Compression & Quantization (`compress/`)
 
@@ -155,16 +169,21 @@ template until a held-out run shows it beats the catalog recipe.
 
 ## Harness & Co-Optimization (`harness/`)
 
-Each container-based harness recipe tests every task's own check first, splits the tasks into training, tuning and held-back sets, and ends with a Verdict on the held-back tasks and a bundle of what changed. In this release, agent-task containers run only on **Linux with Docker Engine 28.0 or newer** in an isolated offline relay sandbox (no internet or host access; cleanly refused on macOS and Windows), while `trace-to-tasks-synth.yaml` synthesizes and verifies Harbor tasks locally on macOS, Linux, or Windows via `verify_mode: local_python` (or `docker` on Linux + Docker 28+). The five container-based recipes pin `harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa` (Apache-2.0, 904 tasks), backed by a bundled verifier-hygiene seed pack so first runs reuse pre-screened checks. See the [Agent Harnesses guide](../../docs/harness.md).
+Each container-based harness recipe tests every task's own check first, splits the tasks into training, tuning and held-back sets, and ends with a Verdict on the held-back tasks and a bundle of what changed. Agent-task containers run only on **Linux with Docker Engine 28.0 or newer** in an isolated offline relay sandbox (no internet or host access; cleanly refused on macOS and Windows), while `trace-to-tasks-synth.yaml`, `company-brain-safe-split.yaml`, `proxy-trace-repair.yaml`, `sleep-skillopt-offline.yaml`, and `mlx-harness-adapter-mac.yaml` run without Docker containers (with optional `docker` mode for `trace-to-tasks-synth.yaml` on Linux + Docker 28+). The five container-based recipes pin `harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa` (Apache-2.0, 904 tasks), backed by a bundled verifier-hygiene seed pack so first runs reuse pre-screened checks. See the [Agent Harnesses guide](../../docs/harness.md) and [Company Brain guide](../../docs/company-brain.md).
 
 | Recipe | Model | Setup | Min VRAM | Highlights |
 | --- | --- | --- | --- | --- |
+| [company-brain-safe-split.yaml](harness/company-brain-safe-split.yaml) | n/a | Two-layer Company Brain split | n/a | macOS, Linux, or Windows (CPU); ingests mixed-ACL docs into SQLite retrieval and consolidates only cleared `weight_eligible` org-wide workflows/procedures into skill cards and training rows (`dataset: "$company_brain"`), keeping volatile/restricted facts in retrieval |
+| [company-brain-sdft-skald.yaml](harness/company-brain-sdft-skald.yaml) | `Qwen/Qwen3-4B` | Company Brain → SDFT + SKALD | 24 GB | Linux CUDA (no Docker); chains cleared `org:public` Company Brain rows (`$company_brain`) and skill cards (`$company_brain_skills`) into Stage-1 SDFT (`teacher_model_kind: base`) with abstract skill-card teacher views and built-in fast held-out/canary checks |
 | [trace-to-tasks-synth.yaml](harness/trace-to-tasks-synth.yaml) | n/a | Trace → Harbor task synthesis | n/a | macOS, Linux, or Windows (CPU); converts Claude Code, Codex, Pi, OpenCode, or ATIF traces into 4-control verified Harbor task bundles (`repair`, `build`, `extend`) ready to feed downstream `verifier_hygiene` / `qualify` / `coopt` steps via `dataset: "$task_synth"` |
 | [harness-only-gepa.yaml](harness/harness-only-gepa.yaml) | `Qwen/Qwen3-4B` | Harness only, GEPA | n/a | Linux (CPU or NVIDIA) + Docker 28+ + a model server; rewrites Pi's instructions, skills, tool rules and compaction settings, keeping a change only when it does better on the tuning tasks and passes the behavior check |
 | [harness-only-skillopt.yaml](harness/harness-only-skillopt.yaml) | `Qwen/Qwen3-4B` | Harness only, SkillOpt | n/a | Linux (CPU or NVIDIA) + Docker 28+ + a model server; writes and refines Pi's skill notes from what happens on each task |
 | [harness-adapter-local-1gpu.yaml](harness/harness-adapter-local-1gpu.yaml) | `Qwen/Qwen3-4B` | 1-GPU 4-bit adapter in Pi | 24 GB | Linux + Docker 28+; one card takes turns serving the model (vLLM, put to sleep while it trains) and training the adapter; 16k context |
 | [harness-adapter-multi-2gpu.yaml](harness/harness-adapter-multi-2gpu.yaml) | `Qwen/Qwen3-4B` | 2-GPU adapters in Pi and OpenCode | 24 GB × 2 | Linux + Docker 28+; one card serves both while the other trains; the two adapters are joined into one (`super_adapter`) and judged in both harnesses |
 | [coopt-alternating.yaml](harness/coopt-alternating.yaml) | `Qwen/Qwen3-4B` | Harness and model, in turns | 24 GB × 2 (or 48 GB × 1) | Linux + Docker 28+; 2 rounds of improving Pi (GEPA) then training the adapter in it; also trains the model alone on the same rollout budget, so the Verdict can say whether doing both beat doing either |
+| [proxy-trace-repair.yaml](harness/proxy-trace-repair.yaml) | `Qwen/Qwen3-4B` | Localized trace repair + SFT | 16 GB | Linux CUDA or Apple Silicon MLX; imports captured proxy/agent traces, strips secrets, rewrites failing assistant turns into `prompt`+`completion` rows (zero prefix loss), and fine-tunes a LoRA adapter |
+| [sleep-skillopt-offline.yaml](harness/sleep-skillopt-offline.yaml) | `Qwen/Qwen3-4B` | Offline SkillOpt-Sleep | n/a | Linux, macOS, or Windows (CPU/GPU, no Docker); clusters recurring failure signatures across captured traces and proposes bounded 300–1500 token skill updates behind leakage scans and optional Semantic Floor gating |
+| [mlx-harness-adapter-mac.yaml](harness/mlx-harness-adapter-mac.yaml) | `Qwen/Qwen3-4B` | Native MLX harness GRPO | 16 GB unified | Apple M1 / Apple M2 / Apple M3 / Apple M4; non-container 4-bit affine LoRA GRPO with zero-copy base-reference KL and chunked LM-head logprobs |
 
 ## Model Merging, Refusal Removal & Quantized Export
 

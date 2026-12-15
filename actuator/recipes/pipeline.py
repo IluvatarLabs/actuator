@@ -985,30 +985,97 @@ def _compat_advisory_lines(report: CompatReport) -> list[str]:
     return advisories
 
 
-def _step_uses_task_synth_placeholder(step: StepSpec) -> bool:
-    """Whether ``step`` declares the dynamic ``$task_synth`` dataset placeholder."""
-    if str(step.config.get("dataset") or "").strip() == "$task_synth":
+def _step_uses_placeholder(step: StepSpec, placeholder: str) -> bool:
+    """Whether ``step`` declares a dynamic Stage-0 dataset placeholder."""
+    if str(step.config.get("dataset") or "").strip() == placeholder:
+        return True
+    if str(step.config.get("source") or "").strip() == placeholder:
         return True
     transform = (step.recipe or {}).get("transform") if isinstance(step.recipe, Mapping) else None
     if isinstance(transform, Mapping):
         for key in ("dataset", "environment"):
-            if str(transform.get(key) or "").strip() == "$task_synth":
+            if str(transform.get(key) or "").strip() == placeholder:
                 return True
     return False
 
 
+def _step_uses_task_synth_placeholder(step: StepSpec) -> bool:
+    """Whether ``step`` declares the dynamic ``$task_synth`` dataset placeholder."""
+    return _step_uses_placeholder(step, "$task_synth")
+
+
+def _step_uses_acl_filter_placeholder(step: StepSpec) -> bool:
+    """Whether ``step`` declares the dynamic ``$acl_filter`` dataset placeholder."""
+    return _step_uses_placeholder(step, "$acl_filter")
+
+
+def _step_uses_company_brain_placeholder(step: StepSpec) -> bool:
+    """Whether ``step`` declares the dynamic ``$company_brain`` dataset placeholder."""
+    return _step_uses_placeholder(step, "$company_brain")
+
+
+def _step_uses_company_brain_skills_placeholder(step: StepSpec) -> bool:
+    """Whether ``step`` requires ``skill_cards/`` from an earlier ``company_brain`` step."""
+    for key in ("skald_skill_cards_dir", "skill_cards_dir"):
+        if str(step.config.get(key) or "").strip() == "$company_brain_skills":
+            return True
+    transform = (step.recipe or {}).get("transform") if isinstance(step.recipe, Mapping) else None
+    if isinstance(transform, Mapping):
+        if str(transform.get("skald_skill_cards_dir") or "").strip() == "$company_brain_skills":
+            return True
+    skald_enabled = bool(
+        step.config.get("skald_enabled")
+        or (isinstance(transform, Mapping) and transform.get("skald_enabled"))
+    )
+    explicit_dir = (
+        step.config.get("skald_skill_cards_dir")
+        or step.config.get("skill_cards_dir")
+        or (transform.get("skald_skill_cards_dir") if isinstance(transform, Mapping) else None)
+    )
+    return skald_enabled and not explicit_dir and _step_uses_company_brain_placeholder(step)
+
+
 def _validate_task_synth_placeholders(recipe: PipelineRecipe) -> None:
-    """Refuse ``dataset: '$task_synth'`` when no earlier enabled ``task_synth`` step produces it."""
+    """Refuse dynamic Stage-0 dataset/skill-card placeholders when no earlier producer exists."""
     seen_task_synth = False
+    seen_acl_filter = False
+    seen_company_brain = False
+    latest_company_brain_mode: str | None = None
     for step in recipe.enabled_steps():
         if step.kind == "task_synth":
             seen_task_synth = True
-            continue
         if _step_uses_task_synth_placeholder(step) and not seen_task_synth:
             raise FlowError(
                 f"Step {step.id!r} ({step.kind}) references dataset='$task_synth', which requires "
                 "an earlier enabled task_synth step in the pipeline. Nothing was run."
             )
+        if _step_uses_acl_filter_placeholder(step) and not seen_acl_filter:
+            raise FlowError(
+                f"Step {step.id!r} ({step.kind}) references dataset='$acl_filter', which requires "
+                "an earlier enabled acl_filter step in the pipeline. Nothing was run."
+            )
+        if _step_uses_company_brain_placeholder(step) and not seen_company_brain:
+            raise FlowError(
+                f"Step {step.id!r} ({step.kind}) references dataset='$company_brain', which requires "
+                "an earlier enabled company_brain step in the pipeline. Nothing was run."
+            )
+        if _step_uses_company_brain_skills_placeholder(step):
+            if not seen_company_brain:
+                raise FlowError(
+                    f"Step {step.id!r} ({step.kind}) requires '$company_brain_skills', which "
+                    "needs an earlier enabled company_brain step in the pipeline. Nothing was run."
+                )
+            if latest_company_brain_mode == "vtr":
+                raise FlowError(
+                    f"Step {step.id!r} ({step.kind}) requires '$company_brain_skills', but the "
+                    "preceding company_brain step runs mode='vtr' which removes skill_cards/. "
+                    "Switch company_brain to mode='brightendata' or disable SKALD. Nothing was run."
+                )
+        if step.kind == "acl_filter":
+            seen_acl_filter = True
+        if step.kind == "company_brain":
+            seen_company_brain = True
+            latest_company_brain_mode = str(step.config.get("mode") or "brightendata").strip().lower()
 
 
 def _check_compat_and_refuse(
@@ -1048,6 +1115,9 @@ def _compile_pipeline_step_recipe(
     run_id_override: str | None = None,
     vllm_lora_name_override: str | None = None,
     synthesized_tasks_dir: Path | None = None,
+    acl_filtered_path: Path | None = None,
+    company_brain_dataset_path: Path | None = None,
+    company_brain_skill_cards_dir: Path | None = None,
 ) -> ApplianceRecipe:
     """Compile one training/co-op step inside ``pipeline`` into a validated ``ApplianceRecipe``."""
     body = pipeline.compile_step_recipe(step, parent_out=parent_out)
@@ -1060,6 +1130,18 @@ def _compile_pipeline_step_recipe(
     for top_key in ("quantization", "lora", "lora_args", "control"):
         if step.config.get(top_key) is not None and top_key not in body:
             body[top_key] = step.config[top_key]
+    if "budget" not in body:
+        cfg_steps = step.config.get("steps")
+        if cfg_steps is None:
+            cfg_steps = step.config.get("max_steps")
+        if cfg_steps is not None:
+            body["budget"] = {"steps": int(cfg_steps)}
+    if "lora" not in body and (
+        step.config.get("lora_rank") is not None or step.config.get("lora_alpha") is not None
+    ):
+        rank_val = int(step.config.get("lora_rank") or 16)
+        alpha_val = int(step.config.get("lora_alpha") or rank_val)
+        body["lora"] = {"r": rank_val, "alpha": alpha_val}
     training_block = dict(body.get("training") or {})
     for tr_cfg_key in (
         "device",
@@ -1073,7 +1155,18 @@ def _compile_pipeline_step_recipe(
         "ple_cpu_offload",
         "use_vllm",
         "vllm_mode",
+        "vllm_sync",
+        "microbatch_tokens",
         "qat_scheme",
+        "assistant_only_loss",
+        "distill_on_policy",
+        "distill_weight",
+        "beta",
+        "learning_rate",
+        "max_length",
+        "per_device_train_batch_size",
+        "gradient_accumulation_steps",
+        "enable_thinking",
     ):
         if step.config.get(tr_cfg_key) is not None and tr_cfg_key not in training_block:
             training_block[tr_cfg_key] = step.config[tr_cfg_key]
@@ -1084,6 +1177,9 @@ def _compile_pipeline_step_recipe(
         and "engine" not in training_block
     ):
         training_block["engine"] = cfg_engine
+    if step.kind == "mopd":
+        training_block.setdefault("use_vllm", True)
+        training_block.setdefault("vllm_mode", "async")
     if training_block:
         body["training"] = training_block
 
@@ -1097,10 +1193,78 @@ def _compile_pipeline_step_recipe(
         and "vllm_server_base_url" not in trainer_args
     ):
         trainer_args["vllm_server_base_url"] = str(step.config["vllm_server_base_url"])
+    for ta_key in (
+        "teacher_top_k",
+        "teacher_temperature",
+        "max_staleness",
+        "token_budget",
+        "distillation_weight",
+        "distillation_mode",
+        "distillation_alpha",
+        "distillation_topk",
+        "include_environment_feedback",
+        "success_reward_threshold",
+        "remove_thinking_from_demonstration",
+        "use_teacher_server",
+    ):
+        if step.config.get(ta_key) is not None and ta_key not in trainer_args:
+            trainer_args[ta_key] = step.config[ta_key]
     if trainer_args:
         body["trainer_args"] = trainer_args
 
     transform = dict(body.get("transform") or {})
+    if step.kind == "sdft":
+        if not transform.get("kind") or transform.get("kind") == "sdft":
+            transform["kind"] = "self_distill"
+    elif step.kind in ("sdpo", "mopd", "distill"):
+        transform.setdefault("kind", step.kind)
+    for tf_key in (
+        "teacher_model",
+        "teacher_models",
+        "teacher_server_urls",
+        "teacher_model_kind",
+        "temperature",
+        "environment",
+        "trsd_trust_region",
+        "trsd_epsilon",
+        "trsd_divergence",
+        "skald_enabled",
+        "skald_max_chars",
+        "skald_tilt_init",
+        "skald_advantage_gate",
+        "uni_mopd_init_adapters",
+        "uni_mopd_merge_method",
+        "uni_mopd_target_rank",
+    ):
+        if step.config.get(tf_key) is not None and tf_key not in transform:
+            transform[tf_key] = step.config[tf_key]
+    # Stage-1 `sdft` pipeline steps default to the frozen base anchor (`teacher_model_kind="base"`),
+    # while standalone `transform.kind: self_distill` keeps TRL's `"ema"` default.
+    if step.kind == "sdft":
+        transform.setdefault("teacher_model_kind", "base")
+    cfg_skills_dir = step.config.get("skald_skill_cards_dir") or step.config.get("skill_cards_dir")
+    if cfg_skills_dir is not None and "skald_skill_cards_dir" not in transform:
+        transform["skald_skill_cards_dir"] = str(cfg_skills_dir)
+
+    used_company_brain_dataset = (
+        str(transform.get("dataset") or "").strip() == "$company_brain"
+        or str(step.config.get("dataset") or "").strip() == "$company_brain"
+    )
+    if company_brain_skill_cards_dir is not None:
+        resolved_cb_skills = (
+            "__company_brain_skills__"
+            if str(company_brain_skill_cards_dir) == "__company_brain_skills__"
+            else str(company_brain_skill_cards_dir)
+        )
+        if str(transform.get("skald_skill_cards_dir") or "").strip() == "$company_brain_skills":
+            transform["skald_skill_cards_dir"] = resolved_cb_skills
+        elif (
+            transform.get("skald_enabled") is True
+            and not transform.get("skald_skill_cards_dir")
+            and used_company_brain_dataset
+        ):
+            transform["skald_skill_cards_dir"] = resolved_cb_skills
+
     transform.setdefault("acl_scope", pipeline.effective_acl_scope(step))
     if synthesized_tasks_dir is not None:
         resolved_synth = (
@@ -1118,6 +1282,24 @@ def _compile_pipeline_step_recipe(
         for tr_key in ("dataset", "environment"):
             if str(transform.get(tr_key) or "").strip() == "$task_synth":
                 transform[tr_key] = resolved_synth
+    if acl_filtered_path is not None:
+        resolved_acl = (
+            "local:__acl_filter__"
+            if str(acl_filtered_path) == "__acl_filter__"
+            else str(acl_filtered_path)
+        )
+        for tr_key in ("dataset", "environment"):
+            if str(transform.get(tr_key) or "").strip() == "$acl_filter":
+                transform[tr_key] = resolved_acl
+    if company_brain_dataset_path is not None:
+        resolved_cb = (
+            "local:__company_brain__"
+            if str(company_brain_dataset_path) == "__company_brain__"
+            else str(company_brain_dataset_path)
+        )
+        for tr_key in ("dataset", "environment"):
+            if str(transform.get(tr_key) or "").strip() == "$company_brain":
+                transform[tr_key] = resolved_cb
     cfg_dataset = step.config.get("dataset")
     if cfg_dataset and "dataset" not in transform and "environment" not in transform:
         ds_str = str(cfg_dataset).strip()
@@ -1127,7 +1309,19 @@ def _compile_pipeline_step_recipe(
                 if transform.get("kind") == "grpo"
                 else f"local:{synthesized_tasks_dir}"
             )
-        if transform.get("kind") == "grpo" and ds_str.startswith(MANAGED_ENV_PREFIXES):
+        elif ds_str == "$acl_filter" and acl_filtered_path is not None:
+            ds_str = (
+                "local:__acl_filter__"
+                if str(acl_filtered_path) == "__acl_filter__"
+                else str(acl_filtered_path)
+            )
+        elif ds_str == "$company_brain" and company_brain_dataset_path is not None:
+            ds_str = (
+                "local:__company_brain__"
+                if str(company_brain_dataset_path) == "__company_brain__"
+                else str(company_brain_dataset_path)
+            )
+        if transform.get("kind") in ("grpo", "sdpo") and ds_str.startswith(MANAGED_ENV_PREFIXES):
             transform["environment"] = ds_str
         else:
             transform["dataset"] = ds_str
@@ -1220,6 +1414,20 @@ def _compile_pipeline_step_recipe(
                 cleaned_ids = [str(tid).strip() for tid in task_ids if str(tid).strip()]
                 if cleaned_ids:
                     transform["task_ids"] = cleaned_ids
+    if step.kind == "harness_adapter":
+        from actuator.recipes.stages import is_local_mlx_harness_step
+
+        if (
+            is_local_mlx_harness_step(step, top_harness=pipeline.harness)
+            and isinstance(transform.get("environment"), str)
+            and str(transform.get("environment")).strip().startswith("env:")
+        ):
+            # Single-stage mlx_lm GRPO refuses transform.environment in ApplianceRecipe,
+            # whereas harness_adapter with engine=mlx runs local env:* rollouts natively
+            # through MLXHarnessGRPOTrainer (validated pre-spend in _validate_local_mlx_harness_step_config).
+            transform["environment"] = None
+            transform.setdefault("dataset", "upstream-local-env")
+            transform.setdefault("reward", "gsm8k-mini")
     body["transform"] = transform
     return parse_recipe(body, source=f"{pipeline.source}:{step.id}")
 def validate_document(
@@ -1230,12 +1438,12 @@ def validate_document(
 ) -> tuple[ApplianceRecipe | PipelineRecipe, ValidationReport]:
     """Validate *recipe* before spending compute. Returns ``(recipe, ValidationReport)``."""
     if isinstance(recipe, PipelineRecipe):
-        _, compat_report, _ = _refuse_before_spending_with_compat(
+        group_warnings, compat_report, _ = _refuse_before_spending_with_compat(
             recipe,
             processes=processes,
             has_reflection_lm=has_reflection_lm,
         )
-        warnings = _compat_advisory_lines(compat_report)
+        warnings = list(dict.fromkeys([*group_warnings, *_compat_advisory_lines(compat_report)]))
         return recipe, ValidationReport(ok=True, warnings=tuple(warnings))
 
     if recipe.transform.dataset is not None:
@@ -1282,6 +1490,232 @@ def refuse_before_spending(
     )
 
 
+def _extract_reward_entries(spec: str | None) -> list[tuple[str, float | None]]:
+    """Parse comma-separated reward entries without crashing on malformed specs."""
+    if not isinstance(spec, str) or not spec.strip():
+        return []
+    from actuator.probes.reward import _entries
+
+    try:
+        return _entries(spec)
+    except ValueError:
+        return []
+
+
+def _check_group_judge_refusals(recipe: ApplianceRecipe | PipelineRecipe) -> list[str]:
+    """Validate ``judge:group:`` compatibility pre-spend and refuse on incompatible findings."""
+    from actuator.probes.group_judge import check_group_judge_compatibility
+
+    advisories: list[str] = []
+
+    def _run_check(
+        reward_entry: str,
+        *,
+        efficiency_weight: float,
+        verdict_judge_model: str | None,
+        policy_model: str | None,
+        has_deterministic_verifier: bool,
+    ) -> None:
+        report = check_group_judge_compatibility(
+            reward_entry,
+            efficiency_weight=efficiency_weight,
+            verdict_judge_model=verdict_judge_model,
+            policy_model=policy_model,
+            has_deterministic_verifier=has_deterministic_verifier,
+        )
+        if report.incompatible:
+            lines = ["Group judge compatibility check failed before spending compute:"]
+            remedies: list[dict[str, Any]] = []
+            for finding in report.incompatible:
+                remedy_text = f" Remedy: {finding.remedy}" if finding.remedy else ""
+                lines.append(f"- [{finding.code}] {finding.message}{remedy_text}")
+                if finding.remedy:
+                    remedies.append({"code": finding.code, "action": finding.remedy})
+            lines.append("Nothing was run.")
+            raise ActuatorRefusal(
+                "\n".join(lines),
+                code="incompatible_block",
+                facts={"findings": [f.to_dict() for f in report.incompatible]},
+                remedies=tuple(remedies),
+            )
+        advisories.extend(_compat_advisory_lines(report))
+
+    if isinstance(recipe, PipelineRecipe):
+        verdict_judges: list[str] = []
+        for st in recipe.enabled_steps():
+            if st.kind in ("eval_harness", "eval_heldout", "eval_safety", "eval_epistemic"):
+                for key in ("judge", "verdict_judge", "judge_model"):
+                    val = st.config.get(key)
+                    if isinstance(val, str) and val.strip():
+                        verdict_judges.append(val.strip())
+            if isinstance(st.recipe, Mapping):
+                ev = st.recipe.get("eval")
+                if isinstance(ev, Mapping):
+                    ev_j = ev.get("judge")
+                    if isinstance(ev_j, str) and ev_j.strip():
+                        verdict_judges.append(ev_j.strip())
+                    ev_m = ev.get("mode")
+                    if isinstance(ev_m, str) and ev_m.strip().startswith("judge:"):
+                        verdict_judges.append(ev_m.strip())
+                top_j = st.recipe.get("judge")
+                if isinstance(top_j, str) and top_j.strip():
+                    verdict_judges.append(top_j.strip())
+
+        for step in recipe.enabled_steps():
+            body = step.recipe if isinstance(step.recipe, Mapping) else {}
+            tr = body.get("transform") if isinstance(body.get("transform"), Mapping) else {}
+            raw_reward = step.config.get("reward") or tr.get("reward")
+            if not isinstance(raw_reward, str) or "judge:group:" not in raw_reward:
+                continue
+            entries = _extract_reward_entries(raw_reward)
+            group_entries = [entry for entry, _w in entries if entry.startswith("judge:group:")]
+            if not group_entries:
+                continue
+            raw_eff = step.config.get("efficiency_weight")
+            if raw_eff is None:
+                raw_eff = tr.get("efficiency_weight")
+            if raw_eff is None and (
+                step.config.get("efficiency_shaping") is True
+                or tr.get("efficiency_shaping") is True
+            ):
+                eff_w = 0.1
+            else:
+                eff_w = float(raw_eff or 0.0)
+            policy_model = (
+                str(step.config.get("model") or body.get("model") or recipe.model or "").strip()
+                or None
+            )
+            raw_env = str(
+                step.config.get("environment")
+                or step.config.get("dataset")
+                or tr.get("environment")
+                or ""
+            ).strip()
+            has_det = raw_env.startswith(("harbor:", "vf:", "env:")) or any(
+                e.startswith(("env:", "verifier:", "trl:")) for e, _ in entries
+            )
+            targets = list(dict.fromkeys(verdict_judges)) or [None]
+            for entry in group_entries:
+                for vj in targets:
+                    _run_check(
+                        entry,
+                        efficiency_weight=eff_w,
+                        verdict_judge_model=vj,
+                        policy_model=policy_model,
+                        has_deterministic_verifier=has_det,
+                    )
+        return list(dict.fromkeys(advisories))
+
+    raw_reward = recipe.transform.reward
+    if not isinstance(raw_reward, str) or "judge:group:" not in raw_reward:
+        return []
+    entries = _extract_reward_entries(raw_reward)
+    group_entries = [entry for entry, _w in entries if entry.startswith("judge:group:")]
+    if not group_entries:
+        return []
+    eff_w = float(recipe.transform.efficiency_weight or 0.0)
+    if eff_w == 0.0 and getattr(recipe.transform, "efficiency_shaping", False):
+        eff_w = 0.1
+    verdict_judges = []
+    if recipe.judge:
+        verdict_judges.append(str(recipe.judge).strip())
+    if isinstance(recipe.eval_mode, str) and recipe.eval_mode.strip().startswith("judge:"):
+        verdict_judges.append(recipe.eval_mode.strip())
+    for probe_name in recipe.probes:
+        if isinstance(probe_name, str) and probe_name.strip().startswith("judge:"):
+            verdict_judges.append(probe_name.strip())
+    env_str = str(recipe.transform.environment or "").strip()
+    has_det = env_str.startswith(("harbor:", "vf:", "env:")) or any(
+        e.startswith(("env:", "verifier:", "trl:")) for e, _ in entries
+    )
+    targets = list(dict.fromkeys(verdict_judges)) or [None]
+    for entry in group_entries:
+        for vj in targets:
+            _run_check(
+                entry,
+                efficiency_weight=eff_w,
+                verdict_judge_model=vj,
+                policy_model=recipe.model,
+                has_deterministic_verifier=has_det,
+            )
+    return list(dict.fromkeys(advisories))
+
+
+def _validate_local_mlx_harness_step_config(pipeline: PipelineRecipe, step: StepSpec) -> None:
+    """Validate :class:`MLXHarnessRLConfig` parameters (including quantization) pre-spend."""
+    from actuator.adapters.mlx.harness_rl import MLXHarnessRLConfig
+
+    rec_body = dict(step.recipe or {})
+    rec_lora = dict(rec_body.get("lora") or {})
+    rec_tr = dict(rec_body.get("training") or {})
+    rec_ta = dict(rec_body.get("trainer_args") or {})
+    rec_tf = dict(rec_body.get("transform") or {})
+    eff_model = str(step.config.get("model") or rec_body.get("model") or pipeline.model or "").strip()
+    if not eff_model:
+        raise ActuatorRefusal(
+            f"Step {step.id!r} (harness_adapter, engine=mlx) requires a model.",
+            code="refused",
+        )
+    raw_quant = step.config.get("quantization")
+    if raw_quant is None:
+        raw_quant = rec_body.get("quantization")
+    raw_effort = step.config.get("reasoning_effort")
+    if raw_effort is None and rec_tr.get("enable_thinking") is False:
+        raw_effort = "off"
+    elif raw_effort is None and rec_tr.get("enable_thinking") is True:
+        raw_effort = "on"
+    tok_mode_raw = str(
+        step.config.get("token_weight_mode") or rec_tf.get("token_weight_mode") or "uniform"
+    ).strip()
+    tok_mode: Any = "dr_grpo" if tok_mode_raw == "dr_grpo" else "uniform"
+    try:
+        MLXHarnessRLConfig(
+            model=eff_model,
+            lora_rank=int(step.config.get("lora_rank", rec_lora.get("r", 16))),
+            lora_alpha=float(step.config.get("lora_alpha", rec_lora.get("alpha", 32.0))),
+            lora_layers=int(step.config.get("lora_layers", 16)),
+            learning_rate=float(
+                step.config.get("learning_rate", rec_tr.get("learning_rate", 1e-5))
+            ),
+            group_size=int(
+                step.config.get(
+                    "group_size",
+                    step.config.get("num_generations", rec_ta.get("num_generations", 4)),
+                )
+            ),
+            kl_beta=float(step.config.get("kl_beta", rec_tr.get("beta", 0.04))),
+            clip_eps=float(step.config.get("clip_eps", 0.2)),
+            logprob_chunk_size=int(step.config.get("logprob_chunk_size", 128)),
+            token_weight_mode=tok_mode,
+            efficiency_weight=float(
+                step.config.get("efficiency_weight", rec_tf.get("efficiency_weight", 0.0))
+            ),
+            efficiency_budget_calls=int(step.config.get("efficiency_budget_calls", 30)),
+            max_seq_len=int(step.config.get("max_seq_len", rec_tr.get("max_length", 4096))),
+            max_grad_norm=float(step.config.get("max_grad_norm", 1.0)),
+            seed=int(step.config.get("seed", pipeline.run.seed)),
+            reasoning_effort=raw_effort,
+            quantization=str(raw_quant) if raw_quant is not None else None,
+        )
+    except ValueError as exc:
+        raise ActuatorRefusal(
+            f"Step {step.id!r} (harness_adapter, engine=mlx): {exc} Nothing was run.",
+            code="refused",
+        ) from None
+    env_spec = str(step.config.get("environment") or rec_tf.get("environment") or "").strip()
+    if env_spec.startswith("env:"):
+        from actuator.probes.envs import load_environment
+
+        try:
+            load_environment(env_spec)
+        except Exception as exc:  # noqa: BLE001
+            raise ActuatorRefusal(
+                f"Step {step.id!r} (harness_adapter, engine=mlx): unknown local environment "
+                f"{env_spec!r} ({exc}). Nothing was run.",
+                code="refused",
+            ) from None
+
+
 def _refuse_before_spending_with_compat(
     recipe: ApplianceRecipe | PipelineRecipe,
     *,
@@ -1296,7 +1730,7 @@ def _refuse_before_spending_with_compat(
 
     # Agent tasks where Actuator does not run their containers: said first, as nothing else
     # about the recipe can make them run here.
-    from actuator.recipes.stages import agent_tasks_refusal
+    from actuator.recipes.stages import agent_tasks_refusal, is_local_mlx_harness_step
 
     platform_refusal = agent_tasks_refusal(recipe)
     if platform_refusal is not None:
@@ -1312,13 +1746,22 @@ def _refuse_before_spending_with_compat(
             raise hw_refusal
         # Known from the recipe alone, so before the compatibility check reads any task set.
         _refuse_unpinned_harnesses(recipe, list(recipe.enabled_steps()))
+        group_judge_warnings = _check_group_judge_refusals(recipe)
         _validate_task_synth_placeholders(recipe)
         compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
         parent_out = Path(recipe.report)
         seen_task_synth = False
+        seen_acl_filter = False
+        seen_company_brain = False
         for step in recipe.enabled_steps():
             if step.kind == "task_synth":
                 seen_task_synth = True
+                continue
+            if step.kind == "acl_filter":
+                seen_acl_filter = True
+                continue
+            if step.kind == "company_brain":
+                seen_company_brain = True
                 continue
             if step.recipe and (step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt"):
                 placeholder_synth_dir = (
@@ -1326,11 +1769,64 @@ def _refuse_before_spending_with_compat(
                     if (seen_task_synth and _step_uses_task_synth_placeholder(step))
                     else None
                 )
+                placeholder_acl_path = (
+                    Path("__acl_filter__")
+                    if (seen_acl_filter and _step_uses_acl_filter_placeholder(step))
+                    else None
+                )
+                placeholder_cb_path = (
+                    Path("__company_brain__")
+                    if (seen_company_brain and _step_uses_company_brain_placeholder(step))
+                    else None
+                )
+                placeholder_cb_skills_dir = (
+                    Path("__company_brain_skills__")
+                    if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
+                    else None
+                )
+                is_local_mlx = step.kind == "harness_adapter" and is_local_mlx_harness_step(
+                    step, top_harness=recipe.harness
+                )
+                if is_local_mlx:
+                    _validate_local_mlx_harness_step_config(recipe, step)
                 step_recipe = _compile_pipeline_step_recipe(
                     recipe,
                     step,
                     parent_out=parent_out,
                     synthesized_tasks_dir=placeholder_synth_dir,
+                    acl_filtered_path=placeholder_acl_path,
+                    company_brain_dataset_path=placeholder_cb_path,
+                    company_brain_skill_cards_dir=placeholder_cb_skills_dir,
+                )
+                if is_local_mlx:
+                    step_recipe = step_recipe.model_copy(
+                        update={
+                            "transform": step_recipe.transform.model_copy(
+                                update={"harness": None, "harnesses": ()}
+                            )
+                        }
+                    )
+                refuse_before_spending(
+                    step_recipe,
+                    processes=processes,
+                    has_reflection_lm=has_reflection_lm,
+                    harness_versions=recipe.harness_versions,
+                )
+            elif step.kind == "trace_sft" and step.recipe:
+                has_upstream_traces = any(
+                    isinstance(ref, StageArtifactRef) and ref.artifact == "traces"
+                    for ref in step.inputs.values()
+                )
+                has_cfg_traces = bool(step.config.get("traces") or step.config.get("source"))
+                body_copy = dict(step.recipe)
+                tr_copy = dict(body_copy.get("transform") or {})
+                tr_copy.setdefault("kind", "sft")
+                if (has_upstream_traces or has_cfg_traces) and not tr_copy.get("dataset"):
+                    tr_copy["dataset"] = "upstream-traces"
+                body_copy["transform"] = tr_copy
+                step_for_val = step.model_copy(update={"recipe": body_copy})
+                step_recipe = _compile_pipeline_step_recipe(
+                    recipe, step_for_val, parent_out=parent_out
                 )
                 refuse_before_spending(
                     step_recipe,
@@ -1338,13 +1834,14 @@ def _refuse_before_spending_with_compat(
                     has_reflection_lm=has_reflection_lm,
                     harness_versions=recipe.harness_versions,
                 )
-        return [], compat_report, None
+        return group_judge_warnings, compat_report, None
 
     for name in (
         recipe.model,
         recipe.tokenizer,
         recipe.trainer_settings.chat_template,
         resolve_distill_teacher(recipe.transform.teacher_model, recipe.model),
+        *((recipe.transform.teacher_models or {}).values()),
     ):
         if name is not None:
             hub_source(name)
@@ -1369,11 +1866,16 @@ def _refuse_before_spending_with_compat(
         raise hw_refusal
     _refuse_unrun_on_mac(recipe)
     recipe_compat_warnings = _check_recipe_compat(recipe)
+    recipe_compat_warnings.extend(_check_group_judge_refusals(recipe))
     compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
 
     transform = recipe.transform
     path = None
-    if transform.dataset is not None and transform.dataset != "local:__task_synth__":
+    if transform.dataset is not None and transform.dataset not in (
+        "local:__task_synth__",
+        "local:__acl_filter__",
+        "local:__company_brain__",
+    ):
         path = local_dataset_path(transform.dataset)
         if path is not None and path.is_file():
             _refuse_mismatched_rows(path, transform.dataset, transform.kind)
@@ -1783,7 +2285,7 @@ def _refuse_unscorable_rows(
         return
     named: dict[str, Any] = {}
     if path is None:
-        if dataset.startswith("harbor:") or importlib.util.find_spec("datasets") is None:
+        if dataset.startswith(("harbor:", "local:")) or importlib.util.find_spec("datasets") is None:
             return  # a task set's tests are its own; without datasets nothing here can train
         from actuator.data.rows import load_hub
 
@@ -2033,6 +2535,8 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
     from actuator.data.rows import DataRefusal, distinct_examples, prompted, with_system_prompt
     from actuator.data.rows import split as split_rows
 
+    if recipe.transform.kind == "mopd":
+        return None
     dataset = recipe.transform.dataset
     if dataset is None:
         return _plan_builtin_env_heldout(recipe)
@@ -2173,12 +2677,28 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
             )
         if why is None:
             try:
+                embed_group_by = (
+                    "query"
+                    if kind in ("embed", "rerank")
+                    and read.rows
+                    and all(
+                        isinstance(r, Mapping) and str(r.get("query") or "").strip()
+                        for r in read.rows
+                    )
+                    else None
+                )
+                unseen_frac = fractions["unseen"]
+                if embed_group_by is not None:
+                    n_groups = len({str(r["query"]).strip() for r in read.rows})
+                    if n_groups >= 10 and round(n_groups * unseen_frac) < heldout_check.MIN_HELDOUT_ROWS:
+                        unseen_frac = min(0.3, heldout_check.MIN_HELDOUT_ROWS / n_groups)
                 cut = split_rows(
                     read.rows,
                     shape=read.shape,
                     seed=recipe.run.seed,
                     dev=fractions["dev"],
-                    unseen=fractions["unseen"],
+                    unseen=unseen_frac,
+                    group_by=embed_group_by,
                 )
             except DataRefusal:
                 distinct = distinct_examples(read.rows, read.shape)
@@ -2263,7 +2783,12 @@ def _outside_judges(spec: str | None, *, pairwise: bool = False) -> list[str]:
 
         for entry in spec.split(","):
             entry = entry.strip()
-            if entry.startswith("judge:"):
+            if entry.startswith("judge:group:"):
+                from actuator.probes.group_judge import parse_group_judge_spec
+
+                config = parse_group_judge_spec(entry)
+                found.append((config.model, config.base_url))
+            elif entry.startswith("judge:"):
                 config = parse_judge_spec(entry)
                 found.append((config.model, config.base_url))
     out = []
@@ -2353,7 +2878,7 @@ def outside_calls(
     said: list[str] = []
     settings = recipe.trainer_settings
     rewards = _outside_judges(recipe.transform.reward)
-    if rewards and recipe.transform.kind in ("grpo", "es"):
+    if rewards and recipe.transform.kind in ("grpo", "es", "sdpo"):
         if recipe.transform.kind == "es":
             from actuator.recipes.schema import ESSection
 
@@ -2467,6 +2992,16 @@ def write_held_out(
     from actuator.data.rows import write_split
 
     folder = Path(run_dir) / "data"
+    embed_group_by = (
+        "query"
+        if recipe.transform.kind in ("embed", "rerank")
+        and held.rows.rows
+        and all(
+            isinstance(r, Mapping) and str(r.get("query") or "").strip()
+            for r in held.rows.rows
+        )
+        else None
+    )
     write_split(
         held.rows,
         held.parts,
@@ -2475,6 +3010,7 @@ def write_held_out(
         seed=recipe.run.seed,
         fractions=dict(held.fractions or {}),
         system_prompt=recipe.transform.system_prompt,
+        group_by=embed_group_by,
     )
     recipe = with_split(recipe, folder / "train.jsonl", processes=processes)
     return pre_flight(recipe, run_dir, processes=processes, fresh=True), held.advisory
@@ -3169,10 +3705,14 @@ def _summed(fetched: Mapping[str, tuple[int, int]], total: int | None) -> tuple[
 
 
 def _models(recipe: ApplianceRecipe) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = [("model", recipe.model)]
     teacher = resolve_distill_teacher(recipe.transform.teacher_model, recipe.model)
     if teacher and teacher != recipe.model:
-        return [("model", recipe.model), ("teacher", teacher)]
-    return [("model", recipe.model)]
+        out.append(("teacher", teacher))
+    for tid, spec in sorted((recipe.transform.teacher_models or {}).items()):
+        if spec and spec != recipe.model:
+            out.append((f"teacher:{tid}", spec))
+    return out
 
 
 def _download_detail(recipe: ApplianceRecipe) -> str:
@@ -3290,6 +3830,14 @@ def _bind_original_sources(recipe: ApplianceRecipe) -> ApplianceRecipe:
             else {}
         ),
         **({"teacher": binding(teacher, weights)} if teacher is not None else {}),
+        **(
+            {
+                f"teacher:{tid}": binding(spec, weights)
+                for tid, spec in sorted(recipe.transform.teacher_models.items())
+            }
+            if recipe.transform.teacher_models
+            else {}
+        ),
     }
     return recipe.bind_original_sources(sources)
 
@@ -4015,6 +4563,10 @@ def run_pipeline(
 
     if active.transform.kind == "es":
         _refuse_unavailable_es(active)
+    elif active.transform.kind in ("embed", "rerank"):
+        from actuator.adapters.embed import refuse_unavailable_embed
+
+        refuse_unavailable_embed(active)
     elif active.transform.backend == "trl" and _engine(active) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
@@ -4029,6 +4581,13 @@ def run_pipeline(
     _ADVISED[:] = [advisory]
 
     if active.eval_mode == "strict":
+        if active.transform.kind in ("embed", "rerank"):
+            raise ActuatorRefusal(
+                f"transform.kind: {active.transform.kind} does not support eval_mode: strict "
+                "(--verify-export); its fast Verdict already evaluates the full model before and "
+                "after training on query-grouped held-out splits. Use --eval fast or --no-eval. "
+                "Nothing was run."
+            )
         return _run_strict_pipeline(
             active,
             report_root=target_root,
@@ -4963,6 +5522,327 @@ def _run_fast_es(
     )
 
 
+def _load_embed_rows(
+    recipe: ApplianceRecipe,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Load training and optional held-out rows for ``embed`` / ``rerank`` runs."""
+    from actuator.data.rows import hub_validated, rows_as_trained
+    from actuator.data.rows import validate as validate_rows
+
+    dataset = recipe.transform.dataset
+    kind = recipe.transform.kind
+    if dataset is None:
+        return [], None
+    parts = split_parts(dataset)
+    if parts is not None:
+        train_rows = [
+            dict(r) for r in rows_as_trained(parts["train"], kind)[0] if isinstance(r, Mapping)
+        ]
+        eval_rows: list[dict[str, Any]] | None = None
+        for part_name in ("unseen", "dev"):
+            part_file = parts.get(part_name)
+            if (
+                part_file is not None
+                and part_file.is_file()
+                and part_file.read_text(encoding="utf-8").strip()
+            ):
+                eval_rows = [
+                    dict(r) for r in validate_rows(part_file, prefer=kind).rows if isinstance(r, Mapping)
+                ]
+                break
+        return train_rows, eval_rows
+    local = local_dataset_path(dataset)
+    if local is not None and local.is_file():
+        train_rows = [
+            dict(r) for r in rows_as_trained(local, kind)[0] if isinstance(r, Mapping)
+        ]
+    else:
+        train_rows = [
+            dict(r) for r in hub_validated(dataset, prefer=kind).rows if isinstance(r, Mapping)
+        ]
+    return train_rows, None
+
+
+def _export_embed_artifact(
+    recipe: ApplianceRecipe,
+    gate: GateVerdict,
+    run_dir: Path,
+    res: Any,
+) -> dict[str, Any]:
+    """Promote or hold back a trained embedding or reranker model / LoRA adapter."""
+    from actuator.actuators.export import inspect_artifact
+
+    out_path = Path(res.output_dir)
+    if gate.blocks_export:
+        return {
+            "performed": False,
+            "formats": [],
+            "certified": gate.certified,
+            "blocked": True,
+            "note": (
+                "EXPORT BLOCKED (--strict-gate): the held-out embedding/reranker check regressed. "
+                f"Kept trained weights in {out_path.name}/."
+            ),
+        }
+    if res.artifact_kind == "peft_adapter":
+        target = run_dir / EXPORT_ADAPTER_DIR
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(out_path, target)
+        report = inspect_artifact(target, format_name="adapter")
+        return {
+            "performed": True,
+            "formats": ["adapter"],
+            "certified": gate.certified,
+            "blocked": False,
+            **report.as_dict(),
+            "note": (
+                f"saved {res.kind} LoRA adapter ({len(report.files)} file(s)) at {report.path}; "
+                f"identity {report.digest}."
+            ),
+        }
+    staged = inspect_artifact(out_path)
+    return export_stage(recipe, gate, run_dir, None, staged)
+
+
+def _run_embed_no_eval(
+    recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
+) -> PipelineResult:
+    """``eval_mode == 'none'`` for ``transform.kind: embed | rerank``."""
+    from actuator.adapters.embed import run_embed_recipe
+
+    stages: list[StageRecord] = []
+    download_phase(recipe, run_dir)
+    output_dir = run_dir / (
+        ADAPTER_DIR if (recipe.lora is not None and recipe.export_mode == "adapter") else SCORED_EXPORT
+    )
+    train_rows, _ = _load_embed_rows(recipe)
+    started = time.perf_counter()
+    _phase(run_dir, "train", "started")
+    res = run_embed_recipe(
+        recipe,
+        train_rows=train_rows,
+        eval_rows=None,
+        run_dir=run_dir,
+        output_dir=output_dir,
+        eval_mode="none",
+        verbose=verbose,
+    )
+    _phase(run_dir, "train", "done")
+    stages.append(
+        StageRecord(
+            f"train ({res.kind}/{res.loss_name})",
+            "completed",
+            time.perf_counter() - started,
+            f"{res.steps_completed} steps, eval skipped",
+        )
+    )
+    gate = GateVerdict(
+        status="not_applicable",
+        certified=False,
+        blocks_export=False,
+        reason="Evaluation skipped (eval_mode=none).",
+        checks=(),
+        tolerance=0.0,
+        strict_gate=recipe.strict_gate,
+        verdict="not_evaluated",
+    )
+    export = _export_embed_artifact(recipe, gate, run_dir, res)
+    document = build_receipt(
+        recipe=recipe,
+        config=recipe_config_dict(recipe),
+        outcomes=(),
+        gate=gate,
+        stages=[s.as_dict() for s in stages],
+        evidence=(),
+        export=export,
+        training=res.training_summary,
+        data=_data_block(recipe),
+        pre_flight=_pre_flight_record(recipe, run_dir),
+    )
+    document["eval_mode"] = "none"
+    receipt_path = write_receipt(run_dir, document)
+    artifact_path = Path(export["path"]) if export.get("performed") and export.get("path") else None
+    if verbose:
+        for line in render_receipt(document, verbose=True):
+            print(line)
+    return PipelineResult(
+        run_dir=run_dir,
+        verdict=gate.verdict,
+        receipt_path=receipt_path,
+        artifact_path=artifact_path,
+        exit_code=EXIT_BLOCKED if gate.blocks_export else EXIT_OK,
+        receipt=document,
+    )
+
+
+def _run_fast_embed(
+    recipe: ApplianceRecipe,
+    *,
+    run_dir: Path,
+    heldout_plan: dict[str, Any] | None,
+    split_advisory: str | None,
+    verbose: bool,
+) -> PipelineResult:
+    """``eval_mode == 'fast'`` for ``transform.kind: embed | rerank`` with paired Before/After Verdict."""
+    from actuator.adapters.embed import run_embed_recipe
+
+    stages: list[StageRecord] = []
+    output_dir = run_dir / (
+        ADAPTER_DIR if (recipe.lora is not None and recipe.export_mode == "adapter") else SCORED_EXPORT
+    )
+    train_rows, split_eval_rows = _load_embed_rows(recipe)
+    eval_rows = (
+        list(heldout_plan["rows"])
+        if heldout_plan is not None and heldout_plan.get("rows")
+        else split_eval_rows
+    )
+
+    started = time.perf_counter()
+    _phase(run_dir, "measure_original", "started")
+    _phase(run_dir, "train", "started")
+    res = run_embed_recipe(
+        recipe,
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+        run_dir=run_dir,
+        output_dir=output_dir,
+        eval_mode="fast",
+        verbose=verbose,
+    )
+    _phase(run_dir, "measure_original", "done")
+    _phase(run_dir, "train", "done")
+    _phase(run_dir, "measure_trained", "done")
+
+    loss_note = f", loss {res.train_loss:.4g}" if res.train_loss is not None else ""
+    stages.append(
+        StageRecord(
+            f"train ({res.kind}/{res.loss_name})",
+            "completed",
+            time.perf_counter() - started,
+            f"{res.steps_completed} steps{loss_note}",
+        )
+    )
+
+    gate_pairs: dict[str, tuple[Any, Any]] = {}
+    if res.baseline_heldout is not None and res.trained_heldout is not None and res.baseline_heldout.n > 0:
+        gate_pairs[HELDOUT] = (res.baseline_heldout, res.trained_heldout)
+
+    gate = ship_gate(gate_pairs, strict_gate=recipe.strict_gate)
+
+    baseline_payload: dict[str, Any] = {
+        "eval_mode": "fast",
+        "metrics": res.baseline_metrics,
+        "heldout": None
+        if res.baseline_heldout is None
+        else {
+            "metric": res.baseline_heldout.metric,
+            "values": list(res.baseline_heldout.values),
+            "answers": list(res.baseline_heldout.answers),
+        },
+    }
+    final_payload: dict[str, Any] = {
+        "eval_mode": "fast",
+        "metrics": res.trained_metrics,
+        "heldout": None
+        if res.trained_heldout is None
+        else {
+            "metric": res.trained_heldout.metric,
+            "values": list(res.trained_heldout.values),
+            "answers": list(res.trained_heldout.answers),
+        },
+        "matryoshka": res.matryoshka_summary,
+    }
+    (run_dir / BASELINE_MEASUREMENTS).write_text(
+        json.dumps(baseline_payload, indent=1), encoding="utf-8"
+    )
+    (run_dir / FINAL_MEASUREMENTS).write_text(
+        json.dumps(final_payload, indent=1), encoding="utf-8"
+    )
+
+    checks = {check.probe: check for check in gate.checks}
+    heldout_block = None
+    if (
+        res.baseline_heldout is not None
+        and res.trained_heldout is not None
+        and HELDOUT in checks
+    ):
+        shown_rows = eval_rows or []
+        heldout_block = heldout_check.block(
+            res.baseline_heldout,
+            res.trained_heldout,
+            verdict=checks[HELDOUT].verdict,
+            shown=(),
+            rows=shown_rows,
+        )
+        heldout_block["embed_metrics"] = {
+            "before": res.baseline_metrics,
+            "after": res.trained_metrics,
+            "matryoshka": res.matryoshka_summary,
+        }
+
+    outcomes = []
+    if HELDOUT in checks:
+        declared = next(
+            (e.setpoint.text for e in recipe.preserve if e.probe == HELDOUT), "no-regression"
+        )
+        outcomes.append(
+            heldout_outcome(declared=declared, kind="no_regression", check=checks[HELDOUT])
+        )
+
+    export = _export_embed_artifact(recipe, gate, run_dir, res)
+    stages.append(
+        StageRecord(
+            "export + ship-gate",
+            gate.status,
+            0.0,
+            gate.reason,
+        )
+    )
+
+    training_block = dict(res.training_summary)
+    if res.matryoshka_summary:
+        training_block["matryoshka_summary"] = res.matryoshka_summary
+
+    evidence = _fast_evidence(
+        run_dir,
+        gate=gate,
+        numerics={"method": res.kind, "loss": res.loss_name},
+        heldout=heldout_block,
+        final_scores={},
+        dataset=recipe.transform.dataset,
+    )
+    document = build_receipt(
+        recipe=recipe,
+        config=recipe_config_dict(recipe),
+        outcomes=outcomes,
+        gate=gate,
+        stages=[s.as_dict() for s in stages],
+        evidence=evidence,
+        export=export,
+        training=training_block,
+        heldout=heldout_block,
+        data=_data_block(recipe, advisory=split_advisory),
+        pre_flight=_pre_flight_record(recipe, run_dir),
+    )
+    document["eval_mode"] = "fast"
+    if split_advisory is not None:
+        document["split_advisory"] = split_advisory
+    receipt_path = write_receipt(run_dir, document)
+    artifact_path = Path(export["path"]) if export.get("performed") and export.get("path") else None
+    if verbose:
+        for line in render_receipt(document, verbose=True):
+            print(line)
+    return PipelineResult(
+        run_dir=run_dir,
+        verdict=gate.verdict,
+        receipt_path=receipt_path,
+        artifact_path=artifact_path,
+        exit_code=EXIT_BLOCKED if gate.blocks_export else EXIT_OK,
+        receipt=document,
+    )
+
+
 def _run_no_eval_pipeline(
     recipe: ApplianceRecipe,
     *,
@@ -4972,6 +5852,8 @@ def _run_no_eval_pipeline(
     """``eval_mode == 'none'``: 100% of user data trains, no split/eval overhead."""
     if recipe.transform.kind == "es":
         return _run_es_no_eval(recipe, run_dir=run_dir, verbose=verbose)
+    if recipe.transform.kind in ("embed", "rerank"):
+        return _run_embed_no_eval(recipe, run_dir=run_dir, verbose=verbose)
     stages: list[StageRecord] = []
     download_phase(recipe, run_dir)
     started = time.perf_counter()
@@ -5280,6 +6162,15 @@ def _run_fast_pipeline(
             run_dir=run_dir,
             heldout_plan=heldout_plan,
             packs=packs,
+            split_advisory=split_advisory,
+            verbose=verbose,
+        )
+
+    if recipe.transform.kind in ("embed", "rerank"):
+        return _run_fast_embed(
+            recipe,
+            run_dir=run_dir,
+            heldout_plan=heldout_plan,
             split_advisory=split_advisory,
             verbose=verbose,
         )
@@ -5780,6 +6671,10 @@ def _begin_stage(recipe: ApplianceRecipe, args: Any) -> Path | None:
     validate_document(recipe)
     if recipe.transform.kind == "es":
         _refuse_unavailable_es(recipe)
+    elif recipe.transform.kind in ("embed", "rerank"):
+        from actuator.adapters.embed import refuse_unavailable_embed
+
+        refuse_unavailable_embed(recipe)
     elif recipe.transform.backend == "trl" and _engine(recipe) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
@@ -7373,6 +8268,8 @@ def _promote_pipeline_delivery(
 
     src = Path(result.artifact_path)
     kind = str(result.artifact_kind or delivery.kind)
+    if not src.exists():
+        return None, kind
 
     if kind == "bundle" and src.is_dir():
         dst = run_dir / "bundle"
@@ -7390,7 +8287,9 @@ def _promote_pipeline_delivery(
                 pass
         return dst, kind
 
-    if kind == "harness_patch" and src.is_dir():
+    if kind == "harness_patch":
+        if not src.is_dir():
+            return None, "harness_patch"
         dst = run_dir / "harness_patch"
         if src.resolve() != dst.resolve():
             if dst.exists():
@@ -7420,7 +8319,29 @@ def _promote_pipeline_delivery(
             shutil.copyfile(src, dst)
         return dst, "verdict"
 
-    return src, kind
+    if kind == "traces" and src.is_file():
+        dst = run_dir / src.name
+        if src.resolve() != dst.resolve():
+            shutil.copyfile(src, dst)
+        return dst, "traces"
+
+    return (src, kind) if src.exists() else (None, kind)
+
+
+def _normalize_brain_scope(raw: str) -> str:
+    """Normalize pipeline ACL scope shorthands for Company Brain strict ``<ns>:<id>`` APIs.
+
+    Maps bare ``"org"`` -> ``"org:public"`` ONLY, and maps bare ``"public"`` ->
+    ``"public:public"`` (strictly distinct from ``"org:public"`` so internal org workflows
+    can never be exported into a pipeline declared ``acl_scope: public``). Explicit
+    ``<namespace>:<id>`` scopes are preserved verbatim.
+    """
+    cleaned = str(raw).strip()
+    if cleaned == "org":
+        return "org:public"
+    if cleaned == "public":
+        return "public:public"
+    return cleaned
 
 
 def _build_pipeline_receipt(
@@ -7439,6 +8360,7 @@ def _build_pipeline_receipt(
     strict_gate: bool = False,
     trained_reasoning: Mapping[str, Any] | None = None,
     harness_runtime: Mapping[str, Any] | None = None,
+    company_brain: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Assemble a canonical parent ``receipt.json`` via ``actuator.audit.receipt.build_receipt``.
 
@@ -7460,7 +8382,7 @@ def _build_pipeline_receipt(
                     bucket.append(path)
 
     for res in step_results:
-        if res.kind == "task_synth" and res.receipt_path is not None:
+        if res.kind in ("task_synth", "acl_filter", "company_brain") and res.receipt_path is not None:
             _add_if_inside(baseline_artifacts, res.receipt_path)
             _add_if_inside(gate_artifacts, res.receipt_path)
         if res.artifact_path is None:
@@ -7592,8 +8514,12 @@ def _build_pipeline_receipt(
     dataset_label: str | None = None
     env_label: str | None = None
     for s in pipeline.enabled_steps():
-        if dataset_label is None and (s.config.get("dataset") or s.config.get("traces")):
-            raw_ds = str(s.config.get("dataset") or s.config.get("traces")).strip()
+        if dataset_label is None and (
+            s.config.get("dataset") or s.config.get("traces") or s.config.get("source")
+        ):
+            raw_ds = str(
+                s.config.get("dataset") or s.config.get("traces") or s.config.get("source")
+            ).strip()
             if raw_ds.startswith(("harbor:", "vf:", "env:")):
                 env_label = env_label or raw_ds
             else:
@@ -7629,6 +8555,7 @@ def _build_pipeline_receipt(
         source_sha256=None,
     )
 
+    export_performed = promoted_artifact is not None and promoted_artifact.exists()
     document = build_receipt(
         recipe=recipe_proxy,
         config=config_payload,
@@ -7637,8 +8564,8 @@ def _build_pipeline_receipt(
         stages=[s.as_dict() for s in stage_records],
         evidence=evidence_bundles,
         export={
-            "performed": promoted_artifact is not None,
-            "path": str(promoted_artifact) if promoted_artifact is not None else None,
+            "performed": export_performed,
+            "path": str(promoted_artifact) if export_performed else None,
             "mode": artifact_kind,
             "delivery_step": delivery.id,
         },
@@ -7671,6 +8598,8 @@ def _build_pipeline_receipt(
         document["coopt_report"] = coopt_report.to_dict()
     if harness_runtime:
         document["harness_runtime"] = dict(harness_runtime)
+    if company_brain:
+        document["company_brain"] = dict(company_brain)
 
     exit_code = EXIT_BLOCKED if (failed_steps or gate.blocks_export) else EXIT_OK
     return document, exit_code
@@ -8145,6 +9074,8 @@ def _hygiene_unchecked_refusal(report: Any, task_dirs: Mapping[str, Path]) -> Fl
 
 def _pipeline_harness_names(loaded: PipelineRecipe, enabled_steps: Sequence[StepSpec]) -> list[str]:
     """Every agent harness the pipeline's task steps run, in order, once each."""
+    from actuator.recipes.stages import is_local_mlx_harness_step
+
     names: list[str] = []
     for step in enabled_steps:
         if step.kind not in {"qualify", "harness_refine", "coopt", "eval_harness", "harness_adapter"}:
@@ -8152,6 +9083,12 @@ def _pipeline_harness_names(loaded: PipelineRecipe, enabled_steps: Sequence[Step
         raw = step.config.get("harnesses")
         if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and raw:
             names.extend(str(h).strip() for h in raw if str(h).strip())
+        elif step.kind == "harness_adapter" and is_local_mlx_harness_step(
+            step, top_harness=loaded.harness
+        ):
+            explicit = step.config.get("harness") or loaded.harness
+            if explicit and str(explicit).strip():
+                names.append(str(explicit).strip())
         else:
             names.append(str(step.config.get("harness") or loaded.harness or "pi").strip())
     return list(dict.fromkeys(names))
@@ -8270,9 +9207,17 @@ def _pipeline_training_effort(
 
     found: dict[str, str | None] = {}
     seen_task_synth = False
+    seen_acl_filter = False
+    seen_company_brain = False
     for step in enabled_steps:
         if step.kind == "task_synth":
             seen_task_synth = True
+            continue
+        if step.kind == "acl_filter":
+            seen_acl_filter = True
+            continue
+        if step.kind == "company_brain":
+            seen_company_brain = True
             continue
         # The steps refuse_before_spending already compiled (each with its own recipe).
         if not step.recipe:
@@ -8282,12 +9227,30 @@ def _pipeline_training_effort(
             if (seen_task_synth and _step_uses_task_synth_placeholder(step))
             else None
         )
+        placeholder_acl_path = (
+            Path("__acl_filter__")
+            if (seen_acl_filter and _step_uses_acl_filter_placeholder(step))
+            else None
+        )
+        placeholder_cb_path = (
+            Path("__company_brain__")
+            if (seen_company_brain and _step_uses_company_brain_placeholder(step))
+            else None
+        )
+        placeholder_cb_skills_dir = (
+            Path("__company_brain_skills__")
+            if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
+            else None
+        )
         if step.kind == "coopt":
             compiled = _compile_pipeline_step_recipe(
                 loaded,
                 step,
                 parent_out=run_dir,
                 synthesized_tasks_dir=placeholder_synth_dir,
+                acl_filtered_path=placeholder_acl_path,
+                company_brain_dataset_path=placeholder_cb_path,
+                company_brain_skill_cards_dir=placeholder_cb_skills_dir,
             )
         elif step.kind in TRAINING_RECIPE_KINDS:
             compiled = _compile_pipeline_step_recipe(
@@ -8295,6 +9258,9 @@ def _pipeline_training_effort(
                 step,
                 parent_out=run_dir,
                 synthesized_tasks_dir=placeholder_synth_dir,
+                acl_filtered_path=placeholder_acl_path,
+                company_brain_dataset_path=placeholder_cb_path,
+                company_brain_skill_cards_dir=placeholder_cb_skills_dir,
             )
             if not (
                 compiled.transform.kind == "grpo"
@@ -8351,6 +9317,523 @@ def coopt_plan_notes(recipe: Any) -> list[str]:
     return said
 
 
+def _is_prompt_completion_jsonl(path: Path) -> bool:
+    """Return True when ``path`` is a JSONL file whose first record has ``prompt`` and ``completion``."""
+    if not path.is_file() or path.suffix.lower() != ".jsonl":
+        return False
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                return (
+                    isinstance(row, Mapping)
+                    and "prompt" in row
+                    and "completion" in row
+                    and "messages" not in row
+                )
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _enforce_jsonl_acl_and_eligibility(
+    path: Path,
+    *,
+    require_weight_eligible: bool = True,
+    allow_public_without_flag: bool = True,
+) -> str | None:
+    """Enforce ACL intersection and weight-eligibility metadata embedded in repaired JSONL rows."""
+    from actuator.recipes.stages import intersect_acl_scopes, validate_acl_scope
+
+    scopes: list[str] = []
+    ineligible = 0
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            row = json.loads(stripped)
+            if not isinstance(row, Mapping):
+                continue
+            raw_scope = row.get("acl_scope")
+            scope: str | None = None
+            if raw_scope is not None:
+                try:
+                    scope = validate_acl_scope(str(raw_scope))
+                except ValueError as exc:
+                    raise ActuatorRefusal(str(exc), code="refused") from None
+                scopes.append(scope)
+            if require_weight_eligible:
+                from actuator.recipes.stages import is_public_acl_scope
+
+                eligible = bool(row.get("weight_eligible", False))
+                if not eligible and not (
+                    allow_public_without_flag and scope is not None and is_public_acl_scope(scope)
+                ):
+                    ineligible += 1
+    if ineligible:
+        raise ActuatorRefusal(
+            f"Refusing trace_sft on {ineligible} non-public row(s) in {path} missing "
+            "weight_eligible=True or tagged weight_eligible=False. Only traces explicitly "
+            "tagged weight_eligible=True (or public traces when allowed) may train weights.",
+            code="refused",
+            facts={"ineligible_count": ineligible, "path": str(path)},
+        )
+    if scopes:
+        shared = intersect_acl_scopes(scopes)
+        if shared is None:
+            distinct = sorted(set(scopes))
+            raise ActuatorRefusal(
+                f"Refusing trace_sft on mixed incompatible ACL scopes ({', '.join(distinct)}) in {path}.",
+                code="refused",
+                facts={"acl_scopes": distinct, "path": str(path)},
+            )
+        return shared
+    return None
+
+
+def _load_mlx_rollout_episodes(
+    source: Path | str,
+    *,
+    trace_format: str = "auto",
+    acl_scope: str = "org",
+    target_acl_scope: str | None = None,
+    weight_eligible: bool = False,
+    require_weight_eligible: bool = True,
+    allow_public_without_flag: bool = True,
+) -> tuple[list[Any], str]:
+    """Load tokenized :class:`MLXRolloutEpisode` objects from JSONL or captured traces.
+
+    Enforces ACL scope validation, strict cross-scope intersection, no target-ACL widening,
+    fail-closed ``weight_eligible`` gating, and secret redaction on direct episode metadata.
+    Returns ``(episodes, shared_acl_scope)``.
+    """
+    from actuator.adapters.mlx.harness_rl import MLXRolloutEpisode
+    from actuator.proxy.redact import redact_object
+    from actuator.recipes.stages import (
+        acl_allows_target,
+        intersect_acl_scopes,
+        is_public_acl_scope,
+        validate_acl_scope,
+    )
+
+    try:
+        default_acl = validate_acl_scope(acl_scope)
+        target_acl = validate_acl_scope(target_acl_scope or default_acl)
+    except ValueError as exc:
+        raise ActuatorRefusal(str(exc), code="refused") from None
+
+    path = Path(source).expanduser()
+    if not path.exists():
+        raise ActuatorRefusal(f"MLX rollout episode source does not exist: {path}", code="refused")
+
+    # 1. Direct tokenized episodes JSONL (`prompt_ids` + `completion_ids`).
+    if path.is_file() and path.suffix.lower() == ".jsonl":
+        direct: list[MLXRolloutEpisode] = []
+        row_scopes: list[str] = []
+        ineligible = 0
+        looks_direct = False
+        with path.open("r", encoding="utf-8") as handle:
+            for idx, line in enumerate(handle):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                if not isinstance(row, Mapping):
+                    continue
+                if "prompt_ids" in row and "completion_ids" in row:
+                    looks_direct = True
+                    raw_scope = row.get("acl_scope")
+                    if raw_scope is None or not str(raw_scope).strip():
+                        scope = default_acl
+                    else:
+                        try:
+                            scope = validate_acl_scope(str(raw_scope))
+                        except ValueError as exc:
+                            raise ActuatorRefusal(str(exc), code="refused") from None
+                    row_scopes.append(scope)
+                    if require_weight_eligible:
+                        row_elig = (
+                            bool(row.get("weight_eligible"))
+                            if "weight_eligible" in row
+                            else bool(weight_eligible)
+                        )
+                        if not row_elig and not (
+                            allow_public_without_flag and is_public_acl_scope(scope)
+                        ):
+                            ineligible += 1
+                    raw_meta = row.get("metadata")
+                    clean_meta = (
+                        redact_object(dict(raw_meta))
+                        if isinstance(raw_meta, Mapping)
+                        else {}
+                    )
+                    if row.get("task_id") is not None and "task_id" not in clean_meta:
+                        clean_meta["task_id"] = str(row["task_id"])
+                    direct.append(
+                        MLXRolloutEpisode(
+                            prompt_ids=tuple(int(t) for t in (row.get("prompt_ids") or ())),
+                            completion_ids=tuple(int(t) for t in (row.get("completion_ids") or ())),
+                            old_logprobs=tuple(float(x) for x in (row.get("old_logprobs") or ())),
+                            correctness=float(row.get("correctness", row.get("reward", 0.0))),
+                            n_tool_calls=int(row.get("n_tool_calls", 0) or 0),
+                            ok=bool(row.get("ok", True)),
+                            infra_error=(
+                                str(row["infra_error"]) if row.get("infra_error") is not None else None
+                            ),
+                            guard_blocks=int(row.get("guard_blocks", 0) or 0),
+                            episode_id=(
+                                str(row["episode_id"])
+                                if row.get("episode_id") is not None
+                                else f"ep_{idx}"
+                            ),
+                            segment_idx=int(row.get("segment_idx", 0) or 0),
+                            group_id=str(row.get("group_id") or row.get("task_id") or "default"),
+                            metadata=clean_meta if isinstance(clean_meta, dict) else {},
+                        )
+                    )
+                elif idx == 0:
+                    break
+        if looks_direct:
+            if ineligible:
+                raise ActuatorRefusal(
+                    f"Refusing MLX harness_adapter on {ineligible} non-public episode(s) in "
+                    f"{path} missing weight_eligible=True or tagged weight_eligible=False. Only "
+                    "episodes explicitly tagged weight_eligible=True (or public episodes when "
+                    "allowed) may train model weights.",
+                    code="refused",
+                    facts={"ineligible_count": ineligible, "path": str(path)},
+                )
+            shared_acl = intersect_acl_scopes(row_scopes) if row_scopes else default_acl
+            if shared_acl is None:
+                distinct = sorted(set(row_scopes))
+                raise ActuatorRefusal(
+                    f"Refusing MLX harness_adapter on mixed incompatible ACL scopes "
+                    f"({', '.join(distinct)}) in {path}.",
+                    code="refused",
+                    facts={"acl_scopes": distinct, "path": str(path)},
+                )
+            if not acl_allows_target(shared_acl, target_acl):
+                raise ActuatorRefusal(
+                    f"Refusing MLX harness_adapter: episode data at ACL scope {shared_acl!r} "
+                    f"cannot be widened to target ACL scope {target_acl!r}.",
+                    code="refused",
+                    facts={"data_acl_scope": shared_acl, "target_acl_scope": target_acl},
+                )
+            return direct, shared_acl
+
+    # 2. Captured proxy / harness traces carrying exact prompt_token_ids & token_ids.
+    from actuator.harness.traces import load_traces
+
+    traces = load_traces(
+        path,
+        format=trace_format,
+        acl_scope=default_acl,
+        weight_eligible=weight_eligible,
+    )
+    trace_scopes: list[str] = []
+    ineligible_ids: list[str] = []
+    for trace in traces:
+        try:
+            t_scope = validate_acl_scope(trace.acl_scope)
+        except ValueError as exc:
+            raise ActuatorRefusal(str(exc), code="refused") from None
+        trace_scopes.append(t_scope)
+        if (
+            require_weight_eligible
+            and not trace.weight_eligible
+            and not (allow_public_without_flag and is_public_acl_scope(t_scope))
+        ):
+            ineligible_ids.append(trace.trace_id)
+
+    if ineligible_ids:
+        preview = ", ".join(ineligible_ids[:5])
+        raise ActuatorRefusal(
+            f"Refusing MLX harness_adapter on {len(ineligible_ids)} non-public trace(s) "
+            f"({preview}) with weight_eligible=False. Only traces explicitly tagged "
+            "weight_eligible=True (or public traces when allowed) may train model weights.",
+            code="refused",
+            facts={"ineligible_count": len(ineligible_ids), "ineligible_ids": ineligible_ids[:10]},
+        )
+
+    shared_acl = intersect_acl_scopes(trace_scopes) if trace_scopes else default_acl
+    if shared_acl is None:
+        distinct = sorted(set(trace_scopes))
+        raise ActuatorRefusal(
+            f"Refusing MLX harness_adapter on mixed incompatible ACL scopes "
+            f"({', '.join(distinct)}) in {path}.",
+            code="refused",
+            facts={"acl_scopes": distinct, "path": str(path)},
+        )
+    if not acl_allows_target(shared_acl, target_acl):
+        raise ActuatorRefusal(
+            f"Refusing MLX harness_adapter: trace data at ACL scope {shared_acl!r} "
+            f"cannot be widened to target ACL scope {target_acl!r}.",
+            code="refused",
+            facts={"data_acl_scope": shared_acl, "target_acl_scope": target_acl},
+        )
+
+    episodes: list[MLXRolloutEpisode] = []
+    for trace in traces:
+        corr = (
+            float(trace.reward)
+            if trace.reward is not None
+            else (1.0 if trace.passed is True else 0.0)
+        )
+        n_calls = sum(len(t.tool_calls) for t in trace.turns)
+        seg = 0
+        ep_meta: dict[str, Any] = {}
+        if trace.task_id:
+            ep_meta["task_id"] = trace.task_id
+        for turn in trace.turns:
+            if turn.role == "assistant" and turn.prompt_token_ids and turn.token_ids:
+                episodes.append(
+                    MLXRolloutEpisode(
+                        prompt_ids=tuple(turn.prompt_token_ids),
+                        completion_ids=tuple(turn.token_ids),
+                        old_logprobs=tuple(turn.logprobs),
+                        correctness=corr,
+                        n_tool_calls=n_calls,
+                        ok=True,
+                        episode_id=trace.trace_id,
+                        segment_idx=seg,
+                        group_id=trace.task_id or trace.trace_id,
+                        metadata=dict(ep_meta),
+                    )
+                )
+                seg += 1
+    return episodes, shared_acl
+
+
+def _format_mlx_prompt_ids(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, Any]],
+    reasoning_effort: str | None,
+) -> list[int]:
+    """Tokenize chat messages for local MLX rollout generation honoring reasoning control."""
+    apply_tmpl = getattr(tokenizer, "apply_chat_template", None)
+    has_tmpl = bool(getattr(tokenizer, "chat_template", None))
+    if callable(apply_tmpl) and has_tmpl:
+        kwargs: dict[str, Any] = {"tokenize": True, "add_generation_prompt": True}
+        extra: dict[str, Any] = {}
+        if reasoning_effort == "off":
+            extra["enable_thinking"] = False
+        elif reasoning_effort in ("on", "low", "medium", "high"):
+            extra["enable_thinking"] = True
+        try:
+            encoded = apply_tmpl(list(messages), **kwargs, **extra)
+        except TypeError:
+            encoded = apply_tmpl(list(messages), **kwargs)
+        if isinstance(encoded, Mapping) and "input_ids" in encoded:
+            encoded = encoded["input_ids"]
+        elif hasattr(encoded, "input_ids"):
+            encoded = encoded.input_ids
+        if isinstance(encoded, Sequence) and not isinstance(encoded, (str, bytes)):
+            if encoded and isinstance(encoded[0], Sequence) and not isinstance(
+                encoded[0], (str, bytes)
+            ):
+                return [int(t) for t in encoded[0]]
+            return [int(t) for t in encoded]
+
+    rendered = "\n".join(
+        f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages
+    ) + "\nassistant: "
+    return [int(t) for t in tokenizer.encode(rendered)]
+
+
+def _collect_local_mlx_env_episodes(
+    trainer: Any,
+    env: Any,
+    task: Any,
+    *,
+    group_size: int,
+    max_completion_tokens: int,
+    max_seq_len: int,
+    chunk_size: int,
+    temperature: float,
+    top_p: float,
+    reasoning_effort: str | None,
+    step_idx: int,
+) -> list[Any]:
+    """Generate ``group_size`` local on-policy MLX rollouts for a built-in ``env:*`` task."""
+    import math as _math
+
+    import mlx.core as mx
+    import mlx_lm
+    from mlx_lm.sample_utils import make_sampler
+
+    from actuator.adapters.mlx.harness_rl import (
+        MLXRolloutEpisode,
+        chunked_sequence_logprobs,
+        collate_episodes_to_batch,
+    )
+
+    sampler = make_sampler(temp=float(temperature), top_p=float(top_p))
+    trainer.model.eval()
+    raw_episodes: list[MLXRolloutEpisode] = []
+    max_turns = max(1, int(getattr(env, "max_turns", 1))) if getattr(env, "multi_turn", False) else 1
+    task_id = str(getattr(task, "task_id", "") or f"task_{step_idx}")
+
+    for g_idx in range(max(1, int(group_size))):
+        state = env.reset(task)
+        try:
+            messages = list(task.to_messages())
+            ep_id = f"step{step_idx}_{task_id}_g{g_idx}"
+            segments: list[tuple[list[int], list[int]]] = []
+            total_tool_calls = 0
+            terminal_reward = 0.0
+            last_text = ""
+
+            for turn_idx in range(max_turns):
+                prompt_ids = _format_mlx_prompt_ids(trainer.tokenizer, messages, reasoning_effort)
+                if not prompt_ids:
+                    prompt_ids = [trainer.pad_token_id]
+                avail = int(max_seq_len) - len(prompt_ids)
+                if avail < 1:
+                    terminal_reward = float(env.score(state, last_text, task))
+                    break
+                gen_budget = min(int(max_completion_tokens), avail)
+                comp_ids: list[int] = []
+                text_parts: list[str] = []
+                for resp in mlx_lm.stream_generate(
+                    trainer.model,
+                    trainer.tokenizer,
+                    prompt=prompt_ids,
+                    max_tokens=gen_budget,
+                    sampler=sampler,
+                ):
+                    comp_ids.append(int(resp.token))
+                    text_parts.append(str(resp.text))
+                last_text = "".join(text_parts)
+                if comp_ids:
+                    segments.append((prompt_ids, comp_ids))
+                step_res = env.step(state, last_text)
+                total_tool_calls += len(step_res.tool_results or ())
+                if step_res.done or turn_idx + 1 >= max_turns:
+                    terminal_reward = (
+                        float(step_res.reward)
+                        if step_res.done
+                        else float(env.score(state, last_text, task))
+                    )
+                    break
+                messages.append({"role": "assistant", "content": last_text})
+                messages.append({"role": "user", "content": str(step_res.observation)})
+        finally:
+            env.close_episode(state)
+
+        is_ok = _math.isfinite(terminal_reward)
+        corr_val = float(terminal_reward) if is_ok else 0.0
+        for seg_idx, (p_ids, c_ids) in enumerate(segments):
+            is_last = seg_idx == len(segments) - 1
+            raw_episodes.append(
+                MLXRolloutEpisode(
+                    prompt_ids=tuple(p_ids),
+                    completion_ids=tuple(c_ids),
+                    old_logprobs=(),
+                    correctness=corr_val if is_last else 0.0,
+                    n_tool_calls=total_tool_calls,
+                    ok=is_ok,
+                    episode_id=ep_id,
+                    segment_idx=seg_idx,
+                    group_id=task_id,
+                    metadata={"task_id": task_id},
+                )
+            )
+
+    if not raw_episodes:
+        return []
+
+    tokens, prompt_lens, seq_lens, _ = collate_episodes_to_batch(
+        raw_episodes,
+        max_seq_len=max_seq_len,
+        pad_token_id=trainer.pad_token_id,
+    )
+    old_lps, _mask = chunked_sequence_logprobs(
+        trainer.model,
+        tokens,
+        prompt_lens,
+        chunk_size=chunk_size,
+        seq_lens=seq_lens,
+        use_checkpoint=False,
+    )
+    old_lps = mx.stop_gradient(old_lps)
+    mx.eval(old_lps)
+    old_lps_py = old_lps.tolist()
+
+    scored_episodes: list[MLXRolloutEpisode] = []
+    for idx, (ep, p_len, s_len) in enumerate(
+        zip(raw_episodes, prompt_lens, seq_lens, strict=True)
+    ):
+        eff_c = max(0, s_len - p_len)
+        seg_old = tuple(
+            float(x) for x in old_lps_py[idx][p_len - 1 : p_len - 1 + eff_c]
+        )
+        scored_episodes.append(
+            MLXRolloutEpisode(
+                prompt_ids=ep.prompt_ids[:p_len],
+                completion_ids=ep.completion_ids[:eff_c],
+                old_logprobs=seg_old,
+                correctness=ep.correctness,
+                n_tool_calls=ep.n_tool_calls,
+                ok=ep.ok,
+                infra_error=ep.infra_error,
+                guard_blocks=ep.guard_blocks,
+                episode_id=ep.episode_id,
+                segment_idx=ep.segment_idx,
+                group_id=ep.group_id,
+                metadata=dict(ep.metadata),
+            )
+        )
+    return scored_episodes
+
+
+def _enforce_mlx_split_hygiene(
+    step_id: str,
+    batches: Sequence[Sequence[Any]],
+    split_ref: Any,
+) -> None:
+    """Fail closed if any MLX episode intersects held-out ``dev``/``test`` or leaves ``train_ids``."""
+    train_ids = {str(x) for x in (getattr(split_ref, "train_ids", ()) or ()) if str(x).strip()}
+    dev_ids = {str(x) for x in (getattr(split_ref, "dev_ids", ()) or ()) if str(x).strip()}
+    test_ids = {str(x) for x in (getattr(split_ref, "test_ids", ()) or ()) if str(x).strip()}
+    heldout = dev_ids | test_ids
+
+    for batch in batches:
+        for ep in batch:
+            if isinstance(ep, Mapping):
+                raw_gid = ep.get("group_id")
+                raw_tid = ep.get("task_id")
+                raw_meta = ep.get("metadata")
+            else:
+                raw_gid = getattr(ep, "group_id", None)
+                raw_tid = getattr(ep, "task_id", None)
+                raw_meta = getattr(ep, "metadata", None)
+            meta_tid = raw_meta.get("task_id") if isinstance(raw_meta, Mapping) else None
+            cand_ids = [
+                str(x).strip()
+                for x in (raw_tid, meta_tid, raw_gid)
+                if x is not None and str(x).strip()
+            ]
+            leaked = [cid for cid in cand_ids if cid in heldout]
+            if leaked:
+                raise ActuatorRefusal(
+                    f"Refusing MLX harness_adapter step {step_id!r}: episode task/group "
+                    f"{leaked[0]!r} intersects held-out dev/test split.",
+                    code="refused",
+                    facts={"step_id": step_id, "leaked_id": leaked[0]},
+                )
+            if train_ids and not any(cid in train_ids for cid in cand_ids):
+                raise ActuatorRefusal(
+                    f"Refusing MLX harness_adapter step {step_id!r}: episode task/group "
+                    f"{cand_ids[0] if cand_ids else '<none>'!r} is outside qualified train_ids.",
+                    code="refused",
+                    facts={"step_id": step_id, "episode_ids": cand_ids},
+                )
+
+
 def run_pipeline_recipe(
     pipeline: PipelineRecipe | str | Path,
     *,
@@ -8363,6 +9846,11 @@ def run_pipeline_recipe(
     hygiene_runner: Any | None = None,
     reflection_lm_fn: Any | None = None,
     proposer_fn: Any | None = None,
+    continuation_verifier: Any | None = None,
+    rewriter_fn: Any | None = None,
+    semantic_floor_guard: Any | None = None,
+    dev_evaluator: Any | None = None,
+    mlx_episodes: Any | None = None,
     reflection_model: str | None = None,
     reflection_api_base: str | None = None,
     llm_url: str | None = None,
@@ -8475,7 +9963,9 @@ def run_pipeline_recipe(
         from actuator.harness.refine import validate_reflection_credentials
 
         for refl_step in enabled_steps:
-            if refl_step.kind in ("harness_refine", "coopt"):
+            if refl_step.kind in ("harness_refine", "coopt", "skillopt_sleep") or (
+                refl_step.kind == "trace_repair" and rewriter_fn is None
+            ):
                 refl_cfg = _resolve_reflection_lm_config(
                     refl_step.config,
                     reflection_model=reflection_model,
@@ -8497,7 +9987,8 @@ def run_pipeline_recipe(
         for s in enabled_steps
     )
     has_shared_vllm_train = step_executor is None and any(
-        (s.kind in TRAINING_RECIPE_KINDS or s.kind == "coopt")
+        s.kind != "mopd"
+        and (s.kind in TRAINING_RECIPE_KINDS or s.kind == "coopt")
         and (
             str(s.config.get("execution_mode") or "").strip().lower() == "shared_vllm_async"
             or str(((s.recipe or {}).get("training") or {}).get("vllm_mode") or "").strip().lower()
@@ -8758,6 +10249,18 @@ def run_pipeline_recipe(
                 _phase(run_dir, res.kind, "done")
 
         synthesized_tasks_dir: Path | None = None
+        acl_filtered_path: Path | None = None
+        company_brain_dataset_path: Path | None = None
+        company_brain_skill_cards_dir: Path | None = None
+        company_brain_provenance: dict[str, Any] = {
+            "source_doc_shas": [],
+            "mode": None,
+            "target_acl_scope": None,
+            "store_dir": None,
+            "out_dir": None,
+            "manifest_paths": [],
+        }
+        has_company_brain_provenance = False
         hygiene_report: Any | None = None
         split_obj: Any | None = None
         latest_adapter_path: Path | None = None
@@ -8789,6 +10292,18 @@ def run_pipeline_recipe(
                         "dataset='$task_synth' requires a prior task_synth step to have completed."
                     )
                 return f"local:{synthesized_tasks_dir}"
+            if text == "$acl_filter":
+                if acl_filtered_path is None:
+                    raise FlowError(
+                        "dataset='$acl_filter' requires a prior acl_filter step to have completed."
+                    )
+                return str(acl_filtered_path)
+            if text == "$company_brain":
+                if company_brain_dataset_path is None:
+                    raise FlowError(
+                        "dataset='$company_brain' requires a prior company_brain step to have completed."
+                    )
+                return str(company_brain_dataset_path)
             if text:
                 return text
             if fallback:
@@ -8975,6 +10490,295 @@ def run_pipeline_recipe(
             step_t0 = time.perf_counter()
             _record_step_running(step_idx, step, step_dir)
             _say(verbose, f"step {step.id} ({step.kind}) starting")
+
+            if step.kind == "acl_filter":
+                from actuator.company_brain import filter_dataset_by_acl
+
+                dataset_spec = _resolve_step_dataset_spec(step.config.get("dataset"))
+                if not dataset_spec:
+                    raise FlowError(f"Step {step.id!r} (acl_filter) requires config.dataset.")
+                out_path = (
+                    Path(str(step.config["out_path"])).expanduser()
+                    if step.config.get("out_path")
+                    else step_dir / "acl_filtered.jsonl"
+                )
+                raw_target_acl = str(
+                    step.config.get("target_acl_scope")
+                    or loaded.effective_acl_scope(step)
+                    or "org:public"
+                ).strip()
+                target_acl = _normalize_brain_scope(raw_target_acl)
+                raw_source_acl = step.config.get("source_acl_scope")
+                normalized_source_acl = (
+                    _normalize_brain_scope(str(raw_source_acl))
+                    if raw_source_acl is not None and str(raw_source_acl).strip()
+                    else None
+                )
+                mode = str(step.config.get("mode") or "brightendata").strip().lower()
+                require_weight_eligible = bool(step.config.get("weight_eligible", True))
+                raw_allow_cls = step.config.get("allow_classifications")
+                allow_cls: tuple[str, ...] | None = None
+                if isinstance(raw_allow_cls, str):
+                    allow_cls = tuple(c.strip() for c in raw_allow_cls.split(",") if c.strip())
+                elif isinstance(raw_allow_cls, Sequence) and not isinstance(raw_allow_cls, (str, bytes)):
+                    allow_cls = tuple(str(c).strip() for c in raw_allow_cls if str(c).strip())
+                filter_res = filter_dataset_by_acl(
+                    dataset_spec,
+                    out_path,
+                    target_acl_scope=target_acl,
+                    source_acl_scope=normalized_source_acl,
+                    mode=mode,
+                    require_weight_eligible=require_weight_eligible,
+                    allow_classifications=allow_cls,
+                )
+                acl_filtered_path = Path(str(filter_res.get("out_path") or out_path))
+                report_path = Path(
+                    str(filter_res.get("report_path") or (step_dir / "acl_filter_report.json"))
+                )
+                if not report_path.is_file():
+                    report_path = step_dir / "acl_filter_report.json"
+                    _write_json_atomic(report_path, dict(filter_res))
+                artifacts[(step.id, "acl_filtered_dataset")] = acl_filtered_path
+                objects[(step.id, "acl_filtered_dataset")] = filter_res
+                has_downstream_consumer = any(
+                    _step_uses_acl_filter_placeholder(rem)
+                    or any(
+                        isinstance(ref, StageArtifactRef) and ref.from_step == step.id
+                        for ref in rem.inputs.values()
+                    )
+                    for rem in enabled_steps[step_idx + 1 :]
+                )
+                kept_rows = int(filter_res.get("kept", filter_res.get("kept_rows", 0)))
+                dropped_rows = int(filter_res.get("dropped", filter_res.get("dropped_rows", 0)))
+                if kept_rows == 0 and has_downstream_consumer:
+                    raise FlowError(
+                        f"Step {step.id!r} (acl_filter) kept 0 rows for target_acl_scope={target_acl!r} "
+                        f"(dropped={dropped_rows}); downstream steps depending on $acl_filter cannot proceed. "
+                        f"Inspect {report_path}."
+                    )
+                acl_source_shas = list(
+                    dict.fromkeys(
+                        str(s).strip().lower()
+                        for s in (filter_res.get("source_doc_shas") or ())
+                        if isinstance(s, str) and s.strip()
+                    )
+                )
+                acl_out_dir = str(acl_filtered_path.parent.resolve())
+                has_company_brain_provenance = True
+                company_brain_provenance["source_doc_shas"] = list(
+                    dict.fromkeys([*company_brain_provenance["source_doc_shas"], *acl_source_shas])
+                )
+                if company_brain_provenance["mode"] is None:
+                    company_brain_provenance["mode"] = mode
+                if company_brain_provenance["target_acl_scope"] is None:
+                    company_brain_provenance["target_acl_scope"] = target_acl
+                if company_brain_provenance["out_dir"] is None:
+                    company_brain_provenance["out_dir"] = acl_out_dir
+                resolved_report = str(report_path.resolve())
+                if resolved_report not in company_brain_provenance["manifest_paths"]:
+                    company_brain_provenance["manifest_paths"].append(resolved_report)
+                elapsed = time.perf_counter() - step_t0
+                acl_metrics: dict[str, Any] = {
+                    "kept": kept_rows,
+                    "dropped": dropped_rows,
+                    "target_acl_scope": target_acl,
+                    "mode": mode,
+                    "source_doc_shas": list(acl_source_shas),
+                    "store_dir": None,
+                    "out_dir": acl_out_dir,
+                }
+                if normalized_source_acl is not None:
+                    acl_metrics["source_acl_scope"] = normalized_source_acl
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="acl_filtered_dataset",
+                        artifact_path=acl_filtered_path,
+                        receipt_path=report_path,
+                        metrics=acl_metrics,
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"kept {kept_rows} row(s), dropped {dropped_rows} for {target_acl}",
+                    )
+                )
+                continue
+
+            if step.kind == "company_brain":
+                from actuator.company_brain import (
+                    company_brain_consolidate,
+                    company_brain_ingest,
+                )
+
+                store_dir = (
+                    Path(str(step.config["store"])).expanduser()
+                    if step.config.get("store")
+                    else step_dir / "brain_store"
+                )
+                out_dir_step = (
+                    Path(str(step.config["out_dir"])).expanduser()
+                    if step.config.get("out_dir")
+                    else step_dir / "consolidated"
+                )
+                mode = str(step.config.get("mode") or "brightendata").strip().lower()
+                raw_target_acl = str(
+                    step.config.get("target_acl_scope")
+                    or loaded.effective_acl_scope(step)
+                    or "org:public"
+                ).strip()
+                target_acl = _normalize_brain_scope(raw_target_acl)
+                raw_source_acl = step.config.get("source_acl_scope")
+                normalized_source_acl = (
+                    _normalize_brain_scope(str(raw_source_acl))
+                    if raw_source_acl is not None and str(raw_source_acl).strip()
+                    else None
+                )
+                source_spec = step.config.get("source") or step.config.get("dataset")
+                ingest_res: dict[str, Any] | None = None
+                if source_spec:
+                    resolved_src = _resolve_step_dataset_spec(source_spec)
+                    ingest_res = company_brain_ingest(
+                        store_dir,
+                        resolved_src,
+                        acl_scope=normalized_source_acl,
+                        classification=step.config.get("classification"),
+                        weight_eligible=step.config.get("weight_eligible"),
+                        scrub_secrets=bool(step.config.get("scrub_secrets", True)),
+                    )
+                raw_write_cost = step.config.get("write_cost_tokens")
+                cons_res = company_brain_consolidate(
+                    store_dir,
+                    out_dir_step,
+                    mode=mode,
+                    target_acl_scope=target_acl,
+                    dry_run=False,
+                    write_cost_tokens=int(raw_write_cost) if raw_write_cost is not None else None,
+                )
+                rows_path = Path(
+                    str(
+                        cons_res.get("rows_path")
+                        or cons_res.get("consolidation_rows_path")
+                        or (out_dir_step / "consolidation_rows.jsonl")
+                    )
+                )
+                manifest_path = Path(
+                    str(
+                        cons_res.get("manifest_path")
+                        or (out_dir_step / "consolidation_manifest.json")
+                    )
+                )
+                if not manifest_path.is_file():
+                    manifest_path = step_dir / "consolidation_manifest.json"
+                    _write_json_atomic(manifest_path, dict(cons_res))
+                company_brain_dataset_path = rows_path
+                raw_skills_dir = cons_res.get("skill_cards_dir")
+                company_brain_skill_cards_dir = (
+                    Path(str(raw_skills_dir)).expanduser() if raw_skills_dir else None
+                )
+                artifacts[(step.id, "company_brain_dataset")] = rows_path
+                objects[(step.id, "company_brain_dataset")] = cons_res
+                has_downstream_consumer = any(
+                    _step_uses_company_brain_placeholder(rem)
+                    or any(
+                        isinstance(ref, StageArtifactRef) and ref.from_step == step.id
+                        for ref in rem.inputs.values()
+                    )
+                    for rem in enabled_steps[step_idx + 1 :]
+                )
+                eligible_count = int(
+                    cons_res.get(
+                        "eligible_doc_count",
+                        cons_res.get(
+                            "eligible_rows",
+                            cons_res.get("rows_written", cons_res.get("eligible_docs", 0)),
+                        ),
+                    )
+                )
+                if eligible_count == 0 and has_downstream_consumer:
+                    raise FlowError(
+                        f"Step {step.id!r} (company_brain) produced 0 eligible rows for "
+                        f"target_acl_scope={target_acl!r} (mode={mode!r}); downstream steps "
+                        f"depending on $company_brain cannot proceed. Inspect {manifest_path}."
+                    )
+                cb_source_shas = list(
+                    dict.fromkeys(
+                        str(s).strip().lower()
+                        for s in (
+                            cons_res.get("source_doc_shas")
+                            or cons_res.get("eligible_doc_shas")
+                            or ()
+                        )
+                        if isinstance(s, str) and s.strip()
+                    )
+                )
+                resolved_store_str = str(
+                    Path(str(cons_res.get("store_dir") or store_dir)).expanduser().resolve()
+                )
+                resolved_out_str = str(
+                    Path(str(cons_res.get("out_dir") or out_dir_step)).expanduser().resolve()
+                )
+                has_company_brain_provenance = True
+                company_brain_provenance["source_doc_shas"] = list(
+                    dict.fromkeys([*company_brain_provenance["source_doc_shas"], *cb_source_shas])
+                )
+                company_brain_provenance["mode"] = mode
+                company_brain_provenance["target_acl_scope"] = target_acl
+                company_brain_provenance["store_dir"] = resolved_store_str
+                company_brain_provenance["out_dir"] = resolved_out_str
+                resolved_manifest = str(manifest_path.resolve())
+                if resolved_manifest not in company_brain_provenance["manifest_paths"]:
+                    company_brain_provenance["manifest_paths"].append(resolved_manifest)
+                elapsed = time.perf_counter() - step_t0
+                cb_metrics: dict[str, Any] = {
+                    "mode": mode,
+                    "target_acl_scope": target_acl,
+                    "eligible_doc_count": eligible_count,
+                    "store_dir": resolved_store_str,
+                    "out_dir": resolved_out_str,
+                    "source_doc_shas": list(cb_source_shas),
+                }
+                if normalized_source_acl is not None:
+                    cb_metrics["source_acl_scope"] = normalized_source_acl
+                if ingest_res is not None:
+                    cb_metrics["ingested"] = ingest_res.get(
+                        "ingested", ingest_res.get("docs_ingested", 0)
+                    )
+                if "excluded_doc_count" in cons_res:
+                    cb_metrics["excluded_doc_count"] = cons_res["excluded_doc_count"]
+                if "estimated_write_tokens" in cons_res:
+                    cb_metrics["estimated_write_tokens"] = cons_res["estimated_write_tokens"]
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="company_brain_dataset",
+                        artifact_path=rows_path,
+                        receipt_path=manifest_path,
+                        metrics=cb_metrics,
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"{eligible_count} eligible row(s) consolidated ({mode}, {target_acl})",
+                    )
+                )
+                continue
 
             if step.kind == "task_synth":
                 from actuator.harness.task_synth import synthesize_tasks
@@ -9346,8 +11150,1013 @@ def run_pipeline_recipe(
                 )
                 continue
 
+            if step.kind == "trace_repair":
+                from actuator.harness.trace_repair import (
+                    DEFAULT_CONTINUATIONS,
+                    DEFAULT_MIN_PASSES,
+                    MAX_PASSING_CAP,
+                    MAX_REPAIRED_CAP,
+                    TraceRepairConfig,
+                    build_trace_repair_dataset,
+                )
+                from actuator.harness.traces import load_traces
+
+                trace_src = (
+                    _resolve_artifact_path(step, "traces", "traces")
+                    or step.config.get("traces")
+                    or step.config.get("dataset")
+                    or step.config.get("source")
+                )
+                if trace_src is None or not str(trace_src).strip():
+                    raise ActuatorRefusal(
+                        f"Step {step.id!r} (trace_repair) requires a trace source via "
+                        "inputs.traces or config.traces / config.dataset.",
+                        code="refused",
+                    )
+                trace_fmt = str(step.config.get("trace_format") or step.config.get("format") or "auto")
+                default_acl = str(
+                    step.config.get("source_acl_scope")
+                    or step.config.get("data_acl_scope")
+                    or step.config.get("dataset_acl_scope")
+                    or loaded.effective_acl_scope(step)
+                )
+                default_elig = bool(step.config.get("weight_eligible", False))
+                loaded_traces = load_traces(
+                    Path(str(trace_src)).expanduser(),
+                    format=trace_fmt,
+                    acl_scope=default_acl,
+                    weight_eligible=default_elig,
+                )
+                refl_cfg = _resolve_reflection_lm_config(
+                    step.config,
+                    reflection_model=reflection_model,
+                    reflection_api_base=reflection_api_base,
+                )
+                verif_mode_raw = str(step.config.get("verification_mode") or "verified").strip()
+                verif_mode: Any = (
+                    "unverified_offline"
+                    if verif_mode_raw == "unverified_offline"
+                    else verif_mode_raw
+                )
+                passing_strat_raw = str(step.config.get("passing_turn_strategy") or "last").strip()
+                passing_strat: Any = (
+                    "random" if passing_strat_raw == "random" else passing_strat_raw
+                )
+                repair_cfg = TraceRepairConfig(
+                    max_repaired=int(step.config.get("max_repaired", MAX_REPAIRED_CAP)),
+                    max_passing=int(step.config.get("max_passing", MAX_PASSING_CAP)),
+                    n_continuations=int(step.config.get("n_continuations", DEFAULT_CONTINUATIONS)),
+                    min_passes=int(step.config.get("min_passes", DEFAULT_MIN_PASSES)),
+                    verification_mode=verif_mode,
+                    require_weight_eligible=bool(step.config.get("require_weight_eligible", True)),
+                    allow_public_without_flag=bool(
+                        step.config.get("allow_public_without_flag", True)
+                    ),
+                    passing_turn_strategy=passing_strat,
+                    seed=int(step.config.get("seed", loaded.run.seed)),
+                    reflection_lm=refl_cfg,
+                    max_reflection_calls=(
+                        int(step.config["max_reflection_calls"])
+                        if step.config.get("max_reflection_calls") is not None
+                        else None
+                    ),
+                    max_wall_seconds=(
+                        float(step.config["max_wall_seconds"])
+                        if step.config.get("max_wall_seconds") is not None
+                        else None
+                    ),
+                )
+                from actuator.recipes.stages import (
+                    acl_allows_target,
+                    intersect_acl_scopes,
+                    validate_acl_scope,
+                )
+
+                try:
+                    target_acl = validate_acl_scope(
+                        str(
+                            step.config.get("target_acl_scope")
+                            or step.config.get("output_acl_scope")
+                            or loaded.effective_acl_scope(step)
+                        )
+                    )
+                except ValueError as exc:
+                    raise ActuatorRefusal(str(exc), code="refused") from None
+                if loaded_traces:
+                    try:
+                        trace_acls = [validate_acl_scope(t.acl_scope) for t in loaded_traces]
+                    except ValueError as exc:
+                        raise ActuatorRefusal(str(exc), code="refused") from None
+                    pre_shared_acl = intersect_acl_scopes(trace_acls)
+                    if pre_shared_acl is None:
+                        distinct = sorted(set(trace_acls))
+                        raise ActuatorRefusal(
+                            f"Refusing trace_repair step {step.id!r}: incompatible ACL scopes "
+                            f"({', '.join(distinct)}).",
+                            code="refused",
+                            facts={"acl_scopes": distinct},
+                        )
+                    if not acl_allows_target(pre_shared_acl, target_acl):
+                        raise ActuatorRefusal(
+                            f"Refusing trace_repair step {step.id!r}: trace data at ACL scope "
+                            f"{pre_shared_acl!r} cannot be widened to target ACL scope {target_acl!r}.",
+                            code="refused",
+                            facts={"data_acl_scope": pre_shared_acl, "target_acl_scope": target_acl},
+                        )
+                out_jsonl = (
+                    Path(str(step.config["out"])).expanduser()
+                    if step.config.get("out")
+                    else step_dir / "trace_repair.jsonl"
+                )
+                summary = build_trace_repair_dataset(
+                    loaded_traces,
+                    out_jsonl,
+                    config=repair_cfg,
+                    continuation_verifier=continuation_verifier,
+                    rewriter_fn=rewriter_fn,
+                    reflection_lm_fn=reflection_lm_fn,
+                )
+                effective_repair_acl = validate_acl_scope(summary.effective_acl_scope)
+                if not acl_allows_target(effective_repair_acl, target_acl):
+                    with contextlib.suppress(OSError):
+                        summary.out_path.unlink()
+                    raise ActuatorRefusal(
+                        f"Refusing trace_repair step {step.id!r}: repaired dataset at ACL scope "
+                        f"{effective_repair_acl!r} cannot be widened to target ACL scope {target_acl!r}.",
+                        code="refused",
+                        facts={
+                            "data_acl_scope": effective_repair_acl,
+                            "target_acl_scope": target_acl,
+                        },
+                    )
+                manifest_payload = {
+                    **summary.to_dict(),
+                    "step_id": step.id,
+                    "source": str(trace_src),
+                    "trace_format": trace_fmt,
+                    "input_trace_count": len(loaded_traces),
+                }
+                _write_json_atomic(step_dir / "trace_repair_manifest.json", manifest_payload)
+                artifacts[(step.id, "traces")] = summary.out_path
+                objects[(step.id, "traces")] = summary
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="traces",
+                        artifact_path=summary.out_path,
+                        metrics=manifest_payload,
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"repaired={summary.repaired_count} passing={summary.passing_count}",
+                    )
+                )
+                continue
+
+            if step.kind == "trace_sft":
+                import importlib.util as _importlib_util
+
+                from actuator.data import rows as data_rows
+                from actuator.harness.traces import export_trace_sft_jsonl, load_traces
+                from actuator.recipes.hardware import detect as _detect_hw
+
+                upstream_obj = _resolve_input(step, "traces", "traces")
+                trace_path_ref = _resolve_artifact_path(step, "traces", "traces")
+                raw_source = (
+                    trace_path_ref
+                    or step.config.get("traces")
+                    or step.config.get("dataset")
+                    or step.config.get("source")
+                    or ((step.recipe or {}).get("transform") or {}).get("dataset")
+                )
+                if raw_source is None or not str(raw_source).strip():
+                    raise ActuatorRefusal(
+                        f"Step {step.id!r} (trace_sft) requires a trace or repaired JSONL dataset "
+                        "via inputs.traces or config.traces / config.dataset.",
+                        code="refused",
+                    )
+                src_path = Path(str(raw_source)).expanduser()
+                req_weight_elig = bool(step.config.get("require_weight_eligible", True))
+                allow_pub = bool(step.config.get("allow_public_without_flag", True))
+                is_repaired_pc = (
+                    hasattr(upstream_obj, "repaired_count") and hasattr(upstream_obj, "out_path")
+                ) or _is_prompt_completion_jsonl(src_path)
+
+                from actuator.recipes.stages import acl_allows_target, validate_acl_scope
+
+                try:
+                    target_acl = validate_acl_scope(
+                        str(
+                            step.config.get("target_acl_scope")
+                            or step.config.get("output_acl_scope")
+                            or loaded.effective_acl_scope(step)
+                        )
+                    )
+                except ValueError as exc:
+                    raise ActuatorRefusal(str(exc), code="refused") from None
+
+                export_meta: dict[str, Any] = {}
+                if is_repaired_pc:
+                    sft_jsonl_path = (
+                        Path(upstream_obj.out_path)
+                        if hasattr(upstream_obj, "out_path")
+                        else src_path
+                    )
+                    validated_sft = data_rows.validate(sft_jsonl_path, kind="sft")
+                    if validated_sft.shape != "prompt-completion":
+                        raise ActuatorRefusal(
+                            f"Step {step.id!r} (trace_sft) expected prompt-completion rows in "
+                            f"{sft_jsonl_path}, got {validated_sft.shape!r}.",
+                            code="refused",
+                        )
+                    shared_acl = _enforce_jsonl_acl_and_eligibility(
+                        sft_jsonl_path,
+                        require_weight_eligible=req_weight_elig,
+                        allow_public_without_flag=allow_pub,
+                    )
+                    raw_effective_acl = (
+                        shared_acl
+                        or getattr(upstream_obj, "effective_acl_scope", None)
+                        or step.config.get("source_acl_scope")
+                        or step.config.get("data_acl_scope")
+                        or step.config.get("dataset_acl_scope")
+                        or target_acl
+                    )
+                    try:
+                        effective_data_acl = validate_acl_scope(str(raw_effective_acl))
+                    except ValueError as exc:
+                        raise ActuatorRefusal(str(exc), code="refused") from None
+                    if not acl_allows_target(effective_data_acl, target_acl):
+                        raise ActuatorRefusal(
+                            f"Refusing trace_sft step {step.id!r}: dataset at ACL scope "
+                            f"{effective_data_acl!r} cannot be widened to target ACL scope {target_acl!r}.",
+                            code="refused",
+                            facts={
+                                "data_acl_scope": effective_data_acl,
+                                "target_acl_scope": target_acl,
+                            },
+                        )
+                    export_meta = {
+                        "dataset_shape": validated_sft.shape,
+                        "row_count": len(validated_sft.rows),
+                        "effective_acl_scope": effective_data_acl,
+                    }
+                else:
+                    trace_fmt = str(
+                        step.config.get("trace_format") or step.config.get("format") or "auto"
+                    )
+                    default_acl = str(
+                        step.config.get("source_acl_scope")
+                        or step.config.get("data_acl_scope")
+                        or step.config.get("dataset_acl_scope")
+                        or target_acl
+                    )
+                    default_elig = bool(step.config.get("weight_eligible", False))
+                    raw_traces = load_traces(
+                        src_path,
+                        format=trace_fmt,
+                        acl_scope=default_acl,
+                        weight_eligible=default_elig,
+                    )
+                    exp_summary = export_trace_sft_jsonl(
+                        raw_traces,
+                        step_dir / "trace_sft.jsonl",
+                        include_failed=bool(step.config.get("include_failed", False)),
+                        require_weight_eligible=req_weight_elig,
+                        allow_public_without_flag=allow_pub,
+                    )
+                    sft_jsonl_path = exp_summary.out_path
+                    try:
+                        effective_data_acl = validate_acl_scope(exp_summary.effective_acl_scope)
+                    except ValueError as exc:
+                        raise ActuatorRefusal(str(exc), code="refused") from None
+                    if not acl_allows_target(effective_data_acl, target_acl):
+                        with contextlib.suppress(OSError):
+                            sft_jsonl_path.unlink()
+                        raise ActuatorRefusal(
+                            f"Refusing trace_sft step {step.id!r}: trace data at ACL scope "
+                            f"{effective_data_acl!r} cannot be widened to target ACL scope {target_acl!r}.",
+                            code="refused",
+                            facts={
+                                "data_acl_scope": effective_data_acl,
+                                "target_acl_scope": target_acl,
+                            },
+                        )
+                    validated_sft = data_rows.validate(sft_jsonl_path, kind="sft")
+                    export_meta = {
+                        **exp_summary.to_dict(),
+                        "dataset_shape": validated_sft.shape,
+                        "row_count": len(validated_sft.rows),
+                        "effective_acl_scope": effective_data_acl,
+                    }
+
+                sft_body: dict[str, Any] = dict(step.recipe or {})
+                sft_transform = dict(sft_body.get("transform") or {})
+                sft_transform["kind"] = "sft"
+                sft_transform["dataset"] = str(sft_jsonl_path)
+                sft_transform["acl_scope"] = effective_data_acl
+                sft_body["transform"] = sft_transform
+                sft_training = dict(sft_body.get("training") or {})
+                if validated_sft.shape == "prompt-completion":
+                    # Conversational prompt+completion rows mask the entire prompt via TRL
+                    # completion_only_loss=True and MLX mask_prompt=True; keep assistant_only_loss off.
+                    sft_training["assistant_only_loss"] = False
+                if (
+                    "engine" not in sft_training
+                    and not step.config.get("engine")
+                    and _detect_hw().kind == "mps"
+                    and _importlib_util.find_spec("mlx_lm") is not None
+                    and not sft_body.get("control")
+                    and not bool((sft_body.get("eval") or {}).get("canary"))
+                    and not sft_training.get("select_best")
+                ):
+                    sft_training["engine"] = "mlx"
+                if sft_training:
+                    sft_body["training"] = sft_training
+                sft_body.setdefault("budget", {"epochs": 1})
+                sft_step = step.model_copy(update={"recipe": sft_body})
+                compiled_sft = _compile_pipeline_step_recipe(
+                    loaded,
+                    sft_step,
+                    parent_out=run_dir,
+                )
+                sub_res = _execute_training_step(
+                    compiled_sft,
+                    step_dir,
+                    step_executor=step_executor,
+                    shared_vllm_url=None,
+                    gpus=gpus,
+                    verbose=verbose,
+                )
+                art_kind: Any = (
+                    "adapter"
+                    if (compiled_sft.lora is not None and compiled_sft.export_mode == "adapter")
+                    else "merged"
+                )
+                if sub_res.exit_code == EXIT_OK and sub_res.artifact_path is not None:
+                    artifacts[(step.id, art_kind)] = sub_res.artifact_path
+                    if art_kind == "adapter":
+                        latest_adapter_path = sub_res.artifact_path
+                elapsed = time.perf_counter() - step_t0
+                step_failed = sub_res.exit_code != EXIT_OK
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="failed" if step_failed else "ok",
+                        artifact_kind=art_kind,
+                        artifact_path=sub_res.artifact_path,
+                        receipt_path=sub_res.receipt_path,
+                        metrics={
+                            "verdict": sub_res.verdict,
+                            "exit_code": sub_res.exit_code,
+                            **export_meta,
+                        },
+                        elapsed_s=elapsed,
+                        error=(
+                            f"Training step {step.id!r} exited with code {sub_res.exit_code}."
+                            if step_failed
+                            else None
+                        ),
+                    ),
+                    step_dir,
+                )
+                stage_records.append(StageRecord(step.id, sub_res.verdict, elapsed, step.kind))
+                if step_failed:
+                    for rem_idx in range(step_idx + 1, len(enabled_steps)):
+                        rem = enabled_steps[rem_idx]
+                        rem_dir = run_dir / "steps" / rem.id
+                        rem_dir.mkdir(parents=True, exist_ok=True)
+                        _record_step_done(
+                            rem_idx,
+                            StepExecutionResult(
+                                step_id=rem.id,
+                                kind=rem.kind,
+                                status="skipped",
+                                error=f"Skipped because prior step {step.id!r} failed.",
+                            ),
+                            rem_dir,
+                            emit_phase=False,
+                        )
+                        stage_records.append(
+                            StageRecord(rem.id, "skipped", 0.0, f"skipped after {step.id} failed")
+                        )
+                    break
+                continue
+
+            if step.kind == "skillopt_sleep":
+                from actuator.eval.stats import ALPHA
+                from actuator.harness.contracts import (
+                    HarnessSurface,
+                    MDEEstimate,
+                    QualifiedTaskSplit,
+                )
+                from actuator.harness.qualify import compute_split_digest
+                from actuator.harness.refine import (
+                    DEFAULT_SKILL_MAX_TOKENS,
+                    DEFAULT_SKILL_MIN_TOKENS,
+                )
+                from actuator.harness.skillopt_sleep import (
+                    SkillOptSleepConfig,
+                    run_skillopt_sleep,
+                )
+                from actuator.harness.traces import load_traces
+
+                trace_src = (
+                    _resolve_artifact_path(step, "traces", "traces")
+                    or step.config.get("traces")
+                    or step.config.get("dataset")
+                    or step.config.get("source")
+                )
+                if trace_src is None or not str(trace_src).strip():
+                    raise ActuatorRefusal(
+                        f"Step {step.id!r} (skillopt_sleep) requires a trace source via "
+                        "inputs.traces or config.traces / config.dataset.",
+                        code="refused",
+                    )
+                trace_fmt = str(step.config.get("trace_format") or step.config.get("format") or "auto")
+                default_acl = str(
+                    step.config.get("source_acl_scope")
+                    or step.config.get("data_acl_scope")
+                    or loaded.effective_acl_scope(step)
+                )
+                default_elig = bool(step.config.get("weight_eligible", False))
+                sleep_traces = load_traces(
+                    Path(str(trace_src)).expanduser(),
+                    format=trace_fmt,
+                    acl_scope=default_acl,
+                    weight_eligible=default_elig,
+                )
+
+                proposal_only_flag = bool(step.config.get("proposal_only", False))
+                split_in = _resolve_input(step, "split", "qualified_split") or split_obj
+                if isinstance(split_in, Path) and split_in.is_file():
+                    split_in = QualifiedTaskSplit.from_dict(
+                        json.loads(split_in.read_text(encoding="utf-8"))
+                    )
+                if split_in is None and step.config.get("split"):
+                    cfg_split_path = Path(str(step.config["split"])).expanduser()
+                    if cfg_split_path.is_file():
+                        split_in = QualifiedTaskSplit.from_dict(
+                            json.loads(cfg_split_path.read_text(encoding="utf-8"))
+                        )
+                if split_in is None and any(
+                    step.config.get(k) is not None for k in ("train_ids", "dev_ids", "test_ids")
+                ):
+                    tr_ids = tuple(str(x) for x in (step.config.get("train_ids") or ()))
+                    dv_ids = tuple(str(x) for x in (step.config.get("dev_ids") or ()))
+                    te_ids = tuple(str(x) for x in (step.config.get("test_ids") or ()))
+                    split_in = QualifiedTaskSplit(
+                        dataset=str(trace_src),
+                        harness_name=str(step.config.get("harness") or loaded.harness or "offline"),
+                        base_model=str(step.config.get("model") or loaded.model or "offline"),
+                        train_ids=tr_ids,
+                        dev_ids=dv_ids,
+                        test_ids=te_ids,
+                        all_fail_ids=(),
+                        all_pass_ids=(),
+                        family_map={},
+                        median_passing_tool_calls={},
+                        split_digests={
+                            "train": compute_split_digest(tr_ids),
+                            "dev": compute_split_digest(dv_ids),
+                            "test": compute_split_digest(te_ids),
+                        },
+                        mde=MDEEstimate(
+                            n_test=len(te_ids),
+                            k_attempts=1,
+                            estimated_task_sd=0.0,
+                            mde_95=1.0,
+                            recommended_k=3,
+                            sufficient_power=False,
+                            note="offline SkillOpt-Sleep split",
+                        ),
+                    )
+                if split_in is None and proposal_only_flag:
+                    inferred_train = tuple(
+                        sorted({t.task_id for t in sleep_traces if t.task_id})
+                    )
+                    split_in = QualifiedTaskSplit(
+                        dataset=str(trace_src),
+                        harness_name=str(step.config.get("harness") or loaded.harness or "offline"),
+                        base_model=str(step.config.get("model") or loaded.model or "offline"),
+                        train_ids=inferred_train,
+                        dev_ids=(),
+                        test_ids=(),
+                        all_fail_ids=(),
+                        all_pass_ids=(),
+                        family_map={},
+                        median_passing_tool_calls={},
+                        split_digests={
+                            "train": compute_split_digest(inferred_train),
+                            "dev": compute_split_digest(()),
+                            "test": compute_split_digest(()),
+                        },
+                        mde=MDEEstimate(
+                            n_test=0,
+                            k_attempts=1,
+                            estimated_task_sd=0.0,
+                            mde_95=1.0,
+                            recommended_k=3,
+                            sufficient_power=False,
+                            note="proposal-only offline SkillOpt-Sleep split",
+                        ),
+                    )
+                if split_in is None:
+                    raise ActuatorRefusal(
+                        f"Step {step.id!r} (skillopt_sleep) requires a qualified_split input "
+                        "(or config.train_ids/dev_ids/test_ids), or proposal_only=True for "
+                        "offline inspection without promotion.",
+                        code="refused",
+                    )
+
+                skill_rel = str(step.config.get("skill_relative_path") or "skills/harness_skill.md")
+                allowlisted = tuple(
+                    step.config.get("editable_paths")
+                    or step.config.get("allowlisted_paths")
+                    or ("skills",)
+                )
+                if step.config.get("editable_root"):
+                    editable_root = Path(str(step.config["editable_root"])).expanduser().resolve()
+                else:
+                    editable_root = _bootstrap_editable_surface(step_dir, allowlisted)
+                    (editable_root / "skills").mkdir(parents=True, exist_ok=True)
+                if step.config.get("readonly_floor_paths"):
+                    floor_paths = tuple(str(p) for p in step.config["readonly_floor_paths"])
+                else:
+                    floor_split = step_dir / "floor_split.json"
+                    floor_split.write_text(
+                        json.dumps(split_in.to_dict(), indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8",
+                    )
+                    floor_paths = (str(floor_split),)
+
+                surface = HarnessSurface(
+                    editable_root=editable_root,
+                    allowlisted_paths=allowlisted,
+                    readonly_floor_paths=floor_paths,
+                )
+                refl_cfg = _resolve_reflection_lm_config(
+                    step.config,
+                    reflection_model=reflection_model,
+                    reflection_api_base=reflection_api_base,
+                )
+                raw_bench = step.config.get("benchmark_names") or ()
+                bench_tuple = (
+                    (str(raw_bench),)
+                    if isinstance(raw_bench, str)
+                    else tuple(str(b) for b in raw_bench)
+                )
+                sleep_cfg = SkillOptSleepConfig(
+                    skill_relative_path=skill_rel,
+                    skill_min_tokens=int(
+                        step.config.get("skill_min_tokens", DEFAULT_SKILL_MIN_TOKENS)
+                    ),
+                    skill_max_tokens=int(
+                        step.config.get(
+                            "skill_max_tokens",
+                            step.config.get("skill_token_budget", DEFAULT_SKILL_MAX_TOKENS),
+                        )
+                    ),
+                    max_clusters=int(step.config.get("max_clusters", 8)),
+                    min_cluster_size=int(step.config.get("min_cluster_size", 1)),
+                    max_iterations=int(step.config.get("max_iterations", 3)),
+                    max_reflection_calls=int(step.config.get("max_reflection_calls", 10)),
+                    max_wall_seconds=float(step.config.get("max_wall_seconds", 600.0)),
+                    baseline_noise_repeats=int(step.config.get("baseline_noise_repeats", 1)),
+                    min_noise_floor=float(step.config.get("min_noise_floor", 0.0)),
+                    target_acl_scope=str(
+                        step.config.get("target_acl_scope") or loaded.effective_acl_scope(step)
+                    ),
+                    allow_private_skills=bool(step.config.get("allow_private_skills", False)),
+                    require_weight_eligible=bool(step.config.get("require_weight_eligible", False)),
+                    allow_public_without_flag=bool(
+                        step.config.get("allow_public_without_flag", True)
+                    ),
+                    proposal_only=proposal_only_flag,
+                    require_statistical_significance=bool(
+                        step.config.get("require_statistical_significance", True)
+                    ),
+                    has_deterministic_verifier=bool(
+                        step.config.get("has_deterministic_verifier", True)
+                    ),
+                    alpha=float(step.config.get("alpha", ALPHA)),
+                    reflection_lm=refl_cfg,
+                    benchmark_names=bench_tuple,
+                )
+                sleep_res = run_skillopt_sleep(
+                    traces=sleep_traces,
+                    surface=surface,
+                    split=split_in,
+                    out_dir=step_dir,
+                    config=sleep_cfg,
+                    semantic_floor_guard=semantic_floor_guard,
+                    dev_evaluator=dev_evaluator,
+                    proposer_fn=proposer_fn,
+                    reflection_lm_fn=reflection_lm_fn,
+                )
+                report_path = step_dir / "sleep_report.json"
+                _write_json_atomic(report_path, sleep_res.to_dict())
+                patch_art = sleep_res.artifact
+                objects[(step.id, "harness_patch")] = patch_art
+                promoted_patch_ready = bool(sleep_res.promoted and patch_art.patch_dir.is_dir())
+                if promoted_patch_ready:
+                    latest_harness_patch = patch_art
+                    artifacts[(step.id, "harness_patch")] = patch_art.patch_dir
+                    sleep_artifact_path = patch_art.patch_dir
+                else:
+                    sleep_artifact_path = report_path
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="harness_patch",
+                        artifact_path=sleep_artifact_path,
+                        metrics=sleep_res.to_dict(),
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "promoted" if sleep_res.promoted else "proposal_only"
+                        if sleep_cfg.proposal_only
+                        else "unchanged",
+                        elapsed,
+                        patch_art.reason,
+                    )
+                )
+                continue
+
             if step.kind in TRAINING_RECIPE_KINDS:
                 from actuator.harness.contracts import QualifiedTaskSplit
+                from actuator.recipes.stages import is_local_mlx_harness_step
+
+                if (
+                    step.kind == "harness_adapter"
+                    and is_local_mlx_harness_step(step, top_harness=loaded.harness)
+                    and step_executor is None
+                ):
+                    import importlib.util as _importlib_util
+                    import platform as _platform
+
+                    from actuator.adapters.mlx.harness_rl import (
+                        MLXHarnessGRPOTrainer,
+                        MLXHarnessRLConfig,
+                    )
+                    from actuator.harness.contracts import (
+                        empty_split_refusal,
+                        reasoning_setting,
+                    )
+                    from actuator.recipes.stages import validate_acl_scope
+
+                    if _platform.system() != "Darwin" or _platform.machine() != "arm64":
+                        raise ActuatorRefusal(
+                            "Native MLX harness_adapter RL runs on Apple Silicon Macs only.",
+                            code="refused",
+                        )
+                    if (
+                        _importlib_util.find_spec("mlx") is None
+                        or _importlib_util.find_spec("mlx_lm") is None
+                    ):
+                        raise ActuatorRefusal(
+                            'Native MLX harness_adapter RL requires mlx and mlx-lm. Install with: pip install "actuator-train[mlx]"',
+                            code="refused",
+                        )
+
+                    rec_body = dict(step.recipe or {})
+                    rec_lora = dict(rec_body.get("lora") or {})
+                    rec_tr = dict(rec_body.get("training") or {})
+                    rec_ta = dict(rec_body.get("trainer_args") or {})
+                    rec_tf = dict(rec_body.get("transform") or {})
+                    rec_budget = dict(rec_body.get("budget") or {})
+
+                    env_spec = str(
+                        step.config.get("environment") or rec_tf.get("environment") or ""
+                    ).strip()
+                    if env_spec.lower().startswith(("harbor:", "vf:")):
+                        raise ActuatorRefusal(
+                            f"Step {step.id!r} (harness_adapter, engine=mlx) cannot run "
+                            f"{env_spec!r} locally on Apple Silicon without Linux + Docker. "
+                            "Use a built-in env:* environment or tokenized episodes JSONL.",
+                            code="refused",
+                        )
+
+                    eff_model = str(
+                        step.config.get("model") or rec_body.get("model") or loaded.model or ""
+                    ).strip()
+                    if not eff_model:
+                        raise ActuatorRefusal(
+                            f"Step {step.id!r} (harness_adapter, engine=mlx) requires a model.",
+                            code="refused",
+                        )
+                    try:
+                        target_acl = validate_acl_scope(
+                            str(
+                                step.config.get("target_acl_scope")
+                                or step.config.get("output_acl_scope")
+                                or loaded.effective_acl_scope(step)
+                            )
+                        )
+                    except ValueError as exc:
+                        raise ActuatorRefusal(str(exc), code="refused") from None
+                    source_default_acl = str(
+                        step.config.get("source_acl_scope")
+                        or step.config.get("data_acl_scope")
+                        or step.config.get("dataset_acl_scope")
+                        or target_acl
+                    )
+                    raw_quant = step.config.get("quantization")
+                    if raw_quant is None:
+                        raw_quant = rec_body.get("quantization")
+                    raw_effort = step.config.get("reasoning_effort")
+                    if raw_effort is None and rec_tr.get("enable_thinking") is False:
+                        raw_effort = "off"
+                    elif raw_effort is None and rec_tr.get("enable_thinking") is True:
+                        raw_effort = "on"
+                    tok_mode_raw = str(
+                        step.config.get("token_weight_mode")
+                        or rec_tf.get("token_weight_mode")
+                        or "uniform"
+                    ).strip()
+                    tok_mode: Any = "dr_grpo" if tok_mode_raw == "dr_grpo" else "uniform"
+                    try:
+                        mlx_cfg = MLXHarnessRLConfig(
+                            model=eff_model,
+                            lora_rank=int(step.config.get("lora_rank", rec_lora.get("r", 16))),
+                            lora_alpha=float(
+                                step.config.get("lora_alpha", rec_lora.get("alpha", 32.0))
+                            ),
+                            lora_layers=int(step.config.get("lora_layers", 16)),
+                            learning_rate=float(
+                                step.config.get("learning_rate", rec_tr.get("learning_rate", 1e-5))
+                            ),
+                            group_size=int(
+                                step.config.get(
+                                    "group_size",
+                                    step.config.get(
+                                        "num_generations", rec_ta.get("num_generations", 4)
+                                    ),
+                                )
+                            ),
+                            kl_beta=float(step.config.get("kl_beta", rec_tr.get("beta", 0.04))),
+                            clip_eps=float(step.config.get("clip_eps", 0.2)),
+                            logprob_chunk_size=int(step.config.get("logprob_chunk_size", 128)),
+                            token_weight_mode=tok_mode,
+                            efficiency_weight=float(
+                                step.config.get(
+                                    "efficiency_weight", rec_tf.get("efficiency_weight", 0.0)
+                                )
+                            ),
+                            efficiency_budget_calls=int(
+                                step.config.get("efficiency_budget_calls", 30)
+                            ),
+                            max_seq_len=int(
+                                step.config.get("max_seq_len", rec_tr.get("max_length", 4096))
+                            ),
+                            max_grad_norm=float(step.config.get("max_grad_norm", 1.0)),
+                            seed=int(step.config.get("seed", loaded.run.seed)),
+                            reasoning_effort=raw_effort,
+                            quantization=str(raw_quant) if raw_quant is not None else None,
+                        )
+                    except ValueError as exc:
+                        raise ActuatorRefusal(
+                            f"Step {step.id!r} (harness_adapter, engine=mlx): {exc}",
+                            code="refused",
+                        ) from None
+
+                    # Enforce qualified_split presence when pipeline includes a qualify step.
+                    mlx_split_ref = _resolve_input(step, "split", "qualified_split")
+                    if mlx_split_ref is None and step.config.get("split"):
+                        cfg_split_p = Path(str(step.config["split"])).expanduser()
+                        if cfg_split_p.is_file():
+                            mlx_split_ref = cfg_split_p
+                    if has_qualify_step and mlx_split_ref is None:
+                        raise ActuatorRefusal(
+                            f"Step {step.id!r} (harness_adapter, engine=mlx) must declare a "
+                            "qualified_split input when a qualify step exists in the pipeline "
+                            "so weight training stays strictly on train_ids and never trains on "
+                            "dev or test tasks.",
+                            code="refused",
+                        )
+                    if isinstance(mlx_split_ref, Path) and mlx_split_ref.is_file():
+                        mlx_split_ref = QualifiedTaskSplit.from_dict(
+                            json.loads(mlx_split_ref.read_text(encoding="utf-8"))
+                        )
+                    if (
+                        mlx_split_ref is not None
+                        and hasattr(mlx_split_ref, "train_ids")
+                        and not tuple(mlx_split_ref.train_ids)
+                        and has_qualify_step
+                    ):
+                        raise empty_split_refusal(
+                            mlx_split_ref,
+                            what=f"step {step.id!r} ({step.kind})",
+                            missing="train_ids",
+                        )
+
+                    # Resolve tokenized rollout episodes (injected, JSONL/traces, or local env:*).
+                    shared_acl = target_acl
+                    batches: list[list[Any]] = []
+                    if mlx_episodes is not None:
+                        ep_obj = (
+                            mlx_episodes(mlx_cfg, step_dir)
+                            if callable(mlx_episodes)
+                            else mlx_episodes
+                        )
+                        ep_seq = list(ep_obj)
+                        if ep_seq and isinstance(ep_seq[0], (list, tuple)):
+                            batches = [list(b) for b in ep_seq if b]
+                        elif ep_seq:
+                            batches = [ep_seq]
+                    else:
+                        ep_src = (
+                            _resolve_artifact_path(step, "traces", "traces")
+                            or step.config.get("episodes")
+                            or step.config.get("traces")
+                            or step.config.get("dataset")
+                            or rec_tf.get("dataset")
+                        )
+                        if ep_src is not None and str(ep_src).strip():
+                            ep_list, shared_acl = _load_mlx_rollout_episodes(
+                                str(ep_src),
+                                trace_format=str(step.config.get("trace_format") or "auto"),
+                                acl_scope=source_default_acl,
+                                target_acl_scope=target_acl,
+                                weight_eligible=bool(step.config.get("weight_eligible", False)),
+                                require_weight_eligible=bool(
+                                    step.config.get("require_weight_eligible", True)
+                                ),
+                                allow_public_without_flag=bool(
+                                    step.config.get("allow_public_without_flag", True)
+                                ),
+                            )
+                            if ep_list:
+                                g_sz = max(1, mlx_cfg.group_size)
+                                batches = [
+                                    ep_list[i : i + g_sz] for i in range(0, len(ep_list), g_sz)
+                                ]
+
+                    use_local_env = not batches and env_spec.startswith("env:")
+                    if not batches and not use_local_env:
+                        raise ActuatorRefusal(
+                            f"Step {step.id!r} (harness_adapter, engine=mlx) found no tokenized "
+                            "rollout episodes and no built-in env:* environment. Supply "
+                            "transform.environment: env:<name>, tokenized episodes JSONL via "
+                            "config.episodes / inputs.traces (captured with `actuator proxy start "
+                            "--inject-token-ids`), or pass mlx_episodes=... to run_pipeline_recipe.",
+                            code="refused",
+                        )
+
+                    if batches and mlx_split_ref is not None:
+                        _enforce_mlx_split_hygiene(step.id, batches, mlx_split_ref)
+
+                    raw_max_steps = step.config.get("max_steps")
+                    if raw_max_steps is None:
+                        raw_max_steps = step.config.get("steps")
+                    if raw_max_steps is None:
+                        raw_max_steps = rec_budget.get("max_steps")
+                    if raw_max_steps is None:
+                        raw_max_steps = rec_budget.get("steps")
+
+                    trainer = MLXHarnessGRPOTrainer.from_pretrained(
+                        mlx_cfg,
+                        local_files_only=bool(step.config.get("local_files_only", False)),
+                        trust_remote_code=bool(step.config.get("trust_remote_code", False)),
+                    )
+                    step_metrics: list[dict[str, Any]] = []
+                    if use_local_env:
+                        from actuator.probes.envs import load_environment
+
+                        local_env = load_environment(env_spec)
+                        env_tasks = list(local_env.tasks())
+                        if mlx_split_ref is not None:
+                            tr_set = {
+                                str(x)
+                                for x in (getattr(mlx_split_ref, "train_ids", ()) or ())
+                                if str(x).strip()
+                            }
+                            heldout_set = {
+                                str(x)
+                                for x in (
+                                    *(getattr(mlx_split_ref, "dev_ids", ()) or ()),
+                                    *(getattr(mlx_split_ref, "test_ids", ()) or ()),
+                                )
+                                if str(x).strip()
+                            }
+                            if tr_set:
+                                env_tasks = [t for t in env_tasks if t.task_id in tr_set]
+                            elif heldout_set:
+                                env_tasks = [t for t in env_tasks if t.task_id not in heldout_set]
+                        if not env_tasks:
+                            raise ActuatorRefusal(
+                                f"Step {step.id!r} (harness_adapter, engine=mlx): environment "
+                                f"{env_spec!r} produced zero eligible training tasks.",
+                                code="refused",
+                            )
+                        max_steps = max(
+                            1,
+                            int(raw_max_steps if raw_max_steps is not None else len(env_tasks)),
+                        )
+                        raw_max_comp = (
+                            step.config.get("max_completion_tokens")
+                            or step.config.get("max_output_tokens")
+                            or rec_tf.get("max_completion_tokens")
+                            or rec_ta.get("max_completion_tokens")
+                            or min(256, max(16, mlx_cfg.max_seq_len // 4))
+                        )
+                        max_comp_tokens = max(1, int(raw_max_comp))
+                        rollout_temp = float(
+                            step.config.get("temperature", rec_ta.get("temperature", 0.7))
+                        )
+                        rollout_top_p = float(
+                            step.config.get("top_p", rec_ta.get("top_p", 0.95))
+                        )
+                        for s_idx in range(max_steps):
+                            if (run_dir / _STOP_SENTINEL).exists():
+                                break
+                            task = env_tasks[s_idx % len(env_tasks)]
+                            step_eps = _collect_local_mlx_env_episodes(
+                                trainer,
+                                local_env,
+                                task,
+                                group_size=mlx_cfg.group_size,
+                                max_completion_tokens=max_comp_tokens,
+                                max_seq_len=mlx_cfg.max_seq_len,
+                                chunk_size=mlx_cfg.logprob_chunk_size,
+                                temperature=rollout_temp,
+                                top_p=rollout_top_p,
+                                reasoning_effort=mlx_cfg.reasoning_effort,
+                                step_idx=s_idx,
+                            )
+                            if mlx_split_ref is not None and step_eps:
+                                _enforce_mlx_split_hygiene(step.id, [step_eps], mlx_split_ref)
+                            m = trainer.train_step(step_eps, out_dir=step_dir)
+                            step_metrics.append(m.to_dict())
+                    else:
+                        max_steps = max(
+                            1,
+                            int(raw_max_steps if raw_max_steps is not None else len(batches)),
+                        )
+                        for b_idx in range(min(max_steps, len(batches))):
+                            if (run_dir / _STOP_SENTINEL).exists():
+                                break
+                            m = trainer.train_step(batches[b_idx], out_dir=step_dir)
+                            step_metrics.append(m.to_dict())
+
+                    adapter_out = trainer.save_adapter(
+                        step_dir / EXPORT_ADAPTER_DIR,
+                        extra_metadata={
+                            "acl_scope": shared_acl,
+                            "engine": "mlx",
+                        },
+                    )
+                    artifacts[(step.id, "adapter")] = adapter_out
+                    latest_adapter_path = adapter_out
+                    trained_reasoning_by_step[step.id] = reasoning_setting(mlx_cfg.reasoning_effort)
+                    elapsed = time.perf_counter() - step_t0
+                    _record_step_done(
+                        step_idx,
+                        StepExecutionResult(
+                            step_id=step.id,
+                            kind=step.kind,
+                            status="ok",
+                            artifact_kind="adapter",
+                            artifact_path=adapter_out,
+                            metrics={
+                                "engine": "mlx",
+                                "steps_completed": trainer.step_count,
+                                "last_step": step_metrics[-1] if step_metrics else {},
+                                "config": mlx_cfg.to_dict(),
+                            },
+                            elapsed_s=elapsed,
+                        ),
+                        step_dir,
+                    )
+                    stage_records.append(
+                        StageRecord(
+                            step.id,
+                            "ok",
+                            elapsed,
+                            f"mlx harness RL ({trainer.step_count} step(s))",
+                        )
+                    )
+                    continue
 
                 split_ref = _resolve_input(step, "split", "qualified_split")
                 if step.kind == "harness_adapter" and has_qualify_step and split_ref is None:
@@ -9376,7 +12185,9 @@ def run_pipeline_recipe(
                 patch_dir_for_step: Path | None = None
                 if patch_in is not None:
                     if hasattr(patch_in, "patch_dir"):
-                        patch_dir_for_step = Path(patch_in.patch_dir)
+                        cand_patch_dir = Path(patch_in.patch_dir)
+                        if getattr(patch_in, "promoted", True) and cand_patch_dir.is_dir():
+                            patch_dir_for_step = cand_patch_dir
                     elif isinstance(patch_in, Path) and patch_in.is_dir():
                         patch_dir_for_step = patch_in
 
@@ -9389,6 +12200,9 @@ def run_pipeline_recipe(
                     harness_patch_dir=patch_dir_for_step,
                     init_adapter_path=str(init_adapter_in) if init_adapter_in is not None else None,
                     synthesized_tasks_dir=synthesized_tasks_dir,
+                    acl_filtered_path=acl_filtered_path,
+                    company_brain_dataset_path=company_brain_dataset_path,
+                    company_brain_skill_cards_dir=company_brain_skill_cards_dir,
                 )
                 if compiled_recipe.transform.kind == "grpo" and (
                     compiled_recipe.transform.harness or compiled_recipe.transform.harnesses
@@ -9829,7 +12643,7 @@ def run_pipeline_recipe(
                         resolved = artifacts.get((ref.from_step, "adapter"))
                         if resolved is not None:
                             in_adapters.append(Path(resolved))
-                    elif isinstance(ref, str):
+                    elif isinstance(ref, str) and key not in ("split", "qualified_split"):
                         in_adapters.append(Path(ref).expanduser())
                     elif key.startswith("adapter"):
                         resolved = _resolve_artifact_path(step, key)
@@ -10451,8 +13265,9 @@ def run_pipeline_recipe(
                     continue
                 raise FlowError(
                     f"Step {step.id!r} (kind={step.kind!r}) requires standalone execution via its CLI command; "
-                    "use task_synth, verifier_hygiene, qualify, training blocks, harness_refine, coopt, lora_soup, "
-                    "super_adapter, eval_harness, or bundle inside a multi-step pipeline."
+                    "use acl_filter, company_brain, task_synth, verifier_hygiene, qualify, training blocks, "
+                    "harness_refine, coopt, lora_soup, super_adapter, eval_harness, or bundle inside a "
+                    "multi-step pipeline."
                 )
 
             raise FlowError(f"Unsupported pipeline step kind {step.kind!r} on step {step.id!r}.")
@@ -10482,6 +13297,7 @@ def run_pipeline_recipe(
             strict_gate=strict_gate,
             trained_reasoning=delivered_reasoning,
             harness_runtime=_harness_runtime_record(loaded, harnesses_used, bridges_used),
+            company_brain=company_brain_provenance if has_company_brain_provenance else None,
         )
         receipt_path = write_receipt(run_dir, receipt_doc)
         if promoted_artifact is not None and (promoted_artifact / "bundle_manifest.json").is_file():

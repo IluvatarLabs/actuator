@@ -32,7 +32,9 @@ nav:
   - Recipes: docs/recipes.md
   - Reinforcement Learning: docs/rl.md
   - Evolution Strategies: docs/es.md
+  - Embeddings & Rerankers: docs/embed.md
   - Agent Harnesses: docs/harness.md
+  - Company Brain: docs/company-brain.md
   - Modular Compression: docs/compress.md
   - Export & Transform: docs/export.md
   - Actuator University:
@@ -93,7 +95,9 @@ exclude_docs: |
   !/docs/recipes.md
   !/docs/rl.md
   !/docs/es.md
+  !/docs/embed.md
   !/docs/harness.md
+  !/docs/company-brain.md
   !/docs/compress.md
   !/docs/export.md
   !/docs/university/index.md

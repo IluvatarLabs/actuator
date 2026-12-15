@@ -82,6 +82,8 @@ const depthRank = (name: string) => {
 /** What a goal needs that its name does not say, under its name in What It Learns. */
 const GOAL_NOTES: Record<string, string> = {
   "self-distill": "Learns from a hint or reference answer in each example; trains on one graphics card.",
+  embed: "Trains a semantic search embedding model on query/positive pairs (with optional Matryoshka truncation); requires the Embeddings & Rerankers add-on.",
+  rerank: "Trains a cross-encoder reranker on query/document relevance scores; requires the Embeddings & Rerankers add-on.",
 };
 
 function unquoteYamlScalar(raw: string): string {
@@ -160,6 +162,8 @@ const METHOD_WORDS: Record<string, string> = {
   self_distill: "Self-Distillation",
   "self-distill": "Self-Distillation",
   reward: "Reward model",
+  embed: "Embeddings",
+  rerank: "Reranker",
   es: "Evolution Strategies (ES)",
   circuit_breaker: "Circuit breaker",
   "circuit-breaker": "Circuit breaker",
@@ -280,12 +284,21 @@ export function SetupView(props: SetupViewProps) {
     setDraft((d) => {
       const values = { ...d.values };
       const wasEs = values[BIND.goal] === "es";
+      const wasEmbed = values[BIND.goal] === "embed" || values[BIND.goal] === "rerank";
       if (next === undefined) delete values[BIND.goal];
       else values[BIND.goal] = next;
       if (wasEs && next !== "es") {
         for (const key of Object.keys(values)) {
           if (key.startsWith("es_")) delete values[key];
         }
+      }
+      if (wasEmbed && next !== "embed" && next !== "rerank") {
+        for (const key of ["embed_loss", "matryoshka_dims", "embed_mini_batch", "query_prefix", "document_prefix"]) {
+          delete values[key];
+        }
+      }
+      if (next === "rerank") {
+        delete values.matryoshka_dims;
       }
       return { ...d, values };
     });
@@ -467,6 +480,21 @@ export function SetupView(props: SetupViewProps) {
       }
       if (recipe.reward && listed.has(BIND.reward)) {
         values[BIND.reward] = recipe.reward;
+      }
+      if (recipe.embed_loss && listed.has("embed_loss")) {
+        values.embed_loss = recipe.embed_loss;
+      }
+      if (matchedGoal === "embed" && recipe.matryoshka_dims && listed.has("matryoshka_dims")) {
+        values.matryoshka_dims = recipe.matryoshka_dims;
+      }
+      if (typeof recipe.embed_mini_batch === "number" && listed.has("embed_mini_batch")) {
+        values.embed_mini_batch = recipe.embed_mini_batch;
+      }
+      if (typeof recipe.lora_r === "number" && listed.has("lora_r")) {
+        values.lora_r = recipe.lora_r;
+      }
+      if (typeof recipe.lora_alpha === "number" && listed.has("lora_alpha")) {
+        values.lora_alpha = recipe.lora_alpha;
       }
       let nextSource = d.source;
       const sourceSpec = recipe.environment || recipe.dataset;
@@ -1433,8 +1461,9 @@ function HubPicker({
   const id = draft.source?.type === "hub" ? draft.source.id : "";
   const [found, setFound] = useState<{ id: string; downloads: number | null; gated: boolean }[]>([]);
   const [error, setError] = useState<unknown>(null);
+  const isBuiltinExample = /^example:/i.test(id.trim());
   useEffect(() => {
-    if (id.trim().length < 2 || isEnvironmentSpec(id)) {
+    if (id.trim().length < 2 || isEnvironmentSpec(id) || isBuiltinExample) {
       setFound([]);
       setError(null);
       return;
@@ -1457,7 +1486,7 @@ function HubPicker({
   return (
     <section className="panel" aria-label="Hugging Face dataset">
       <div className="panel-head">
-        <h2>A Dataset from Hugging Face</h2>
+        <h2>{isBuiltinExample ? "Built-in Sample Dataset" : "A Dataset from Hugging Face"}</h2>
       </div>
       <input
         className="input"

@@ -1225,6 +1225,21 @@ def _catalog_defaults(yaml_path: str | None) -> dict[str, Any]:
             out.setdefault("dataset", env_spec)
         if isinstance(transform.get("reward"), str) and transform["reward"].strip():
             out["reward"] = transform["reward"].strip()
+        embed = transform.get("embed")
+        if isinstance(embed, dict):
+            if isinstance(embed.get("loss"), str) and embed["loss"].strip():
+                out["embed_loss"] = embed["loss"].strip()
+            dims = embed.get("matryoshka_dims")
+            if isinstance(dims, list) and dims:
+                out["matryoshka_dims"] = ",".join(str(int(d)) for d in dims if isinstance(d, int))
+            if isinstance(embed.get("mini_batch_size"), int):
+                out["embed_mini_batch"] = int(embed["mini_batch_size"])
+    lora = raw.get("lora")
+    if isinstance(lora, dict):
+        if isinstance(lora.get("r"), int):
+            out["lora_r"] = int(lora["r"])
+        if isinstance(lora.get("alpha"), int):
+            out["lora_alpha"] = int(lora["alpha"])
     if isinstance(raw.get("quantization"), str) and raw["quantization"].strip():
         out["quantization"] = raw["quantization"].strip()
     return out

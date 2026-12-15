@@ -27,7 +27,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator ui [--host 127.0.0.1 --port 8765]` — Launch FastAPI + SSE server and open Web UI.
 - `actuator train DATA [flags]` — Auto-fit hardware, build recipe, train, and compute Verdict.
 - `actuator run RECIPE.yaml [flags]` — Run a YAML recipe end-to-end (`--dry-run` is read-only).
-- `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--memory PATH] [--memory-window N] [--json]`
+- `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--memory PATH] [--memory-window N] [--kv-cache int4|int3] [--json]`
 - `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--target-vram SIZE | --max-kld FLOAT | --allocation MASK.json] [--alloc-mode {imatrix,kl-surrogate}] [--calibration-mode {full,assistant-dense,assistant-masked,assistant-only}] [--calibration-mix FLOAT] [--context INT] [--kv-quant {f16,q8_0,q4_0}] [--prune-experts K] [--trim-vocab VAL] [--allow-unverified] [--allow-custom-runtime] [--ollama NAME [--replace]] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
 - `actuator eval MODEL --eval SPEC [--data FILE] [--against BASE --out DIR] [--strict-gate]`
 - `actuator push ARTIFACT --repo OWNER/NAME [--public] [--export-anyway]`
@@ -73,7 +73,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   - `--export {adapter,merged}` (default `adapter`, `<1s`; `merged` writes full 16-bit weights).
   - `--out DIR` and `--overwrite` (reuse/replace existing `--out`).
   - `--dry-run` (strictly read-only; zero disk writes; emits immediately runnable YAML; add `--json` for machine preview).
-- Goals (`train`): `--goal {auto,sft,preference,distill,self-distill,sdft,opsd,reward}` (`self-distill` / `sdft` / `opsd` learn from a hint or reference answer in each row (`hint`, `reference`, `demonstration`, `solution`, else `completion`/`answer`, or a conversation's answer) on one GPU, TRL's SDFT trainer, with `--teacher-model-kind {ema,base,live}` (default `ema`); `--teacher MODEL --teacher-weight FLOAT` add a frozen teacher's guidance to GRPO).
+- Goals (`train`): `--goal {auto,sft,preference,distill,self-distill,sdft,opsd,reward,embed,rerank}` (`self-distill` / `sdft` / `opsd` learn from a hint or reference answer in each row (`hint`, `reference`, `demonstration`, `solution`, else `completion`/`answer`, or a conversation's answer) on one GPU, TRL's SDFT trainer, with `--teacher-model-kind {ema,base,live}` (default `ema`); `--teacher MODEL --teacher-weight FLOAT` add a frozen teacher's guidance to GRPO; `embed` / `rerank` train bi-encoder embeddings and cross-encoder rerankers via optional `[embed]` (`sentence-transformers>=6.0`) with `--embed-loss`, `--matryoshka-dims`, `--embed-mini-batch`, `--query-prefix`, `--document-prefix`, query-grouped splitting, and paired MRR@10 / NDCG@10 / Recall@k + Matryoshka Verdict).
 - RL & safety guards: `--allow-high-lr` (override QLoRA GRPO learning-rate ceiling), `--rubric-mode {veto,score}`, `--reward-normalization {group,batch,none,per_reward}`.
 - Hardware: `--gpus N` (1-GPU single-process fast path; 2+ GPUs DDP/FSDP2 via accelerate), `--fsdp-offload`, `--full-finetuning`.
 - Optional ML-native closed-loop control (strictly opt-in, zero calibration passes):
@@ -105,7 +105,7 @@ Drive synthetic datasets, prompt distillation, agent trace curation, and Hub pub
 ## RL Environments & Rewards (prompt-only rows or an environment as `DATA`)
 
 `--goal auto` (the default) trains GRPO on prompt rows without a completion and on environments;
-`--goal` takes `auto`, `sft`, `preference`, `distill`, `self-distill` (aliases `sdft`, `opsd`), or `reward`, and has no `grpo` choice.
+`--goal` takes `auto`, `sft`, `preference`, `distill`, `self-distill` (aliases `sdft`, `opsd`), `reward`, `embed`, or `rerank`, and has no `grpo` choice.
 
 - Built-in zero-config environments (`env:`):
   `env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`.
@@ -304,6 +304,7 @@ def agent_docs_data() -> dict[str, Any]:
             "actuator.EpisodicMemory",
             "actuator.EpisodicChatSession",
             "actuator.MemoryRecord",
+            "actuator.CompressedKVCache",
             "actuator.patch_chunked_moe_mlp",
             "actuator.unpatch_chunked_moe_mlp",
         ],

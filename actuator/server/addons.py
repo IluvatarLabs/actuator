@@ -446,6 +446,17 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         ),
     ),
     AddonSpec(
+        name="embed",
+        title="Embeddings & Rerankers",
+        description="Fine-tune bi-encoder text embedding models (with Matryoshka dimensions) and cross-encoder search rerankers via SentenceTransformers.",
+        category="Training",
+        modules=("sentence_transformers",),
+        extra="embed",
+        packages=(
+            "sentence-transformers>=6.0,<7",
+        ),
+    ),
+    AddonSpec(
         name="harbor",
         title="Harbor Agent Tasks",
         description="Runs agent tasks with automatic pass/fail checks inside Docker containers, and records every step the agent takes (Harbor and OpenEnv). Needs Docker 28 or newer on Linux.",

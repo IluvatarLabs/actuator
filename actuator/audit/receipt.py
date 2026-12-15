@@ -1581,6 +1581,9 @@ _HELDOUT_MEASURES = {
     "pairwise_accuracy": "chosen answer scored above the rejected one (higher is better)",
     "task_reward": "each task's reward from its own tests, after the model played it once in "
     "its container (higher is better)",
+    "mrr@10": "mean reciprocal rank of the relevant document in top-10 retrieval (higher is better)",
+    "ndcg@10": "normalized discounted cumulative gain of top-10 reranked results (higher is better)",
+    "similarity": "cosine similarity alignment with gold relevance labels (higher is better)",
 }
 
 

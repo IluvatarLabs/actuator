@@ -22,6 +22,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -38,7 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -52,11 +53,14 @@ __all__ = [
     "RUN_ID_ENV",
     "SLEEP_MODE_ENV",
     "STOP_FILE",
+    "TEACHER_SERVERS_ENV",
     "TRAINING_LOG",
     "UNSLOTH_FIRST",
     "VLLM_URL",
     "LoggedRefusal",
     "allocate_ephemeral_loopback_port",
+    "build_mopd_student_server_command",
+    "build_mopd_teacher_server_command",
     "build_vllm_server_command",
     "check",
     "check_before_download",
@@ -66,6 +70,8 @@ __all__ = [
     "managed_vllm_server",
     "needs_subprocess",
     "pin_one_card",
+    "plan_mopd_gpu_partition",
+    "probe_teacher_server_url",
     "register_lora_adapter",
     "relaunch",
     "remove_task_containers",
@@ -174,6 +180,10 @@ SERVER_ENV = "ACTUATOR_VLLM_SERVER"
 """Set, to the active loopback vLLM URL (default :data:`VLLM_URL`, or an ephemeral loopback port
 for multi-LoRA / harness runs), in the environment of the training a server-mode launch starts:
 that process runs the same recipe and must train against this server, not start another."""
+
+TEACHER_SERVERS_ENV = "ACTUATOR_TEACHER_SERVERS"
+"""JSON mapping ``{teacher_id: base_url}`` exported to a MOPD training child process so it reads
+the managed (or probed external) teacher vLLM server endpoints started by the launcher."""
 
 RUN_ID_ENV = "ACTUATOR_RUN_ID"
 """Sanitized run identifier exported to child processes so external-harness Docker containers and
@@ -915,7 +925,14 @@ def check(
             raise ActuatorRefusal(problem)
         cards = visible_gpus()
         if server:
-            if _uses_sleep_wake_1gpu(recipe, cards, count):
+            if getattr(getattr(recipe, "transform", None), "kind", None) == "mopd":
+                needed = max(2, count + 1)
+                asked = (
+                    f"{count} to train on and at least 1 for MOPD student/teacher vLLM servers "
+                    f"(transform.kind: mopd)"
+                )
+                _refuse_count(needed, asked, cards)
+            elif _uses_sleep_wake_1gpu(recipe, cards, count):
                 _refuse_count(
                     count,
                     "1 GPU shared by the trainer and sleep-mode vLLM (sleep/wake harness mode)",
@@ -1245,21 +1262,31 @@ def _relaunch(args: Any, recipe: Any) -> int:
     with writes_to(Path(os.devnull) if plain else None):
         _refuse_before_spending(recipe, args)
     _plan_run(args)
-    sleep_mode = server and _uses_sleep_wake_1gpu(recipe, cards, gpus)
-    use_lora_server = server and _has_harness(recipe)
+    is_mopd = getattr(getattr(recipe, "transform", None), "kind", None) == "mopd"
+    sleep_mode = server and (not is_mopd) and _uses_sleep_wake_1gpu(recipe, cards, gpus)
+    use_lora_server = server and (not is_mopd) and _has_harness(recipe)
     server_port = (
         _resolve_vllm_port(
             recipe,
             enable_lora=use_lora_server,
             enable_sleep_mode=sleep_mode,
         )
-        if server
+        if (server and not is_mopd)
         else VLLM_PORT
     )
     server_url = f"http://{VLLM_HOST}:{server_port}"
-    if server:
+    if server and not is_mopd:
         _refuse_taken_port(server_url)
-    train_on = (cards[:gpus] if sleep_mode else (cards[:-1] if server else cards))[:gpus]
+    if server and is_mopd:
+        mopd_managed_ids = list(_mopd_managed_teachers(recipe))
+        mopd_plan = plan_mopd_gpu_partition(
+            cards,
+            trainer_gpus=gpus,
+            teacher_ids=mopd_managed_ids,
+        )
+        train_on = mopd_plan["train_cards"]
+    else:
+        train_on = (cards[:gpus] if sleep_mode else (cards[:-1] if server else cards))[:gpus]
     if train_on and (len(train_on) < len(cards) or is_es):
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(card for card, _ in train_on)
 
@@ -1372,12 +1399,12 @@ def _relaunch(args: Any, recipe: Any) -> int:
 
         if standby(recipe):
             env.setdefault("UNSLOTH_VLLM_STANDBY", "1")
-    if server:
+    if server and not is_mopd:
         env[SERVER_ENV] = server_url
         env["VLLM_HOST_IP"] = VLLM_HOST
         if sleep_mode:
             env[SLEEP_MODE_ENV] = "1"
-    vllm_card = (cards[0][0] if sleep_mode else cards[-1][0]) if server else ""
+    vllm_card = (cards[0][0] if sleep_mode else cards[-1][0]) if (server and not is_mopd) else ""
     around = (
         _vllm_server(
             recipe,
@@ -1388,7 +1415,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
             enable_lora=use_lora_server,
             enable_sleep_mode=sleep_mode,
         )
-        if server
+        if (server and not is_mopd)
         else None
     )
     progress_file = getattr(pipeline, "PROGRESS_FILE", "metrics.jsonl")
@@ -1405,17 +1432,42 @@ def _relaunch(args: Any, recipe: Any) -> int:
     said = bytearray() if log is None and gpus > 1 and os.name == "posix" else None
     try:
         try:
-            with around or contextlib.nullcontext():
-                code = _call(
-                    command,
-                    env=env,
-                    log=log,
-                    alone=gpus > 1 and not is_es,
-                    showing=shown,
-                    stopping=labelled("Stopping", [stopping])[0],
-                    said=said,
-                )
-                tail = _last_lines(log) if log is not None and code != 0 else None
+            if server and is_mopd:
+                with (
+                    _ensure_sigterm_unwinds(),
+                    _mopd_servers(
+                        recipe,
+                        cards,
+                        gpus,
+                        plain=plain,
+                        log=log,
+                    ) as (mopd_student_url, mopd_teacher_urls),
+                ):
+                    env[SERVER_ENV] = mopd_student_url
+                    env[TEACHER_SERVERS_ENV] = json.dumps(mopd_teacher_urls, sort_keys=True)
+                    env["VLLM_HOST_IP"] = VLLM_HOST
+                    code = _call(
+                        command,
+                        env=env,
+                        log=log,
+                        alone=gpus > 1 and not is_es,
+                        showing=shown,
+                        stopping=labelled("Stopping", [stopping])[0],
+                        said=said,
+                    )
+                    tail = _last_lines(log) if log is not None and code != 0 else None
+            else:
+                with around or contextlib.nullcontext():
+                    code = _call(
+                        command,
+                        env=env,
+                        log=log,
+                        alone=gpus > 1 and not is_es,
+                        showing=shown,
+                        stopping=labelled("Stopping", [stopping])[0],
+                        said=said,
+                    )
+                    tail = _last_lines(log) if log is not None and code != 0 else None
         finally:
             after_playing()
         code = _exit_code(code, run_dir, gpus, log, tail=tail, since=since, said=said)
@@ -1517,8 +1569,14 @@ def _refuse_before_spending(recipe: Any, args: Any) -> None:
         refuse_engine = getattr(_mod, "refuse_unavailable_engine", None)
         if refuse_engine is not None:
             refuse_engine(recipe)
-    if getattr(getattr(recipe, "transform", None), "kind", None) == "es":
+    _kind = getattr(getattr(recipe, "transform", None), "kind", None)
+    if _kind == "es":
         return  # ES uses its own inference workers; refuse_unavailable_engine checked it above
+    if _kind in ("embed", "rerank"):
+        from actuator.adapters.embed import refuse_unavailable_embed
+
+        refuse_unavailable_embed(recipe)
+        return
     if getattr(getattr(recipe, "transform", None), "backend", "trl") != "trl":
         return
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
@@ -1561,23 +1619,42 @@ def inside_launch() -> bool:
 
 def _generates_with_vllm(recipe: Any) -> bool:
     """Whether the model writes its answers with vLLM while it trains (``training.use_vllm``):
-    GRPO, and on-policy distillation (``training.distill_on_policy``, TRL's
-    ``DistillationTrainer``, whose student generates as GRPO's policy does)."""
+    GRPO, SDPO (when ``use_vllm=True``), MOPD (always), and on-policy distillation."""
     settings = recipe.trainer_settings
     kind = recipe.transform.kind
+    if kind == "mopd":
+        return True
     on_policy = kind == "distill" and bool(settings.distill_on_policy)
-    return (kind == "grpo" or on_policy) and bool(settings.use_vllm)
+    return (kind in ("grpo", "sdpo") or on_policy) and bool(settings.use_vllm)
 
 
 def _serves(recipe: Any) -> bool:
-    """Whether this launch starts the vLLM server: a recipe that generates with vLLM
-    (:func:`_generates_with_vllm`) in ``server`` mode, or ``async``, whose trainer generates from
-    the same server, started the same way (``adapters/trl/methods._vllm_arguments``), and not
-    already inside the training such a launch started."""
+    """Whether this launch starts the vLLM server(s): a recipe that generates with vLLM
+    (:func:`_generates_with_vllm`) in ``server`` or ``async`` mode, and not already inside the
+    training such a launch started or pointed at an external vLLM server."""
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    external_url = str(trainer_args.get("vllm_server_base_url") or "").strip()
+    kind = getattr(getattr(recipe, "transform", None), "kind", None)
+    if kind == "mopd":
+        if SERVER_ENV in os.environ:
+            return False
+        if external_url:
+            if _mopd_managed_teachers(recipe):
+                raise ActuatorRefusal(
+                    "MOPD specifies an external student vLLM server "
+                    "(trainer_args.vllm_server_base_url) together with transform.teacher_models "
+                    "/ transform.teacher_model, but no transform.teacher_server_urls. Supply "
+                    "transform.teacher_server_urls pointing to your running teacher vLLM "
+                    "server(s), or omit trainer_args.vllm_server_base_url so Actuator launches "
+                    "managed student and teacher servers together. Nothing was run."
+                )
+            return False
+        return True
     return (
         _generates_with_vllm(recipe)
         and recipe.trainer_settings.vllm_mode in ("server", "async")
         and SERVER_ENV not in os.environ
+        and not external_url
     )
 
 
@@ -2659,6 +2736,552 @@ def build_vllm_server_command(
     return command, env_overrides, f"http://{url_host}:{resolved_port}"
 
 
+def _replace_cli_flag(command: list[str], flag: str, value: str) -> list[str]:
+    """Return a copy of ``command`` with ``flag`` replaced or appended cleanly."""
+    out = list(command)
+    try:
+        idx = out.index(flag)
+    except ValueError:
+        out.extend([flag, value])
+        return out
+    if idx + 1 < len(out):
+        out[idx + 1] = value
+    else:
+        out.append(value)
+    return out
+
+
+def _mopd_student_max_model_len(recipe: Any) -> int:
+    """Effective student context length for MOPD student/teacher server alignment.
+
+    When ``trainer_args.vllm_max_model_length`` is explicitly declared, honors it.
+    Otherwise reserves prompt headroom above ``max_completion_length``
+    (``max(4096, completion_len * 2)``) so ``POST /v1/completions`` requests with
+    ``prompt_len + max_completion_length`` never fail with HTTP 400.
+    """
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    explicit = trainer_args.get("vllm_max_model_length")
+    if explicit is not None:
+        try:
+            return max(64, int(explicit))
+        except (TypeError, ValueError):
+            pass
+    settings = getattr(recipe, "trainer_settings", None)
+    raw = getattr(settings, "max_length", None)
+    try:
+        completion_len = int(raw) if raw is not None else 1024
+    except (TypeError, ValueError):
+        completion_len = 1024
+    return max(4096, max(64, completion_len) * 2)
+
+
+def _mopd_managed_teachers(recipe: Any) -> dict[str, str]:
+    """Return managed ``{teacher_id: model_spec}`` when ``teacher_server_urls`` is unset."""
+    transform = getattr(recipe, "transform", None)
+    if getattr(transform, "teacher_server_urls", None):
+        return {}
+    t_models = getattr(transform, "teacher_models", None)
+    if t_models:
+        return {str(k): str(v) for k, v in dict(t_models).items()}
+    t_single = getattr(transform, "teacher_model", None)
+    if t_single:
+        return {"default": str(t_single)}
+    return {}
+
+
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata.google.internal", "metadata.goog", "instance-data"}
+)
+_BLOCKED_METADATA_IPS: frozenset[str] = frozenset(
+    {"169.254.169.254", "fd00:ec2::254", "100.100.100.200"}
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server {req.full_url!r} attempted an HTTP {code} redirect to "
+            f"{newurl!r}; redirects are refused for teacher server probes. Nothing was trained."
+        )
+
+
+def _validate_teacher_probe_url(root: str) -> None:
+    """Enforce http/https scheme and refuse link-local / cloud metadata addresses before connecting."""
+    parsed = urllib.parse.urlparse(root)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ActuatorRefusal(
+            f"External MOPD teacher server URL {root!r} must use http:// or https:// scheme "
+            f"(got {parsed.scheme!r}). Nothing was trained."
+        )
+    hostname = (parsed.hostname or "").strip()
+    if not hostname:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server URL {root!r} is missing a host. Nothing was trained."
+        )
+    if hostname.lower().rstrip(".") in _BLOCKED_METADATA_HOSTS:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server URL {root!r} targets a blocked metadata host "
+            f"({hostname!r}). Nothing was trained."
+        )
+
+    def _check_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None:
+            candidates.append(mapped)
+        for cand in candidates:
+            if cand.is_link_local or cand.is_multicast or str(cand) in _BLOCKED_METADATA_IPS:
+                raise ActuatorRefusal(
+                    f"External MOPD teacher server URL {root!r} resolves to blocked "
+                    f"link-local/metadata address {cand}. Nothing was trained."
+                )
+
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        _check_ip(literal_ip)
+        return
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server {root!r} host {hostname!r} could not be resolved "
+            f"({exc}). Start the teacher vLLM server or omit transform.teacher_server_urls. "
+            "Nothing was trained."
+        ) from None
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            _check_ip(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            continue
+
+
+def probe_teacher_server_url(
+    url: str,
+    *,
+    student_max_model_len: int,
+    timeout: float = 5.0,
+) -> int:
+    """Verify an external MOPD teacher vLLM server is reachable and has ``max_model_len > student``.
+
+    Raises :class:`~actuator.errors.ActuatorRefusal` before training starts when the URL scheme
+    or target address is disallowed, when unreachable, when ``/v1/models`` returns no model with
+    a positive integer ``max_model_len``, or when ``max_model_len <= student_max_model_len``.
+    """
+    root = str(url).strip().rstrip("/")
+    _validate_teacher_probe_url(root)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(f"{root}/health", timeout=timeout) as resp:
+            if resp.status != 200:
+                raise ActuatorRefusal(
+                    f"External MOPD teacher server {root!r} returned HTTP {resp.status} on /health. "
+                    "Start the teacher vLLM server before running MOPD. Nothing was trained."
+                )
+    except ActuatorRefusal:
+        raise
+    except OSError as exc:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server {root!r} is unreachable ({exc}). "
+            "Start the teacher vLLM server or omit transform.teacher_server_urls so Actuator "
+            "launches managed teacher server(s). Nothing was trained."
+        ) from None
+
+    try:
+        with opener.open(f"{root}/v1/models", timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except ActuatorRefusal:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server {root!r} failed on GET /v1/models ({exc}). "
+            "Nothing was trained."
+        ) from None
+
+    models_data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models_data, list) or not models_data:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server {root!r} returned an empty or invalid 'data' list "
+            "on GET /v1/models. Start the teacher vLLM server with a served model before running "
+            "MOPD. Nothing was trained."
+        )
+    found_max: int | None = None
+    for entry in models_data:
+        if not isinstance(entry, dict):
+            continue
+        raw_len = entry.get("max_model_len")
+        if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0:
+            found_max = raw_len if found_max is None else min(found_max, raw_len)
+            if raw_len <= student_max_model_len:
+                raise ActuatorRefusal(
+                    f"External MOPD teacher server {root!r} reports max_model_len={raw_len}, "
+                    f"which must be strictly greater than the student's context length "
+                    f"({student_max_model_len}). Restart the teacher server with "
+                    f"--max-model-len {student_max_model_len + 16} (or higher). Nothing was trained."
+                )
+    if found_max is None:
+        raise ActuatorRefusal(
+            f"External MOPD teacher server {root!r} did not report a positive integer "
+            f"max_model_len in GET /v1/models; cannot verify teacher context exceeds student "
+            f"({student_max_model_len}). Nothing was trained."
+        )
+    return found_max
+
+
+def build_mopd_teacher_server_command(
+    model_spec: str,
+    *,
+    port: int,
+    student_max_model_len: int,
+    gpu_memory_utilization: float,
+    host: str = VLLM_HOST,
+    max_model_len: int | None = None,
+) -> tuple[list[str], dict[str, str], str]:
+    """Build a loopback-only ``vllm serve`` command for a managed MOPD teacher server."""
+    from actuator.recipes.schema import hub_source
+
+    bind_host = str(host).strip()
+    if bind_host.lower() not in _LOOPBACK_HOSTS:
+        raise ActuatorRefusal(
+            f"MOPD teacher vLLM server must bind strictly to loopback ({VLLM_HOST}), refused host "
+            f"{host!r}. Nothing was run."
+        )
+    if bind_host.lower() == "localhost":
+        bind_host = VLLM_HOST
+
+    teacher_max_len = (
+        int(max_model_len)
+        if (max_model_len is not None and int(max_model_len) > student_max_model_len)
+        else (int(student_max_model_len) + 16)
+    )
+    repo, revision = hub_source(model_spec)
+    command = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        repo,
+        "--host",
+        bind_host,
+        "--port",
+        str(int(port)),
+    ]
+    if revision is not None:
+        command += ["--revision", revision]
+    command += [
+        "--logprobs-mode",
+        "processed_logprobs",
+        "--max-logprobs",
+        "-1",
+        "--max-model-len",
+        str(teacher_max_len),
+        "--gpu-memory-utilization",
+        str(round(float(gpu_memory_utilization), 3)),
+    ]
+    url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+    return command, {}, f"http://{url_host}:{int(port)}"
+
+
+def build_mopd_student_server_command(
+    recipe: Any,
+    *,
+    port: int,
+    gpu_memory_utilization: float,
+    max_model_len: int | None = None,
+    host: str = VLLM_HOST,
+) -> tuple[list[str], dict[str, str], str]:
+    """Build the managed MOPD student ``vllm serve`` command reusing :func:`build_vllm_server_command`.
+
+    Uses runtime LoRA updating (``--enable-lora``, ``--max-lora-rank``, ``--max-loras >= 6``,
+    ``VLLM_ALLOW_RUNTIME_LORA_UPDATING=1``) for LoRA recipes (unless ``vllm_sync == "merged"``),
+    and ``VLLM_SERVER_DEV_MODE=1`` + ``--weight-transfer-config '{"backend": "nccl"}'`` for
+    full-weight sync.
+    """
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    lora_cfg = getattr(recipe, "lora", None)
+    vllm_sync = getattr(getattr(recipe, "trainer_settings", None), "vllm_sync", None)
+    is_lora_sync = lora_cfg is not None and vllm_sync != "merged"
+    max_staleness = int(trainer_args.get("max_staleness", 4) or 4)
+    student_max_loras = max(6, max_staleness + 2) if is_lora_sync else None
+    student_lora_rank: int | None = None
+    if is_lora_sync:
+        candidate_ranks: list[int] = [int(getattr(lora_cfg, "r", 16) or 16)]
+        lora_args = getattr(recipe, "lora_args", None) or {}
+        if isinstance(lora_args, Mapping):
+            rank_pattern = lora_args.get("rank_pattern")
+            if isinstance(rank_pattern, Mapping):
+                for raw_val in rank_pattern.values():
+                    try:
+                        candidate_ranks.append(int(raw_val))
+                    except (TypeError, ValueError):
+                        pass
+        transform = getattr(recipe, "transform", None)
+        uni_adapters = getattr(transform, "uni_mopd_init_adapters", ()) or ()
+        if uni_adapters:
+            uni_method = str(
+                getattr(transform, "uni_mopd_merge_method", "svd") or "svd"
+            ).strip().lower()
+            if uni_method == "svd":
+                uni_rank = getattr(transform, "uni_mopd_target_rank", None)
+                if uni_rank is not None:
+                    candidate_ranks.append(int(uni_rank))
+            elif uni_method == "cat":
+                from actuator.doors.adapters import AdapterCompositionError, inspect_adapter
+
+                cat_rank = 0
+                for raw_path in uni_adapters:
+                    adapter_dir = Path(str(raw_path)).expanduser()
+                    if adapter_dir.exists():
+                        try:
+                            cat_rank += int(inspect_adapter(adapter_dir).r)
+                        except AdapterCompositionError:
+                            pass
+                if cat_rank > 0:
+                    candidate_ranks.append(cat_rank)
+        effective_rank = max(candidate_ranks)
+        if effective_rank > _VLLM_LORA_RANKS[-1]:
+            raise ActuatorRefusal(
+                f"Effective MOPD LoRA rank ({effective_rank}) exceeds vLLM's maximum "
+                f"--max-lora-rank ({_VLLM_LORA_RANKS[-1]}). Lower lora.r / rank_pattern / "
+                "uni_mopd_target_rank, or set training.vllm_sync: merged. Nothing was run."
+            )
+        student_lora_rank = _round_vllm_lora_rank(effective_rank)
+    command, env_overrides, url = build_vllm_server_command(
+        recipe,
+        vllm_port=int(port),
+        enable_lora=is_lora_sync,
+        max_loras=student_max_loras,
+        max_lora_rank=student_lora_rank,
+        enable_sleep_mode=False,
+        enable_auto_tool_choice=False,
+        host=host,
+    )
+    command = _replace_cli_flag(
+        command,
+        "--gpu-memory-utilization",
+        str(round(float(gpu_memory_utilization), 3)),
+    )
+    if max_model_len is not None:
+        command = _replace_cli_flag(command, "--max-model-len", str(int(max_model_len)))
+    env_overrides["VLLM_SERVER_DEV_MODE"] = "1"
+    if is_lora_sync:
+        env_overrides["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
+    return command, env_overrides, url
+
+
+def plan_mopd_gpu_partition(
+    cards: Sequence[tuple[str, int | None]],
+    *,
+    trainer_gpus: int = 1,
+    teacher_ids: Sequence[str] = (),
+    shared_gpu_budget: float = 0.85,
+    dedicated_gpu_util: float | None = None,
+) -> dict[str, Any]:
+    """Partition CUDA GPUs across the MOPD trainer, student vLLM server, and managed teachers.
+
+    - 2 GPUs: GPU 0 = trainer; GPU 1 = student vLLM + all managed teacher vLLM server(s) sharing
+      ``shared_gpu_budget / (1 + n_teachers)``.
+    - >=3 GPUs: dedicated GPUs for student and teacher(s) whenever enough serving GPUs exist,
+      falling back to round-robin sharing on teacher GPUs if ``n_teachers`` exceeds available GPUs.
+    """
+    from actuator.recipes.hardware import SERVER_VLLM_SHARE
+
+    card_list = list(cards)
+    if len(card_list) < 2:
+        raise ActuatorRefusal(
+            f"MOPD requires at least 2 NVIDIA CUDA GPUs, found {len(card_list)}. Nothing was run."
+        )
+    ded_util = round(float(dedicated_gpu_util if dedicated_gpu_util is not None else SERVER_VLLM_SHARE), 3)
+    teachers = list(teacher_ids)
+    n_teachers = len(teachers)
+
+    if len(card_list) == 2:
+        train_cards = [card_list[0]]
+        serving_card = card_list[1][0]
+        shared_util = round(float(shared_gpu_budget) / (1 + n_teachers), 3) if n_teachers > 0 else ded_util
+        return {
+            "train_cards": train_cards,
+            "student_card": serving_card,
+            "student_gpu_util": shared_util,
+            "teacher_cards": {tid: serving_card for tid in teachers},
+            "teacher_gpu_utils": {tid: shared_util for tid in teachers},
+        }
+
+    t_count = max(1, min(int(trainer_gpus), len(card_list) - 1))
+    train_cards = card_list[:t_count]
+    serving_cards = [card for card, _ in card_list[t_count:]]
+
+    if len(serving_cards) == 1:
+        shared_util = round(float(shared_gpu_budget) / (1 + n_teachers), 3) if n_teachers > 0 else ded_util
+        return {
+            "train_cards": train_cards,
+            "student_card": serving_cards[0],
+            "student_gpu_util": shared_util,
+            "teacher_cards": {tid: serving_cards[0] for tid in teachers},
+            "teacher_gpu_utils": {tid: shared_util for tid in teachers},
+        }
+
+    student_card = serving_cards[0]
+    teacher_pool = serving_cards[1:]
+    teacher_cards: dict[str, str] = {}
+    per_card_count: dict[str, int] = {}
+    for idx, tid in enumerate(teachers):
+        card = teacher_pool[idx % len(teacher_pool)]
+        teacher_cards[tid] = card
+        per_card_count[card] = per_card_count.get(card, 0) + 1
+    teacher_gpu_utils = {
+        tid: (
+            ded_util
+            if per_card_count[teacher_cards[tid]] == 1
+            else round(float(shared_gpu_budget) / per_card_count[teacher_cards[tid]], 3)
+        )
+        for tid in teachers
+    }
+    return {
+        "train_cards": train_cards,
+        "student_card": student_card,
+        "student_gpu_util": ded_util,
+        "teacher_cards": teacher_cards,
+        "teacher_gpu_utils": teacher_gpu_utils,
+    }
+
+
+@contextlib.contextmanager
+def _spawn_managed_vllm(
+    command: list[str],
+    env_overrides: Mapping[str, str],
+    server_url: str,
+    card: str,
+    *,
+    role_label: str,
+    plain: bool,
+    log: Path | None = None,
+) -> Iterator[str]:
+    """Start one loopback vLLM server on ``card``, wait for ``/health``, and stop cleanly on exit."""
+    _refuse_taken_port(server_url)
+    where = "a serving GPU" if plain else f"GPU {card} ({server_url})"
+    print(f"Starting MOPD {role_label} vLLM server on {where}.", flush=True)
+    vllm_env = {**os.environ, "CUDA_VISIBLE_DEVICES": card, **dict(env_overrides)}
+    if sys.prefix != sys.base_prefix:
+        vllm_env.setdefault("VIRTUAL_ENV", sys.prefix)
+    venv_bin = str(Path(os.path.abspath(sys.executable)).parent)
+    cur_path = vllm_env.get("PATH", "")
+    if venv_bin not in cur_path.split(os.pathsep):
+        vllm_env["PATH"] = f"{venv_bin}{os.pathsep}{cur_path}" if cur_path else venv_bin
+    use_pgroup = os.name == "posix"
+    with log.open("a+b") if log is not None else tempfile.TemporaryFile("w+b") as output:
+        proc = subprocess.Popen(
+            command,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            env=vllm_env,
+            start_new_session=use_pgroup,
+        )
+        interrupted = False
+        try:
+            _wait_until_up(proc, output, log, url=server_url)
+            yield server_url
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
+        finally:
+            stopping = (
+                labelled("Stopping", [f"MOPD {role_label} vLLM server ..."])[0]
+                if interrupted
+                else None
+            )
+            _stop(proc, timeout=30, saying=stopping, process_group=use_pgroup)
+
+
+@contextlib.contextmanager
+def _mopd_servers(
+    recipe: Any,
+    cards: Sequence[tuple[str, int | None]],
+    gpus: int,
+    *,
+    plain: bool,
+    log: Path | None = None,
+) -> Iterator[tuple[str, dict[str, str]]]:
+    """``ExitStack``-managed MOPD student + teacher vLLM server topology with guaranteed cleanup."""
+    student_max_len = _mopd_student_max_model_len(recipe)
+    external_teachers = dict(getattr(recipe.transform, "teacher_server_urls", None) or {})
+    if external_teachers:
+        for _tid, url in sorted(external_teachers.items()):
+            probe_teacher_server_url(url, student_max_model_len=student_max_len)
+        managed_teachers: dict[str, str] = {}
+    else:
+        managed_teachers = _mopd_managed_teachers(recipe)
+
+    plan = plan_mopd_gpu_partition(
+        cards,
+        trainer_gpus=gpus,
+        teacher_ids=list(managed_teachers),
+    )
+
+    used_ports: set[int] = set()
+
+    def _next_port() -> int:
+        for _ in range(32):
+            candidate = allocate_ephemeral_loopback_port()
+            if candidate not in used_ports:
+                used_ports.add(candidate)
+                return candidate
+        raise ActuatorRefusal("Could not allocate distinct loopback ports for MOPD vLLM servers.")
+
+    with contextlib.ExitStack() as stack:
+        resolved_teacher_urls: dict[str, str] = dict(external_teachers)
+        for tid, model_spec in sorted(managed_teachers.items()):
+            t_port = _next_port()
+            t_cmd, t_env, t_url = build_mopd_teacher_server_command(
+                model_spec,
+                port=t_port,
+                student_max_model_len=student_max_len,
+                gpu_memory_utilization=plan["teacher_gpu_utils"][tid],
+            )
+            stack.enter_context(
+                _spawn_managed_vllm(
+                    t_cmd,
+                    t_env,
+                    t_url,
+                    plan["teacher_cards"][tid],
+                    role_label=f"teacher ({tid})",
+                    plain=plain,
+                    log=log,
+                )
+            )
+            resolved_teacher_urls[tid] = t_url
+
+        s_port = _next_port()
+        s_cmd, s_env, s_url = build_mopd_student_server_command(
+            recipe,
+            port=s_port,
+            gpu_memory_utilization=plan["student_gpu_util"],
+            max_model_len=student_max_len,
+        )
+        stack.enter_context(
+            _spawn_managed_vllm(
+                s_cmd,
+                s_env,
+                s_url,
+                plan["student_card"],
+                role_label="student",
+                plain=plain,
+                log=log,
+            )
+        )
+        yield s_url, resolved_teacher_urls
+
+
 @contextlib.contextmanager
 def _vllm_server(
     recipe: Any,
@@ -2713,13 +3336,20 @@ def _vllm_server(
         f"{repo} first.",
         flush=True,
     )
+    vllm_env = {**os.environ, "CUDA_VISIBLE_DEVICES": card, **env_overrides}
+    if sys.prefix != sys.base_prefix:
+        vllm_env.setdefault("VIRTUAL_ENV", sys.prefix)
+    venv_bin = str(Path(os.path.abspath(sys.executable)).parent)
+    cur_path = vllm_env.get("PATH", "")
+    if venv_bin not in cur_path.split(os.pathsep):
+        vllm_env["PATH"] = f"{venv_bin}{os.pathsep}{cur_path}" if cur_path else venv_bin
     with log.open("a+b") if log is not None else tempfile.TemporaryFile("w+b") as output:
         server = subprocess.Popen(
             command,
             stdout=output,
             stderr=subprocess.STDOUT,
             # Dev mode exposes the control/weight-transfer routes on loopback only.
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": card, **env_overrides},
+            env=vllm_env,
         )
         up = interrupted = False
         try:
@@ -3207,7 +3837,13 @@ def run_training_step_with_launch(
         no_cache=False,
     )
 
-    watched_keys = (SERVER_ENV, "CUDA_VISIBLE_DEVICES", SLEEP_MODE_ENV, "VLLM_HOST_IP")
+    watched_keys = (
+        SERVER_ENV,
+        TEACHER_SERVERS_ENV,
+        "CUDA_VISIBLE_DEVICES",
+        SLEEP_MODE_ENV,
+        "VLLM_HOST_IP",
+    )
     prev_env = {k: os.environ.get(k) for k in watched_keys}
     try:
         if shared_vllm_url:
@@ -3408,25 +4044,67 @@ def _passes_on(child: subprocess.Popen) -> Iterator[None]:
             signal.signal(sig, signal.SIG_DFL if handler is None else handler)
 
 
-def _stop(process: subprocess.Popen, *, timeout: float, saying: str | None = None) -> None:
+def _stop(
+    process: subprocess.Popen,
+    *,
+    timeout: float,
+    saying: str | None = None,
+    process_group: bool = False,
+) -> None:
     """Terminate ``process`` if it still runs, print ``saying`` (that it is stopping), wait up to
-    ``timeout`` seconds, then kill it. A Ctrl-C raised here while it waits kills it at once (one
-    in this terminal's process group, whose own children received that Ctrl-C too)."""
+    ``timeout`` seconds, then kill it. When ``process_group`` is true on POSIX (a child started
+    with ``start_new_session=True``), signals go to the entire process group so worker children
+    such as vLLM ``EngineCore`` processes cannot leak GPU memory."""
+    pg_mode = process_group and os.name == "posix"
+
+    def _send(sig: int) -> None:
+        if pg_mode:
+            try:
+                os.killpg(process.pid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+        if sig == signal.SIGKILL:
+            process.kill()
+        else:
+            process.terminate()
+
+    def _sweep_group() -> None:
+        if not pg_mode:
+            return
+        try:
+            os.killpg(process.pid, 0)
+        except OSError:
+            return
+        _send(signal.SIGTERM)
+        deadline = time.monotonic() + min(2.0, max(0.1, timeout))
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(process.pid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+        _send(signal.SIGKILL)
+
     try:
         if process.poll() is not None:
+            _sweep_group()
             return
-        process.terminate()
+        _send(signal.SIGTERM)
         if saying:
             print(saying, flush=True)
         process.wait(timeout=timeout)
+        _sweep_group()
         return
     except subprocess.TimeoutExpired:
         pass
     except KeyboardInterrupt:
-        process.kill()
+        _send(signal.SIGKILL)
         process.wait()
         raise
-    process.kill()
+    _send(signal.SIGKILL)
     process.wait()
 
 
@@ -3463,6 +4141,20 @@ class _Stopped(BaseException):
 
 def _raise_stopped(signum: int, frame: object) -> None:
     raise _Stopped(signum)
+
+
+@contextlib.contextmanager
+def _ensure_sigterm_unwinds() -> Iterator[None]:
+    """Ensure SIGTERM raises :class:`_Stopped` so ``ExitStack`` tears down managed servers even
+    when called outside ``_main.py``'s outer :func:`stops_on_sigterm`."""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is _raise_stopped
+    ):
+        yield
+        return
+    with stops_on_sigterm():
+        yield
 
 
 @contextlib.contextmanager

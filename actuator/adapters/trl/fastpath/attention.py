@@ -313,6 +313,18 @@ def install(model: Any, args: Any) -> dict[str, Any]:
     config = language_model.config
     key = family(config)
     loaded_with = getattr(config, "_attn_implementation", None)
+    if loaded_with == "tree_fa3":
+        return _inactive(
+            "the model is loaded with TRL's prefix-trie tree attention ('tree_fa3'); "
+            "keeping TRL's tree attention instead of Actuator's attention hook"
+        )
+    if isinstance(loaded_with, str) and loaded_with.startswith(
+        ("kernels-community/flash-attn", "kernels-community/aiter-flash-attn")
+    ):
+        return _inactive(
+            f"the model is loaded with Hub FlashAttention ({loaded_with!r}); "
+            "keeping Hub FlashAttention instead of Actuator's attention hook"
+        )
     if key in SINK_MODEL_TYPES and loaded_with != NAME:
         return _install_sink(language_model, args)
     problem = config_problem(config)

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.3.4"
+version = "0.3.5"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 readme = "README.md"
 # Pure Apache-2.0 core package. Actuator Studio and its server (actuator/server/,
@@ -32,7 +32,7 @@ dev = [
 ]
 # Actuator Studio web UI and local Job API server (`actuator ui`, `actuator serve`; AGPL-3.0-only).
 app = [
-  "actuator-studio==0.3.4",
+  "actuator-studio==0.3.5",
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
@@ -89,11 +89,13 @@ openenv = [
 # outside (methods.vllm_unavailable).
 rl = [
   "actuator-train[openenv]",
+  "aiohttp>=3.9",
   "vllm>=0.23,<0.35; platform_system == 'Linux'",
   "verifiers>=0.5.0,<0.6",
 ]
 # vLLM rollout server extra (the range TRL supports, as in [rl]).
 vllm = [
+  "aiohttp>=3.9",
   "vllm>=0.23,<0.35; platform_system == 'Linux'",
 ]
 # Docker container RL task sets (`actuator train harbor:<dataset>` and `--harness`). Harbor stays
@@ -109,6 +111,13 @@ safeagents = [
   "starlette>=0.40",
   "uvicorn>=0.30",
   "httpx>=0.27",
+]
+# Standalone BYO-agent 4-dialect capture proxy (`actuator proxy start`; Apache-2.0, zero fastapi).
+proxy = [
+  "starlette>=0.40",
+  "uvicorn>=0.30",
+  "httpx>=0.27",
+  "renderers>=0.3.0",
 ]
 # Reflective prompt and skill harness optimizers (`--harness-opt gepa|skillopt`).
 optimize = [
@@ -161,6 +170,13 @@ science = [
   "pint>=0.24,<1",
   "rdkit>=2024.9",
   "scipy>=1.14,<2",
+]
+# Bi-encoder embedding and cross-encoder reranker fine-tuning (`--goal embed`, `--goal rerank`).
+embed = [
+  "sentence-transformers>=6.0,<7",
+  "datasets>=4.7,<6",
+  "accelerate>=1.15,<2",
+  "peft>=0.22.0",
 ]
 
 [project.scripts]

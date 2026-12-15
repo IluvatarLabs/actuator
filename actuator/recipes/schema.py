@@ -17,6 +17,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import (
@@ -65,6 +66,7 @@ __all__ = [
     "FAST_PATH_PARTS",
     "GRPO_NUM_GENERATIONS",
     "GRPO_NUM_ITERATIONS",
+    "SDPO_NUM_GENERATIONS",
     "HARBOR",
     "LORA_DEFAULTS_WHY",
     "MANAGED_ENV_PREFIXES",
@@ -80,6 +82,7 @@ __all__ = [
     "ApplianceRecipe",
     "BudgetSection",
     "ESSection",
+    "EmbedSection",
     "EvalMode",
     "EvalSection",
     "ExportMode",
@@ -187,6 +190,7 @@ DPO_LOSS_TYPES: tuple[str, ...] = (
 
 GRPO_NUM_GENERATIONS = 8
 GRPO_NUM_ITERATIONS = 1
+SDPO_NUM_GENERATIONS = 4
 ASYNC_IMPORTANCE_SAMPLING_MODE = "token_truncate"
 ASYNC_DEFAULT_LOSS = "icepop"
 """The loss the asynchronous GRPO trainer (``training.vllm_mode: async``,
@@ -210,9 +214,13 @@ _LORA_KINDS = (
     "simpo",
     "grpo",
     "es",
+    "embed",
+    "rerank",
     "reward",
     "distill",
     "self_distill",
+    "sdpo",
+    "mopd",
     "circuit_breaker",
 )
 
@@ -276,12 +284,12 @@ TOGGLE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     ),
     "assistant_only_loss": (("sft",), "assistant_only_loss applies to SFT"),
     "use_vllm": (
-        ("grpo", "distill"),
-        "only GRPO and on-policy distillation generate completions during training",
+        ("grpo", "distill", "sdpo", "mopd"),
+        "only GRPO, SDPO, MOPD, and on-policy distillation generate completions during training",
     ),
     "vllm_mode": (
-        ("grpo", "distill"),
-        "only GRPO and on-policy distillation generate completions during training",
+        ("grpo", "distill", "sdpo", "mopd"),
+        "only GRPO, SDPO, MOPD, and on-policy distillation generate completions during training",
     ),
     "select_best": (
         ("sft", "dpo", "grpo"),
@@ -646,6 +654,70 @@ class ESSection(_Strict):
         return self.alpha if self.alpha is not None else self.sigma / 2.0
 
 
+class EmbedSection(_Strict):
+    """Optional ``transform.embed`` parameters for ``transform.kind: embed | rerank``."""
+
+    loss: Literal[
+        "auto",
+        "mnrl",
+        "cached_mnrl",
+        "cosent",
+        "angle",
+        "cosine",
+        "triplet",
+        "gist",
+        "bce",
+        "cmnrl",
+        "mse",
+        "margin_mse",
+        "lambda",
+        "listnet",
+    ] = "auto"
+    """Loss function (``auto`` picks ``cached_mnrl``/``cosent`` for ``embed``, ``bce``/``cmnrl`` for ``rerank``)."""
+
+    matryoshka_dims: tuple[int, ...] | None = None
+    """Optional Matryoshka Representation Learning truncation dimensions (``embed`` only, e.g. ``[64, 128, 256, 512]``)."""
+
+    mini_batch_size: int = Field(default=16, ge=1, le=2048)
+    """GradCache sub-batch size for ``cached_mnrl`` / ``cmnrl`` (decouples effective negative pool from VRAM)."""
+
+    max_seq_length: int | None = Field(default=None, ge=16, le=32768)
+    """Optional maximum token length override for ``SentenceTransformer`` encoders."""
+
+    query_prefix: str = ""
+    """Optional instruction/prefix prepended to queries (e.g. ``"query: "`` for prefix-conditioned models)."""
+
+    document_prefix: str = ""
+    """Optional instruction/prefix prepended to documents/passages (e.g. ``"passage: "`` for prefix-conditioned models)."""
+
+    @field_validator("matryoshka_dims", mode="before")
+    @classmethod
+    def _parse_matryoshka_dims(cls, value: Any) -> tuple[int, ...] | None:
+        if value is None or value == "" or value == []:
+            return None
+        if isinstance(value, str):
+            raw = [tok.strip() for tok in value.split(",") if tok.strip()]
+        elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+            raw = list(value)
+        else:
+            raise ValueError("transform.embed.matryoshka_dims must be a list of positive integers")
+        dims: list[int] = []
+        for item in raw:
+            if isinstance(item, bool):
+                raise ValueError("transform.embed.matryoshka_dims values must be positive integers")
+            try:
+                dim = int(item)
+            except (TypeError, ValueError):
+                raise ValueError(f"transform.embed.matryoshka_dims contains non-integer {item!r}") from None
+            if dim <= 0:
+                raise ValueError(f"transform.embed.matryoshka_dims values must be > 0, got {dim}")
+            if dim not in dims:
+                dims.append(dim)
+        if not dims:
+            return None
+        return tuple(sorted(dims))
+
+
 class PreFlightSection(_Strict):
     """The run's first step, before anything loads to train: the environment check, the choice of
     examples, and the override of the learning-rate safety checks."""
@@ -737,16 +809,20 @@ class TransformSection(_Strict):
         "dpo",
         "distill",
         "self_distill",
+        "sdpo",
+        "mopd",
         "kto",
         "orpo",
         "simpo",
         "grpo",
         "es",
+        "embed",
+        "rerank",
         "reward",
         "abliterate",
         "circuit_breaker",
     ]
-    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``reward``, ``distill``, ``self_distill``, ``abliterate``, or ``circuit_breaker``."""
+    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``embed``, ``rerank``, ``reward``, ``distill``, ``self_distill``, ``sdpo``, ``mopd``, ``abliterate``, or ``circuit_breaker``."""
 
     dataset: str | None = Field(default=None, min_length=1)
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
@@ -824,12 +900,51 @@ class TransformSection(_Strict):
     """Optional post-training weight blend toward the base model."""
 
     teacher_model: str | None = Field(default=None, min_length=1)
-    """Frozen teacher model id or local directory for ``distill``."""
+    """Frozen teacher model id or local directory for ``distill`` or ``mopd``."""
+
+    teacher_models: dict[str, str] | None = None
+    """Named teacher map ``{teacher_id: model_spec}`` for multi-teacher on-policy ``distill`` or managed ``mopd`` servers."""
+
+    teacher_server_urls: dict[str, str] | None = None
+    """Pre-started external vLLM teacher server URLs ``{teacher_id: 'http://host:port'}`` for ``mopd``."""
 
     teacher_model_kind: Literal["base", "ema", "live"] | None = None
-    """Which weights score the model's answers beside the hint on ``self_distill``: ``ema`` (the
-    default) a moving average of the trained weights, ``base`` the original weights, ``live`` the
-    trained weights themselves (``adapters.trl.self_distill``)."""
+    """Which weights score the model's answers on ``self_distill`` or ``sdpo``: ``ema`` (the
+    default for standalone runs) a moving average of the trained weights, ``base`` the original
+    weights, ``live`` the trained weights themselves."""
+
+    trsd_trust_region: bool = False
+    """Opt-in sample-wise trust-region stabilizer for on-policy distillation."""
+
+    trsd_epsilon: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Per-sample divergence cap (> 0) when ``trsd_trust_region`` is enabled."""
+
+    trsd_divergence: Literal["reverse_kl", "forward_kl", "hellinger"] = "reverse_kl"
+    """Divergence metric used by the sample-wise trust-region stabilizer."""
+
+    skald_enabled: bool = False
+    """Opt-in abstract skill-card teacher view for ``self_distill`` or ``sdpo``."""
+
+    skald_skill_cards_dir: str | None = Field(default=None, min_length=1)
+    """Explicit skill-card directory or ``$company_brain_skills`` pipeline placeholder."""
+
+    skald_max_chars: int = Field(default=2000, gt=0)
+    """Maximum characters injected per skill card in the teacher view."""
+
+    skald_tilt_init: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    """Initial annealed exponential tilt on the teacher distribution (0.0 disables tilting)."""
+
+    skald_advantage_gate: bool = False
+    """Opt-in positive-advantage distillation mask for ``sdpo``."""
+
+    uni_mopd_init_adapters: tuple[str, ...] = ()
+    """Two or more compatible specialist LoRA adapters merged as a warm-start before on-policy ``distill`` or ``mopd``."""
+
+    uni_mopd_merge_method: Literal["svd", "cat"] = "svd"
+    """Exact CPU task-vector merge method for ``uni_mopd_init_adapters`` (``svd`` or ``cat``)."""
+
+    uni_mopd_target_rank: int | None = Field(default=None, gt=0)
+    """Optional target rank for ``svd`` warm-start projection (defaults to ``lora.r``)."""
 
     teacher_weight: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     """How much GRPO's teacher-guidance reward counts beside the recipe's reward, with
@@ -869,6 +984,9 @@ class TransformSection(_Strict):
     es: ESSection | None = None
     """Optional Evolution Strategies settings for ``transform.kind: es``."""
 
+    embed: EmbedSection | None = None
+    """Optional embedding / reranker settings for ``transform.kind: embed | rerank``."""
+
     backend: Literal["trl"] = "trl"
     """Local training backend."""
 
@@ -877,6 +995,76 @@ class TransformSection(_Strict):
     def _teacher_not_blank(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("transform.teacher_model must be a non-empty model id or local path")
+        return value
+
+    @field_validator("teacher_models")
+    @classmethod
+    def _valid_teacher_models(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("transform.teacher_models must map at least one teacher id to a model id or path")
+        cleaned: dict[str, str] = {}
+        for tid, spec in value.items():
+            key = str(tid).strip()
+            val = str(spec).strip()
+            if not key or not val:
+                raise ValueError(
+                    "transform.teacher_models keys and model values must be non-empty strings"
+                )
+            cleaned[key] = val
+        return cleaned
+
+    @field_validator("teacher_server_urls")
+    @classmethod
+    def _valid_teacher_server_urls(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("transform.teacher_server_urls must map at least one teacher id to a URL")
+        cleaned: dict[str, str] = {}
+        for tid, raw_url in value.items():
+            key = str(tid).strip()
+            url = str(raw_url).strip()
+            if not key or not url:
+                raise ValueError(
+                    "transform.teacher_server_urls keys and URLs must be non-empty strings"
+                )
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError(
+                    f"transform.teacher_server_urls[{key!r}] must be an http:// or https:// URL, "
+                    f"got {raw_url!r}"
+                )
+            cleaned[key] = url.rstrip("/")
+        return cleaned
+
+    @field_validator("skald_skill_cards_dir")
+    @classmethod
+    def _skald_dir_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("transform.skald_skill_cards_dir must be non-empty when set")
+        return cleaned
+
+    @field_validator("uni_mopd_init_adapters")
+    @classmethod
+    def _uni_mopd_adapters_not_blank(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if not text:
+                raise ValueError("transform.uni_mopd_init_adapters cannot contain blank entries")
+            cleaned.append(text)
+        return tuple(cleaned)
+
+    @field_validator("trsd_epsilon", "skald_max_chars", "skald_tilt_init", "uni_mopd_target_rank", mode="before")
+    @classmethod
+    def _reject_bool_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("numeric distillation setting must be a number, not a boolean")
         return value
 
     @field_validator("circuit_breaker_layers")
@@ -949,6 +1137,14 @@ class TransformSection(_Strict):
             raise ValueError(f"transform.surgery applies only to abliterate, not {self.kind!r}")
         if self.kind != "es" and self.es is not None:
             raise ValueError(f"transform.es applies only to es, not {self.kind!r}")
+        if self.kind not in ("embed", "rerank") and self.embed is not None:
+            raise ValueError(
+                f"transform.embed applies only to embed or rerank, not {self.kind!r}"
+            )
+        if self.kind == "rerank" and self.embed is not None and self.embed.matryoshka_dims:
+            raise ValueError(
+                "transform.embed.matryoshka_dims applies only to transform.kind: embed, not 'rerank'"
+            )
         if self.kind != "circuit_breaker":
             for cb_key in ("circuit_breaker_layers", "retain_dataset"):
                 if cb_key in self.model_fields_set and getattr(self, cb_key) is not None:
@@ -1012,23 +1208,38 @@ class TransformSection(_Strict):
                 f"transform.reward beside {self.environment}: Harbor tasks are rewarded by "
                 "their own test suites; drop transform.reward"
             )
-        if self.kind not in ("grpo", "es", "distill") and "reward" in self.model_fields_set:
+        if self.kind not in ("grpo", "es", "distill", "sdpo") and "reward" in self.model_fields_set:
             raise ValueError(
-                f"transform.reward applies only to grpo, es, or on-policy distill, not {self.kind!r}"
+                f"transform.reward applies only to grpo, es, sdpo, or on-policy distill, not {self.kind!r}"
             )
-        for key in ("tools", "environment"):
-            if (
-                self.kind not in ("grpo", "es")
-                and key in self.model_fields_set
-                and getattr(self, key) is not None
-            ):
-                raise ValueError(f"transform.{key} applies only to grpo or es, not {self.kind!r}")
+        if (
+            self.kind not in ("grpo", "es")
+            and "tools" in self.model_fields_set
+            and self.tools is not None
+        ):
+            raise ValueError(f"transform.tools applies only to grpo or es, not {self.kind!r}")
+        if (
+            self.kind not in ("grpo", "es", "sdpo")
+            and "environment" in self.model_fields_set
+            and self.environment is not None
+        ):
+            raise ValueError(
+                f"transform.environment applies only to grpo, es, or sdpo, not {self.kind!r}"
+            )
         for key in ("rubric_mode", "reward_combinator", "reward_normalization"):
             if self.kind != "grpo" and key in self.model_fields_set and getattr(self, key) is not None:
                 raise ValueError(f"transform.{key} applies only to grpo, not {self.kind!r}")
-        if self.kind != "self_distill" and self.teacher_model_kind is not None:
+        if self.kind not in ("self_distill", "sdpo") and self.teacher_model_kind is not None:
             raise ValueError(
-                f"transform.teacher_model_kind applies only to self_distill, not {self.kind!r}"
+                f"transform.teacher_model_kind applies only to self_distill or sdpo, not {self.kind!r}"
+            )
+        if self.kind not in ("distill", "mopd") and self.teacher_models is not None:
+            raise ValueError(
+                f"transform.teacher_models applies only to on-policy distill or mopd, not {self.kind!r}"
+            )
+        if self.kind != "mopd" and self.teacher_server_urls is not None:
+            raise ValueError(
+                f"transform.teacher_server_urls applies only to mopd, not {self.kind!r}"
             )
         if self.teacher_weight is not None and not (
             self.kind == "grpo" and self.teacher_model is not None
@@ -1054,32 +1265,50 @@ class TransformSection(_Strict):
         if self.kind == "reward" and self.merge_back is not None:
             raise ValueError("transform.merge_back cannot be used on a reward model")
         if self.kind == "distill":
-            missing = [
-                name
-                for name, val in (
-                    ("teacher_model", self.teacher_model),
-                    ("temperature", self.temperature),
-                )
-                if val is None
-            ]
+            missing: list[str] = []
+            if self.teacher_model is None and not self.teacher_models:
+                missing.append("teacher_model")
+            if self.temperature is None:
+                missing.append("temperature")
             if missing:
                 names = ", ".join(f"transform.{f}" for f in missing)
                 raise ValueError(f"{names} required for transform.kind: distill")
+            return self
+        if self.kind == "mopd":
+            if (
+                self.teacher_model is None
+                and not self.teacher_models
+                and not self.teacher_server_urls
+            ):
+                raise ValueError(
+                    "transform.teacher_model, transform.teacher_models, or "
+                    "transform.teacher_server_urls is required for transform.kind: mopd"
+                )
             return self
         if self.kind == "self_distill":
             # compat.py Rule 18 (self_distill_external_teacher_conflict) refuses
             # transform.teacher_model with plain-English wording and one-click remedies.
             return self
-        if self.kind == "grpo":
+        if self.kind == "sdpo":
+            if "teacher_model" in self.model_fields_set and self.teacher_model is not None:
+                raise ValueError(
+                    "transform.teacher_model applies only to distill, mopd, or grpo "
+                    "(with teacher_weight), not 'sdpo'"
+                )
+            return self
+        if self.kind in ("grpo", "embed"):
             if "temperature" in self.model_fields_set and self.temperature is not None:
                 raise ValueError(
-                    "transform.temperature applies only to distill or self_distill, not 'grpo'"
+                    f"transform.temperature applies only to distill, self_distill, sdpo, or mopd, "
+                    f"not {self.kind!r}"
                 )
             return self
         distill_declared = self.model_fields_set & {"teacher_model", "temperature"}
         if distill_declared:
             field = min(distill_declared)
-            raise ValueError(f"transform.{field} applies only to distill, not {self.kind!r}")
+            raise ValueError(
+                f"transform.{field} applies only to distillation transforms, not {self.kind!r}"
+            )
         return self
 
 
@@ -1193,6 +1422,11 @@ class EvalSection(_Strict):
     @field_validator("mode")
     @classmethod
     def _valid_mode(cls, value: str) -> str:
+        if value.startswith("judge:group:"):
+            raise ValueError(
+                "eval.mode cannot be 'judge:group:<model>' (group judging is a GRPO reward "
+                "spec for transform.reward; use 'judge:<model>' for pairwise Verdict evaluation)"
+            )
         if value in ("fast", "strict", "none") or value.startswith("judge:"):
             return value
         raise ValueError(
@@ -1516,6 +1750,15 @@ def training_defaults(
         batch, accum = 1, 1
         max_len = 2048
         warmup = 0.0
+    elif kind in ("embed", "rerank"):
+        lr = (
+            (1e-4, f"LoRA {kind} learning rate")
+            if lora
+            else (2e-5, f"full-parameter {kind} encoder learning rate")
+        )
+        batch, accum = 16, 1
+        max_len = 512
+        warmup = 0.1
     elif kind == "reward":
         lr = (1e-4, "LoRA reward-model rate") if lora else (1e-5, "full-parameter reward rate")
         batch, accum = 2, 4
@@ -1543,6 +1786,20 @@ def training_defaults(
         batch, accum = 2, 4
         max_len = 2048
         warmup = 0.05
+    elif kind == "sdpo":
+        lr = (
+            (5e-6, "on-policy LoRA SDPO self-distillation rate")
+            if lora
+            else (1e-6, "on-policy full SDPO self-distillation rate")
+        )
+        batch, accum = 2, 4
+        max_len = 1024
+        warmup = 0.05
+    elif kind == "mopd":
+        lr = (1e-6, "async multi-teacher on-policy distillation rate")
+        batch, accum = 2, 4
+        max_len = 1024
+        warmup = 0.05
     else:  # abliterate or fallback
         lr = (2e-4, "default LoRA rate") if lora else (2e-5, "default full rate")
         batch, accum = 2, 4
@@ -1558,7 +1815,7 @@ def training_defaults(
             else "max completion tokens for ES rollouts"
             if kind == "es"
             else "max tokens of each answer the model samples"
-            if kind == "self_distill"
+            if kind in ("self_distill", "sdpo", "mopd")
             else "max sequence tokens per example",
         ),
         "training.per_device_train_batch_size": (
@@ -1611,6 +1868,20 @@ def training_defaults(
         )
     if kind == "distill" and not on_policy:
         out["training.distill_weight"] = (0.5, "balanced supervised + teacher KL distillation weight")
+    if kind == "sdpo":
+        out["trainer_args.num_generations"] = (
+            SDPO_NUM_GENERATIONS,
+            "default SDPO rollout group size for self-distilled feedback",
+        )
+    if kind == "mopd":
+        out["training.use_vllm"] = (
+            True,
+            "MOPD generates student rollouts asynchronously via a vLLM server",
+        )
+        out["training.vllm_mode"] = (
+            "async",
+            "MOPD runs asynchronous student and teacher vLLM rollout servers",
+        )
     if lora:
         for key, why in LORA_DEFAULTS_WHY.items():
             out[f"lora.{key}"] = (LoRASettings.model_fields[key].default, why)
@@ -1887,10 +2158,10 @@ class ApplianceRecipe(_Strict):
         for key, (kinds, why) in TOGGLE_KINDS.items():
             if kind not in kinds and key in declared:
                 raise ValueError(f"training.{key}: not valid on {kind!r}; {why}")
-        if kind == "self_distill" and "beta" in declared:
+        if kind in ("self_distill", "sdpo") and "beta" in declared:
             raise ValueError(
-                "training.beta: not valid on 'self_distill'; learning from hints has no KL or "
-                "preference coefficient"
+                f"training.beta: not valid on {kind!r}; self-distillation uses distillation "
+                "divergence directly rather than a separate KL penalty coefficient"
             )
 
         settings = self.trainer_settings
@@ -1898,17 +2169,30 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 f"training.vllm_mode: {settings.vllm_mode} requires training.use_vllm: true"
             )
-        if settings.vllm_mode == "async" and kind != "grpo":
+        if settings.vllm_mode == "async" and kind not in ("grpo", "mopd"):
             raise ValueError(
-                f"training.vllm_mode: async applies only to grpo, not {kind!r}"
+                f"training.vllm_mode: async applies only to grpo or mopd, not {kind!r}"
             )
-        if settings.vllm_mode == "async" and not self.trainer_args.get(
+        if kind == "mopd" and (not settings.use_vllm or settings.vllm_mode != "async"):
+            raise ValueError(
+                "transform.kind: mopd requires training.use_vllm: true and "
+                "training.vllm_mode: async"
+            )
+        if kind == "mopd" and self.quantization is not None:
+            raise ValueError(
+                f"transform.kind: mopd cannot combine with quantization: {self.quantization!r} "
+                "(the student vLLM server loads 16-bit base weights, so serving a quantized LoRA "
+                "creates a base-weight precision mismatch and merged sync cannot stream packed "
+                "4-bit weights). Drop quantization for mopd, or use single-GPU on-policy distill "
+                "(transform.kind: distill with training.distill_on_policy: true)"
+            )
+        if kind == "grpo" and settings.vllm_mode == "async" and not self.trainer_args.get(
             "vllm_importance_sampling_correction", True
         ):
             raise ValueError(
                 "training.vllm_mode: async requires vllm_importance_sampling_correction enabled"
             )
-        if settings.vllm_mode == "async" and "loss_type" in self.trainer_args:
+        if kind == "grpo" and settings.vllm_mode == "async" and "loss_type" in self.trainer_args:
             unrun = async_loss_problem(self.trainer_args["loss_type"])
             if unrun is not None:
                 raise ValueError(unrun)
@@ -1977,6 +2261,11 @@ class ApplianceRecipe(_Strict):
                     f"training.fp8_training requires training.engine: actuator or trl, not "
                     f"{settings.engine!r}"
                 )
+        if kind == "distill" and not settings.distill_on_policy and self.transform.teacher_models is not None:
+            raise ValueError(
+                "transform.teacher_models requires training.distill_on_policy: true "
+                "(off-policy distill takes a single transform.teacher_model)"
+            )
         if kind == "distill" and not settings.distill_on_policy and declared & {
             "use_vllm",
             "vllm_mode",
@@ -2436,6 +2725,11 @@ class ApplianceRecipe(_Strict):
                 if self.transform.teacher_model is not None
                 else {}
             ),
+            **(
+                {f"teacher:{tid}": spec for tid, spec in sorted(self.transform.teacher_models.items())}
+                if self.transform.teacher_models
+                else {}
+            ),
         }
         if set(sources) != set(expected):
             raise ValueError(
@@ -2461,10 +2755,17 @@ class ApplianceRecipe(_Strict):
             updates["training"] = self.training.model_copy(
                 update={"chat_template": normalized["chat_template"]["effective"]}
             )
+        transform_updates: dict[str, Any] = {}
         if self.transform.teacher_model is not None and "teacher" in normalized:
-            updates["transform"] = self.transform.model_copy(
-                update={"teacher_model": normalized["teacher"]["effective"]}
-            )
+            transform_updates["teacher_model"] = normalized["teacher"]["effective"]
+        if self.transform.teacher_models:
+            transform_updates["teacher_models"] = {
+                tid: normalized[f"teacher:{tid}"]["effective"]
+                for tid in sorted(self.transform.teacher_models)
+                if f"teacher:{tid}" in normalized
+            }
+        if transform_updates:
+            updates["transform"] = self.transform.model_copy(update=transform_updates)
         bound = self.model_copy(update=updates)
         bound._source_sha256 = self._source_sha256
         bound._original_sources = normalized
@@ -2488,7 +2789,8 @@ def trainer_args_problem(
     problems: list[str] = []
     for key in recipe.trainer_args:
         if key in OWNED_TRAINER_ARGS and not (
-            key == "temperature" and recipe.transform.kind not in ("distill", "self_distill")
+            key == "temperature"
+            and recipe.transform.kind not in ("distill", "self_distill", "sdpo", "mopd")
         ):
             problems.append(
                 f"trainer_args.{key}: set by {OWNED_TRAINER_ARGS[key]}; set it there instead"
@@ -2548,14 +2850,16 @@ def steps_for_epochs(
     """Compile ``budget.epochs`` into a fixed optimizer step count and explanation string."""
     per_step = batch * accumulation * processes
     where = f"({batch} per device × {accumulation} accumulation × {processes} process(es))"
-    if kind == "grpo":
-        generations = _count(trainer_args, "num_generations", GRPO_NUM_GENERATIONS)
+    if kind in ("grpo", "sdpo"):
+        default_gen = GRPO_NUM_GENERATIONS if kind == "grpo" else SDPO_NUM_GENERATIONS
+        generations = _count(trainer_args, "num_generations", default_gen)
         iterations = _count(trainer_args, "num_iterations", GRPO_NUM_ITERATIONS)
         seen = rows * generations
         per_pass = seen // per_step * iterations
         if per_pass < 1:
+            label = "GRPO" if kind == "grpo" else "SDPO"
             raise ActuatorRefusal(
-                f"One pass over {rows} prompts fills no whole batch of completions: GRPO "
+                f"One pass over {rows} prompts fills no whole batch of completions: {label} "
                 f"samples {generations} completions per prompt and trains on {per_step} at a "
                 f"time, needing at least {math.ceil(per_step / generations)} prompts."
             )
@@ -2747,7 +3051,7 @@ def parse_recipe(
             ) from None
         raise RecipeValidationError(source, problems) from None
 
-    if recipe.trainer_settings.vllm_mode == "async":
+    if recipe.transform.kind == "grpo" and recipe.trainer_settings.vllm_mode == "async":
         recipe = _with_async_settled(recipe)
     if recipe.budget is not None and recipe.budget.steps is None:
         recipe = _with_epochs_compiled(recipe, source, processes)

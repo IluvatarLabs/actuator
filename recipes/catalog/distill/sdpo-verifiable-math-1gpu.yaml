@@ -1,0 +1,75 @@
+# On-Policy Self-Distilled Policy Optimization (SDPO) on Verifiable Math (1 GPU, 4-bit)
+# Samples rollout groups from Qwen3-4B on built-in env:math-verify and performs on-policy
+# self-distillation (TRL SDPOTrainer) using verifier outcomes and environment feedback, with a
+# moving-average LoRA teacher (teacher_model_kind: ema) kept isolated from the exported adapter.
+#
+# Optional trust-region stabilization:
+#   Set transform.trsd_trust_region: true (and optionally trsd_epsilon: 0.5) to cap per-sample
+#   divergence on harder reasoning distributions. When using trsd_divergence: hellinger, also set
+#   trainer_args.distillation_mode: topk_logits or full_logits.
+#
+# Run:
+#   actuator run recipes/catalog/distill/sdpo-verifiable-math-1gpu.yaml --dry-run
+#   actuator run recipes/catalog/distill/sdpo-verifiable-math-1gpu.yaml
+
+run:
+  id: sdpo-verifiable-math-1gpu
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: sdpo
+  environment: env:math-verify
+  teacher_model_kind: ema
+  temperature: 1.0
+  trsd_trust_region: false
+  trsd_divergence: reverse_kl
+
+budget:
+  steps: 60
+
+training:
+  engine: actuator
+  learning_rate: 5.0e-6
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 1024
+  enable_thinking: false
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  expandable_segments: true
+  save_steps: 20
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 4
+  distillation_weight: 1.0
+  distillation_mode: sampled_token
+  include_environment_feedback: true
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/sdpo-verifiable-math-1gpu/

@@ -15,10 +15,11 @@ const CATEGORY_LABELS: Record<string, string> = {
   compress: "Compress",
   vision: "Vision",
   distill: "Distill",
+  embed: "Embeddings",
   harness: "Agent Harnesses",
 };
 
-const CATEGORY_ORDER = ["sft", "preference", "safety", "rl", "science", "compress", "vision", "distill", "harness"];
+const CATEGORY_ORDER = ["sft", "preference", "safety", "rl", "science", "compress", "vision", "distill", "embed", "harness"];
 
 interface TemplateGalleryProps {
   onUseTemplate: (recipe: CatalogRecipe) => void;

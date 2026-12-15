@@ -39,6 +39,9 @@ const MEASURES: Record<string, { name: string; lowerBetter: boolean }> = {
   reward: { name: "the score its answers get", lowerBetter: false },
   pairwise_accuracy: { name: "whether it scores the better answer of each pair above the worse one", lowerBetter: false },
   task_reward: { name: "the score it gets on each task", lowerBetter: false },
+  "mrr@10": { name: "how high the right document ranks for each held-out query (MRR@10)", lowerBetter: false },
+  "ndcg@10": { name: "how accurately it orders relevant documents at the top of each query (NDCG@10)", lowerBetter: false },
+  similarity: { name: "how closely its predicted similarity matches human relevance scores", lowerBetter: false },
 };
 
 /** The export check's state (`ship_gate.status`) in words; its finding is the server's `gate_plain`. */
@@ -768,11 +771,18 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
     };
   }, [client, job.id, reading.phase, broke]);
 
-  usePrimary(reading.hasModel ? "Open in Chat" : null, () => go({ to: "run", jobId: job.id, stage: "chat" }));
-
   const req = (job.request || {}) as Record<string, unknown>;
-  const name = runName(job);
   const receipt = docs?.receipt ?? null;
+  const runTransform =
+    (typeof (receipt?.run as Record<string, unknown> | undefined)?.transform === "string"
+      ? String((receipt!.run as Record<string, unknown>).transform)
+      : null) ??
+    (typeof req.goal === "string" ? req.goal : null);
+  const canChat = reading.hasModel && !["embed", "rerank", "reward"].includes(runTransform ?? "");
+
+  usePrimary(canChat ? "Open in Chat" : null, () => go({ to: "run", jobId: job.id, stage: "chat" }));
+
+  const name = runName(job);
   const originalName = startingModel(job, jobs, receipt);
   const original = originalName ?? "the original";
   // A search's result is its own record: what it found, in the core's sentences (`plain`).
@@ -860,6 +870,13 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
 
   const metric = typeof held?.metric === "string" ? held.metric : null;
   const metricWords = metric ? MEASURES[metric] : undefined;
+  const embedMetrics =
+    held?.embed_metrics && typeof held.embed_metrics === "object"
+      ? (held.embed_metrics as Record<string, unknown>)
+      : null;
+  const embedMatryoshka = Array.isArray(embedMetrics?.matryoshka)
+    ? (embedMetrics!.matryoshka as Record<string, unknown>[])
+    : null;
   // The tests the verdict rests on (`narrate.heldout_outcome`): where the block has a Wilcoxon
   // test, its two tails and, from RANGE_FROM examples, the bootstrap range of the average change
   // (`stats.continuous_significant_*`); else the exact sign test on the counts, both ways
@@ -1145,7 +1162,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
           remember={`verdict:${job.id}`}
           items={filtered}
           heads={{ original: originalName ? `The original · ${originalName}` : "The original", trained: `Your model · ${name}` }}
-          action={reading.hasModel ? (it) => (
+          action={canChat ? (it) => (
             <button type="button" className="btn btn-sm btn-quiet" onClick={() => onAskBoth(it.prompt)}>
               Ask Both in Chat
             </button>
@@ -1236,6 +1253,48 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                       {/* mean_raw_delta: yours minus the original, in the measure's units; mean_delta: the same change, positive when better. */}
                       {held.mean_raw_delta > 0 ? "+" : ""}
                       {formatNumber(held.mean_raw_delta)} ({held.mean_delta > 0 ? "better" : held.mean_delta < 0 ? "worse" : "no change"} on average)
+                    </dd>
+                  </div>
+                )}
+                {Boolean(
+                  embedMetrics &&
+                    embedMetrics.before &&
+                    embedMetrics.after &&
+                    typeof embedMetrics.before === "object" &&
+                    typeof embedMetrics.after === "object",
+                ) && (
+                  <div className="facts-row">
+                    <dt>Retrieval &amp; ranking</dt>
+                    <dd>
+                      {["mrr@10", "ndcg@10", "recall@1", "recall@5", "recall@10", "auroc", "spearman", "pearson"]
+                        .filter((k) => typeof (embedMetrics!.after as Record<string, unknown>)[k] === "number")
+                        .map((k) => {
+                          const beforeVal = (embedMetrics!.before as Record<string, unknown>)[k];
+                          const afterVal = (embedMetrics!.after as Record<string, unknown>)[k] as number;
+                          return typeof beforeVal === "number"
+                            ? `${k}: ${formatNumber(beforeVal)} → ${formatNumber(afterVal)}`
+                            : `${k}: ${formatNumber(afterVal)}`;
+                        })
+                        .join(" · ")}
+                    </dd>
+                  </div>
+                )}
+                {embedMatryoshka && embedMatryoshka.length > 0 && (
+                  <div className="facts-row">
+                    <dt>Matryoshka dims</dt>
+                    <dd>
+                      {embedMatryoshka
+                        .slice()
+                        .sort((a, b) => Number(a.dim ?? 0) - Number(b.dim ?? 0))
+                        .map((row) => {
+                          const dim = row.dim;
+                          const before = row["mrr@10_before"] ?? row["ndcg@10_before"] ?? row["spearman_before"];
+                          const after = row["mrr@10_after"] ?? row["ndcg@10_after"] ?? row["spearman_after"];
+                          if (typeof dim !== "number" || typeof before !== "number" || typeof after !== "number") return null;
+                          return `${dim}d: ${formatNumber(before)} → ${formatNumber(after)}`;
+                        })
+                        .filter(Boolean)
+                        .join(" · ")}
                     </dd>
                   </div>
                 )}

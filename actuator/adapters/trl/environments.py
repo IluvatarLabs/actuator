@@ -3354,10 +3354,14 @@ class HarborOpenEnvRolloutWorker:
 
             self.bridge._on_rollout_complete = _heartbeat_hook
 
-        # Expose `_loop_kwargs` so HarnessAsyncGRPOTrainer.__init__ can bind `lora_name`.
-        self._loop_kwargs: dict[str, Any] = {}
+        # Expose `_loop_kwargs` (for `lora_name` and checkpoint `dataset_start_index`) and
+        # `token_allowance` (for TRL 1.19+ `RolloutQueueDataset` backpressure).
+        from types import SimpleNamespace
+
+        self._loop_kwargs: dict[str, Any] = {"dataset_start_index": 0}
         if vllm_lora_name:
             self._loop_kwargs["lora_name"] = str(vllm_lora_name)
+        self.token_allowance = SimpleNamespace(value=2**62)
 
         self.rollout_buffer: std_queue.Queue[Any] = std_queue.Queue(maxsize=max(4, queue_maxsize))
         self.metrics_queue: std_queue.Queue[dict[str, Any]] = std_queue.Queue()
@@ -3393,6 +3397,9 @@ class HarborOpenEnvRolloutWorker:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        reset_cancel = getattr(self.bridge, "reset_cancel", None)
+        if callable(reset_cancel):
+            reset_cancel()
         self._fatal_error = None
         self._last_heartbeat = time.monotonic()
 
@@ -3413,6 +3420,12 @@ class HarborOpenEnvRolloutWorker:
 
     def stop(self) -> None:
         self._stop_event.set()
+        request_cancel = getattr(self.bridge, "request_cancel", None)
+        if callable(request_cancel):
+            try:
+                request_cancel()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Harbor bridge request_cancel ignored error: %s", exc)
         thread = self._thread
         self._thread = None
         if thread is not None and thread.is_alive():
@@ -3424,6 +3437,13 @@ class HarborOpenEnvRolloutWorker:
                 server.stop()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("GuardProxyServer stop ignored error: %s", exc)
+        cleanup_active = getattr(self.bridge, "cleanup_active_batches", None)
+        if callable(cleanup_active):
+            try:
+                cleanup_active()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Harbor active batch cleanup ignored error: %s", exc)
+            return
         run_id = getattr(self.bridge, "run_id", None)
         if run_id:
             try:
@@ -3462,11 +3482,25 @@ class HarborOpenEnvRolloutWorker:
         import time
         import uuid
 
-        from trl.experimental.async_grpo.async_rollout_worker import (
-            RolloutSample,
-            TurnRecord,
-            _chain_to_sequences,
-        )
+        trl_tree_mode = False
+        try:
+            import numpy as np
+            from trl.trainer.async_grpo_trainer import (
+                Rollout,
+                RolloutSample,
+                TurnRecord,
+                _chain_to_sequences,
+            )
+
+            trl_tree_mode = True
+        except ImportError:
+            np = None  # type: ignore[assignment]
+            Rollout = None  # type: ignore[assignment,misc]
+            from trl.experimental.async_grpo.async_rollout_worker import (
+                RolloutSample,
+                TurnRecord,
+                _chain_to_sequences,
+            )
 
         from actuator.adapters.trl.harness_grpo import route_group_to_harness
         from actuator.harness.contracts import RolloutRequest
@@ -3560,29 +3594,60 @@ class HarborOpenEnvRolloutWorker:
                     if not turn_records:
                         continue
                     rollout_id = f"{group_id_str}-{res.attempt_idx}-{uuid.uuid4().hex[:8]}"
-                    sequences, _tally = _chain_to_sequences(
-                        turn_records, rollout_id, self.fork_threshold_tokens
-                    )
                     prompt_msg = [{"role": "user", "content": res.task_id}]
                     comp_msg = [{"role": "assistant", "content": res.final_text}]
+                    if trl_tree_mode:
+                        sequences, _tally = _chain_to_sequences(
+                            Rollout(
+                                completion=comp_msg,
+                                completion_ids=[],
+                                turns=turn_records,
+                                rollout_id=rollout_id,
+                            )
+                        )
+                    else:
+                        sequences, _tally = _chain_to_sequences(
+                            turn_records, rollout_id, self.fork_threshold_tokens
+                        )
                     sample_metrics = {
                         "reward": float(rew),
                         "reward_std": float(reward_std) if math.isfinite(reward_std) else 0.0,
                         "tools/call_frequency": float(res.n_tool_calls),
                     }
                     for seq in sequences:
-                        sample = RolloutSample(
-                            prompt=prompt_msg,
-                            completion=comp_msg,
-                            input_ids=list(seq.input_ids),
-                            completion_mask=list(seq.completion_mask),
-                            old_log_probs=list(seq.old_log_probs),
-                            advantage=float(adv),
-                            model_version=model_ver,
-                            group_id=group_seq,
-                            metrics=sample_metrics,
-                            enqueued_at=time.monotonic(),
-                        )
+                        if trl_tree_mode:
+                            n_tok = len(seq.input_ids)
+                            sampling_mask = list(
+                                getattr(seq, "sampling_mask", None) or [[] for _ in range(n_tok)]
+                            )
+                            sample = RolloutSample(
+                                prompt=prompt_msg,
+                                completion=comp_msg,
+                                input_ids=np.asarray(seq.input_ids, dtype=np.int64),
+                                completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
+                                old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
+                                sampling_mask=sampling_mask,
+                                sampler_ids=np.empty((n_tok, 0), dtype=np.int64),
+                                sampler_log_probs=np.empty((n_tok, 0), dtype=np.float32),
+                                advantage=float(adv),
+                                model_version=model_ver,
+                                group_id=group_seq,
+                                metrics=dict(sample_metrics),
+                                enqueued_at=time.time(),
+                            )
+                        else:
+                            sample = RolloutSample(
+                                prompt=prompt_msg,
+                                completion=comp_msg,
+                                input_ids=list(seq.input_ids),
+                                completion_mask=list(seq.completion_mask),
+                                old_log_probs=list(seq.old_log_probs),
+                                advantage=float(adv),
+                                model_version=model_ver,
+                                group_id=group_seq,
+                                metrics=sample_metrics,
+                                enqueued_at=time.time(),
+                            )
                         while not self._stop_event.is_set():
                             try:
                                 self.rollout_buffer.put(sample, timeout=0.25)

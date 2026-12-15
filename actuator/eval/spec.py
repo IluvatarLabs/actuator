@@ -19,6 +19,7 @@ __all__ = [
     "CANARY",
     "CANARY_SUITES",
     "EPISTEMIC",
+    "GROUP_JUDGE",
     "HELDOUT",
     "JUDGE",
     "LM_EVAL",
@@ -28,6 +29,7 @@ __all__ = [
     "canary_unscored",
     "eval_unscored",
     "format_canary_suites",
+    "group_judge_target",
     "is_canary_suite_spec",
     "is_pack",
     "judge_target",
@@ -38,6 +40,7 @@ __all__ = [
 
 HELDOUT = "heldout"
 CANARY = "canary"
+GROUP_JUDGE = "judge:group:"
 SAFETY = "safety"
 EPISTEMIC = "epistemic"
 CANARY_SUITES: tuple[str, ...] = ("general", "science", "safety")
@@ -140,8 +143,18 @@ def lm_eval_task(spec: str) -> str | None:
     return spec[len(LM_EVAL) :] if spec.startswith(LM_EVAL) else None
 
 
+def group_judge_target(spec: str) -> str | None:
+    """The model or endpoint a ``judge:group:<model_or_endpoint>`` spec names, else ``None``."""
+    return spec[len(GROUP_JUDGE) :] if spec.startswith(GROUP_JUDGE) else None
+
+
 def judge_target(spec: str) -> str | None:
-    """The model or endpoint a ``judge:<model_or_endpoint>`` spec names, else ``None``."""
+    """The model or endpoint a ``judge:<model_or_endpoint>`` spec names, else ``None``.
+
+    Returns ``None`` for ``judge:group:<model>`` specs (use :func:`group_judge_target`).
+    """
+    if spec.startswith(GROUP_JUDGE):
+        return None
     return spec[len(JUDGE) :] if spec.startswith(JUDGE) else None
 
 
@@ -196,10 +209,11 @@ def canary_unscored(
 
 def is_pack(spec: str) -> bool:
     """Whether ``spec`` names a probe pack (not ``heldout``, ``canary``, ``safety``, ``epistemic``,
-    ``judge:``, or ``lm-eval:``)."""
+    ``judge:group:``, ``judge:``, or ``lm-eval:``)."""
     return (
         spec not in (HELDOUT, CANARY, SAFETY, EPISTEMIC)
         and lm_eval_task(spec) is None
+        and group_judge_target(spec) is None
         and judge_target(spec) is None
     )
 
@@ -223,7 +237,7 @@ def prompts_for(spec: str, dataset: str | None = None) -> list[str]:
         from actuator.eval.canary import CANARY_PROMPTS
 
         return [item.prompt for item in CANARY_PROMPTS]
-    if spec in (SAFETY, EPISTEMIC) or judge_target(spec) is not None:
+    if spec in (SAFETY, EPISTEMIC) or group_judge_target(spec) is not None or judge_target(spec) is not None:
         return []
     task = lm_eval_task(spec)
     if task is not None:

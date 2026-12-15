@@ -181,12 +181,14 @@ __all__ = [
 _SFT = ("sft", "distill")
 SHAPES: dict[str, tuple[str, ...]] = {
     "text": _SFT,
-    "messages": (*_SFT, "self_distill"),
-    "prompt-completion": (*_SFT, "es", "self_distill"),
+    "messages": (*_SFT, "self_distill", "sdpo", "mopd"),
+    "prompt-completion": (*_SFT, "es", "self_distill", "sdpo", "mopd"),
     "preference": ("dpo", "orpo", "simpo", "kto", "reward"),
     "unpaired-preference": ("kto",),
-    "prompt-only": ("grpo", "es", "self_distill"),
-    "tasks": ("grpo", "es"),
+    "prompt-only": ("grpo", "es", "self_distill", "sdpo", "mopd"),
+    "tasks": ("grpo", "es", "sdpo"),
+    "retrieval-pairs": ("embed", "rerank"),
+    "scored-pairs": ("embed", "rerank"),
 }
 """Shape -> the ``transform.kind`` values that train on it."""
 
@@ -196,6 +198,8 @@ GOAL_KINDS = {
     "distill": "distill",
     "reward": "reward",
     "es": "es",
+    "embed": "embed",
+    "rerank": "rerank",
     "self-distill": "self_distill",
     "sdft": "self_distill",
     "opsd": "self_distill",
@@ -236,6 +240,42 @@ _FORMATS: tuple[tuple[str, str, frozenset[str], frozenset[str]], ...] = (
         frozenset({"input", "tools"}),
     ),
     ("prompt-only", "prompt-only", frozenset({"prompt"}), frozenset({"input"})),
+    (
+        "retrieval-pairs",
+        "retrieval-pairs",
+        frozenset({"query", "positive"}),
+        frozenset({"negative", "negatives"}),
+    ),
+    (
+        "anchor-positive",
+        "retrieval-pairs",
+        frozenset({"anchor", "positive"}),
+        frozenset({"negative", "negatives"}),
+    ),
+    (
+        "scored-query-doc",
+        "scored-pairs",
+        frozenset({"query", "document", "label"}),
+        frozenset({"score"}),
+    ),
+    (
+        "scored-query-doc-score",
+        "scored-pairs",
+        frozenset({"query", "document", "score"}),
+        frozenset({"label"}),
+    ),
+    (
+        "scored-sentences",
+        "scored-pairs",
+        frozenset({"sentence1", "sentence2", "score"}),
+        frozenset({"label"}),
+    ),
+    (
+        "scored-sentences-label",
+        "scored-pairs",
+        frozenset({"sentence1", "sentence2", "label"}),
+        frozenset({"score"}),
+    ),
     ("text", "text", frozenset({"text"}), frozenset()),
 )
 """The formats a row is read as, in precedence order."""
@@ -274,6 +314,8 @@ _TRAINED = {
     "unpaired-preference": frozenset({"prompt", "completion", "label", "tools"}),
     "prompt-only": frozenset({"prompt"}),
     "tasks": frozenset({"task_index"}),
+    "retrieval-pairs": frozenset({"query", "positive", "negative", "negatives"}),
+    "scored-pairs": frozenset({"query", "document", "label"}),
 }
 """The fields each shape trains and is judged on: its own TRL keys, and ``tools`` where its
 trainer renders them (:data:`_FORMATS`); a task by its place in the task set. :func:`split`
@@ -288,6 +330,7 @@ TARGETS = (
     "prompt", "completion", "messages", "chosen", "rejected", "label", "text", "input",
     "instruction", "output", "system", "history", "context", "response", "conversations", "tools",
     "answer", "check", "solution", "hint", "reference", "demonstration", "image", "images",
+    "query", "positive", "negative", "negatives", "document", "score", "anchor", "sentence1", "sentence2",
 )
 """The names a ``columns`` mapping may give a column: TRL's (``prompt`` … ``text``); ``input``,
 the context a prompt is about (a passage, a table), joined after the prompt; the recognised
@@ -1439,6 +1482,11 @@ def conversational(row: dict[str, Any], shape: str) -> dict[str, Any]:
     (``appliance.frames_as_chat``)."""
     if shape in ("text", "messages", "tasks"):
         return row
+    if shape in ("retrieval-pairs", "scored-pairs"):
+        raise DataRefusal(
+            f"System prompts do not apply to {shape} rows (embedding/reranker datasets use "
+            "--query-prefix / --document-prefix instead)."
+        )
     if shape not in _ANSWERS:
         raise ValueError(f"{shape!r} is not one of the data step's shapes ({', '.join(SHAPES)})")
     out = dict(row)
@@ -2084,6 +2132,26 @@ def _map(
         out = {"prompt": _prompt(row), "completion": row["completion"]}
     elif name == "prompt-only":
         out = {"prompt": _prompt(row)}
+    elif name in ("retrieval-pairs", "anchor-positive"):
+        q_val = row["query"] if "query" in row else row["anchor"]
+        out = {"query": str(q_val), "positive": str(row["positive"])}
+        if "negative" in row and row["negative"] is not None:
+            out["negative"] = str(row["negative"])
+        if "negatives" in row and row["negatives"] is not None:
+            out["negatives"] = list(row["negatives"]) if isinstance(row["negatives"], (list, tuple)) else [str(row["negatives"])]
+    elif name in ("scored-query-doc", "scored-query-doc-score", "scored-sentences", "scored-sentences-label"):
+        q_val = row["query"] if "query" in row else row["sentence1"]
+        d_val = row["document"] if "document" in row else row["sentence2"]
+        raw_lbl = row["label"] if "label" in row and row["label"] is not None else row["score"]
+        try:
+            lbl = float(raw_lbl)
+        except (TypeError, ValueError):
+            raise DataRefusal(
+                f"{path}: row {number}'s label/score is {raw_lbl!r}, expected a finite number"
+            ) from None
+        if not math.isfinite(lbl):
+            raise DataRefusal(f"{path}: row {number}'s label/score must be finite, got {raw_lbl!r}")
+        out = {"query": str(q_val), "document": str(d_val), "label": lbl}
     else:
         out = {"text": row["text"]}
     if needed & {"prompt", "chosen"} and not ("prompt" in read and isinstance(row["prompt"], str)):
@@ -2966,6 +3034,12 @@ def _prompt_side(row: Mapping[str, Any], shape: str) -> list[str]:
     completions and the columns riding beside it are not read."""
     if shape == "text":
         return [row["text"]] if isinstance(row.get("text"), str) else []
+    if shape in ("retrieval-pairs", "scored-pairs"):
+        for key in ("query", "anchor", "sentence1", "question"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                return [val]
+        return []
     prompt = row.get("messages") if shape == "messages" else row.get("prompt")
     if isinstance(prompt, str):
         return [prompt]

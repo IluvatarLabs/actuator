@@ -3268,6 +3268,72 @@ class HarborOpenEnvBridge:
         self._capture_factory = capture_factory
         self._harness_images: dict[str, Any] = {}
         self._prebaked: dict[tuple[str, str, str], Any] = {}
+        self._cancel_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_batches: dict[str, dict[str, Any]] = {}
+
+    def reset_cancel(self) -> None:
+        """Allow subsequent rollout batches after an earlier worker stop."""
+        self._cancel_event.clear()
+
+    def request_cancel(self) -> None:
+        """Signal any in-flight rollout batch to abort promptly so shutdown cleans its containers."""
+        self._cancel_event.set()
+        with self._active_lock:
+            records = list(self._active_batches.values())
+        for record in records:
+            abort_event = record.get("shutdown_abort")
+            if isinstance(abort_event, threading.Event):
+                abort_event.set()
+            loop = record.get("loop")
+            tasks = record.get("tasks")
+            if loop is not None and tasks and not loop.is_closed():
+                def _cancel_tasks(task_list: list[Any]) -> None:
+                    for task in list(task_list):
+                        if not task.done():
+                            task.cancel()
+
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_cancel_tasks, tasks)
+
+    def _cleanup_batch_resources(self, batch_id: str, record: dict[str, Any]) -> None:
+        """Idempotently stop the capture proxy, batch relay, containers, and network for one batch."""
+        runtime = record.get("runtime")
+        if runtime is not None:
+            with contextlib.suppress(Exception):
+                runtime.stop()
+        relay_dir = record.get("relay_dir")
+        if relay_dir is not None or record.get("relay_started"):
+            # The relay serves only this batch: removed even when task containers are kept.
+            with contextlib.suppress(Exception):
+                stop_capture_relay(batch_id)
+            if relay_dir is not None:
+                shutil.rmtree(relay_dir, ignore_errors=True)
+        if not self._keep_sandbox:
+            staged_dir = record.get("staged_dir")
+            run_network = record.get("run_network")
+            owns_staged_dir = bool(record.get("owns_staged_dir", False))
+            with contextlib.suppress(Exception):
+                cleanup_run_containers(batch_id, staged_dir, network_name=run_network)
+            if staged_dir is not None:
+                # The batch's task copies go with it; under a given trials_dir, Harbor's trial
+                # records (logs, verifier output) stay in the batch's folder.
+                shutil.rmtree(
+                    staged_dir if owns_staged_dir else staged_dir / "tasks",
+                    ignore_errors=True,
+                )
+
+    def cleanup_active_batches(self) -> None:
+        """Force-clean every in-flight suffixed batch plus the bridge's base ``run_id`` fallback."""
+        with self._active_lock:
+            pending = list(self._active_batches.items())
+        for bid, record in pending:
+            self._cleanup_batch_resources(bid, record)
+            with self._active_lock:
+                self._active_batches.pop(bid, None)
+        if not self._keep_sandbox:
+            with contextlib.suppress(Exception):
+                cleanup_run_containers(self.run_id)
 
     @property
     def harness_images(self) -> list[dict[str, Any]]:
@@ -3500,10 +3566,28 @@ class HarborOpenEnvBridge:
         policy_errors: list[ActuatorRefusal] = []
         run_network = f"actuator-{batch_id}"
         relay_dir: Path | None = None
+        shutdown_abort = threading.Event()
+        batch_record: dict[str, Any] = {
+            "staged_dir": staged_dir,
+            "owns_staged_dir": owns_staged_dir,
+            "run_network": run_network,
+            "relay_dir": None,
+            "relay_started": False,
+            "runtime": None,
+            "shutdown_abort": shutdown_abort,
+            "loop": None,
+            "tasks": [],
+        }
+        with self._active_lock:
+            self._active_batches[batch_id] = batch_record
         try:
             if _is_supervisor_shutting_down():
                 raise RuntimeError(
                     "sandbox supervisor is shutting down; not starting a new rollout batch"
+                )
+            if self._cancel_event.is_set():
+                raise RuntimeError(
+                    "rollout bridge is stopping; not starting a new rollout batch"
                 )
             prebaked_harness: dict[int, str] = {}
             task_by_idx: dict[int, Path] = {}
@@ -3519,11 +3603,19 @@ class HarborOpenEnvBridge:
                     raise RuntimeError(
                         "sandbox supervisor is shutting down; not creating a new network or relay"
                     )
+                if self._cancel_event.is_set():
+                    raise RuntimeError(
+                        "rollout bridge is stopping; not creating a new network or relay"
+                    )
                 run_network = create_run_network(batch_id)
+                with self._active_lock:
+                    batch_record["run_network"] = run_network
                 # A short private folder for the proxy's socket: Unix socket paths are limited
                 # to about 100 bytes, and trials_dir may be long.
                 relay_dir = Path(tempfile.mkdtemp(prefix="actuator-relay-"))
                 os.chmod(relay_dir, 0o700)
+                with self._active_lock:
+                    batch_record["relay_dir"] = relay_dir
 
             capture = capture_factory(
                 llm_url=upstream_url,
@@ -3546,6 +3638,8 @@ class HarborOpenEnvBridge:
                     served_max_model_len=served_max_model_len,
                 )
                 runtime.start()
+                with self._active_lock:
+                    batch_record["runtime"] = runtime
                 local_intercept_url = runtime.url
                 token_map = runtime.token_map
                 trajectory_overlays = runtime.trajectory_overlays
@@ -3567,6 +3661,12 @@ class HarborOpenEnvBridge:
                     raise RuntimeError(
                         "sandbox supervisor is shutting down; not starting a new relay container"
                     )
+                if self._cancel_event.is_set():
+                    raise RuntimeError(
+                        "rollout bridge is stopping; not starting a new relay container"
+                    )
+                with self._active_lock:
+                    batch_record["relay_started"] = True
                 # Task containers reach the model only through the batch's relay.
                 container_intercept_url = start_capture_relay(
                     batch_id,
@@ -3593,14 +3693,17 @@ class HarborOpenEnvBridge:
                     policy_errors.append(exc)
                     raise
 
-            shutdown_abort = threading.Event()
-
             async def _run_one(idx: int, req: RolloutRequest, sem: asyncio.Semaphore) -> RolloutResult:
                 async with sem:
-                    if shutdown_abort.is_set() or _is_supervisor_shutting_down():
+                    if _is_supervisor_shutting_down():
                         shutdown_abort.set()
                         raise RuntimeError(
                             "sandbox supervisor is shutting down; aborting remaining rollouts"
+                        )
+                    if shutdown_abort.is_set() or self._cancel_event.is_set():
+                        shutdown_abort.set()
+                        raise RuntimeError(
+                            "rollout bridge is stopping; aborting remaining rollouts"
                         )
                     safe_group = _sanitize_id_segment(req.group_id, max_len=48)
                     safe_traj = _sanitize_id_segment(
@@ -3678,7 +3781,12 @@ class HarborOpenEnvBridge:
                     except (SandboxSecurityError, HarborPolicyUnavailable):
                         raise
                     except Exception as exc:
-                        if _is_supervisor_shutdown_error(exc) or _is_supervisor_shutting_down():
+                        if (
+                            _is_supervisor_shutdown_error(exc)
+                            or _is_supervisor_shutting_down()
+                            or self._cancel_event.is_set()
+                            or shutdown_abort.is_set()
+                        ):
                             shutdown_abort.set()
                             raise
                         res = RolloutResult(
@@ -3740,10 +3848,18 @@ class HarborOpenEnvBridge:
 
             async def _execute_all() -> list[RolloutResult]:
                 sem = asyncio.Semaphore(self._max_concurrent_containers)
+                loop = asyncio.get_running_loop()
                 tasks = [
                     asyncio.create_task(_run_one(idx, req, sem))
                     for idx, req in enumerate(req_list)
                 ]
+                with self._active_lock:
+                    batch_record["loop"] = loop
+                    batch_record["tasks"] = tasks
+                if self._cancel_event.is_set() or shutdown_abort.is_set():
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
                 try:
                     return list(await asyncio.gather(*tasks))
                 except BaseException:
@@ -3756,16 +3872,11 @@ class HarborOpenEnvBridge:
 
             results = _run_coroutine_sync(_execute_all())
         finally:
-            if runtime is not None:
-                runtime.stop()
-            if relay_dir is not None:
-                # The relay serves only this batch: removed even when task containers are kept.
-                stop_capture_relay(batch_id)
-                shutil.rmtree(relay_dir, ignore_errors=True)
-            if not self._keep_sandbox:
-                cleanup_run_containers(batch_id, staged_dir, network_name=run_network)
-                # The batch's task copies go with it; under a given trials_dir, Harbor's trial
-                # records (logs, verifier output) stay in the batch's folder.
-                shutil.rmtree(staged_dir if owns_staged_dir else staged_dir / "tasks", ignore_errors=True)
+            with self._active_lock:
+                batch_record["loop"] = None
+                batch_record["tasks"] = []
+            self._cleanup_batch_resources(batch_id, batch_record)
+            with self._active_lock:
+                self._active_batches.pop(batch_id, None)
             _chain_pending_supervisor_sigterm()
         return results

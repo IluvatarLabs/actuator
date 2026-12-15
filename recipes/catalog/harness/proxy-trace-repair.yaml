@@ -1,0 +1,75 @@
+# Repair Failed Agent Traces and Fine-Tune on the Rewritten Turns (CUDA or Apple Silicon MLX)
+# Loads agent sessions captured by `actuator proxy start` (or any of the 8 supported trace
+# formats: proxy SQLite/JSONL, ATIF, SITREP, Claude Code, Codex, OpenCode, Pi/Hermes), strips
+# secrets, localizes the single failing assistant turn per trajectory, rewrites only that turn
+# into conversational `prompt` + `completion` rows (zero loss on earlier student prefix turns),
+# and trains a LoRA adapter with standard SFT on Linux CUDA or Apple Silicon MLX.
+#
+# By default this starter runs in `verification_mode: unverified_offline` (stamping
+# `repair_verified=false` honestly). When a live continuation verifier is attached, set
+# `verification_mode: verified` to keep only repairs passing at least 1 of 3 continuations.
+#
+# Install extras:
+#   pip install "actuator-train[proxy,cuda]"   # Linux NVIDIA GPU
+#   pip install "actuator-train[proxy,mlx]"    # Apple Silicon Mac
+# Capture traces first:
+#   actuator proxy start --weight-eligible --acl-scope org
+# Run:
+#   actuator run recipes/catalog/harness/proxy-trace-repair.yaml
+
+run:
+  id: proxy-trace-repair
+  seed: 42
+
+model: Qwen/Qwen3-4B
+acl_scope: org
+
+steps:
+  - id: repair
+    kind: trace_repair
+    config:
+      traces: ~/.actuator/proxy/captures.sqlite
+      trace_format: auto
+      verification_mode: unverified_offline
+      require_weight_eligible: true
+      max_repaired: 400
+      max_passing: 50
+      reflection_model: claude-sonnet-5-5
+
+  - id: train_sft
+    kind: trace_sft
+    inputs:
+      traces:
+        from_step: repair
+        artifact: traces
+    config:
+      require_weight_eligible: true
+    recipe:
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: sft
+      budget:
+        epochs: 1
+      training:
+        learning_rate: 5e-5
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 4096
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 4
+        gradient_checkpointing: true
+        assistant_only_loss: false
+      eval:
+        mode: fast
+        heldout_fraction: 0.1
+        strict_gate: false
+      export:
+        format: adapter
+
+deliver: train_sft
+report: runs/proxy-trace-repair/

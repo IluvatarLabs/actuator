@@ -2538,6 +2538,263 @@ def _run_torch_reference_pass(
     return saved_rows, nll_ref_sum, ref_seqs, ref_texts, ref_eos
 
 
+def _has_packed_linear_without_weight(model: Any) -> bool:
+    """Return True when ``model`` contains compressed-tensors packed linears whose ``.weight``
+    attribute is absent or ``None`` (which breaks ``peft.PeftModel`` injection)."""
+    for mod in model.modules():
+        if getattr(mod, "weight_packed", None) is not None and getattr(mod, "weight", None) is None:
+            return True
+    return False
+
+
+def _attach_inference_lora_hooks(
+    model: Any,
+    adapter_path: Path,
+    torch_mod: Any,
+) -> tuple[list[Any], list[Any]]:
+    """Attach a read-only PEFT/EoRA LoRA adapter onto ``model`` via forward hooks.
+
+    ``compressed-tensors`` W4A16 checkpoints replace ``nn.Linear.weight`` with ``weight_packed`` /
+    ``weight_scale`` / ``weight_zero_point``. ``peft.PeftModel.from_pretrained`` inspects
+    ``module.weight`` unconditionally and raises ``AttributeError`` on those layers. Forward
+    hooks compute the exact LoRA residual ``(alpha / r) * B(A(x))`` (or ``alpha / sqrt(r)`` for
+    rsLoRA) on every matched module and release all hooks and tensors in ``finally``.
+    """
+    from safetensors.torch import load_file
+
+    f_mod = torch_mod.nn.functional
+    cfg_path = adapter_path / "adapter_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    peft_type = cfg.get("peft_type")
+    if peft_type is not None and str(peft_type).upper() != "LORA":
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} declares peft_type={peft_type!r}, "
+            "which is not supported for quantized hook evaluation.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path), "peft_type": peft_type},
+        )
+    if cfg.get("use_dora"):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} sets use_dora=true, which is "
+            "not supported for quantized hook evaluation.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path)},
+        )
+    if cfg.get("lora_bias") or (cfg.get("bias") not in (None, "none")):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} sets LoRA bias terms, which are "
+            "not supported for quantized hook evaluation.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path)},
+        )
+    if cfg.get("fan_in_fan_out"):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} sets fan_in_fan_out=true, which is "
+            "not supported for quantized hook evaluation.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path)},
+        )
+    if cfg.get("modules_to_save"):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} defines modules_to_save, which is "
+            "not supported for quantized hook evaluation.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path)},
+        )
+    raw_r = cfg.get("r")
+    if raw_r is None:
+        default_r = 64
+    elif isinstance(raw_r, bool) or not isinstance(raw_r, int) or raw_r <= 0:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} declares invalid rank r={raw_r!r}.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path), "r": raw_r},
+        )
+    else:
+        default_r = int(raw_r)
+    raw_alpha = cfg.get("lora_alpha")
+    if raw_alpha is None:
+        default_alpha = float(default_r)
+    elif isinstance(raw_alpha, bool) or not isinstance(raw_alpha, (int, float)):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} declares invalid lora_alpha={raw_alpha!r}.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path), "lora_alpha": raw_alpha},
+        )
+    else:
+        default_alpha = float(raw_alpha)
+    use_rslora = bool(cfg.get("use_rslora", False))
+    rank_pattern = cfg.get("rank_pattern") if isinstance(cfg.get("rank_pattern"), Mapping) else {}
+    alpha_pattern = (
+        cfg.get("alpha_pattern") if isinstance(cfg.get("alpha_pattern"), Mapping) else {}
+    )
+
+    weight_files = sorted(adapter_path.glob("*.safetensors"))
+    pairs: dict[str, dict[str, Any]] = {}
+    seen_adapter_name: str | None = None
+    key_re = re.compile(r"^(?:base_model\.model\.)?(.+)\.(lora_A|lora_B)(?:\.([^.]+))?\.weight$")
+    for wf in weight_files:
+        tensors = load_file(str(wf), device="cpu")
+        for key, tensor in tensors.items():
+            m = key_re.match(key)
+            if m is None:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: unrecognized adapter tensor key {key!r} in {wf.name}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "key": key},
+                )
+            mod_name, part, adapter_label = m.group(1), m.group(2), m.group(3) or ""
+            if seen_adapter_name is None:
+                seen_adapter_name = adapter_label
+            elif adapter_label != seen_adapter_name:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: adapter at {adapter_path} mixes multiple adapter names "
+                    f"({seen_adapter_name!r} and {adapter_label!r}).",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path)},
+                )
+            slot = pairs.setdefault(mod_name, {})
+            if part in slot:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: duplicate adapter tensor {part} for {mod_name} in {wf.name}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name},
+                )
+            slot[part] = tensor
+
+    if not pairs:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} contains no LoRA A/B weight pairs.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path)},
+        )
+
+    named_modules = dict(model.named_modules())
+    missing: list[str] = []
+    unpaired: list[str] = []
+    for mod_name, slot in pairs.items():
+        if "lora_A" not in slot or "lora_B" not in slot:
+            unpaired.append(mod_name)
+        elif mod_name not in named_modules:
+            missing.append(mod_name)
+    if unpaired:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} has unpaired LoRA tensors for "
+            f"{', '.join(unpaired[:5])}.",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path), "unpaired": unpaired[:5]},
+        )
+    if missing:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter at {adapter_path} targets modules not present in the "
+            f"quantized model ({', '.join(missing[:5])}).",
+            code="compat_conflict",
+            facts={"adapter_path": str(adapter_path), "missing": missing[:5]},
+        )
+
+    def _pattern_lookup(pattern: Mapping[str, Any], name: str, fallback: Any) -> Any:
+        if name in pattern:
+            return pattern[name]
+        for pat_key, pat_val in pattern.items():
+            if name.endswith(f".{pat_key}") or name == pat_key:
+                return pat_val
+            try:
+                if re.fullmatch(str(pat_key), name) or re.search(str(pat_key), name):
+                    return pat_val
+            except re.error:
+                continue
+        return fallback
+
+    handles: list[Any] = []
+    held_tensors: list[Any] = []
+    try:
+        for mod_name, slot in pairs.items():
+            mod = named_modules[mod_name]
+            a_cpu = slot["lora_A"]
+            b_cpu = slot["lora_B"]
+            r_raw = _pattern_lookup(rank_pattern, mod_name, default_r)
+            alpha_raw = _pattern_lookup(alpha_pattern, mod_name, default_alpha)
+            if isinstance(r_raw, bool) or not isinstance(r_raw, int) or r_raw <= 0:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: invalid LoRA rank {r_raw!r} on {mod_name}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name},
+                )
+            if isinstance(alpha_raw, bool) or not isinstance(alpha_raw, (int, float)):
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: invalid LoRA alpha {alpha_raw!r} on {mod_name}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name},
+                )
+            r_eff = int(r_raw)
+            alpha_eff = float(alpha_raw)
+            if a_cpu.ndim != 2 or b_cpu.ndim != 2 or a_cpu.shape[0] != b_cpu.shape[1]:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: adapter tensor shape mismatch on {mod_name}: "
+                    f"lora_A={tuple(a_cpu.shape)}, lora_B={tuple(b_cpu.shape)}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name},
+                )
+            if int(a_cpu.shape[0]) != r_eff:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: adapter rank mismatch on {mod_name}: config r={r_eff} "
+                    f"does not match lora_A shape {tuple(a_cpu.shape)}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name, "r": r_eff},
+                )
+            mod_in = getattr(mod, "in_features", None)
+            mod_out = getattr(mod, "out_features", None)
+            if isinstance(mod_in, int) and int(a_cpu.shape[1]) != mod_in:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: adapter in_features mismatch on {mod_name}: "
+                    f"lora_A has {int(a_cpu.shape[1])}, module expects {mod_in}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name},
+                )
+            if isinstance(mod_out, int) and int(b_cpu.shape[0]) != mod_out:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: adapter out_features mismatch on {mod_name}: "
+                    f"lora_B has {int(b_cpu.shape[0])}, module expects {mod_out}.",
+                    code="compat_conflict",
+                    facts={"adapter_path": str(adapter_path), "module": mod_name},
+                )
+            scale = alpha_eff / math.sqrt(r_eff) if use_rslora else alpha_eff / float(r_eff)
+
+            dev = next((p.device for p in mod.parameters(recurse=False)), None)
+            if dev is None or getattr(dev, "type", None) == "meta":
+                dev = next((b.device for b in mod.buffers(recurse=False)), None)
+            if dev is None or getattr(dev, "type", None) == "meta":
+                dev = torch_mod.device("cpu")
+            a_dev = a_cpu.to(device=dev)
+            b_dev = b_cpu.to(device=dev, dtype=a_dev.dtype)
+            held_tensors.append(a_dev)
+            held_tensors.append(b_dev)
+
+            def _make_hook(a_t: Any, b_t: Any, s_val: float) -> Any:
+                def _hook(_module: Any, inputs: tuple[Any, ...], output: Any) -> Any:
+                    x = inputs[0]
+                    a_use = a_t if a_t.device == x.device else a_t.to(device=x.device)
+                    b_use = b_t if b_t.device == x.device else b_t.to(device=x.device)
+                    delta = f_mod.linear(f_mod.linear(x.to(dtype=a_use.dtype), a_use), b_use) * s_val
+                    if isinstance(output, tuple):
+                        first = output[0]
+                        return (first + delta.to(dtype=first.dtype), *output[1:])
+                    return output + delta.to(dtype=output.dtype)
+
+                return _hook
+
+            handles.append(mod.register_forward_hook(_make_hook(a_dev, b_dev, scale)))
+    except Exception:
+        for h in handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        held_tensors.clear()
+        raise
+    return handles, held_tensors
+
+
 def _run_torch_quantized_pass(
     quantized_path: Path,
     saved_rows: Sequence[tuple[Path, list[int]]],
@@ -2574,6 +2831,8 @@ def _run_torch_quantized_pass(
     from actuator.eval import quantized_longctx
 
     q_model = _load_hf_causal_lm(quantized_path, torch_mod, transformers_mod)
+    adapter_handles: list[Any] = []
+    adapter_tensors: list[Any] = []
     rotated: str | None = None
     observed_kv_dtype: str | None = None
     kld_sum = 0.0
@@ -2594,10 +2853,17 @@ def _run_torch_quantized_pass(
         if runtime == "vllm":
             rotated = _attach_online_transforms(q_model, quantized_path)
         if adapter_path is not None:
-            from peft import PeftModel
+            if _has_packed_linear_without_weight(q_model):
+                adapter_handles, adapter_tensors = _attach_inference_lora_hooks(
+                    q_model, adapter_path, torch_mod
+                )
+            else:
+                from peft import PeftModel
 
-            q_model = PeftModel.from_pretrained(q_model, str(adapter_path), is_trainable=False)
-            q_model.eval()
+                q_model = PeftModel.from_pretrained(
+                    q_model, str(adapter_path), is_trainable=False
+                )
+                q_model.eval()
         q_device = _model_input_device(q_model, torch_mod)
         for row_idx, (row_file, ids) in enumerate(saved_rows):
             ids_tensor = None
@@ -2701,6 +2967,13 @@ def _run_torch_quantized_pass(
                 template_kwargs=template_kwargs,
             )
     finally:
+        for h in adapter_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        adapter_handles.clear()
+        adapter_tensors.clear()
         del q_model
         _release_torch_cuda(torch_mod)
     return (

@@ -1675,12 +1675,30 @@ def _build_harness_grpo_trainer(
         )
 
     from datasets import Dataset
-    from trl.experimental.async_grpo import AsyncGRPOConfig
+
+    try:
+        from trl.trainer import async_grpo_trainer as _trl_async_mod
+        from trl.trainer.async_grpo_config import AsyncGRPOConfig
+    except ImportError:
+        from trl.experimental.async_grpo import AsyncGRPOConfig
+        from trl.experimental.async_grpo import async_grpo_trainer as _trl_async_mod
+
+    has_tree_attention = hasattr(_trl_async_mod, "TREE_ATTENTION")
 
     source, revision = hub_source(recipe.model)
     model_init_kwargs = dict(recipe.model_args or {})
     if revision is not None:
         model_init_kwargs.setdefault("revision", revision)
+    if (
+        not has_tree_attention
+        and "attn_implementation" not in model_init_kwargs
+        and settings.engine == "actuator"
+    ):
+        from actuator.adapters.trl.fastpath import attention_implementation
+
+        fast_attn = attention_implementation(recipe)
+        if fast_attn is not None:
+            model_init_kwargs["attn_implementation"] = fast_attn
     if isinstance(model, str):
         model_ref = model
     elif model is not None:
@@ -1701,6 +1719,8 @@ def _build_harness_grpo_trainer(
         "vllm_server_base_url": vllm_url or "http://127.0.0.1:8000",
         "model_init_kwargs": model_init_kwargs or None,
         "heartbeat_stale_after_s": heartbeat_stale_after_s,
+        "rollout_worker_timeout": heartbeat_stale_after_s,
+        "score_centering": False,
     }
     if settings.dtype is not None:
         raw_async["dtype"] = settings.dtype
@@ -1729,8 +1749,8 @@ def _build_harness_grpo_trainer(
         health_monitor=health_monitor,
         harness_patch_dir=opts["harness_patch_dir"],
         max_concurrent_containers=concurrency,
-        queue_maxsize=int(async_cfg.queue_maxsize),
-        fork_threshold_tokens=int(async_cfg.fork_threshold_tokens),
+        queue_maxsize=int(getattr(async_cfg, "queue_maxsize", 64)),
+        fork_threshold_tokens=int(getattr(async_cfg, "fork_threshold_tokens", 8)),
     )
     trainer = build_harness_async_grpo_trainer(
         model=model_ref,
@@ -1759,8 +1779,8 @@ def build_method_trainer(
     eval_dataset: Any = None,
     images: bool = False,
 ) -> Any:
-    """TRL's trainer for ``transform.kind`` in ``kto | orpo | simpo | grpo | reward | self_distill``
-    (``self_distill.build_trainer``), and for ``distill`` with ``training.distill_on_policy``.
+    """TRL's trainer for ``transform.kind`` in ``kto | orpo | simpo | grpo | reward | self_distill |
+    sdpo | mopd`` and for ``distill`` with ``training.distill_on_policy``.
     ``trainer_args`` reach each config through
     :func:`actuator.adapters.trl.appliance.trainer_arguments`. ``eval_dataset``: the
     development rows ``training.select_best`` scores each epoch (``appliance.dev_dataset_for``),
@@ -2156,38 +2176,15 @@ def build_method_trainer(
             peft_config=peft_config,
         )
     if kind == "distill":
-        # On-policy: TRL 1.14.2's DistillationTrainer (distillation_trainer.py:396-410). The
-        # student samples each prompt's answer, with vLLM when use_vllm is on, and learns the
-        # teacher's next-token distribution on it under the generalized JSD (`beta`: 0 forward
-        # KL, 1 reverse KL, TRL's default 1; distillation_config.py:354-361).
-        # transform.temperature is TRL's `temperature`, which both samples and softens the two
-        # distributions (:245-250). The teacher loads at its pinned revision as the off-policy
-        # tier loads it (appliance._distill); its vocabulary was checked against the student's
-        # before anything was spent (appliance.refuse_unavailable), as TRL checks it
-        # (distillation_trainer.py:731-749).
-        from trl import DistillationConfig, DistillationTrainer
+        from actuator.adapters.trl.distill import build_on_policy_distill_trainer
 
-        from actuator.adapters.loading import loaders
-
-        teacher_source, teacher_revision = hub_source(str(recipe.transform.teacher_model))
-        teacher = loaders("distill", None)[0].from_pretrained(
-            teacher_source, revision=teacher_revision
-        )
-        arguments = {
-            **common,
-            "max_completion_length": settings.max_length,
-            "temperature": float(recipe.transform.temperature),
-            **_vllm_arguments(recipe),
-        }
-        if settings.use_vllm and settings.vllm_mode not in ("server", "async"):
-            _name_by_snapshot(recipe, model)  # colocated vLLM loads the student by name
-        return DistillationTrainer(
-            model=model,
-            teacher_model=teacher,
-            args=DistillationConfig(**arguments),
-            train_dataset=dataset,
+        return build_on_policy_distill_trainer(
+            recipe,
+            model,
+            tokenizer,
+            dataset,
             eval_dataset=eval_dataset,
-            processing_class=tokenizer,
+            common=common,
             peft_config=peft_config,
         )
     if kind == "self_distill":
@@ -2199,6 +2196,29 @@ def build_method_trainer(
             tokenizer,
             dataset,
             eval_dataset=eval_dataset,
+            common=common,
+            peft_config=peft_config,
+        )
+    if kind == "sdpo":
+        from actuator.adapters.trl.distill import build_sdpo_trainer
+
+        return build_sdpo_trainer(
+            recipe,
+            model,
+            tokenizer,
+            dataset,
+            eval_dataset=eval_dataset,
+            common=common,
+            peft_config=peft_config,
+        )
+    if kind == "mopd":
+        from actuator.adapters.trl.distill import build_mopd_trainer
+
+        return build_mopd_trainer(
+            recipe,
+            model,
+            tokenizer,
+            dataset,
             common=common,
             peft_config=peft_config,
         )
@@ -3250,11 +3270,14 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
         if not settings.use_vllm:
             return None
         kind = recipe.transform.kind
-        if kind != "grpo" and not (kind == "distill" and settings.distill_on_policy):
+        samples = kind in ("grpo", "self_distill", "sdpo", "mopd") or (
+            kind == "distill" and settings.distill_on_policy
+        )
+        if not samples:
             return (
-                f"training.use_vllm: vLLM generates the answers GRPO and on-policy "
-                f"distillation (training.distill_on_policy) sample, and this recipe trains "
-                f"{kind!r}, which samples none. Switch it off."
+                f"training.use_vllm: vLLM generates the answers GRPO, self-distillation, SDPO, "
+                f"MOPD, and on-policy distillation (training.distill_on_policy) sample, and this "
+                f"recipe trains {kind!r}, which samples none. Switch it off."
             )
         server = settings.vllm_mode in ("server", "async")
     if importlib.util.find_spec("vllm") is None:
@@ -3536,14 +3559,16 @@ def group_size_problem(recipe: ApplianceRecipe, processes: int) -> str | None:
     groups too (``:1105-1114``). Each sentence names the numbers and the key that fixes them, and
     ends as a refusal before spending does (its caller, ``flows.refuse_before_spending``, raises
     it as it is)."""
-    if recipe.transform.kind != "grpo":
+    if recipe.transform.kind not in ("grpo", "sdpo"):
         return None
     import math
 
     from trl import GRPOConfig
 
+    is_sdpo = recipe.transform.kind == "sdpo"
     settings, extra = recipe.trainer_settings, recipe.trainer_args
-    group = extra.get("num_generations", GRPOConfig.num_generations)
+    default_group = 4 if is_sdpo else GRPOConfig.num_generations
+    group = extra.get("num_generations", default_group)
     per_device = settings.per_device_train_batch_size
     generation, steps = extra.get("generation_batch_size"), extra.get("steps_per_generation")
     if generation is not None and steps is not None:
@@ -3552,10 +3577,15 @@ def group_size_problem(recipe: ApplianceRecipe, processes: int) -> str | None:
             "saying how many answers one step samples, and TRL takes one of them. Keep one. "
             "Nothing was run."
         )
-    if group < 2:
+    if not is_sdpo and group < 2:
         return (
             f"trainer_args.num_generations is {group}: GRPO compares at least 2 answers to each "
             f"prompt to learn which is better. Set it to 2 or more. Nothing was run."
+        )
+    if is_sdpo and group < 1:
+        return (
+            f"trainer_args.num_generations is {group}: SDPO needs at least 1 generation per "
+            f"prompt. Set it to 1 or more. Nothing was run."
         )
     if settings.select_best:
         # TRL's rule for the development rows (grpo_config.py:1105-1114): an evaluation batch

@@ -138,6 +138,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             "older turns are recalled on demand)"
         ),
     )
+    parser.add_argument(
+        "--kv-cache",
+        default=None,
+        metavar="MODE",
+        help=(
+            "compress full-attention KV cache during local generation to cut long-context "
+            "memory: int4 (~3.8x smaller KV on long contexts, near-lossless) or int3 (~5.0x "
+            "smaller KV, lowest memory); off by default"
+        ),
+    )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -162,7 +172,15 @@ def run(args: argparse.Namespace) -> int:
 
 def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
     """:func:`run`'s turns, with ``stdout`` the stream the ``--json`` object is printed on."""
-    require_settings(args.temperature, args.max_tokens, args.thinking)  # first, before any load
+    raw_kv_cache = getattr(args, "kv_cache", None)
+    require_settings(
+        args.temperature, args.max_tokens, args.thinking, kv_cache=raw_kv_cache
+    )  # first, before any load
+    kv_cache_mode: str | None = None
+    if raw_kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_cache_mode = normalize_kv_cache_mode(raw_kv_cache)
     memory_arg = getattr(args, "memory", None)
     memory_window = getattr(args, "memory_window", 6)
     if isinstance(memory_window, bool) or not isinstance(memory_window, int) or memory_window < 1:
@@ -200,6 +218,7 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
         "max_tokens": args.max_tokens,
         # Asked of the chat's own model, whose run it is; the model beside it is given the same.
         "thinking": _thinking(model, args.thinking),
+        "kv_cache": kv_cache_mode,
     }
     own_inputs = _run_inputs(model)
     shared_pair = (
@@ -253,8 +272,9 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
     with_other = f", and {other} beside it" if other is not None else ""
     showing = f"; your first message shows {args.image}" if picture is not None else ""
     with_memory = f"; memory: {memory_arg}" if memory_arg is not None else ""
+    with_kv = f"; kv-cache: {kv_cache_mode}" if kv_cache_mode is not None else ""
     print(
-        f"chatting with {model}{with_other}{showing}{with_memory} "
+        f"chatting with {model}{with_other}{showing}{with_memory}{with_kv} "
         f"(an empty line ends the conversation)"
     )
     mine: list[dict[str, Any]] = []

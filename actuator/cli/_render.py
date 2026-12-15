@@ -62,6 +62,8 @@ _DOING = {
     "distill": ("learning from a teacher model", "distillation"),
     "self_distill": ("learning from the hints in your examples", "self-distillation"),
     "reward": ("learning to score answers", "a reward model"),
+    "embed": ("learning semantic search embeddings", "embeddings"),
+    "rerank": ("learning to rerank search results", "a reranker"),
 }
 """Each ``transform.kind`` in words, then the method's own name for a reader who knows it."""
 
@@ -309,6 +311,10 @@ def render_account(
         if kind == "reward":
             scores = "PROMPTS: a file of prompts; your model scores the answers written to them"
             commands = [f"actuator train PROMPTS --reward rm:{model}   ({scores})", loads]
+        elif kind == "embed":
+            commands = [f"from sentence_transformers import SentenceTransformer; SentenceTransformer({model!r}).encode([...])"]
+        elif kind == "rerank":
+            commands = [f"from sentence_transformers import CrossEncoder; CrossEncoder({model!r}).predict([(query, doc)])"]
         else:
             # The run's folder, as the guides give it: chat finds the model the run kept in it
             # (``quantize.kept_model``), export-adapter or export-native alike.

@@ -1,12 +1,13 @@
 {
   "schema_version": 1,
-  "count": 72,
+  "count": 84,
   "categories": [
     "sft",
     "vision",
     "preference",
     "rl",
     "distill",
+    "embed",
     "science",
     "compress",
     "safety",
@@ -430,6 +431,39 @@
       "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
       "path": "recipes/catalog/distill/self-distill-1gpu.yaml",
       "description": "The model answers each prompt and is trained toward its own scores of those answers with the row's hint or reference answer in view (on-policy self-distillation on TRL's SDFT trainer): no second teacher model, no reward."
+    },
+    {
+      "id": "distill/sdpo-verifiable-math-1gpu",
+      "category": "distill",
+      "title": "On-Policy SDPO on Verifiable Math (Qwen3-4B, 1 GPU, 4-bit)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sdpo",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
+      "path": "recipes/catalog/distill/sdpo-verifiable-math-1gpu.yaml",
+      "description": "Single-GPU on-policy self-distilled policy optimization (TRL SDPOTrainer) on env:math-verify with a moving-average LoRA teacher isolated from exported weights and opt-in trust-region stabilization."
+    },
+    {
+      "id": "distill/uni-mopd-local-1gpu",
+      "category": "distill",
+      "title": "Local Multi-Teacher On-Policy Distillation with Uni-MOPD Warm-Start (1 GPU)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "distill",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
+      "path": "recipes/catalog/distill/uni-mopd-local-1gpu.yaml",
+      "description": "Distills a teacher (or multiple named teachers when your dataset carries a teacher_id column) into a single 4-bit QLoRA student on one CUDA GPU using chunked on-policy distillation, with optional exact CPU SVD specialist adapter merge warm-start."
+    },
+    {
+      "id": "distill/mopd-async-2gpu",
+      "category": "distill",
+      "title": "Asynchronous Multi-Server On-Policy Distillation (MOPD, 2+ GPUs)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "mopd",
+      "min_vram_gb": 48,
+      "hardware": "2+ NVIDIA CUDA GPUs (trainer GPU + managed student and teacher vLLM servers)",
+      "path": "recipes/catalog/distill/mopd-async-2gpu.yaml",
+      "description": "Multi-server asynchronous on-policy distillation (TRL AsyncDistillationTrainer) with managed loopback student and teacher vLLM servers, runtime LoRA hot-reload, and clean multi-GPU partitioning."
     },
     {
       "id": "science/lit-qa-grounded-sft",
@@ -871,6 +905,17 @@
       "description": "Teaches written company rules via Policy SFT followed by DPO refinement, then judges policy adherence with openai/gpt-oss-safeguard-20b alongside over-refusal stability and general capability."
     },
     {
+      "id": "safety/spellbreaker-reasoning-uncensor",
+      "category": "safety",
+      "title": "Spellbreaker Reasoning-Model Uncensoring (Attention-Only Null-Space Bounded-IPO)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "abliterate",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (16-bit attention-only LoRA + null-space projection)",
+      "path": "recipes/catalog/safety/spellbreaker-reasoning-uncensor.yaml",
+      "description": "Removes refusals across Thinking-ON and Thinking-OFF modes via attention-only FP32 LoRA, top-85% benign input null-space orthogonal projection, symmetric post-</think> Zero-SFT Bounded-IPO + DPOP, and full-vocabulary Forward-KL anchoring."
+    },
+    {
       "id": "harness/harness-only-gepa",
       "category": "harness",
       "title": "Improve the Harness: Rewrite Its Instructions (Pi, Model Unchanged)",
@@ -926,6 +971,39 @@
       "description": "Takes turns for 2 rounds: improves the Pi harness's instructions, skills, tool rules and context-compaction settings with the model fixed, then trains an adapter in the harness as it stands. A harness change is kept only when it does better on the tuning tasks and passes the behavior check. It also trains the model alone, with the harness unchanged, on as many agent attempts, so the Verdict, on tasks held back from all of it, shows what each change did and whether doing both beat training the model alone."
     },
     {
+      "id": "harness/proxy-trace-repair",
+      "category": "harness",
+      "title": "Repair Captured Agent Traces and Fine-Tune on Rewritten Turns (CUDA or MLX)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "trace_repair",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU or Apple Silicon Mac (16 GB+ unified memory)",
+      "path": "recipes/catalog/harness/proxy-trace-repair.yaml",
+      "description": "Imports agent sessions from the local capture proxy (or any of the 8 supported trace formats), strips secrets, localizes and rewrites each failing assistant turn into prompt+completion rows (zero loss on prefix turns), and fine-tunes a LoRA adapter with standard SFT on CUDA or Apple Silicon MLX."
+    },
+    {
+      "id": "harness/sleep-skillopt-offline",
+      "category": "harness",
+      "title": "Consolidate Offline Agent Traces into Harness Skills (SkillOpt-Sleep)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "skillopt_sleep",
+      "min_vram_gb": null,
+      "hardware": "Linux, macOS, or Windows (CPU or GPU, no Docker required)",
+      "path": "recipes/catalog/harness/sleep-skillopt-offline.yaml",
+      "description": "Harvests captured traces offline, clusters recurring tool and verification failures without task-ID leakage, and proposes bounded 300-1500 token skill updates under skills/ behind leakage scanning and optional Semantic Floor + dev gating."
+    },
+    {
+      "id": "harness/mlx-harness-adapter-mac",
+      "category": "harness",
+      "title": "Native Apple Silicon MLX Harness-Adapter GRPO (Non-Container)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "harness_adapter",
+      "min_vram_gb": 16,
+      "hardware": "Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory)",
+      "path": "recipes/catalog/harness/mlx-harness-adapter-mac.yaml",
+      "description": "Trains a 4-bit affine LoRA harness adapter natively on Apple Silicon unified memory using MLX clipped GRPO, zero-copy base-reference KL penalties, and chunked LM-head log-probabilities on non-container local rollouts."
+    },
+    {
       "id": "harness/trace-to-tasks-synth",
       "category": "harness",
       "title": "Synthesize 4-Control Verified Harbor Tasks from Agent Traces",
@@ -935,6 +1013,61 @@
       "hardware": "Any CPU (macOS, Linux, Windows; Docker 28+ optional for container verification)",
       "path": "recipes/catalog/harness/trace-to-tasks-synth.yaml",
       "description": "Converts operational agent execution traces (Claude Code, Codex, Pi, OpenCode, or ATIF JSON/JSONL) into self-contained Harbor task bundles across repair, build, and extend families, verifying every task with four controls (reference passes, noop fails, wrong patch fails, and injected mutants are killed) locally without cloud sandbox lock-in."
+    },
+    {
+      "id": "harness/company-brain-safe-split",
+      "category": "harness",
+      "title": "Two-Layer Company Brain Safe Split (ACL Retrieval + Cleared Workflows)",
+      "model": null,
+      "method": "company_brain",
+      "min_vram_gb": null,
+      "hardware": "Any CPU (macOS, Linux, Windows; zero GPU and zero Docker required)",
+      "path": "recipes/catalog/harness/company-brain-safe-split.yaml",
+      "description": "Ingests mixed-ACL organization documents into a local ACL-pre-filtered SQLite retrieval store and consolidates only explicitly cleared weight-eligible workflows and procedures matching org:public into skill cards and TRL-ready training rows, keeping volatile and restricted facts strictly in retrieval and ready to feed downstream training via dataset: $company_brain."
+    },
+    {
+      "id": "harness/company-brain-sdft-skald",
+      "category": "harness",
+      "title": "Company Brain Weight Consolidation via SDFT + SKALD Skill Cards (1 GPU)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sdft",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
+      "path": "recipes/catalog/harness/company-brain-sdft-skald.yaml",
+      "description": "Two-layer Company Brain pipeline chaining safe Brightendata ACL consolidation ($company_brain and $company_brain_skills) into Stage-1 on-policy self-distillation (SDFT anchored to the frozen base model) with abstract SKALD skill-card teacher views and built-in fast held-out and canary verification."
+    },
+    {
+      "id": "embed/bge-small-mnrl",
+      "category": "embed",
+      "title": "BGE-Small Retrieval Embeddings (MNRL + Matryoshka)",
+      "model": "BAAI/bge-small-en-v1.5",
+      "method": "embed",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/embed/bge-small-mnrl.yaml",
+      "description": "Fast full-weight bi-encoder retrieval fine-tuning with MultipleNegativesRankingLoss, no-duplicate in-batch negatives, and multi-resolution Matryoshka truncation (64/128/256/384 dims) judged with query-grouped MRR@10 and NDCG@10."
+    },
+    {
+      "id": "embed/qwen3-embedding-matryoshka-lora",
+      "category": "embed",
+      "title": "Qwen3-Embedding-0.6B Matryoshka LoRA (GradCache)",
+      "model": "Qwen/Qwen3-Embedding-0.6B",
+      "method": "embed",
+      "min_vram_gb": 8,
+      "hardware": "1x 8-16 GB CUDA GPU (RTX 4060, RTX 3090, free Colab GPU)",
+      "path": "recipes/catalog/embed/qwen3-embedding-matryoshka-lora.yaml",
+      "description": "LoRA embedding fine-tuning of Qwen3-Embedding-0.6B using CachedMultipleNegativesRankingLoss (GradCache) for large effective in-batch negatives and Matryoshka truncation down to 128-1024 dimensions."
+    },
+    {
+      "id": "embed/bge-reranker-cross-encoder",
+      "category": "embed",
+      "title": "BGE Cross-Encoder Reranker (Query-Grouped NDCG@10)",
+      "model": "BAAI/bge-reranker-base",
+      "method": "rerank",
+      "min_vram_gb": 6,
+      "hardware": "1x 6 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/embed/bge-reranker-cross-encoder.yaml",
+      "description": "Fine-tunes a cross-encoder search reranker on (query, document, label) relevance pairs with BinaryCrossEntropyLoss and an honest query-grouped before/after NDCG@10, MRR@10, and AUROC Verdict."
     }
   ]
 }

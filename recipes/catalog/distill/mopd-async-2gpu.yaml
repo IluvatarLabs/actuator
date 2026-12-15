@@ -1,0 +1,78 @@
+# Asynchronous Multi-Server On-Policy Distillation (MOPD, 2+ NVIDIA GPUs)
+# Runs TRL AsyncDistillationTrainer with Actuator's managed student and teacher vLLM servers:
+#   - On 2 GPUs: GPU 0 runs the trainer; GPU 1 hosts both student and teacher vLLM servers with
+#     split GPU memory budgets and runtime LoRA hot-reload.
+#   - On 3+ GPUs: dedicated GPUs are assigned to the student vLLM server and teacher server(s).
+#
+# To point at already-running external teacher vLLM servers instead of launching managed ones,
+# replace transform.teacher_models with transform.teacher_server_urls:
+#   teacher_server_urls:
+#     default: http://127.0.0.1:8010
+#
+# Requires: pip install "actuator-train[cuda,rl]" on a host with 2+ NVIDIA CUDA GPUs.
+#
+# Run:
+#   actuator run recipes/catalog/distill/mopd-async-2gpu.yaml --dry-run
+#   actuator run recipes/catalog/distill/mopd-async-2gpu.yaml
+
+run:
+  id: mopd-async-2gpu
+  seed: 42
+
+model: Qwen/Qwen3-4B
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: mopd
+  dataset: HuggingFaceH4/no_robots
+  teacher_models:
+    default: Qwen/Qwen3-8B
+  temperature: 1.0
+  trsd_trust_region: false
+
+budget:
+  steps: 80
+
+training:
+  engine: actuator
+  learning_rate: 1.0e-6
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 1024
+  enable_thinking: false
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: adamw_torch_fused
+  gradient_checkpointing: true
+  expandable_segments: true
+  use_vllm: true
+  vllm_mode: async
+  beta: 0.0
+  save_steps: 20
+  save_total_limit: 2
+
+trainer_args:
+  vllm_max_model_length: 4096
+  teacher_top_k: 8
+  teacher_temperature: 1.0
+  max_staleness: 4
+
+eval:
+  mode: none
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/mopd-async-2gpu/

@@ -1716,9 +1716,12 @@ def _render_task_toml(
         f"category = {_toml_str(family)}\n"
         'synthesized_by = "actuator.task_synth"\n'
         'license = "proprietary-derived"\n'
+        f"base_image = {_toml_str(base_image)}\n"
         "\n"
         "[environment]\n"
-        f"docker_image = {_toml_str(base_image)}\n"
+        "# Intentionally omit docker_image so Harbor builds environment/Dockerfile\n"
+        "# and copies environment/workspace/ into /workspace/ instead of booting a\n"
+        "# bare prebuilt image without the task's initial files.\n"
         'network_mode = "no-network"\n'
         f"cpus = {int(cpus)}\n"
         f"memory_mb = {int(memory_mb)}\n"

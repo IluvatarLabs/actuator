@@ -51,6 +51,19 @@ You can follow every guide in three ways:
 
 ---
 
+## Curated Starter Datasets (`iluvatarlabs/`)
+
+Ready-to-run, permissively licensed slices formatted for Actuator with disjoint `train` and `test` splits:
+
+| Dataset | License | Splits (`train` / `test`) | Compatible Methods | Guides |
+| --- | --- | --- | --- | --- |
+| [`iluvatarlabs/actuator-medmcqa-sft`](https://huggingface.co/datasets/iluvatarlabs/actuator-medmcqa-sft) | Apache-2.0 | 4,000 / 400 (topic-disjoint) | `sft`, `distill`, `es` | [Calibrated Decision Model](general/g2-calibrated-decision-model.md) · [Biomedical Decision Model](life-sciences/l5-biomedical-decision-model.md) |
+| [`iluvatarlabs/actuator-pubmedqa-sft`](https://huggingface.co/datasets/iluvatarlabs/actuator-pubmedqa-sft) | MIT | 2,400 / 200 (PMID-disjoint) | `sft`, `distill`, `es` | [Literature Q&A](life-sciences/l2-literature-qa-citations.md) |
+| [`iluvatarlabs/actuator-helpsteer3-preference`](https://huggingface.co/datasets/iluvatarlabs/actuator-helpsteer3-preference) | CC-BY-4.0 | 2,999 / 300 (prompt-disjoint) | `dpo`, `orpo`, `simpo`, `reward` | [Preference Methods](safety-and-preference/p1-preference-methods.md) · [Train Your Own Judge](general/g7-train-your-own-judge.md) |
+| [`iluvatarlabs/actuator-helpsteer3-kto`](https://huggingface.co/datasets/iluvatarlabs/actuator-helpsteer3-kto) | CC-BY-4.0 | 2,999 / 300 (prompt-disjoint) | `kto` | [Preference Methods](safety-and-preference/p1-preference-methods.md) · [Thumbs Up/Down KTO](safety-and-preference/p2-thumbs-up-kto.md) |
+
+---
+
 ## License Hygiene & Paired Verdicts
 
 - **Permissive defaults only:** Built-in starter datasets, evaluation packs, and local judges default strictly to verified permissive licenses (MIT, Apache-2.0, CC-BY-4.0, or ODC-BY). Where a guide references a third-party `CC-BY-SA-4.0` or unlicensed external dataset for optional replication, it is explicitly labeled **download it yourself** and never bundled or mirrored.

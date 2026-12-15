@@ -19,6 +19,7 @@ from actuator.errors import ActuatorRefusal
 __all__ = [
     "SurgeryTarget",
     "check_not_quantized",
+    "discover_attention_projections",
     "discover_decoder_layers",
     "discover_surgery_targets",
     "infer_hidden_size",
@@ -119,6 +120,38 @@ _ROUTER_ROLES = frozenset(
         "shared_expert_gate",
         "top_k_router",
         "moe_gate",
+    }
+)
+_ATTN_GATE_ROLES = frozenset(
+    {
+        "gate_proj",
+        "gate_attn",
+        "g_proj",
+        "in_proj_z",
+        "in_proj_a",
+        "in_proj_b",
+        "in_proj_ba",
+        "dt_proj",
+        "a_proj",
+        "b_proj",
+    }
+)
+_NON_DECODER_SEGMENTS = frozenset(
+    {
+        "vision",
+        "visual",
+        "vision_tower",
+        "vision_model",
+        "vision_encoder",
+        "audio",
+        "audio_tower",
+        "audio_model",
+        "mm_projector",
+        "multi_modal_projector",
+        "embed_tokens",
+        "lm_head",
+        "mtp",
+        "draft",
     }
 )
 _ATTN_OUTPUT_HINTS = frozenset(
@@ -507,6 +540,94 @@ def discover_surgery_targets(
             "this model's decoder layers.",
             code="model_unsupported",
             facts={"cause": "no_surgery_targets", "hidden_size": hidden_size},
+        )
+    return targets
+
+
+def discover_attention_projections(
+    model: Any,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    exclude_gate: bool = True,
+) -> list[SurgeryTarget]:
+    """Discover floating-point decoder attention linear projections structurally.
+
+    Selects every floating-point ``nn.Linear`` projection inside each text decoder layer's
+    attention block (such as ``q_proj``, ``k_proj``, ``v_proj``, ``o_proj``, ``qkv_proj``,
+    MLA latent projections, or hybrid linear-attention ``in_proj_qkv``/``out_proj``), strictly
+    freezing MLPs, MoE experts and routers, embeddings, norms, ``lm_head``, and non-decoder
+    towers. When ``exclude_gate=True`` (default), attention gating projections (``gate_proj``,
+    ``g_proj``, ``gate_attn``, ``in_proj_z``, and scalar decay gates) are also kept frozen to
+    preserve reasoning depth and reduce KL drift.
+    """
+    import torch
+    from torch import nn
+
+    check_not_quantized(model)
+    layers = discover_decoder_layers(model)
+    n_experts = _num_experts(model)
+    wanted_layers = None if layer_indices is None else {int(i) for i in layer_indices}
+    float_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+
+    targets: list[SurgeryTarget] = []
+    for layer_idx, layer_prefix, layer_mod in layers:
+        if wanted_layers is not None and layer_idx not in wanted_layers:
+            continue
+        for rel_name, mod in layer_mod.named_modules():
+            if not rel_name or not isinstance(mod, nn.Linear):
+                continue
+            if hasattr(mod, "lora_A"):
+                continue
+            weight = getattr(mod, "weight", None)
+            if weight is None or getattr(weight, "ndim", 0) != 2:
+                continue
+            if weight.dtype not in float_dtypes:
+                continue
+
+            parts = [p.lower() for p in rel_name.split(".") if p]
+            if not parts:
+                continue
+            leaf = parts[-1]
+            if any(
+                seg in _MLP_SEGMENTS
+                or seg in _NON_DECODER_SEGMENTS
+                or seg in ("lora_a", "lora_b")
+                or "mlp" in seg
+                or "ffn" in seg
+                or "expert" in seg
+                or "router" in seg
+                for seg in parts
+            ):
+                continue
+            if _classify_component(rel_name) != "attn":
+                continue
+            if leaf in _ROUTER_ROLES:
+                continue
+            out_f, in_f = int(weight.shape[0]), int(weight.shape[1])
+            if n_experts is not None and out_f == n_experts and ("gate" in leaf or "route" in leaf):
+                continue
+            if exclude_gate and any(seg in _ATTN_GATE_ROLES for seg in parts):
+                continue
+
+            full_name = f"{layer_prefix}.{rel_name}" if layer_prefix else rel_name
+            targets.append(
+                SurgeryTarget(
+                    layer_idx=layer_idx,
+                    qualified_name=full_name,
+                    module=mod,
+                    component="attn",
+                    shape=(out_f, in_f),
+                    transposed=False,
+                )
+            )
+
+    if not targets:
+        raise ActuatorRefusal(
+            "No floating-point decoder attention nn.Linear projections were discovered in this "
+            "model. Ensure the checkpoint is a 16-bit/32-bit causal language model with standard "
+            "attention layers.",
+            code="model_unsupported",
+            facts={"cause": "no_attention_targets"},
         )
     return targets
 

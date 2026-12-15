@@ -2718,8 +2718,15 @@ def _run_agent_pass_torch(
     import torch
     import transformers
 
+    from actuator.eval.quantized import (
+        _attach_inference_lora_hooks,
+        _has_packed_linear_without_weight,
+    )
+
     tokenizer = transformers.AutoTokenizer.from_pretrained(str(model_path))
     model = _load_hf_causal_lm(model_path, torch, transformers)
+    adapter_handles: list[Any] = []
+    adapter_tensors: list[Any] = []
     try:
         observed_dtype = _observed_model_dtype(model)
         if runtime == "torchao":
@@ -2727,10 +2734,15 @@ def _run_agent_pass_torch(
         if runtime == "vllm":
             _attach_online_transforms(model, model_path)
         if adapter_path is not None:
-            from peft import PeftModel
+            if _has_packed_linear_without_weight(model):
+                adapter_handles, adapter_tensors = _attach_inference_lora_hooks(
+                    model, Path(adapter_path), torch
+                )
+            else:
+                from peft import PeftModel
 
-            model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=False)
-            model.eval()
+                model = PeftModel.from_pretrained(model, str(adapter_path), is_trainable=False)
+                model.eval()
         device = _model_input_device(model, torch)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
@@ -2759,6 +2771,13 @@ def _run_agent_pass_torch(
         finally:
             holder.clear()
     finally:
+        for h in adapter_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        adapter_handles.clear()
+        adapter_tensors.clear()
         del model
         _release_torch_cuda(torch)
         gc.collect()

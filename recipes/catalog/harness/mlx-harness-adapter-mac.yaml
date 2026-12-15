@@ -1,0 +1,71 @@
+# Native Apple Silicon MLX Harness-Adapter GRPO (Non-Container Local Rollouts)
+# Trains a LoRA adapter natively on Apple Silicon unified memory using MLX clipped GRPO,
+# zero-copy base-reference KL penalties, chunked LM-head log-probabilities, and segment-aware
+# advantage broadcasting without Docker or vLLM.
+#
+# Uses non-container local rollouts (built-in `env:tool-call` or exact token-ID episodes
+# captured via `actuator proxy start --inject-token-ids`). Containerized Harbor task sets
+# still require Linux with Docker Engine 28.0 or newer.
+#
+# Install extras:
+#   pip install "actuator-train[mlx]"
+# Run (on Apple Silicon Mac):
+#   actuator run recipes/catalog/harness/mlx-harness-adapter-mac.yaml
+
+run:
+  id: mlx-harness-adapter-mac
+  seed: 42
+
+model: Qwen/Qwen3-4B
+harness: pi
+harness_versions:
+  pi: "0.85.1"
+acl_scope: org
+
+steps:
+  - id: train_mlx_adapter
+    kind: harness_adapter
+    config:
+      engine: mlx
+      harness: pi
+      lora_rank: 16
+      lora_alpha: 32
+      lora_layers: 16
+      group_size: 4
+      kl_beta: 0.04
+      clip_eps: 0.2
+      logprob_chunk_size: 128
+      token_weight_mode: uniform
+      efficiency_weight: 0.0
+      max_seq_len: 4096
+      reasoning_effort: "off"
+    recipe:
+      quantization: affine4
+      lora:
+        r: 16
+        alpha: 32
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: grpo
+        environment: env:tool-call
+      budget:
+        steps: 50
+      training:
+        engine: mlx
+        learning_rate: 1e-5
+        beta: 0.04
+        max_length: 4096
+        enable_thinking: false
+        per_device_train_batch_size: 4
+        gradient_accumulation_steps: 1
+      trainer_args:
+        num_generations: 4
+      eval:
+        mode: none
+        strict_gate: false
+      export:
+        format: adapter
+
+deliver: train_mlx_adapter
+report: runs/mlx-harness-adapter-mac/

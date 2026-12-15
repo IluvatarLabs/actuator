@@ -610,7 +610,7 @@ def _judge_quantized(
     else:
         print(f"  quantized verdict ({doc.get('runtime', runtime)}) against {raw_against}")
         for entry in doc.get("files") or ():
-            item = verdict_item(doc, entry)
+            item = verdict_item(doc, entry, include_document_verdicts=False)
             head = f"{item['file']} ({item.get('type') or doc.get('runtime', runtime)})"
             print("  " + ", ".join(part for part in (head, comparison_line(item)) if part))
         lc_doc = doc.get("long_context_recall")

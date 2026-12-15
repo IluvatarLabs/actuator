@@ -1,0 +1,44 @@
+# Two-Layer Company Brain: Safe Brightendata Split
+# Ingests mixed-ACL organization documents into an ACL-pre-filtered SQLite retrieval store
+# and consolidates ONLY explicitly cleared, weight-eligible workflows and procedures matching
+# target_acl_scope into skill cards and TRL-ready training rows — keeping volatile and
+# restricted facts strictly in retrieval (never baked into shared model weights).
+#
+# Runs out of the box on macOS, Linux, or Windows against the bundled sample documents
+# (./examples/company_brain/sample-docs.jsonl) with zero GPU and zero Docker required.
+#
+# Modes:
+#   - brightendata (default): safe split — volatile/restricted/tenant-scoped facts stay in
+#                  ACL-pre-filtered retrieval; only cleared weight_eligible workflows and
+#                  procedures consolidate into consolidation_rows.jsonl and skill_cards/.
+#   - vtr          (opt-in Route-to-Remember): factual consolidation with upfront ~100M-token
+#                  write-cost accounting, per-principal ACL pre-filtering, isolated KV prefix
+#                  keys, untrusted-context framing, and revoke(doc_sha) rebuild tracking.
+#
+# Chain consolidated rows into a downstream SFT or distillation step by setting:
+#   dataset: "$company_brain"
+#
+# Standalone CLI equivalent:
+#   actuator company-brain ingest ./examples/company_brain/sample-docs.jsonl --store runs/company-brain/store
+#   actuator company-brain consolidate --store runs/company-brain/store --out runs/company-brain/consolidated --mode brightendata --target-acl-scope org:public
+# Preview and run this recipe:
+#   actuator run recipes/catalog/harness/company-brain-safe-split.yaml --dry-run
+#   actuator run recipes/catalog/harness/company-brain-safe-split.yaml
+
+run:
+  id: company-brain-safe-split
+  seed: 42
+
+acl_scope: org
+
+steps:
+  - id: company_brain_split
+    kind: company_brain
+    config:
+      source: ./examples/company_brain/sample-docs.jsonl
+      mode: brightendata
+      target_acl_scope: org:public
+      scrub_secrets: true
+
+deliver: company_brain_split
+report: runs/company-brain-safe-split/

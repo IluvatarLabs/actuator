@@ -174,7 +174,7 @@ def _conv_for(original: Any) -> Any:
             if activation is not None:
                 out = F.silu(out)
             return out.to(hidden_states.dtype)
-        return original(hidden_states, weight, bias, activation, **kwargs)
+        return original(hidden_states, weight, bias, activation=activation, **kwargs)
 
     causal_conv1d_fn.actuator_replaced = original
     return causal_conv1d_fn

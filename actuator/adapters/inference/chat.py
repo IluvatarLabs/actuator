@@ -78,12 +78,18 @@ def _require_tokenizer(model_dir: str | Path) -> None:
         )
 
 
-def require_settings(temperature: Any = None, max_tokens: Any = None, thinking: Any = None) -> None:
+def require_settings(
+    temperature: Any = None,
+    max_tokens: Any = None,
+    thinking: Any = None,
+    kv_cache: Any = None,
+) -> None:
     """Refuse a reply's settings before any model is asked with them: a temperature that is not
-    a number of 0 or more, a longest reply that is not a whole number of tokens, 1 or more, and a
-    thinking setting that is neither on nor off. Each may be left out (``None``): the model's
-    own. Checked before any model loads. The words name ``actuator chat``'s flags; the Job API's
-    ``temperature``, ``max_tokens`` and ``thinking`` are the same three settings."""
+    a number of 0 or more, a longest reply that is not a whole number of tokens, 1 or more, a
+    thinking setting that is neither on nor off, and a KV cache mode that is neither ``int4``
+    nor ``int3``. Each may be left out (``None``): the model's own (full precision for KV cache).
+    Checked before any model loads. The words name ``actuator chat``'s flags; the Job API's
+    ``temperature``, ``max_tokens`` and ``thinking`` are the same settings."""
     if temperature is not None and (
         isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature < 0
     ):
@@ -104,6 +110,10 @@ def require_settings(temperature: Any = None, max_tokens: Any = None, thinking: 
             f"thinking {thinking!r}: thinking is on (--thinking) or off (--no-thinking); leave "
             f"it out for the model's own."
         )
+    if kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        normalize_kv_cache_mode(kv_cache)
 
 
 def _no_chat_template(model_dir: str | Path) -> ActuatorRefusal:
@@ -414,10 +424,20 @@ def _make_answer_fn(
     adapter_active: bool | None = None,
     memory: EpisodicMemory | None = None,
     memory_window_turns: int = 6,
+    kv_cache: str | None = None,
 ) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
     """Build an ``answer(messages)`` callable over ``model`` and ``encoder``."""
     if memory is not None:
         _require_memory_window(memory_window_turns)
+    kv_mode: str | None = None
+    if kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import (
+            enable_compressed_kv_attention,
+            normalize_kv_cache_mode,
+        )
+
+        kv_mode = normalize_kv_cache_mode(kv_cache)
+        enable_compressed_kv_attention(model)
 
     from transformers import pipeline
     from transformers.utils.chat_template_utils import Chat
@@ -425,6 +445,11 @@ def _make_answer_fn(
     from actuator.adapters.inference.transformers import context
 
     settings = copy.deepcopy(model.generation_config)
+    if kv_mode is not None:
+        settings.cache_implementation = None
+        if hasattr(settings, "cache_config"):
+            settings.cache_config = None
+        settings.use_cache = True
     _set_longest(settings, max_tokens)
     if temperature == 0:
         # A temperature beside do_sample=False only draws generation's warning that it is unused.
@@ -463,12 +488,21 @@ def _make_answer_fn(
         try:
             # generate copies the config it is given (generation/utils.py:1798), so one serves every
             # turn; a new dict each turn, which the pipeline adds to (image_text_to_text.py:390-392).
+            extra_gen: dict[str, Any] = {}
+            if kv_mode is not None:
+                from actuator.adapters.inference.kv_cache import CompressedKVCache
+
+                extra_gen["past_key_values"] = CompressedKVCache(mode=kv_mode, model=model)
+                extra_gen["cache_implementation"] = None
+                extra_gen["use_cache"] = True
             if images:
                 out = reply(
-                    text=prompt_messages, generate_kwargs={"generation_config": turn}, **rendering
+                    text=prompt_messages,
+                    generate_kwargs={"generation_config": turn, **extra_gen},
+                    **rendering,
                 )
             else:
-                out = reply(prompt_messages, generation_config=turn, **rendering)
+                out = reply(prompt_messages, generation_config=turn, **extra_gen, **rendering)
             msg = dict(out[0]["generated_text"][-1])
             limit = getattr(turn, "max_new_tokens", None)
             tok = getattr(encoder, "tokenizer", encoder)
@@ -506,6 +540,7 @@ def load_chat(
     model_args: Mapping[str, Any] | None = None,
     memory: EpisodicMemory | None = None,
     memory_window_turns: int = 6,
+    kv_cache: str | None = None,
 ) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
     """``answer(messages) -> {"role": "assistant", "content": ...}`` for the model at
     ``model_dir``, or the Hub model it names at ``revision``. Raises ``OSError`` when no
@@ -581,9 +616,17 @@ def load_chat(
     supplied, each turn recalls relevant prior facts outside the last ``memory_window_turns``
     turns, passes a shallow-copied bounded prompt (keeping the caller's list untouched and letting
     :func:`_left` size against the bounded prompt), and ingests the user turn after generation.
-    When omitted (``None``), nothing changes and zero overhead is added."""
+    When ``kv_cache`` is ``"int4"`` or ``"int3"``, enables compressed KV attention on the loaded
+    model and passes a fresh :class:`~actuator.adapters.inference.kv_cache.CompressedKVCache`
+    into each turn's generation. When omitted (``None``), nothing changes and zero overhead is
+    added."""
     if memory is not None:
         _require_memory_window(memory_window_turns)
+    kv_mode: str | None = None
+    if kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_mode = normalize_kv_cache_mode(kv_cache)
 
     from actuator.adapters.inference.transformers import adapter_base, model_config
     from actuator.recipes.schema import hub_source
@@ -653,6 +696,7 @@ def load_chat(
         thinking=thinking,
         memory=memory,
         memory_window_turns=memory_window_turns,
+        kv_cache=kv_mode,
     )
 
 
@@ -668,6 +712,7 @@ def load_chat_adapter_compare(
     original_tokenizer: str | None = None,
     chat_template: str | None = None,
     model_args: Mapping[str, Any] | None = None,
+    kv_cache: str | None = None,
 ) -> tuple[
     Callable[[list[dict[str, Any]]], dict[str, Any]],
     Callable[[list[dict[str, Any]]], dict[str, Any]],
@@ -677,6 +722,12 @@ def load_chat_adapter_compare(
     ``answer_trained`` runs with the adapter enabled and ``answer_original`` toggles it off via
     ``disable_adapters()``/``enable_adapters()``, avoiding a second copy of the base weights.
     """
+    kv_mode: str | None = None
+    if kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_mode = normalize_kv_cache_mode(kv_cache)
+
     from actuator.adapters.inference.transformers import model_config
     from actuator.recipes.schema import hub_source
 
@@ -734,6 +785,7 @@ def load_chat_adapter_compare(
         max_tokens=max_tokens,
         thinking=thinking,
         adapter_active=True,
+        kv_cache=kv_mode,
     )
     compare = _make_answer_fn(
         model,
@@ -744,5 +796,6 @@ def load_chat_adapter_compare(
         max_tokens=max_tokens,
         thinking=thinking,
         adapter_active=False,
+        kv_cache=kv_mode,
     )
     return answer, compare

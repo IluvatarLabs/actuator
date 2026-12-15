@@ -19,7 +19,9 @@ import json
 import math
 import os
 import re
+import string
 import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -224,6 +226,12 @@ _DISCOURSE_PREFIXES = frozenset(
         "updated",
         "user",
         "warning",
+        "注意",
+        "更新",
+        "备注",
+        "提醒",
+        "用户",
+        "助手",
     }
 )
 
@@ -248,6 +256,85 @@ _DISCOURSE_COLON_SUFFIX_WORDS = frozenset(
     }
 )
 
+# Standard single-word key: value field names that remain structured keys even when capitalized
+# and paired with a multi-word value.
+_SINGLE_WORD_KV_KEYS = frozenset(
+    {
+        "abteilung",
+        "address",
+        "adresse",
+        "author",
+        "bucket",
+        "budget",
+        "caterer",
+        "channel",
+        "city",
+        "client",
+        "code",
+        "color",
+        "company",
+        "country",
+        "date",
+        "deadline",
+        "department",
+        "description",
+        "destination",
+        "diet",
+        "dir",
+        "email",
+        "endpoint",
+        "file",
+        "gate",
+        "host",
+        "id",
+        "key",
+        "lead",
+        "level",
+        "limit",
+        "location",
+        "manager",
+        "mode",
+        "model",
+        "name",
+        "office",
+        "owner",
+        "passkey",
+        "password",
+        "path",
+        "phone",
+        "pin",
+        "plan",
+        "policy",
+        "port",
+        "preference",
+        "price",
+        "priority",
+        "project",
+        "rate",
+        "region",
+        "role",
+        "room",
+        "schedule",
+        "source",
+        "standort",
+        "status",
+        "target",
+        "team",
+        "tier",
+        "time",
+        "timeout",
+        "title",
+        "token",
+        "topic",
+        "ubicacion",
+        "ubicación",
+        "url",
+        "vendor",
+        "venue",
+        "version",
+    }
+)
+
 # Finite assignment/update clause indicators on the right side of "<header>: <statement>".
 _RHS_ASSIGNMENT_CLAUSE_RE = re.compile(
     r"\b(?:is|was|are|were)\s+(?:now|currently|set|scheduled|moved|changed|updated|revised)\b"
@@ -255,17 +342,77 @@ _RHS_ASSIGNMENT_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_LEADING_DISCOURSE_RE = re.compile(
-    r"^\s*(?:(?:actually|btw|by the way|correction|fyi|note|quick update|reminder|update)"
-    r"\s*[:,\-]\s*)+",
+# Finite verb, auxiliary, or personal-pronoun clause markers distinguishing an unpunctuated
+# natural-language speaker utterance from a bare multi-word KV noun phrase/address/title/date.
+_SPEAKER_CLAUSE_RE = re.compile(
+    r"\b(?:i|we|you|he|she|they|it|there|let's|lets)\b"
+    r"|\b(?:i'm|we're|you're|he's|she's|they're|it's|don't|doesn't|didn't|won't|can't|"
+    r"couldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't)\b"
+    r"|\b(?:is|are|was|were|am|be|been|has|have|had|do|does|did|will|would|shall|should|"
+    r"can|could|may|might|must|crashed|failed|started|stopped|moved|changed|updated|opened|"
+    r"closed|sent|received|booked|rebooked|scheduled|rescheduled|cancelled|canceled|approved|"
+    r"rejected|finished|completed|fixed|broke|dropped|restarted|deployed|shipped|arrived|"
+    r"left|met|said|told|asked|called|needs?|wants?|works?|runs?|costs?)\b",
     re.IGNORECASE,
 )
 
-# Tokenization patterns.
-_COMPOUND_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_./:][A-Za-z0-9]+)+")
-_SIMPLE_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
-_PROPER_PHRASE_RE = re.compile(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,2})\b")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])(?:\s+)(?=[0-9A-Z\"'(\[])")
+_LEADING_DISCOURSE_RE = re.compile(
+    r"^\s*(?:(?:actually|btw|by the way|correction|fyi|note|quick update|reminder|update)"
+    r"\s*[:,\-]\s*|(?:actually|btw|by the way|fyi)\s+)+",
+    re.IGNORECASE,
+)
+
+
+def _build_bmp_combining_mark_ranges() -> str:
+    """Build compact regex character-class ranges for all non-CJK BMP combining marks."""
+    ranges: list[str] = []
+    start: int | None = None
+    prev = -2
+    cat = unicodedata.category
+    for cp in range(0x0080, 0x10000):
+        if (
+            0x4E00 <= cp <= 0x9FFF
+            or 0x3040 <= cp <= 0x30FA
+            or 0x30FC <= cp <= 0x30FF
+            or 0xAC00 <= cp <= 0xD7AF
+            or 0x3400 <= cp <= 0x4DBF
+            or 0xF900 <= cp <= 0xFAFF
+        ):
+            continue
+        if cat(chr(cp))[0] == "M":
+            if start is None:
+                start = cp
+                prev = cp
+            elif cp == prev + 1:
+                prev = cp
+            else:
+                ranges.append(f"\\u{start:04x}" if start == prev else f"\\u{start:04x}-\\u{prev:04x}")
+                start = cp
+                prev = cp
+    if start is not None:
+        ranges.append(f"\\u{start:04x}" if start == prev else f"\\u{start:04x}-\\u{prev:04x}")
+    return "".join(ranges)
+
+
+# Tokenization patterns (Unicode-aware, with dedicated CJK non-whitespace script handling).
+_ASCII_TOKEN_CHARS = frozenset(string.ascii_letters + string.digits + "_")
+_CJK_CHAR_CLASS = r"\u3040-\u30fa\u30fc-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
+_COMBINING_MARKS = _build_bmp_combining_mark_ranges()
+_NON_CJK_WORD_CHAR = rf"(?:[^\W_{_CJK_CHAR_CLASS}]|[{_COMBINING_MARKS}])"
+_NON_CJK_TOKEN_CHAR = rf"(?:[^\W{_CJK_CHAR_CLASS}]|[{_COMBINING_MARKS}])"
+_NON_CJK_BASE_LETTER = rf"[^\W\d_{_CJK_CHAR_CLASS}]"
+_NON_CJK_LETTER_CHAR = rf"(?:[^\W\d_{_CJK_CHAR_CLASS}]|[{_COMBINING_MARKS}])"
+
+_COMPOUND_TOKEN_RE = re.compile(
+    rf"{_NON_CJK_WORD_CHAR}+(?:[-_./:]{_NON_CJK_WORD_CHAR}+)+"
+)
+_SIMPLE_TOKEN_RE = re.compile(
+    rf"{_NON_CJK_WORD_CHAR}+(?:'{_NON_CJK_WORD_CHAR}+)?|[{_CJK_CHAR_CLASS}]+"
+)
+_SENTENCE_BOUNDARY_RE = re.compile(
+    r"(?<=[。！？])(?![。！？])([」』”’）》】\"'\)\]]*)\s*(?=\S)"
+    r"|(?<=[.!?؟])([」』”’）》】\"'\)\]]*)\s+(?=\S)"
+)
 
 _ABBREV_END_RE = re.compile(
     r"(?:\b(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|fig|no|vol|dept|inc|ltd|corp|co|jan|feb|mar|apr|"
@@ -275,8 +422,12 @@ _ABBREV_END_RE = re.compile(
 )
 
 # Structured assignment patterns for episodic memory.
-_ASSIGN_EQ_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _\-./'&]{0,58}?)\s*=\s*(.+?)\s*$")
-_ASSIGN_COLON_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _\-./'&]{0,58}?)\s*:\s+(?!//)(.+?)\s*$")
+_ASSIGN_EQ_RE = re.compile(
+    rf"^\s*([^\W\d_][\w{_COMBINING_MARKS} \-./'&]{{0,58}}?)\s*=\s*(.+?)\s*$"
+)
+_ASSIGN_COLON_RE = re.compile(
+    rf"^\s*([^\W\d_][\w{_COMBINING_MARKS} \-./'&]{{0,58}}?)\s*(?::\s+(?!//)|：\s*)(.+?)\s*$"
+)
 _ASSIGN_VERB_TO_RE = re.compile(
     r"^\s*(?:please\s+)?(?:i\s+|we\s+|they\s+|he\s+|she\s+)?"
     r"(?:have\s+|has\s+|just\s+|also\s+)?"
@@ -300,9 +451,9 @@ _ASSIGN_COPULA_RE = re.compile(
 
 # Concrete value extractors for natural-language update detection.
 _CURRENCY_RE = re.compile(
-    r"(?:[$€£¥]\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:k|m|b|million|billion|thousand))?"
-    r"|\b(?:usd|eur|gbp|cad|aud|jpy)\s*\d[\d,]*(?:\.\d+)?\b"
-    r"|\b\d[\d,]*(?:\.\d+)?\s*(?:dollars?|euros?|pounds?|usd|eur|gbp)\b)",
+    r"(?:[$€£¥]\s*\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:k|m|b|million|billion|thousand))?"
+    r"|\b(?:usd|eur|gbp|cad|aud|jpy)\s*\d(?:[\d,]*\d)?(?:\.\d+)?\b"
+    r"|\b\d(?:[\d,]*\d)?(?:\.\d+)?\s*(?:dollars?|euros?|pounds?|usd|eur|gbp)\b)",
     re.IGNORECASE,
 )
 _TIME_RE = re.compile(
@@ -323,10 +474,16 @@ _WEEKDAY_RE = re.compile(
     r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
     re.IGNORECASE,
 )
-_PERCENT_RE = re.compile(r"\b\d+(?:\.\d+)?%")
-_NUMBER_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?\b")
+_PERCENT_RE = re.compile(rf"(?<!{_NON_CJK_TOKEN_CHAR})\d+(?:\.\d+)?%")
+_NUMBER_RE = re.compile(
+    rf"(?<!{_NON_CJK_TOKEN_CHAR})\d(?:[\d,]*\d)?(?:\.\d+)?(?!{_NON_CJK_TOKEN_CHAR})"
+)
 _IDENTIFIER_RE = re.compile(
-    r"\b(?:[A-Za-z]+[-_][A-Za-z0-9_-]+|[A-Za-z]+\d+[A-Za-z0-9._-]*|\d+[A-Za-z][A-Za-z0-9._-]*)\b"
+    rf"(?<!{_NON_CJK_TOKEN_CHAR})(?:"
+    rf"{_NON_CJK_BASE_LETTER}{_NON_CJK_LETTER_CHAR}*[-_]{_NON_CJK_TOKEN_CHAR}(?:[-_]*{_NON_CJK_TOKEN_CHAR})*"
+    rf"|{_NON_CJK_BASE_LETTER}{_NON_CJK_LETTER_CHAR}*\d+(?:[._-]*{_NON_CJK_TOKEN_CHAR})*"
+    rf"|\d+{_NON_CJK_BASE_LETTER}(?:[._-]*{_NON_CJK_TOKEN_CHAR})*"
+    rf")(?!{_NON_CJK_TOKEN_CHAR})"
 )
 
 _UPDATE_CUE_RE = re.compile(
@@ -416,8 +573,72 @@ def _safe_lower(text: str) -> str:
     return "".join(ch.lower() if len(ch.lower()) == 1 else ch for ch in text)
 
 
-def _is_token_char(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
+def _is_cjk_char(ch: str) -> bool:
+    """Return True for CJK ideographs, Hiragana, Katakana, and Hangul syllables."""
+    code = ord(ch)
+    if code < 0x3040:
+        return False
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or (0x3040 <= code <= 0x30FF and code != 0x30FB)
+        or 0xAC00 <= code <= 0xD7AF
+        or 0x3400 <= code <= 0x4DBF
+        or 0xF900 <= code <= 0xFAFF
+    )
+
+
+def _is_alpha_word(word: str) -> bool:
+    """Return True if ``word`` contains only letters and combining marks (with at least one letter)."""
+    if not word:
+        return False
+    has_alpha = False
+    for ch in word:
+        if ch.isalpha():
+            has_alpha = True
+        elif unicodedata.category(ch)[0] != "M":
+            return False
+    return has_alpha
+
+
+def _is_boundary_token_char(ch: str) -> bool:
+    """Return True for non-CJK token characters that block word-boundary matches."""
+    if ch in _ASCII_TOKEN_CHARS:
+        return True
+    if ch <= "\x7f":
+        return False
+    if _is_cjk_char(ch):
+        return False
+    return ch.isalnum() or (ord(ch) <= 0xFFFF and unicodedata.category(ch)[0] == "M")
+
+
+def _with_unicode_forms(needles: tuple[str, ...]) -> tuple[str, ...]:
+    """Append deduped NFC/NFD forms for non-ASCII needles while preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for needle in needles:
+        if needle not in seen:
+            seen.add(needle)
+            out.append(needle)
+        if not needle.isascii():
+            for form in ("NFC", "NFD"):
+                norm = unicodedata.normalize(form, needle)
+                if norm not in seen:
+                    seen.add(norm)
+                    out.append(norm)
+    return tuple(out)
+
+
+def _cjk_ngrams(run: str) -> list[str]:
+    """Emit overlapping CJK 2-grams (plus full run if length <= 4, or single char if length == 1)."""
+    length = len(run)
+    if length == 0:
+        return []
+    if length == 1:
+        return [run]
+    grams = [run[i : i + 2] for i in range(length - 1)]
+    if 3 <= length <= 4:
+        grams.append(run)
+    return list(dict.fromkeys(grams))
 
 
 @dataclass(frozen=True)
@@ -426,21 +647,49 @@ class _QueryTerm:
     needles: tuple[str, ...]
     weight: float
     allow_plural_suffix: bool
+    require_boundaries: bool = True
 
 
 def _needles_for_word(word_lower: str) -> tuple[tuple[str, ...], bool]:
     """Return ``(needles, allow_plural_suffix)`` for a lowercase alphanumeric token."""
-    if not word_lower.isalpha() or len(word_lower) < 4:
-        return (word_lower,), False
-    if word_lower.endswith("ies") and len(word_lower) >= 5:
-        return (word_lower, f"{word_lower[:-3]}y"), False
-    if word_lower.endswith(("ches", "shes", "xes", "zes", "ses")) and len(word_lower) >= 5:
-        return (word_lower, word_lower[:-2]), False
-    if word_lower.endswith("s") and not word_lower.endswith(("ss", "us", "is", "as")):
-        return (word_lower, word_lower[:-1]), False
-    if word_lower.endswith("y") and word_lower[-2] not in "aeiou":
-        return (word_lower, f"{word_lower[:-1]}ies"), False
-    return (word_lower,), True
+    if word_lower.isascii():
+        if not word_lower.isalpha() or len(word_lower) < 4:
+            return (word_lower,), False
+        if word_lower.endswith("ies") and len(word_lower) >= 5:
+            return (word_lower, f"{word_lower[:-3]}y"), False
+        if word_lower.endswith(("ches", "shes", "xes", "zes", "ses")) and len(word_lower) >= 5:
+            return (word_lower, word_lower[:-2]), False
+        if word_lower.endswith("s") and not word_lower.endswith(("ss", "us", "is", "as")):
+            return (word_lower, word_lower[:-1]), False
+        if word_lower.endswith("y") and word_lower[-2] not in "aeiou":
+            return (word_lower, f"{word_lower[:-1]}ies"), False
+        return (word_lower,), True
+
+    nfc = unicodedata.normalize("NFC", word_lower)
+    if not _is_alpha_word(nfc) or len(nfc) < 4 or ord(nfc[-1]) >= 0x0250:
+        return _with_unicode_forms((nfc, word_lower)), False
+    if nfc.endswith("ies") and len(nfc) >= 5:
+        return _with_unicode_forms((nfc, f"{nfc[:-3]}y")), False
+    if nfc.endswith(("ches", "shes", "xes", "zes", "ses")) and len(nfc) >= 5:
+        return _with_unicode_forms((nfc, nfc[:-2])), False
+    if nfc.endswith("s") and not nfc.endswith(("ss", "us", "is", "as")):
+        return _with_unicode_forms((nfc, nfc[:-1])), False
+    if nfc.endswith("y") and nfc[-2] not in "aeiou":
+        return _with_unicode_forms((nfc, f"{nfc[:-1]}ies")), False
+    return _with_unicode_forms((nfc,)), True
+
+
+def _canonical_word_key(word_lower: str, needles: tuple[str, ...]) -> str:
+    """Return the canonical NFC/singular key for a lowercase word and its needles."""
+    if word_lower.isascii():
+        return needles[-1] if len(needles) > 1 and len(needles[-1]) < len(word_lower) else word_lower
+    nfc = unicodedata.normalize("NFC", word_lower)
+    best = nfc
+    for cand in needles:
+        cand_nfc = unicodedata.normalize("NFC", cand)
+        if len(cand_nfc) < len(best):
+            best = cand_nfc
+    return best
 
 
 def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]:
@@ -452,7 +701,13 @@ def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]
     by_key: dict[str, _QueryTerm] = {}
     order: list[str] = []
 
-    def _add(key: str, needles: tuple[str, ...], weight: float, allow_plural: bool) -> None:
+    def _add(
+        key: str,
+        needles: tuple[str, ...],
+        weight: float,
+        allow_plural: bool,
+        require_boundaries: bool = True,
+    ) -> None:
         existing = by_key.get(key)
         if existing is None:
             by_key[key] = _QueryTerm(
@@ -460,10 +715,12 @@ def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]
                 needles=needles,
                 weight=weight,
                 allow_plural_suffix=allow_plural,
+                require_boundaries=require_boundaries,
             )
             order.append(key)
         else:
             merged_allow_plural = existing.allow_plural_suffix or allow_plural
+            merged_require_boundaries = existing.require_boundaries and require_boundaries
             merged_needles = tuple(dict.fromkeys((*existing.needles, *needles)))
             if merged_allow_plural and len(merged_needles) > 1:
                 needle_set = set(merged_needles)
@@ -480,6 +737,7 @@ def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]
                 needles=merged_needles,
                 weight=max(existing.weight, weight),
                 allow_plural_suffix=merged_allow_plural,
+                require_boundaries=merged_require_boundaries,
             )
 
     # 1. Compound identifiers, hyphenated/underscored codes, dates, versions, times.
@@ -487,17 +745,25 @@ def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]
         raw = match.group(0)
         low = _safe_lower(raw)
         if len(low) >= 3:
-            _add(low, (low,), 1.5, False)
+            key = low if low.isascii() else unicodedata.normalize("NFC", low)
+            _add(key, _with_unicode_forms((low,)), 1.5, False)
 
-    # 2. Simple words and numbers.
+    # 2. Simple words, Unicode tokens, CJK n-grams, and numbers.
     first_token_seen = False
     for match in _SIMPLE_TOKEN_RE.finditer(cleaned):
         raw = match.group(0)
         start_pos = match.start()
         is_sentence_start = not first_token_seen or (
-            start_pos >= 2 and cleaned[start_pos - 2 : start_pos].rstrip().endswith((".", "!", "?", "\n"))
+            start_pos >= 2
+            and cleaned[start_pos - 2 : start_pos].rstrip().endswith((".", "!", "?", "。", "！", "？", "؟", "\n"))
         )
         first_token_seen = True
+
+        if _is_cjk_char(raw[0]):
+            for gram in _cjk_ngrams(raw):
+                weight = 1.2 if len(gram) >= 3 else 1.0
+                _add(gram, (gram,), weight, False, False)
+            continue
 
         # Strip possessive "'s" cleanly.
         if raw.lower().endswith("'s") and len(raw) > 2:
@@ -514,7 +780,8 @@ def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]
             continue
 
         if has_digit and has_alpha:
-            _add(low, (low,), 1.45, False)
+            key = low if low.isascii() else unicodedata.normalize("NFC", low)
+            _add(key, _with_unicode_forms((low,)), 1.45, False)
         elif has_digit:
             weight = 1.35 if len(low) >= 2 else 1.0
             _add(low, (low,), weight, False)
@@ -524,7 +791,7 @@ def _extract_query_terms(query: str, *, max_terms: int = 64) -> list[_QueryTerm]
             is_mid_proper = (not is_sentence_start) and raw[0].isupper()
             weight = 1.35 if (is_upper_acronym or is_camel) else (1.2 if is_mid_proper else 1.0)
             needles, allow_plural = _needles_for_word(low)
-            key = needles[-1] if len(needles) > 1 and len(needles[-1]) < len(low) else low
+            key = _canonical_word_key(low, needles)
             _add(key, needles, weight, allow_plural)
 
     # Fallback when the query consisted solely of stopwords.
@@ -547,9 +814,12 @@ def _content_word_set(text: str, *, exclude_update_cues: bool = False) -> set[st
     for match in _COMPOUND_TOKEN_RE.finditer(text):
         low = _safe_lower(match.group(0))
         if len(low) >= 3:
-            words.add(low)
+            words.add(low if low.isascii() else unicodedata.normalize("NFC", low))
     for match in _SIMPLE_TOKEN_RE.finditer(text):
         raw = match.group(0)
+        if _is_cjk_char(raw[0]):
+            words.update(_cjk_ngrams(raw))
+            continue
         if raw.lower().endswith("'s") and len(raw) > 2:
             raw = raw[:-2]
         low = _safe_lower(raw)
@@ -558,7 +828,7 @@ def _content_word_set(text: str, *, exclude_update_cues: bool = False) -> set[st
         if exclude_update_cues and low in _UPDATE_CUE_WORDS:
             continue
         needles, _ = _needles_for_word(low)
-        canonical = needles[-1] if len(needles) > 1 and len(needles[-1]) < len(low) else low
+        canonical = _canonical_word_key(low, needles)
         if exclude_update_cues and canonical in _UPDATE_CUE_WORDS:
             continue
         words.add(canonical)
@@ -605,7 +875,7 @@ def _build_chunks(
                 end = nl + 1
             else:
                 sent = -1
-                for sep in (". ", "! ", "? "):
+                for sep in (". ", "! ", "? ", "؟ ", "。", "！", "？"):
                     found = document.rfind(sep, min_end, raw_end)
                     if found > sent:
                         sent = found
@@ -657,11 +927,13 @@ def _scan_terms_into_chunks(
     term_df = [0] * len(terms)
     term_capped = [False] * len(terms)
     find = doc_lower.find
+    ascii_tok = _ASCII_TOKEN_CHARS
 
     for t_idx, term in enumerate(terms):
         per_chunk: dict[int, int] = {}
         capped = False
         allow_plural = term.allow_plural_suffix
+        require_boundaries = term.require_boundaries
 
         for needle in term.needles:
             nlen = len(needle)
@@ -669,6 +941,24 @@ def _scan_terms_into_chunks(
                 continue
             pos = 0
             c_idx = 0
+            if not require_boundaries:
+                while True:
+                    idx = find(needle, pos)
+                    if idx == -1:
+                        break
+                    pos = idx + nlen
+                    while c_idx < n_chunks and chunk_ends[c_idx] <= idx:
+                        c_idx += 1
+                    k = c_idx
+                    while k < n_chunks and chunk_starts[k] <= idx:
+                        per_chunk[k] = per_chunk.get(k, 0) + 1
+                        k += 1
+                    if max_df_cap is not None and len(per_chunk) > max_df_cap:
+                        capped = True
+                        break
+                if capped:
+                    break
+                continue
             while True:
                 idx = find(needle, pos)
                 if idx == -1:
@@ -678,16 +968,26 @@ def _scan_terms_into_chunks(
 
                 if idx > 0:
                     prev_ch = doc_lower[idx - 1]
-                    if prev_ch.isalnum() or prev_ch == "_":
+                    if prev_ch in ascii_tok or (
+                        prev_ch > "\x7f" and _is_boundary_token_char(prev_ch)
+                    ):
                         continue
                 if end < doc_len:
                     next_ch = doc_lower[end]
-                    if next_ch.isalnum() or next_ch == "_":
+                    if next_ch in ascii_tok or (
+                        next_ch > "\x7f" and _is_boundary_token_char(next_ch)
+                    ):
                         if not allow_plural:
                             continue
                         if next_ch == "s" and (
                             end + 1 == doc_len
-                            or not (doc_lower[end + 1].isalnum() or doc_lower[end + 1] == "_")
+                            or not (
+                                doc_lower[end + 1] in ascii_tok
+                                or (
+                                    doc_lower[end + 1] > "\x7f"
+                                    and _is_boundary_token_char(doc_lower[end + 1])
+                                )
+                            )
                         ):
                             pass
                         elif (
@@ -696,7 +996,13 @@ def _scan_terms_into_chunks(
                             and doc_lower[end + 1] == "s"
                             and (
                                 end + 2 == doc_len
-                                or not (doc_lower[end + 2].isalnum() or doc_lower[end + 2] == "_")
+                                or not (
+                                    doc_lower[end + 2] in ascii_tok
+                                    or (
+                                        doc_lower[end + 2] > "\x7f"
+                                        and _is_boundary_token_char(doc_lower[end + 2])
+                                    )
+                                )
                             )
                         ):
                             pass
@@ -887,6 +1193,45 @@ def _select_submodular_chunks(
     return selected
 
 
+def _iter_proper_phrases(text: str) -> list[str]:
+    """Extract 2-3 word capitalized Unicode proper-noun phrases."""
+    phrases: list[str] = []
+    run: list[str] = []
+    prev_end = -1
+    for match in _SIMPLE_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        start = match.start()
+        is_cap_word = (
+            not _is_cjk_char(tok[0])
+            and _is_alpha_word(tok)
+            and sum(1 for ch in tok if ch.isalpha()) >= 3
+            and tok[0].isupper()
+            and tok[1:].islower()
+        )
+        if not is_cap_word:
+            if len(run) >= 2:
+                phrases.append(" ".join(run))
+            run = []
+            prev_end = -1
+            continue
+        if run:
+            gap = text[prev_end:start]
+            if gap and gap.isspace() and len(run) < 3:
+                run.append(tok)
+                prev_end = match.end()
+                continue
+            if len(run) >= 2:
+                phrases.append(" ".join(run))
+            run = [tok]
+            prev_end = match.end()
+        else:
+            run = [tok]
+            prev_end = match.end()
+    if len(run) >= 2:
+        phrases.append(" ".join(run))
+    return phrases
+
+
 def _extract_expansion_candidates(
     document: str,
     seed_chunk_indices: Sequence[int],
@@ -911,7 +1256,13 @@ def _extract_expansion_candidates(
     combined = "\n".join(seed_texts)
     candidates: dict[str, tuple[float, _QueryTerm]] = {}
 
-    def _consider(key: str, needles: tuple[str, ...], priority: float, allow_plural: bool) -> None:
+    def _consider(
+        key: str,
+        needles: tuple[str, ...],
+        priority: float,
+        allow_plural: bool,
+        require_boundaries: bool = True,
+    ) -> None:
         if not key or key in existing_keys or key in _STOPWORDS:
             return
         if any(n in existing_keys for n in needles):
@@ -922,6 +1273,7 @@ def _extract_expansion_candidates(
             needles=needles,
             weight=min(1.5, priority),
             allow_plural_suffix=allow_plural,
+            require_boundaries=require_boundaries,
         )
         if cur is None or priority > cur[0]:
             candidates[key] = (priority, term)
@@ -935,20 +1287,31 @@ def _extract_expansion_candidates(
         has_alpha = any(ch.isalpha() for ch in low)
         if not has_alpha:
             continue
-        _consider(low, (low,), 1.55, False)
+        key = low if low.isascii() else unicodedata.normalize("NFC", low)
+        _consider(key, _with_unicode_forms((low,)), 1.55, False)
 
     # 2. Multi-word capitalized proper-noun phrases (e.g., person/place/project names).
-    for match in _PROPER_PHRASE_RE.finditer(combined):
-        phrase = " ".join(match.group(1).split())
+    for phrase in _iter_proper_phrases(combined):
         parts = phrase.split()
         if any(_safe_lower(p) in _STOPWORDS for p in parts):
             continue
         low = _safe_lower(phrase)
         if len(low) >= 6:
-            _consider(low, (low,), 1.50, False)
+            key = low if low.isascii() else unicodedata.normalize("NFC", low)
+            _consider(key, _with_unicode_forms((low,)), 1.50, False)
 
-    # 3. Single identifiers, acronyms, CamelCase, mid-sentence proper nouns, and longer rare words.
+    # 3. Single identifiers, acronyms, CamelCase, mid-sentence proper nouns, CJK runs, and rare words.
+    match_keys = [k for k in existing_keys if len(k) >= 2 or (k and _is_cjk_char(k[0]))]
+    matched_lines_lower: list[str] = []
+    for line in combined.splitlines():
+        line_low = _safe_lower(line)
+        if any(k in line_low for k in match_keys):
+            matched_lines_lower.append(line_low)
+    matched_context = "\n".join(matched_lines_lower)
+
     freq_in_seed: dict[str, int] = {}
+    cjk_freq: dict[str, int] = {}
+    short_cjk_runs: set[str] = set()
     token_records: list[tuple[str, str, bool]] = []
     prev_end_sent = True
     for match in _SIMPLE_TOKEN_RE.finditer(combined):
@@ -956,7 +1319,14 @@ def _extract_expansion_candidates(
         start = match.start()
         if start > 0:
             gap = combined[max(0, start - 3) : start]
-            prev_end_sent = any(ch in ".!?\n" for ch in gap)
+            prev_end_sent = any(ch in ".!?。！？؟\n" for ch in gap)
+        if _is_cjk_char(raw[0]):
+            if len(raw) >= 2:
+                if len(raw) <= 4:
+                    short_cjk_runs.add(raw)
+                for gram in _cjk_ngrams(raw):
+                    cjk_freq[gram] = cjk_freq.get(gram, 0) + 1
+            continue
         if raw.lower().endswith("'s") and len(raw) > 2:
             raw = raw[:-2]
         low = _safe_lower(raw)
@@ -969,7 +1339,8 @@ def _extract_expansion_candidates(
         has_digit = any(ch.isdigit() for ch in low)
         has_alpha = any(ch.isalpha() for ch in low)
         if has_digit and has_alpha and len(low) >= 3:
-            _consider(low, (low,), 1.45, False)
+            key = low if low.isascii() else unicodedata.normalize("NFC", low)
+            _consider(key, _with_unicode_forms((low,)), 1.45, False)
         elif has_digit:
             if len(low) >= 4:
                 _consider(low, (low,), 1.25, False)
@@ -977,17 +1348,33 @@ def _extract_expansion_candidates(
             is_acronym = len(raw) >= 2 and raw.isupper()
             is_camel = any(c.isupper() for c in raw[1:])
             is_proper = (not at_sent_start) and raw[0].isupper() and len(raw) >= 3
+            is_caseless_script = has_alpha and not any(c.isupper() or c.islower() for c in raw)
             if is_acronym or is_camel:
-                _consider(low, (low,), 1.40, False)
+                key = low if low.isascii() else unicodedata.normalize("NFC", low)
+                _consider(key, _with_unicode_forms((low,)), 1.40, False)
             elif is_proper:
                 needles, allow_plural = _needles_for_word(low)
-                key = needles[-1] if len(needles) > 1 and len(needles[-1]) < len(low) else low
+                key = _canonical_word_key(low, needles)
                 _consider(key, needles, 1.32, allow_plural)
-            elif len(low) >= 6:
+            elif is_caseless_script and low in matched_context:
+                needles, _ = _needles_for_word(low)
+                key = _canonical_word_key(low, needles)
+                _consider(key, needles, 1.30, False)
+            elif len(low) >= 6 or (is_caseless_script and len(low) >= 4):
                 needles, allow_plural = _needles_for_word(low)
-                key = needles[-1] if len(needles) > 1 and len(needles[-1]) < len(low) else low
+                key = _canonical_word_key(low, needles)
                 bonus = min(0.15, 0.05 * (freq_in_seed.get(low, 1) - 1))
                 _consider(key, needles, 1.0 + bonus, allow_plural)
+
+    for gram, freq in cjk_freq.items():
+        in_matched = bool(matched_context) and gram in matched_context
+        if in_matched:
+            priority = 1.32 if gram in short_cjk_runs else 1.28
+        elif gram in short_cjk_runs:
+            priority = 1.20
+        else:
+            priority = 1.0 + min(0.15, 0.05 * (freq - 1))
+        _consider(gram, (gram,), priority, False, require_boundaries=False)
 
     ranked = sorted(
         candidates.values(),
@@ -1016,12 +1403,22 @@ def _expand_span_boundaries(
             new_start = nl + 1
         else:
             sent = -1
-            for sep in (". ", "! ", "? "):
+            sent_skip = 0
+            for sep, skip in (
+                (". ", 2),
+                ("! ", 2),
+                ("? ", 2),
+                ("؟ ", 2),
+                ("。", 1),
+                ("！", 1),
+                ("？", 1),
+            ):
                 found = document.rfind(sep, lo_target, start)
                 if found > sent:
                     sent = found
+                    sent_skip = skip
             if sent != -1:
-                new_start = sent + 2
+                new_start = sent + sent_skip
             else:
                 sp = document.find(" ", lo_target, start)
                 new_start = sp + 1 if sp != -1 else lo_target
@@ -1035,7 +1432,7 @@ def _expand_span_boundaries(
             new_end = nl
         else:
             sent = -1
-            for sep in (". ", "! ", "? "):
+            for sep in (". ", "! ", "? ", "؟ ", "。", "！", "？"):
                 found = document.find(sep, end, hi_target)
                 if found != -1 and (sent == -1 or found < sent):
                     sent = found
@@ -1560,20 +1957,122 @@ def _trim_tail_context(text: str, max_chars: int = 240) -> str:
     return tail.strip()
 
 
+def _is_speaker_sentence(raw_rhs: str, *, require_terminal_punct: bool = False) -> bool:
+    """Return True when ``raw_rhs`` is a natural-language sentence (not a bare KV noun phrase)."""
+    rhs = raw_rhs.strip()
+    if not rhs:
+        return False
+    rhs_unquoted = rhs.rstrip("\"'”’」』）》】)]")
+    ends_sentence = rhs_unquoted.endswith((".", "!", "?", "。", "！", "？", "؟"))
+    if rhs_unquoted.endswith(("。", "！", "？")):
+        cjk_count = sum(1 for ch in rhs_unquoted if _is_cjk_char(ch))
+        if cjk_count >= 4:
+            return True
+    if require_terminal_punct and not ends_sentence:
+        return False
+    words = rhs.split()
+    n_words = len(words)
+    if n_words < 3:
+        return False
+    if not ends_sentence:
+        if n_words < 4 or _SPEAKER_CLAUSE_RE.search(rhs) is None:
+            return False
+    alpha_words = 0
+    for word in words:
+        if "://" in word:
+            continue
+        cleaned = word.strip("\"'`()[]{}:;.,!?。！？،؛«»“”‘’「」『』（）")
+        if cleaned and _is_alpha_word(cleaned.replace("'", "").replace("\u2019", "")):
+            alpha_words += 1
+    return alpha_words >= 2
+
+
 def _is_discourse_colon_header(raw_lhs: str, raw_rhs: str) -> bool:
     """Return True when ``raw_lhs: raw_rhs`` is a discourse header rather than a strict KV pair."""
-    lhs_low = _safe_lower(raw_lhs.strip())
+    lhs_clean = raw_lhs.strip()
+    lhs_low = _safe_lower(lhs_clean)
     if not lhs_low:
         return False
-    if lhs_low in _DISCOURSE_PREFIXES:
+    lhs_nfc = lhs_low if lhs_low.isascii() else unicodedata.normalize("NFC", lhs_low)
+    if lhs_nfc in _DISCOURSE_PREFIXES:
         return True
-    last_word = lhs_low.split()[-1].strip("\"'`()[]{}:;.,!?")
-    if last_word in _DISCOURSE_COLON_SUFFIX_WORDS:
+    lhs_words = lhs_nfc.split()
+    last_word = lhs_words[-1].strip("\"'`()[]{}:;.,!?")
+    if last_word in _DISCOURSE_COLON_SUFFIX_WORDS and lhs_nfc not in _SINGLE_WORD_KV_KEYS:
         return True
     if _RHS_ASSIGNMENT_CLAUSE_RE.search(raw_rhs):
         return True
     rhs_clean = _LEADING_DISCOURSE_RE.sub("", raw_rhs).strip()
-    return _ASSIGN_EQ_RE.match(rhs_clean) is not None
+    if _ASSIGN_EQ_RE.match(rhs_clean) is not None:
+        return True
+    if (
+        lhs_nfc not in _SINGLE_WORD_KV_KEYS
+        and unicodedata.normalize("NFC", last_word) not in _SINGLE_WORD_KV_KEYS
+        and len(lhs_words) <= 2
+        and "_" not in lhs_clean
+        and not any(ch.isdigit() for ch in lhs_clean)
+    ):
+        m_nested = _ASSIGN_COLON_RE.match(rhs_clean)
+        if m_nested is not None and _safe_lower(m_nested.group(1).strip()) not in (
+            "http",
+            "https",
+            "ftp",
+            "mailto",
+        ):
+            return True
+    if len(lhs_words) == 1 and lhs_nfc not in _SINGLE_WORD_KV_KEYS and _is_alpha_word(lhs_clean):
+        if lhs_clean[0].isupper() and _is_speaker_sentence(raw_rhs):
+            return True
+        is_caseless_non_ascii = not lhs_clean.isascii() and not any(
+            ch.isupper() or ch.islower() for ch in lhs_clean
+        )
+        if is_caseless_non_ascii:
+            cjk_len = sum(1 for ch in lhs_clean if _is_cjk_char(ch))
+            if (cjk_len == 0 or cjk_len <= 4) and _is_speaker_sentence(
+                raw_rhs, require_terminal_punct=True
+            ):
+                return True
+    return False
+
+
+def _strip_discourse_headers(text: str, *, _depth: int = 0) -> str:
+    """Strip leading discourse labels and speaker/announcement colon headers up to depth 4."""
+    cur = _LEADING_DISCOURSE_RE.sub("", text).strip()
+    if _depth >= 4 or not cur:
+        return cur
+    m_col = _ASSIGN_COLON_RE.match(cur)
+    if m_col is not None:
+        raw_lhs = m_col.group(1).strip()
+        raw_rhs = m_col.group(2).strip()
+        if _safe_lower(raw_lhs) not in ("http", "https", "ftp", "mailto") and _is_discourse_colon_header(
+            raw_lhs, raw_rhs
+        ):
+            return _strip_discourse_headers(raw_rhs, _depth=_depth + 1)
+    return cur
+
+
+def _split_sentences(line: str) -> list[str]:
+    """Split a single line into sentences across ASCII, Unicode, and CJK scripts."""
+    parts: list[str] = []
+    start = 0
+    line_len = len(line)
+    for match in _SENTENCE_BOUNDARY_RE.finditer(line):
+        end_pos = match.end()
+        if end_pos >= line_len:
+            continue
+        prev_ch = line[match.start() - 1] if match.start() > 0 else ""
+        closing = match.group(1) if match.group(1) is not None else (match.group(2) or "")
+        split_at = match.start() + len(closing)
+        if prev_ch in "。！？":
+            parts.append(line[start:split_at])
+            start = end_pos
+            continue
+        nxt = line[end_pos]
+        if nxt.isdigit() or nxt in "\"'([«“„「『（《【" or (nxt.isalpha() and not nxt.islower()):
+            parts.append(line[start:split_at])
+            start = end_pos
+    parts.append(line[start:])
+    return parts
 
 
 def _split_statements(text: str) -> list[str]:
@@ -1592,7 +2091,7 @@ def _split_statements(text: str) -> list[str]:
             units.append(line)
             continue
 
-        parts = _SENTENCE_SPLIT_RE.split(line)
+        parts = _split_sentences(line)
         merged: list[str] = []
         for part in parts:
             piece = part.strip()
@@ -1609,10 +2108,12 @@ def _split_statements(text: str) -> list[str]:
 def _normalize_subject_key(raw_key: str) -> str | None:
     """Normalize a candidate subject key; return None if too generic or invalid."""
     cleaned = _LEADING_DISCOURSE_RE.sub("", raw_key).strip()
-    cleaned = cleaned.strip(" \"'`()[]{}:;.,!?")
+    cleaned = cleaned.strip(" \"'`()[]{}:;.,!?：；。，！？؟「」『』（）")
     cleaned = " ".join(cleaned.split())
     cleaned = _LEADING_DETERMINER_RE.sub("", cleaned).strip()
     low = _safe_lower(cleaned)
+    if not low.isascii():
+        low = unicodedata.normalize("NFC", low)
     if not low or len(low) < 2 or len(low) > 64:
         return None
     if low in _DISCOURSE_PREFIXES or low in _STOPWORDS:
@@ -1626,7 +2127,7 @@ def _normalize_subject_key(raw_key: str) -> str | None:
 
 
 def _normalize_value_text(raw_val: str) -> str:
-    return " ".join(raw_val.strip().rstrip(".!;,").lower().split())
+    return " ".join(raw_val.strip().rstrip(".!;,。！？؛،").lower().split())
 
 
 def _extract_assignment(
@@ -1636,7 +2137,7 @@ def _extract_assignment(
 ) -> tuple[str | None, str | None, bool]:
     """Extract ``(subject_key, normalized_value, is_strict_kv)`` from ``statement``."""
     stripped = _LEADING_DISCOURSE_RE.sub("", statement).strip()
-    if not stripped or stripped.endswith("?"):
+    if not stripped or stripped.endswith(("?", "？", "؟")):
         return None, None, False
 
     m_eq = _ASSIGN_EQ_RE.match(stripped)
@@ -1726,14 +2227,14 @@ def _extract_concrete_values(text: str) -> tuple[dict[str, frozenset[str]], set[
             if kind == "number" and _overlaps(lo, hi):
                 continue
             raw = match.group(0)
-            norm = " ".join(raw.lower().split())
+            norm = " ".join(_safe_lower(raw).split())
             values.setdefault(kind, set()).add(norm)
             covered_spans.append((lo, hi))
             for tok in _SIMPLE_TOKEN_RE.findall(norm):
-                value_tokens.add(tok)
+                value_tokens.add(tok if tok.isascii() else unicodedata.normalize("NFC", tok))
             for tok in _COMPOUND_TOKEN_RE.findall(norm):
-                value_tokens.add(tok)
-            value_tokens.add(norm)
+                value_tokens.add(tok if tok.isascii() else unicodedata.normalize("NFC", tok))
+            value_tokens.add(norm if norm.isascii() else unicodedata.normalize("NFC", norm))
 
     return {k: frozenset(v) for k, v in values.items() if v}, value_tokens
 
@@ -1742,14 +2243,15 @@ def _analyze_statement(text: str, *, explicit_subject_key: str | None = None) ->
     """Compute reusable metadata for supersession detection and recall."""
     parsed_key, assigned_val, is_strict_kv = _extract_assignment(text)
     subject_key = explicit_subject_key if explicit_subject_key is not None else parsed_key
-    all_terms = frozenset(_content_word_set(text, exclude_update_cues=True))
-    concrete_values, val_tokens = _extract_concrete_values(text)
+    body_text = _strip_discourse_headers(text) or text
+    all_terms = frozenset(_content_word_set(body_text, exclude_update_cues=True))
+    concrete_values, val_tokens = _extract_concrete_values(body_text)
     subject_terms = frozenset(t for t in all_terms if t not in val_tokens)
     if not subject_terms:
         subject_terms = all_terms
     index_terms = subject_terms | concrete_values.get("identifier", frozenset())
     has_cue = bool(_UPDATE_CUE_RE.search(text))
-    is_question = text.strip().endswith("?")
+    is_question = text.strip().endswith(("?", "？", "؟"))
     normalized_text = " ".join(text.lower().split())
     return _RecordMeta(
         subject_key=subject_key,
@@ -2410,10 +2912,11 @@ class EpisodicMemory:
 
 
 def _count_term_occurrences(text_lower: str, term: _QueryTerm) -> int:
-    """Count boundary-aligned occurrences of ``term`` inside ``text_lower``."""
+    """Count occurrences of ``term`` inside ``text_lower``."""
     text_len = len(text_lower)
     total = 0
     allow_plural = term.allow_plural_suffix
+    require_boundaries = term.require_boundaries
     find = text_lower.find
 
     for needle in term.needles:
@@ -2421,28 +2924,39 @@ def _count_term_occurrences(text_lower: str, term: _QueryTerm) -> int:
         if nlen == 0:
             continue
         pos = 0
+        if not require_boundaries:
+            while True:
+                idx = find(needle, pos)
+                if idx == -1:
+                    break
+                pos = idx + nlen
+                total += 1
+            continue
         while True:
             idx = find(needle, pos)
             if idx == -1:
                 break
             end = idx + nlen
             pos = end
-            if idx > 0 and _is_token_char(text_lower[idx - 1]):
+            if idx > 0 and _is_boundary_token_char(text_lower[idx - 1]):
                 continue
             if end < text_len:
                 next_ch = text_lower[end]
-                if _is_token_char(next_ch):
+                if _is_boundary_token_char(next_ch):
                     if not allow_plural:
                         continue
                     if next_ch == "s" and (
-                        end + 1 == text_len or not _is_token_char(text_lower[end + 1])
+                        end + 1 == text_len or not _is_boundary_token_char(text_lower[end + 1])
                     ):
                         pass
                     elif (
                         next_ch == "e"
                         and end + 1 < text_len
                         and text_lower[end + 1] == "s"
-                        and (end + 2 == text_len or not _is_token_char(text_lower[end + 2]))
+                        and (
+                            end + 2 == text_len
+                            or not _is_boundary_token_char(text_lower[end + 2])
+                        )
                     ):
                         pass
                     else:

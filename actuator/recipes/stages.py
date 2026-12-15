@@ -28,6 +28,8 @@ ArtifactKind = Literal[
     "qualified_split",
     "quarantine_report",
     "synthesized_tasks",
+    "acl_filtered_dataset",
+    "company_brain_dataset",
     "traces",
     "bundle",
     "verdict",
@@ -95,6 +97,8 @@ EXECUTABLE_BLOCK_KINDS: frozenset[str] = frozenset(
     {
         "verifier_hygiene",
         "qualify",
+        "acl_filter",
+        "company_brain",
         "task_synth",
         "sft",
         "dpo",
@@ -103,10 +107,16 @@ EXECUTABLE_BLOCK_KINDS: frozenset[str] = frozenset(
         "grpo",
         "reward",
         "distill",
+        "sdft",
+        "sdpo",
+        "mopd",
         "abliterate",
         "harness_adapter",
         "harness_refine",
         "coopt",
+        "trace_sft",
+        "trace_repair",
+        "skillopt_sleep",
         "lora_soup",
         "super_adapter",
         "merge_base",
@@ -128,6 +138,9 @@ TRAINING_RECIPE_KINDS: frozenset[str] = frozenset(
         "grpo",
         "reward",
         "distill",
+        "sdft",
+        "sdpo",
+        "mopd",
         "abliterate",
         "harness_adapter",
     }
@@ -153,13 +166,99 @@ def _field(item: Any, key: str, default: Any = None) -> Any:
     return item.get(key, default) if isinstance(item, Mapping) else getattr(item, key, default)
 
 
+def _has_container_source(mapping: Mapping[str, Any]) -> bool:
+    """Return True when ``mapping`` declares a Docker/Podman/Harbor container runtime or dataset."""
+    sandbox = str(mapping.get("sandbox") or "").strip().lower()
+    if sandbox in ("docker", "podman", "apple-container"):
+        return True
+    for key in ("dataset", "environment", "source", "tasks"):
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith("harbor:"):
+            return True
+    return False
+
+
+def _has_vllm_setting(mapping: Mapping[str, Any]) -> bool:
+    """Return True when ``mapping`` requests vLLM rollout serving or CUDA sleep/wake modes."""
+    exec_mode = str(mapping.get("execution_mode") or "").strip().lower()
+    if exec_mode in ("sleep_wake_1gpu", "shared_vllm_async"):
+        return True
+    return bool(
+        mapping.get("use_vllm") is True
+        or mapping.get("vllm_mode") is not None
+        or mapping.get("vllm_sleep_level") is not None
+    )
+
+
+def _has_non_mlx_env_source(mapping: Mapping[str, Any]) -> bool:
+    """Return True when ``mapping`` names a ``vf:`` environment unsupported by local MLX RL."""
+    for key in ("dataset", "environment", "source", "tasks"):
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith("vf:"):
+            return True
+    return False
+
+
+def is_local_mlx_harness_step(step: Any, *, top_harness: Any = None) -> bool:
+    """Return True ONLY for non-container Apple Silicon MLX ``harness_adapter`` steps.
+
+    Strictly requires ``step.kind == "harness_adapter"`` and returns False whenever any
+    Harbor container task source, ``vf:`` environment, container sandbox (``docker``,
+    ``podman``, ``apple-container``), vLLM setting, CUDA-only quantization, or non-MLX
+    engine is requested — preserving the Linux + Docker >= 28.0 platform gate for all
+    container agent tasks on macOS and Windows.
+    """
+    _ = top_harness  # accepted for symmetric call sites
+    kind = str(_field(step, "kind", "") or "").strip().lower()
+    if kind != "harness_adapter":
+        return False
+    cfg = _field(step, "config")
+    cfg = cfg if isinstance(cfg, Mapping) else {}
+    body = _field(step, "recipe")
+    body = body if isinstance(body, Mapping) else {}
+    training = body.get("training") if isinstance(body.get("training"), Mapping) else {}
+    transform = body.get("transform") if isinstance(body.get("transform"), Mapping) else {}
+
+    engine = str(training.get("engine") or cfg.get("engine") or "").strip().lower()
+    if engine != "mlx":
+        return False
+    if _has_container_source(cfg) or _has_container_source(transform) or _has_container_source(body):
+        return False
+    if (
+        _has_non_mlx_env_source(cfg)
+        or _has_non_mlx_env_source(transform)
+        or _has_non_mlx_env_source(body)
+    ):
+        return False
+    if _has_vllm_setting(cfg) or _has_vllm_setting(training) or _has_vllm_setting(transform):
+        return False
+    quant = str(body.get("quantization") or cfg.get("quantization") or "").strip().lower()
+    if quant and quant not in ("none", "affine4", "4bit", "8bit"):
+        return False
+    device = str(training.get("device") or cfg.get("device") or "").strip().lower()
+    return device != "cuda"
+
+
+def is_local_mlx_harness_recipe(recipe: Any) -> bool:
+    """Single-stage recipes with ``transform.harness`` never bypass the container/CUDA gate.
+
+    Single-stage ``transform.kind: grpo`` + ``engine: mlx`` dispatches to ``mlx-lm-lora``
+    rather than :class:`~actuator.adapters.mlx.harness_rl.MLXHarnessGRPOTrainer`; native
+    Apple Silicon MLX harness-adapter RL must be declared as a ``steps:`` pipeline step
+    with ``kind: harness_adapter`` and ``engine: mlx``.
+    """
+    _ = recipe
+    return False
+
+
 def runs_agent_tasks(recipe: Any) -> bool:
     """Whether ``recipe`` starts agent-task containers: a pipeline (parsed, or its ``steps:``
     mapping) with a task step (:data:`AGENT_TASK_STEP_KINDS`), a ``task_synth`` step with
     ``verify_mode: docker``, an adapter mix tuned on tuning tasks (``tune_weights_on_dev``) or a
     GRPO step trained in an agent harness (the step's, its recipe's or the pipeline's
     ``harness``); a single-stage recipe (parsed or a mapping) whose ``transform`` names a harness.
-    Pure: nothing is imported or read."""
+    Non-container Apple Silicon MLX harness-adapter steps (:func:`is_local_mlx_harness_step`)
+    start no Docker containers and return ``False``. Pure: nothing is imported or read."""
     steps = _field(recipe, "steps")
     if steps is not None:
         top = _field(recipe, "harness")
@@ -172,6 +271,10 @@ def runs_agent_tasks(recipe: Any) -> bool:
             body = _field(step, "recipe")
             transform = body.get("transform") if isinstance(body, Mapping) else None
             transform = transform if isinstance(transform, Mapping) else {}
+            if kind == "harness_adapter" and is_local_mlx_harness_step(
+                step, top_harness=top
+            ):
+                continue
             if kind in AGENT_TASK_STEP_KINDS:
                 return True
             if kind == "task_synth" and str(config.get("verify_mode", "")).strip().lower() == "docker":
@@ -217,23 +320,11 @@ def agent_tasks_refusal(recipe: Any, *, ends: str = "Nothing was run.") -> Any |
 UNSHIPPED_BLOCK_KINDS: dict[str, tuple[str, str]] = {
     "capture": (
         "upcoming release",
-        "Use a Harbor task set with --harness for live capture; standalone proxy capture is planned.",
-    ),
-    "trace_sft": (
-        "upcoming release",
-        "Export JSONL chat rows and run standard `sft`, or wait for built-in trace importers.",
-    ),
-    "trace_repair": (
-        "upcoming release",
-        "Use `harness_adapter` GRPO or `coopt`; single-turn localized trace repair is planned.",
-    ),
-    "skillopt_sleep": (
-        "upcoming release",
-        "Use online `harness_refine` with `engine: skillopt` or `gepa`.",
+        "Run `actuator proxy start` to capture BYO-agent sessions into SQLite, then feed traces into `trace_repair`, `trace_sft`, or `skillopt_sleep`.",
     ),
     "judge_group": (
         "upcoming release",
-        "Use deterministic Harbor verifiers or `judge:<model>` pairwise reward.",
+        "Use `reward: judge:group:<model>` inside `grpo` or `harness_adapter`, or a deterministic verifier.",
     ),
     "joint_evo2": (
         "upcoming release",
@@ -242,26 +333,6 @@ UNSHIPPED_BLOCK_KINDS: dict[str, tuple[str, str]] = {
     "guard_checklist": (
         "upcoming release",
         "Use `harness_refine` with `engine: gepa` or `skillopt` behind the behavioral safety floor.",
-    ),
-    "sdft": (
-        "upcoming release",
-        "Use `sft`, `distill`, or `grpo`; on-policy self-distillation is planned.",
-    ),
-    "sdpo": (
-        "upcoming release",
-        "Use `grpo` or `harness_adapter`; on-policy SDPO is planned.",
-    ),
-    "mopd": (
-        "upcoming release",
-        "Use off-policy `distill`; multi-server on-policy distillation is planned.",
-    ),
-    "acl_filter": (
-        "upcoming release",
-        "Tag datasets and adapters with `acl_scope` now; the full access-controlled memory runtime is planned.",
-    ),
-    "company_brain": (
-        "upcoming release",
-        "Use `documents` or `harbor:` sources with explicit `acl_scope`.",
     ),
     "qat": (
         "stages_or_cli",
@@ -372,15 +443,41 @@ CANONICAL_STAGE_INDEX: dict[str, int] = {
 }
 
 _STEP_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_ACL_SCOPE_RE = re.compile(r"^(?:public|org|(?:tenant|group):[a-zA-Z0-9._-]{1,64})$")
+_ACL_SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}:[a-zA-Z0-9._/-]{1,128}$")
+_ACL_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_PUBLIC_ACL_SCOPES: frozenset[str] = frozenset({"public", "public:public"})
+_ORG_ACL_SCOPES: frozenset[str] = frozenset({"org", "org:public"})
+_BROAD_ACL_SCOPES: frozenset[str] = _PUBLIC_ACL_SCOPES | _ORG_ACL_SCOPES
 
 
 def validate_acl_scope(scope: str) -> str:
-    """Validate immutable ACL scope tags (``public``, ``org``, ``tenant:<id>``, ``group:<id>``)."""
-    text = str(scope).strip()
-    if not _ACL_SCOPE_RE.fullmatch(text):
+    """Validate immutable ACL scope tags (``public``, ``org``, or ``<namespace>:<id>``).
+
+    Accepts bare ``public`` and ``org`` for pipeline-level compatibility alongside
+    scoped ``<namespace>:<id>`` tags matching ``actuator.company_brain.acl.validate_acl_scope``
+    (rejecting wildcards ``*``, ``..`` segments, control characters, and leading/trailing/repeated
+    ``/`` separators).
+    """
+    text = scope.strip() if isinstance(scope, str) else ""
+    if text in ("public", "org"):
+        return text
+    if (
+        not text
+        or "*" in text
+        or ".." in text
+        or _ACL_CONTROL_CHAR_RE.search(text)
+        or not _ACL_SCOPE_RE.fullmatch(text)
+    ):
         raise ValueError(
-            f"invalid acl_scope {scope!r}; expected 'public', 'org', 'tenant:<id>', or 'group:<id>'"
+            f"invalid acl_scope {scope!r}; expected 'public', 'org', or '<namespace>:<id>' "
+            "(for example 'org:public', 'team:ml', 'tenant:acme/ml', or 'dept:finance') "
+            "without wildcards or '..' path segments"
+        )
+    _, value = text.split(":", 1)
+    if value.startswith("/") or value.endswith("/") or "//" in value:
+        raise ValueError(
+            f"invalid acl_scope {scope!r}; scope identifier must not have leading, trailing, "
+            "or repeated '/' separators"
         )
     return text
 
@@ -388,20 +485,53 @@ def validate_acl_scope(scope: str) -> str:
 def intersect_acl_scopes(scopes: list[str] | tuple[str, ...]) -> str | None:
     """Return the strictest safe shared ACL scope, or ``None`` if disjoint/unsafe.
 
-    ``public`` < ``org`` < ``tenant:<id>`` / ``group:<id>``. Two distinct tenant
-    or group scopes have no safe shared scope and return ``None`` (refuse merge).
+    ``public`` / ``public:public`` < ``org`` / ``org:public`` < restricted scopes
+    (any other ``<namespace>:<id>`` such as ``tenant:<id>``, ``group:<id>``, ``team:<id>``,
+    ``user:<id>``, ``role:<id>``, ``dept:<id>``).
+    Two distinct restricted scopes have no safe shared scope and return ``None`` (refuse merge).
     """
     if not scopes:
         return "org"
     cleaned = [validate_acl_scope(s) for s in scopes]
-    restricted = {s for s in cleaned if s.startswith(("tenant:", "group:"))}
+    restricted = {s for s in cleaned if s not in _BROAD_ACL_SCOPES}
     if len(restricted) > 1:
         return None
     if len(restricted) == 1:
         return next(iter(restricted))
     if "org" in cleaned:
         return "org"
-    return "public"
+    if "org:public" in cleaned:
+        return "org:public"
+    if "public" in cleaned:
+        return "public"
+    return "public:public"
+
+
+def is_public_acl_scope(scope: str) -> bool:
+    """Return True iff ``scope`` is a public ACL scope (``public`` or ``public:public``)."""
+    return validate_acl_scope(scope) in _PUBLIC_ACL_SCOPES
+
+
+def is_restricted_acl_scope(scope: str) -> bool:
+    """Return True iff ``scope`` is restricted (any validated scope outside public/org)."""
+    return validate_acl_scope(scope) not in _BROAD_ACL_SCOPES
+
+
+def acl_allows_target(source_scope: str, target_scope: str) -> bool:
+    """Return True iff data or artifacts at ``source_scope`` may enter ``target_scope``.
+
+    Lattice: ``public`` / ``public:public`` < ``org`` / ``org:public`` < restricted scopes
+    (any other ``<namespace>:<id>`` such as ``tenant:<id>``, ``group:<id>``, ``team:<id>``,
+    ``dept:<id>``, ``user:<id>``, ``role:<id>``). Distinct restricted scopes are incomparable
+    and never permitted to cross or widen.
+    """
+    src = validate_acl_scope(source_scope)
+    dst = validate_acl_scope(target_scope)
+    if src in _PUBLIC_ACL_SCOPES:
+        return True
+    if src in _ORG_ACL_SCOPES:
+        return dst not in _PUBLIC_ACL_SCOPES
+    return src == dst
 
 
 def canonical_stage_number(kind: str) -> int:
@@ -497,6 +627,32 @@ _HARNESS_RL_CONFIG_KEYS: frozenset[str] = _COMMON_TRAINING_CONFIG_KEYS | frozens
         "evolved_harness",
         "loss_type",
         "num_generations",
+        "lora_rank",
+        "lora_alpha",
+        "lora_layers",
+        "learning_rate",
+        "group_size",
+        "kl_beta",
+        "clip_eps",
+        "logprob_chunk_size",
+        "efficiency_budget_calls",
+        "max_seq_len",
+        "max_grad_norm",
+        "reasoning_effort",
+        "episodes",
+        "traces",
+        "trace_format",
+        "steps",
+        "max_steps",
+        "max_completion_tokens",
+        "environment",
+        "temperature",
+        "top_p",
+        "require_weight_eligible",
+        "allow_public_without_flag",
+        "split",
+        "local_files_only",
+        "trust_remote_code",
     }
 )
 
@@ -619,6 +775,51 @@ _ADAPTER_COMPOSITION_CONFIG_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_TRSD_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "trsd_trust_region",
+        "trsd_epsilon",
+        "trsd_divergence",
+    }
+)
+
+_SKALD_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "skald_enabled",
+        "skald_skill_cards_dir",
+        "skill_cards_dir",
+        "skald_max_chars",
+        "skald_tilt_init",
+        "skald_advantage_gate",
+    }
+)
+
+_UNI_MOPD_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "uni_mopd_init_adapters",
+        "uni_mopd_merge_method",
+        "uni_mopd_target_rank",
+    }
+)
+
+_DISTILL_TRAINING_KEYS: frozenset[str] = frozenset(
+    {
+        "temperature",
+        "beta",
+        "steps",
+        "max_steps",
+        "learning_rate",
+        "max_length",
+        "per_device_train_batch_size",
+        "gradient_accumulation_steps",
+        "lora_rank",
+        "lora_alpha",
+        "enable_thinking",
+        "vllm_sync",
+        "microbatch_tokens",
+    }
+)
+
 _EXPORT_QUANT_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "format",
@@ -705,8 +906,32 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
             "max_output_tokens",
         }
     ),
-    "acl_filter": frozenset({"dataset", "weight_eligible", "source_acl_scope", "target_acl_scope"}),
-    "company_brain": frozenset({"dataset", "weight_eligible", "source_acl_scope", "target_acl_scope"}),
+    "acl_filter": frozenset(
+        {
+            "dataset",
+            "out_path",
+            "weight_eligible",
+            "source_acl_scope",
+            "target_acl_scope",
+            "mode",
+            "allow_classifications",
+        }
+    ),
+    "company_brain": frozenset(
+        {
+            "dataset",
+            "source",
+            "store",
+            "out_dir",
+            "mode",
+            "weight_eligible",
+            "source_acl_scope",
+            "target_acl_scope",
+            "classification",
+            "scrub_secrets",
+            "write_cost_tokens",
+        }
+    ),
     "task_synth": frozenset(
         {
             "traces",
@@ -736,22 +961,146 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
     "grpo": _HARNESS_RL_CONFIG_KEYS,
     "reward": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"reward"}),
     "distill": _COMMON_TRAINING_CONFIG_KEYS
-    | frozenset({"teacher_model", "temperature", "distill_on_policy", "async_distill", "reward"}),
+    | _DISTILL_TRAINING_KEYS
+    | _TRSD_CONFIG_KEYS
+    | _UNI_MOPD_CONFIG_KEYS
+    | frozenset(
+        {
+            "teacher_model",
+            "teacher_models",
+            "distill_on_policy",
+            "distill_weight",
+            "async_distill",
+            "reward",
+        }
+    ),
     "qat": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"bits"}),
     "circuit_breaker": _COMMON_TRAINING_CONFIG_KEYS,
     "harness_adapter": _HARNESS_RL_CONFIG_KEYS,
     "harness_refine": _HARNESS_REFINE_CONFIG_KEYS,
     "coopt": _COOPT_CONFIG_KEYS,
     "trace_sft": _COMMON_TRAINING_CONFIG_KEYS
-    | frozenset({"harness", "harnesses", "after_harness_refine", "evolved_harness"}),
-    "trace_repair": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"harness", "harnesses"}),
-    "skillopt_sleep": _HARNESS_REFINE_CONFIG_KEYS,
+    | frozenset(
+        {
+            "harness",
+            "harnesses",
+            "after_harness_refine",
+            "evolved_harness",
+            "traces",
+            "source",
+            "trace_format",
+            "format",
+            "include_failed",
+            "require_weight_eligible",
+            "allow_public_without_flag",
+            "assistant_only_loss",
+        }
+    ),
+    "trace_repair": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "harness",
+            "harnesses",
+            "traces",
+            "source",
+            "trace_format",
+            "format",
+            "verification_mode",
+            "max_repaired",
+            "max_passing",
+            "n_continuations",
+            "min_passes",
+            "require_weight_eligible",
+            "allow_public_without_flag",
+            "passing_turn_strategy",
+            "seed",
+            "reflection_model",
+            "reflection_base_url",
+            "reflection_api_base",
+            "reflection_max_tokens",
+            "max_reflection_calls",
+            "max_wall_seconds",
+            "out",
+        }
+    ),
+    "skillopt_sleep": _HARNESS_REFINE_CONFIG_KEYS
+    | frozenset(
+        {
+            "traces",
+            "source",
+            "trace_format",
+            "format",
+            "skill_relative_path",
+            "skill_max_tokens",
+            "max_clusters",
+            "min_cluster_size",
+            "target_acl_scope",
+            "source_acl_scope",
+            "data_acl_scope",
+            "allow_private_skills",
+            "weight_eligible",
+            "require_weight_eligible",
+            "allow_public_without_flag",
+            "proposal_only",
+            "has_deterministic_verifier",
+            "alpha",
+            "benchmark_names",
+            "split",
+            "train_ids",
+            "dev_ids",
+            "test_ids",
+        }
+    ),
     "judge_group": _HARNESS_RL_CONFIG_KEYS | frozenset({"judge"}),
     "joint_evo2": _COOPT_CONFIG_KEYS,
     "guard_checklist": _HARNESS_REFINE_CONFIG_KEYS,
-    "sdft": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"teacher_model", "distill_on_policy"}),
-    "sdpo": _HARNESS_RL_CONFIG_KEYS | frozenset({"distill_on_policy"}),
-    "mopd": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"teacher_model", "async_distill", "distill_on_policy"}),
+    "sdft": _COMMON_TRAINING_CONFIG_KEYS
+    | _DISTILL_TRAINING_KEYS
+    | _TRSD_CONFIG_KEYS
+    | _SKALD_CONFIG_KEYS
+    | frozenset(
+        {
+            "teacher_model",
+            "teacher_model_kind",
+            "distillation_mode",
+            "distillation_alpha",
+            "distillation_topk",
+            "distill_on_policy",
+        }
+    ),
+    "sdpo": _HARNESS_RL_CONFIG_KEYS
+    | (_DISTILL_TRAINING_KEYS - frozenset({"beta"}))
+    | _TRSD_CONFIG_KEYS
+    | _SKALD_CONFIG_KEYS
+    | frozenset(
+        {
+            "teacher_model_kind",
+            "distillation_weight",
+            "distillation_mode",
+            "distillation_alpha",
+            "distillation_topk",
+            "include_environment_feedback",
+            "success_reward_threshold",
+            "remove_thinking_from_demonstration",
+            "use_teacher_server",
+        }
+    ),
+    "mopd": _COMMON_TRAINING_CONFIG_KEYS
+    | _DISTILL_TRAINING_KEYS
+    | _TRSD_CONFIG_KEYS
+    | _UNI_MOPD_CONFIG_KEYS
+    | frozenset(
+        {
+            "teacher_model",
+            "teacher_models",
+            "teacher_server_urls",
+            "async_distill",
+            "teacher_top_k",
+            "teacher_temperature",
+            "max_staleness",
+            "token_budget",
+        }
+    ),
     "abliterate": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"tool"}),
     "steer": frozenset({"bake", "baked", "bake_mode", "live_only", "mode", "quantization", "device"}),
     "heal": _COMMON_TRAINING_CONFIG_KEYS,

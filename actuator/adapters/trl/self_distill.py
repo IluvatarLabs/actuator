@@ -48,6 +48,8 @@ What Actuator decides, and why:
 
 from __future__ import annotations
 
+import importlib
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -168,6 +170,16 @@ def hint_rows(dataset: Any, *, what: str = "training rows") -> Any:
     )
 
 
+def _skald_active(recipe: Any) -> bool:
+    transform = getattr(recipe, "transform", None)
+    if transform is None:
+        return False
+    return bool(
+        getattr(transform, "skald_enabled", False)
+        or getattr(transform, "skald_skill_cards_dir", None)
+    )
+
+
 def _arguments(recipe: Any, common: Mapping[str, Any]) -> dict[str, Any]:
     """``SDFTConfig``'s arguments: Actuator's choices (module docstring), then the arguments
     every method shares with ``trainer_args`` last (``appliance.trainer_arguments``), then the
@@ -175,10 +187,15 @@ def _arguments(recipe: Any, common: Mapping[str, Any]) -> dict[str, Any]:
     settings = recipe.trainer_settings
     own_logging = "logging_steps" in recipe.trainer_args
     copied = recipe.lora is None and teacher_kind(recipe) in ("base", "ema")
+    default_template = TEACHER_PROMPT
+    if _skald_active(recipe):
+        from actuator.harness.skald import SKALD_TEACHER_PROMPT
+
+        default_template = SKALD_TEACHER_PROMPT
     return {
         "num_generations": 1,
         "max_prompt_length": None,
-        "teacher_prompt_template": TEACHER_PROMPT,
+        "teacher_prompt_template": default_template,
         **common,
         **({} if own_logging else {"logging_steps": 1}),
         **({"model_init_kwargs": _copy_options(recipe, common)} if copied else {}),
@@ -203,6 +220,60 @@ def _copy_options(recipe: Any, common: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _skald_rows(
+    recipe: Any,
+    dataset: Any,
+    *,
+    eval_dataset: Any = None,
+) -> tuple[Any, Any, dict[str, Any]]:
+    """Attach validated abstract skill cards to ``dataset`` (and optional ``eval_dataset``)."""
+    from datasets import Dataset
+
+    from actuator.harness.skald import (
+        attach_skald_privileged_context,
+        load_and_validate_skill_cards,
+        load_consolidation_manifest,
+    )
+    from actuator.recipes.pipeline import FlowError
+
+    transform = recipe.transform
+    cards_dir = getattr(transform, "skald_skill_cards_dir", None)
+    if not cards_dir:
+        raise FlowError(
+            "transform.skald_enabled requires transform.skald_skill_cards_dir to point to a "
+            "directory of Markdown skill cards. Nothing was trained."
+        )
+    max_chars = int(getattr(transform, "skald_max_chars", 2000) or 2000)
+    target_acl_scope = getattr(transform, "acl_scope", None)
+    manifest = load_consolidation_manifest(cards_dir)
+    cards = load_and_validate_skill_cards(cards_dir, target_acl_scope=target_acl_scope)
+
+    train_rows, summary = attach_skald_privileged_context(
+        list(dataset), cards, max_chars=max_chars, manifest=manifest
+    )
+    matched_train = [row for row in train_rows if row["privileged_context"]]
+    train_ds = Dataset.from_dict(
+        {
+            "prompt": [row["prompt"] for row in matched_train],
+            "privileged_context": [row["privileged_context"] for row in matched_train],
+        }
+    )
+    eval_ds = None
+    if eval_dataset is not None:
+        eval_rows, _ = attach_skald_privileged_context(
+            list(eval_dataset), cards, max_chars=max_chars, manifest=manifest
+        )
+        matched_eval = [row for row in eval_rows if row["privileged_context"]]
+        eval_ds = Dataset.from_dict(
+            {
+                "prompt": [row["prompt"] for row in matched_eval],
+                "privileged_context": [row["privileged_context"] for row in matched_eval],
+            }
+        )
+    summary["skill_cards_dir"] = str(Path(cards_dir).expanduser())
+    return train_ds, eval_ds, summary
+
+
 def build_trainer(
     recipe: Any,
     model: Any,
@@ -217,42 +288,130 @@ def build_trainer(
     hands it the arguments every method shares and the recipe's LoRA config, which TRL applies)."""
     from trl.experimental.sdft import SDFTConfig, SDFTTrainer
 
-    trainer = SDFTTrainer(
+    skald_summary: dict[str, Any] | None = None
+    if _skald_active(recipe):
+        train_ds, eval_ds, skald_summary = _skald_rows(recipe, dataset, eval_dataset=eval_dataset)
+    else:
+        train_ds = hint_rows(dataset)
+        eval_ds = (
+            None
+            if eval_dataset is None
+            else hint_rows(eval_dataset, what="development rows")
+        )
+
+    transform = recipe.transform
+    trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
+    trsd_epsilon = getattr(transform, "trsd_epsilon", None)
+    trsd_divergence = str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl")
+    skald_tilt_init = float(getattr(transform, "skald_tilt_init", 0.0) or 0.0)
+
+    args_obj = SDFTConfig(**_arguments(recipe, common))
+    if (
+        trsd_enabled
+        and trsd_divergence == "hellinger"
+        and args_obj.distillation_mode == "sampled_token"
+    ):
+        from actuator.recipes.pipeline import FlowError
+
+        raise FlowError(
+            "transform.trsd_divergence='hellinger' is not supported with self_distill "
+            "distillation_mode='sampled_token'; use 'reverse_kl' or set "
+            "trainer_args.distillation_mode to 'topk_logits' or 'full_logits'. "
+            "Nothing was trained."
+        )
+    if skald_tilt_init > 0.0 and args_obj.distillation_mode == "sampled_token":
+        from actuator.recipes.pipeline import FlowError
+
+        raise FlowError(
+            "transform.skald_tilt_init > 0.0 is not supported with self_distill "
+            "distillation_mode='sampled_token' (tilting requires distribution logits); "
+            "set trainer_args.distillation_mode to 'topk_logits' or 'full_logits', or set "
+            "transform.skald_tilt_init: 0.0. Nothing was trained."
+        )
+    trainer_cls: type = SDFTTrainer
+    extra_kwargs: dict[str, Any] = {}
+    trsd_meta: dict[str, Any] | None = None
+    if trsd_enabled or skald_tilt_init > 0.0:
+        from actuator.adapters.trl.trsd import (
+            DEFAULT_TRSD_EPSILON,
+            make_trsd_sdft_trainer_cls,
+        )
+
+        eff_eps = float(DEFAULT_TRSD_EPSILON if trsd_epsilon is None else trsd_epsilon)
+        trainer_cls = make_trsd_sdft_trainer_cls(SDFTTrainer)
+        extra_kwargs = {
+            "trsd_enabled": trsd_enabled,
+            "trsd_epsilon": eff_eps,
+            "trsd_divergence": trsd_divergence,
+            "skald_tilt_init": skald_tilt_init,
+        }
+        trsd_meta = {
+            "enabled": trsd_enabled,
+            "epsilon": eff_eps,
+            "divergence": trsd_divergence,
+            "skald_tilt_init": skald_tilt_init,
+        }
+
+    trainer = trainer_cls(
         model=model,
-        args=SDFTConfig(**_arguments(recipe, common)),
-        train_dataset=hint_rows(dataset),
-        eval_dataset=None
-        if eval_dataset is None
-        else hint_rows(eval_dataset, what="development rows"),
+        args=args_obj,
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
         processing_class=tokenizer,
         peft_config=peft_config,
+        **extra_kwargs,
     )
     _keep_teacher_apart(trainer, recipe)
+    if skald_summary is not None:
+        trainer.actuator_skald = skald_summary
+    if trsd_meta is not None:
+        trainer.actuator_trsd = trsd_meta
     return trainer
 
 
+def _find_peft_ema_callback(callbacks: Sequence[Any]) -> Any | None:
+    """Locate TRL's ``PEFTAdapterEMACallback`` across both SDFT and SDPO (or duck-typed match)."""
+    ema_classes: list[type] = []
+    trl_loaded = "trl" in sys.modules
+    for mod_name in (
+        "trl.experimental.sdft.teacher_sync",
+        "trl.experimental.sdpo.teacher_sync",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None and trl_loaded:
+            try:
+                mod = importlib.import_module(mod_name)
+            except ImportError:
+                mod = None
+        cls = getattr(mod, "PEFTAdapterEMACallback", None) if mod is not None else None
+        if isinstance(cls, type):
+            ema_classes.append(cls)
+    ema_tuple = tuple(ema_classes)
+    for cb in callbacks:
+        if ema_tuple and isinstance(cb, ema_tuple):
+            return cb
+        if hasattr(cb, "teacher_adapter_name") and hasattr(cb, "shadow_weights"):
+            return cb
+    return None
+
+
 def _keep_teacher_apart(trainer: Any, recipe: Any) -> None:
-    """Under LoRA with the moving-average teacher (TRL's ``PEFTAdapterEMACallback``, which adds
-    a ``"teacher"`` adapter when training starts): every save writes the trained adapter alone
-    (PEFT saves every adapter it holds unless told which, ``selected_adapters``), the teacher's
-    weights are kept beside it in each checkpoint and restored on resume (:class:`_KeptTeacher`),
-    and the teacher adapter is removed when training ends, so what is judged, merged and exported
-    is the trained adapter only. Under full fine-tuning TRL's moving average is a second copy
-    synchronized each step (``SyncTeacherModelCallback``); a resumed run builds that copy again
-    from the original weights, which the run says when it resumes."""
+    """Under LoRA with the moving-average teacher (TRL's ``PEFTAdapterEMACallback`` on SDFT or
+    SDPO, which adds a ``"teacher"`` adapter when training starts): every save writes the trained
+    adapter alone (PEFT saves every adapter it holds unless told which, ``selected_adapters``),
+    the teacher's weights are kept beside it in each checkpoint and restored on resume
+    (:class:`_KeptTeacher`), and the teacher adapter is removed when training ends, so what is
+    judged, merged and exported is the trained adapter only. Under full fine-tuning TRL's moving
+    average is a second copy synchronized each step (``SyncTeacherModelCallback``); a resumed run
+    builds that copy again from the original weights, which the run says when it resumes."""
     import functools
 
-    from trl.experimental.sdft.teacher_sync import PEFTAdapterEMACallback
-
-    ema = next(
-        (c for c in trainer.callback_handler.callbacks if isinstance(c, PEFTAdapterEMACallback)),
-        None,
-    )
+    ema = _find_peft_ema_callback(trainer.callback_handler.callbacks)
     resume = recipe.trainer_settings.resume_from_checkpoint
     if ema is None:
         if teacher_kind(recipe) == "ema" and resume and trainer.accelerator.is_main_process:
             print(
-                "Resuming learning from hints with full fine-tuning: the moving-average teacher "
+                "Resuming self-distillation with full fine-tuning: the moving-average teacher "
                 "starts again from the original weights (it is not kept in checkpoints).",
                 flush=True,
             )
@@ -265,9 +424,15 @@ def _keep_teacher_apart(trainer: Any, recipe: Any) -> None:
 
 
 def _kept_teacher_class() -> type:
-    from transformers import TrainerCallback
+    base_cls: type
+    if "transformers" in sys.modules:
+        from transformers import TrainerCallback
 
-    class _KeptTeacher(TrainerCallback):
+        base_cls = TrainerCallback
+    else:
+        base_cls = object
+
+    class _KeptTeacher(base_cls):  # type: ignore[misc,valid-type]
         """Saves the moving-average teacher's weights with each checkpoint, puts them back on
         resume (after TRL's callback has made the adapter), and removes the adapter at the
         end."""

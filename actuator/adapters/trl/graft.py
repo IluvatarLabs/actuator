@@ -1527,61 +1527,64 @@ def load_graft_checkpoint(
 
 
 def _concat_linear_out(base: nn.Linear, branch: nn.Linear) -> nn.Linear:
-    """Concatenate ``base`` and ``branch`` along output features (dim 0)."""
-    new_weight = torch.cat(
-        [
-            base.weight.detach(),
-            branch.weight.detach().to(device=base.weight.device, dtype=base.weight.dtype),
-        ],
-        dim=0,
-    )
+    """Concatenate ``base`` and ``branch`` along output features (dim 0) with zero duplicate buffer."""
+    branch_weight = branch.weight.detach().to(device=base.weight.device, dtype=base.weight.dtype)
+    new_weight = torch.cat([base.weight.detach(), branch_weight], dim=0).contiguous()
+    del branch_weight
     if not torch.isfinite(new_weight).all():
         raise ActuatorRefusal("GRAFT fold aborted: non-finite values detected in retain branch weights.")
     has_bias = base.bias is not None
+    new_bias: torch.Tensor | None = None
+    if has_bias:
+        assert base.bias is not None
+        branch_bias = (
+            branch.bias.detach().to(device=base.bias.device, dtype=base.bias.dtype)
+            if branch.bias is not None
+            else torch.zeros(branch.out_features, device=base.bias.device, dtype=base.bias.dtype)
+        )
+        new_bias = torch.cat([base.bias.detach(), branch_bias], dim=0).contiguous()
+        del branch_bias
+        if not torch.isfinite(new_bias).all():
+            raise ActuatorRefusal("GRAFT fold aborted: non-finite values detected in retain branch bias.")
     new_linear = nn.Linear(
         base.in_features,
         base.out_features + branch.out_features,
         bias=has_bias,
-        device=base.weight.device,
+        device="meta",
         dtype=base.weight.dtype,
     )
-    with torch.no_grad():
-        new_linear.weight.copy_(new_weight)
-        if has_bias:
-            assert base.bias is not None
-            branch_bias = (
-                branch.bias.detach().to(device=base.bias.device, dtype=base.bias.dtype)
-                if branch.bias is not None
-                else torch.zeros(branch.out_features, device=base.bias.device, dtype=base.bias.dtype)
-            )
-            new_linear.bias.copy_(torch.cat([base.bias.detach(), branch_bias], dim=0))
+    new_linear.weight = nn.Parameter(new_weight, requires_grad=False)
+    if has_bias:
+        assert new_bias is not None
+        new_linear.bias = nn.Parameter(new_bias, requires_grad=False)
     return new_linear
 
 
 def _concat_linear_in(base: nn.Linear, branch: nn.Linear) -> nn.Linear:
-    """Concatenate ``base`` and ``branch`` along input features (dim 1)."""
-    new_weight = torch.cat(
-        [
-            base.weight.detach(),
-            branch.weight.detach().to(device=base.weight.device, dtype=base.weight.dtype),
-        ],
-        dim=1,
-    )
+    """Concatenate ``base`` and ``branch`` along input features (dim 1) with zero duplicate buffer."""
+    branch_weight = branch.weight.detach().to(device=base.weight.device, dtype=base.weight.dtype)
+    new_weight = torch.cat([base.weight.detach(), branch_weight], dim=1).contiguous()
+    del branch_weight
     if not torch.isfinite(new_weight).all():
         raise ActuatorRefusal("GRAFT fold aborted: non-finite values detected in retain branch down projection.")
     has_bias = base.bias is not None
+    new_bias: torch.Tensor | None = None
+    if has_bias:
+        assert base.bias is not None
+        new_bias = base.bias.detach().clone().contiguous()
+        if not torch.isfinite(new_bias).all():
+            raise ActuatorRefusal("GRAFT fold aborted: non-finite values detected in retain branch down bias.")
     new_linear = nn.Linear(
         base.in_features + branch.in_features,
         base.out_features,
         bias=has_bias,
-        device=base.weight.device,
+        device="meta",
         dtype=base.weight.dtype,
     )
-    with torch.no_grad():
-        new_linear.weight.copy_(new_weight)
-        if has_bias:
-            assert base.bias is not None
-            new_linear.bias.copy_(base.bias.detach())
+    new_linear.weight = nn.Parameter(new_weight, requires_grad=False)
+    if has_bias:
+        assert new_bias is not None
+        new_linear.bias = nn.Parameter(new_bias, requires_grad=False)
     return new_linear
 
 
@@ -1620,6 +1623,7 @@ def fold_graft_branches(
     folded_layers = 0
     branch_width: int | None = None
     seen_layers: set[int] = set()
+    emptied_initial = False
 
     with torch.no_grad():
         for layer_list in layer_lists:
@@ -1640,25 +1644,49 @@ def fold_graft_branches(
                         )
                     base_mlp = wrapper.base_mlp
                     retain = wrapper.retain_branch
+                    used_cuda = any(p.is_cuda for p in base_mlp.parameters())
+                    if used_cuda and not emptied_initial and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                        emptied_initial = True
                     if wrapper.kind == "gated":
-                        base_mlp.gate_proj = _concat_linear_out(base_mlp.gate_proj, retain.gate_proj)
-                        base_mlp.up_proj = _concat_linear_out(base_mlp.up_proj, retain.up_proj)
-                        base_mlp.down_proj = _concat_linear_in(base_mlp.down_proj, retain.down_proj)
+                        old = base_mlp.gate_proj
+                        base_mlp.gate_proj = _concat_linear_out(old, retain.gate_proj)
+                        del old
+                        old = base_mlp.up_proj
+                        base_mlp.up_proj = _concat_linear_out(old, retain.up_proj)
+                        del old
+                        old = base_mlp.down_proj
+                        base_mlp.down_proj = _concat_linear_in(old, retain.down_proj)
+                        del old
                         if hasattr(base_mlp, "intermediate_size") and isinstance(
                             base_mlp.intermediate_size, int
                         ):
                             base_mlp.intermediate_size += wrapper.branch_width
                     elif wrapper.kind == "two_layer":
-                        base_mlp.fc1 = _concat_linear_out(base_mlp.fc1, retain.fc1)
-                        base_mlp.fc2 = _concat_linear_in(base_mlp.fc2, retain.fc2)
+                        old = base_mlp.fc1
+                        base_mlp.fc1 = _concat_linear_out(old, retain.fc1)
+                        del old
+                        old = base_mlp.fc2
+                        base_mlp.fc2 = _concat_linear_in(old, retain.fc2)
+                        del old
                     else:
                         raise ActuatorRefusal(f"Unsupported GRAFT wrapper kind {wrapper.kind!r}.")
 
-                    # Zero & drop forget_branch; restore unwrapped native base_mlp on layer.
+                    # Zero & drop forget_branch and detach branch grads; restore unwrapped native base_mlp.
                     for p in wrapper.forget_branch.parameters():
                         p.zero_()
+                        p.grad = None
+                        if hasattr(p, "_graft_pre_grad"):
+                            p._graft_pre_grad = None
+                    for p in retain.parameters():
+                        p.grad = None
+                        if hasattr(p, "_graft_pre_grad"):
+                            p._graft_pre_grad = None
                     setattr(layer, attr, base_mlp)
+                    del retain, wrapper
                     folded_layers += 1
+                    if used_cuda and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
     if folded_layers == 0 or branch_width is None:
         raise ActuatorRefusal("fold_graft_branches found no GRAFT-wrapped MLP layers on model.")

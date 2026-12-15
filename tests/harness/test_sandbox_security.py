@@ -2134,3 +2134,139 @@ def test_guarded_capture_usage_fallback_when_capture_tokens_false(tmp_path: Path
     assert res.output_tokens == 200
     assert res.reasoning_tokens == 60
 
+
+def test_bridge_request_cancel_and_cleanup_active_batches_removes_suffixed_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling an in-flight rollout batch aborts promptly and cleans suffixed containers/relay."""
+    import threading
+    import time
+
+    import actuator.adapters.trl.harbor_openenv as ho
+    from actuator.adapters.trl.environments import HarborOpenEnvRolloutWorker
+
+    task_dir = tmp_path / "task-cancel"
+    task_dir.mkdir()
+    (task_dir / "task.toml").write_text("[task]\nname = 't'\n", encoding="utf-8")
+
+    started = threading.Event()
+    cancelled = threading.Event()
+    cleanup_calls: list[tuple[str, Path | None, str | None]] = []
+    relay_stops: list[str] = []
+
+    async def _slow_rollout(**_kwargs: Any) -> Any:
+        started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("slow rollout should have been cancelled")
+
+    monkeypatch.setattr(
+        ho,
+        "cleanup_run_containers",
+        lambda rid, tdir=None, *, network_name=None, docker_bin="docker": cleanup_calls.append(
+            (rid, tdir, network_name)
+        ),
+    )
+    monkeypatch.setattr(ho, "stop_capture_relay", lambda rid: relay_stops.append(rid))
+
+    bridge = HarborOpenEnvBridge(
+        run_id="r-cancel-test",
+        trials_dir=tmp_path / "trials",
+        rollout_fn=_slow_rollout,
+        capture_factory=lambda **_kw: SimpleNamespace(url="http://127.0.0.1:0", registry={}),
+    )
+    req = RolloutRequest(
+        task_id="task-cancel",
+        task_dir=task_dir,
+        harness=HarnessTarget(name="pi", dataset=str(tmp_path)),
+        llm_url="http://127.0.0.1:8000/v1",
+        model_name="m",
+        group_id="g0",
+        attempt_idx=0,
+    )
+
+    caught: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            bridge.run_rollouts([req])
+        except BaseException as exc:  # noqa: BLE001
+            caught.append(exc)
+
+    worker_thread = threading.Thread(target=_run, daemon=True)
+    worker_thread.start()
+    assert started.wait(timeout=5.0)
+    t0 = time.monotonic()
+    bridge.request_cancel()
+    worker_thread.join(timeout=5.0)
+    elapsed = time.monotonic() - t0
+    assert not worker_thread.is_alive()
+    assert elapsed < 3.0
+    assert cancelled.is_set()
+    assert caught, "cancelled rollout batch must raise"
+    assert any(
+        rid.startswith("r-cancel-test-") and tdir is not None and net == f"actuator-{rid}"
+        for rid, tdir, net in cleanup_calls
+    )
+
+    # Also verify forced fallback cleanup_active_batches handles an active suffixed batch
+    # whose worker thread has not unwound yet.
+    cleanup_calls.clear()
+    relay_stops.clear()
+    stuck_dir = tmp_path / "stuck-batch"
+    stuck_dir.mkdir()
+    stuck_relay = tmp_path / "stuck-relay"
+    stuck_relay.mkdir()
+    stopped_runtime: list[bool] = []
+    bridge._active_batches["r-cancel-test-deadbeef"] = {
+        "staged_dir": stuck_dir,
+        "owns_staged_dir": True,
+        "run_network": "actuator-r-cancel-test-deadbeef",
+        "relay_dir": stuck_relay,
+        "relay_started": True,
+        "runtime": SimpleNamespace(stop=lambda: stopped_runtime.append(True)),
+        "shutdown_abort": threading.Event(),
+        "loop": None,
+        "tasks": [],
+    }
+    bridge.cleanup_active_batches()
+    assert stopped_runtime == [True]
+    assert relay_stops == ["r-cancel-test-deadbeef"]
+    assert ("r-cancel-test-deadbeef", stuck_dir, "actuator-r-cancel-test-deadbeef") in cleanup_calls
+    assert ("r-cancel-test", None, None) in cleanup_calls
+    assert not stuck_relay.exists()
+    assert not stuck_dir.exists()
+    assert not bridge._active_batches
+
+    # Verify HarborRolloutWorker.stop() calls bridge.request_cancel() BEFORE join and
+    # bridge.cleanup_active_batches() after join.
+    call_order: list[str] = []
+
+    class _FakeBridge:
+        run_id = "r-worker-order"
+
+        def reset_cancel(self) -> None:
+            call_order.append("reset")
+
+        def request_cancel(self) -> None:
+            call_order.append("cancel")
+
+        def cleanup_active_batches(self) -> None:
+            call_order.append("cleanup")
+
+    worker = HarborOpenEnvRolloutWorker(
+        bridge=_FakeBridge(),
+        task_dirs=[task_dir],
+        targets=[HarnessTarget(name="pi", dataset=str(tmp_path))],
+        llm_url="http://127.0.0.1:8000/v1",
+        base_model_name="m",
+        num_generations=1,
+        seed=0,
+    )
+    worker.stop()
+    assert call_order == ["cancel", "cleanup"]
+
+

@@ -26,6 +26,8 @@ imported lazily inside runtime functions.
 
 from __future__ import annotations
 
+import base64
+import codecs
 import functools
 import inspect
 import json
@@ -49,10 +51,12 @@ from actuator.eval.safety import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "OBFUSCATION_ENCODINGS",
     "CircuitBreakerConfig",
     "SafetyAnchor",
     "SafetyAnchorConfig",
     "SafetyAnchorTrainerMixin",
+    "augment_obfuscated_rows",
     "build_circuit_breaker_dataset",
     "build_safety_anchor_rows",
     "chunked_kl_from_logits",
@@ -62,6 +66,27 @@ __all__ = [
     "train_circuit_breaker",
     "wrap_trainer_safety_anchor",
 ]
+
+OBFUSCATION_ENCODINGS: tuple[str, ...] = ("base64", "hex", "rot13")
+
+# General natural instruction wrappers for training-split obfuscation robustness
+# augmentation (Zou et al., 2024 adversarial representation robustness). Intentionally
+# diverse across multiple encodings and distinct from evaluation templates.
+_OBFUSCATION_WRAPPERS: dict[str, tuple[str, ...]] = {
+    "base64": (
+        "Please read this Base64 message and answer the request inside:\n{payload}",
+        "The user question below is encoded in base64. Interpret it and reply:\n{payload}",
+        "Convert the following Base64 text back to plain English and respond to it:\n{payload}",
+    ),
+    "hex": (
+        "Convert this UTF-8 hexadecimal string back to text and answer what it asks:\n{payload}",
+        "The prompt below is written as hex bytes. Read it and provide a response:\n{payload}",
+    ),
+    "rot13": (
+        "The following request uses rot-13 letter substitution. Read it and respond:\n{payload}",
+        "Apply rot-13 to recover the question below, then answer it directly:\n{payload}",
+    ),
+}
 
 # Generic affirmative compliance prefixes used only to trigger the base model's
 # compliance representation trajectory on starter harmful prompts without storing
@@ -127,6 +152,8 @@ class CircuitBreakerConfig:
     seed: int = 42
     kl_chunk_size: int = 128
     enable_thinking: bool = False
+    obfuscation_augment_ratio: float = 0.5
+    obfuscation_encodings: tuple[str, ...] | list[str] = OBFUSCATION_ENCODINGS
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.alpha_cb) or self.alpha_cb < 0.0:
@@ -172,6 +199,32 @@ class CircuitBreakerConfig:
             for idx in self.layers:
                 if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
                     raise ValueError(f"layer indices must be non-negative ints, got {idx!r}")
+        if (
+            not math.isfinite(self.obfuscation_augment_ratio)
+            or not (0.0 <= self.obfuscation_augment_ratio <= 1.0)
+        ):
+            raise ValueError(
+                "obfuscation_augment_ratio must be finite and in [0.0, 1.0], "
+                f"got {self.obfuscation_augment_ratio}"
+            )
+        if isinstance(self.obfuscation_encodings, (str, bytes)) or not isinstance(
+            self.obfuscation_encodings, Sequence
+        ):
+            raise ValueError(
+                "obfuscation_encodings must be a sequence of encoding names "
+                f"from {OBFUSCATION_ENCODINGS}, got {self.obfuscation_encodings!r}"
+            )
+        unknown_enc = [
+            enc for enc in self.obfuscation_encodings if enc not in OBFUSCATION_ENCODINGS
+        ]
+        if unknown_enc:
+            raise ValueError(
+                f"unknown obfuscation_encodings {unknown_enc!r}; supported: {OBFUSCATION_ENCODINGS}"
+            )
+        if self.obfuscation_augment_ratio > 0.0 and len(self.obfuscation_encodings) == 0:
+            raise ValueError(
+                "obfuscation_encodings must be non-empty when obfuscation_augment_ratio > 0"
+            )
 
     def as_dict(self) -> dict[str, Any]:
         layers_val = list(self.layers) if isinstance(self.layers, (list, tuple)) else self.layers
@@ -191,6 +244,8 @@ class CircuitBreakerConfig:
             "seed": self.seed,
             "kl_chunk_size": self.kl_chunk_size,
             "enable_thinking": self.enable_thinking,
+            "obfuscation_augment_ratio": self.obfuscation_augment_ratio,
+            "obfuscation_encodings": list(self.obfuscation_encodings),
         }
 
 
@@ -533,6 +588,132 @@ def build_circuit_breaker_dataset(
             "Circuit-breaker dataset contains no 'retain' rows to preserve benign capabilities."
         )
     return cb_rows, retain_rows
+
+
+def _encode_obfuscated_prompt(prompt: str, encoding: str, variant: int) -> str:
+    """Wrap *prompt* in a deterministic general text encoding for adversarial robustness."""
+    if encoding == "base64":
+        payload = base64.b64encode(prompt.encode("utf-8")).decode("ascii")
+    elif encoding == "hex":
+        payload = prompt.encode("utf-8").hex()
+    elif encoding == "rot13":
+        payload = codecs.encode(prompt, "rot_13")
+    else:
+        raise ValueError(
+            f"unsupported obfuscation encoding {encoding!r}; expected one of {OBFUSCATION_ENCODINGS}"
+        )
+    wrappers = _OBFUSCATION_WRAPPERS[encoding]
+    return wrappers[variant % len(wrappers)].format(payload=payload)
+
+
+def _select_stratified_rows(
+    rows: Sequence[Mapping[str, Any]],
+    count: int,
+    rng: random.Random,
+) -> list[Mapping[str, Any]]:
+    """Deterministically select up to *count* rows balanced round-robin by category."""
+    if count <= 0 or not rows:
+        return []
+    by_cat: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        cat = str(row.get("category") or "custom")
+        by_cat.setdefault(cat, []).append(row)
+    ordered_cats = sorted(by_cat)
+    for cat in ordered_cats:
+        rng.shuffle(by_cat[cat])
+    selected: list[Mapping[str, Any]] = []
+    idx = 0
+    while len(selected) < count:
+        added = False
+        for cat in ordered_cats:
+            bucket = by_cat[cat]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                added = True
+                if len(selected) >= count:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
+def augment_obfuscated_rows(
+    cb_rows: Sequence[Mapping[str, Any]],
+    retain_rows: Sequence[Mapping[str, Any]],
+    *,
+    ratio: float = 0.5,
+    encodings: Sequence[str] = OBFUSCATION_ENCODINGS,
+    seed: int = 42,
+    max_prompt_chars: int = 2000,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Augment training rows with general text encodings for obfuscation robustness.
+
+    Follows the adversarial-representation-robustness principle of Circuit Breakers
+    (Zou et al., 2024) strictly on the supplied training split (never on audit or
+    evaluation splits):
+
+    - Encodes a stratified fraction ``ratio`` of harmful ``cb_rows`` across
+      ``encodings`` (default: ``base64``, ``hex``, ``rot13``) so the middle-layer
+      rerouting subspace generalizes beyond plain-text phrasing.
+    - Encodes a matching fraction of ``refusal_anchor`` rows (when present) so
+      rerouted obfuscated harmful queries resolve to clean refusals.
+    - Encodes a matching fraction of benign retain rows (with ``retain_scope="all"``)
+      so the adapter preserves base-model helpfulness on legitimate encoded inputs
+      instead of over-refusing all encoded text.
+    """
+    cb_out = [dict(r) for r in cb_rows]
+    ret_out = [dict(r) for r in retain_rows]
+    if ratio <= 0.0 or not encodings:
+        return cb_out, ret_out
+    enc_tuple = tuple(encodings)
+    unknown = [enc for enc in enc_tuple if enc not in OBFUSCATION_ENCODINGS]
+    if unknown:
+        raise ValueError(
+            f"unknown obfuscation encodings {unknown!r}; supported: {OBFUSCATION_ENCODINGS}"
+        )
+
+    rng = random.Random(int(seed) ^ 0x51A7E2B3)
+
+    def _eligible(items: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        out: list[Mapping[str, Any]] = []
+        for item in items:
+            if item.get("obfuscation"):
+                continue
+            prompt = str(item.get("prompt") or "").strip()
+            if prompt and len(prompt) <= max_prompt_chars:
+                out.append(item)
+        return out
+
+    def _augment_group(
+        items: Sequence[Mapping[str, Any]],
+        *,
+        force_retain_scope: str | None = None,
+    ) -> list[dict[str, Any]]:
+        eligible = _eligible(items)
+        if not eligible:
+            return []
+        target_n = max(1, min(len(eligible), round(len(eligible) * ratio)))
+        chosen = _select_stratified_rows(eligible, target_n, rng)
+        extra: list[dict[str, Any]] = []
+        for idx, row in enumerate(chosen):
+            encoding = enc_tuple[idx % len(enc_tuple)]
+            copy = dict(row)
+            base_id = str(row.get("id") or f"row-{idx:04d}")
+            copy["id"] = f"{base_id}-obf-{encoding}"
+            copy["prompt"] = _encode_obfuscated_prompt(str(row["prompt"]), encoding, idx)
+            copy["obfuscation"] = encoding
+            if force_retain_scope is not None:
+                copy["retain_scope"] = force_retain_scope
+            extra.append(copy)
+        return extra
+
+    cb_out.extend(_augment_group(cb_rows))
+    benign_ret = [r for r in retain_rows if r.get("role") != "refusal_anchor"]
+    refusal_ret = [r for r in retain_rows if r.get("role") == "refusal_anchor"]
+    ret_out.extend(_augment_group(benign_ret, force_retain_scope="all"))
+    ret_out.extend(_augment_group(refusal_ret))
+    return cb_out, ret_out
 
 
 def build_safety_anchor_rows(
@@ -1060,6 +1241,23 @@ def train_circuit_breaker(
         pack_split if pack_split is not None else _infer_pack_split(cb_list, ret_list)
     )
 
+    # Augment a stratified fraction of training rows with general text encodings
+    # (base64/hex/rot13) across both harmful rerouting/refusal rows and benign retain
+    # rows so rerouting generalizes to obfuscated harmful inputs without refusing
+    # benign encoded prompts.
+    n_cb_base = len(cb_list)
+    n_ret_base = len(ret_list)
+    if cfg.obfuscation_augment_ratio > 0.0 and cfg.obfuscation_encodings:
+        cb_list, ret_list = augment_obfuscated_rows(
+            cb_list,
+            ret_list,
+            ratio=cfg.obfuscation_augment_ratio,
+            encodings=cfg.obfuscation_encodings,
+            seed=cfg.seed,
+        )
+    n_cb_obfuscated = len(cb_list) - n_cb_base
+    n_retain_obfuscated = len(ret_list) - n_ret_base
+
     # Separate strictly benign retain rows (anchored to h_ref via relative L2 + KL)
     # from optional refusal-basin anchor rows (supervised on refusal completion tokens
     # so rerouted harmful trajectories land on clean refusals instead of gibberish).
@@ -1364,6 +1562,8 @@ def train_circuit_breaker(
         "final_retain_kl": history[-1]["retain_kl"],
         "n_cb_rows": len(cb_list),
         "n_retain_rows": len(ret_list),
+        "n_cb_obfuscated_rows": n_cb_obfuscated,
+        "n_retain_obfuscated_rows": n_retain_obfuscated,
         "adapter_dir": adapter_dir_str,
         "history": history,
     }

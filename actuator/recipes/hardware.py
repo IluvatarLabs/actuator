@@ -1034,7 +1034,19 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
         return f"the weights of {model} could not be counted to check they fit vLLM's share ({why})"
     held = memory.bitsandbytes_4bit(config, quantization)
     transform = document.get("transform")
-    disk_lora_sync = bool(server and isinstance(transform, Mapping) and transform.get("harness"))
+    transform_kind = (
+        str(transform.get("kind") or "").strip().lower()
+        if isinstance(transform, Mapping)
+        else ""
+    )
+    disk_lora_sync = bool(
+        server
+        and isinstance(transform, Mapping)
+        and (
+            transform.get("harness")
+            or (transform_kind == "mopd" and document.get("lora") is not None)
+        )
+    )
     cannot = (
         vllm_4bit_unavailable(server=server, disk_lora_sync=disk_lora_sync) if held else None
     )
@@ -1195,6 +1207,9 @@ def _is_cuda_only_optim(optim: str) -> bool:
 
 def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
     """Read hardware-relevant recipe keys from a single-stage recipe or mapping."""
+    from actuator.recipes.stages import is_local_mlx_harness_recipe
+
+    is_local_mlx = is_local_mlx_harness_recipe(recipe)
     if isinstance(recipe, Mapping):
         training = recipe.get("training")
         training_map = training if isinstance(training, Mapping) else {}
@@ -1202,9 +1217,23 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
         trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
         transform = recipe.get("transform")
         transform_map = transform if isinstance(transform, Mapping) else {}
+        transform_kind = str(transform_map.get("kind") or "").strip().lower()
         es_cfg = transform_map.get("es")
         es_map = es_cfg if isinstance(es_cfg, Mapping) else {}
         has_harness = bool(str(transform_map.get("harness") or "").strip())
+        mopd_ext_or_partitioned = (
+            transform_kind == "mopd"
+            and (
+                (
+                    bool(str(trainer_args_map.get("vllm_server_base_url") or "").strip())
+                    and bool(transform_map.get("teacher_server_urls"))
+                )
+                or bool(
+                    os.environ.get("ACTUATOR_TRAINING_STAGE")
+                    and os.environ.get("ACTUATOR_VLLM_SERVER")
+                )
+            )
+        )
         return {
             "quantization": recipe.get("quantization"),
             "engine": training_map.get("engine"),
@@ -1216,18 +1245,34 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
             "experts_in_4bit": training_map.get("experts_in_4bit") is True,
             "ple_cpu_offload": training_map.get("ple_cpu_offload") is True,
             "use_vllm": bool(training_map.get("use_vllm"))
-            or training_map.get("vllm_mode") is not None,
+            or training_map.get("vllm_mode") is not None
+            or transform_kind == "mopd",
+            "requires_two_cuda_gpus": transform_kind == "mopd" and not mopd_ext_or_partitioned,
             "es_rollout_backend": es_map.get("rollout_backend"),
             "optim": str(training_map.get("optim") or ""),
             "fsdp": bool(training_map.get("fsdp")) or bool(trainer_args_map.get("fsdp")),
-            "harness_cuda_steps": ("transform.harness",) if has_harness else (),
+            "harness_cuda_steps": () if (not has_harness or is_local_mlx) else ("transform.harness",),
         }
     settings = getattr(recipe, "trainer_settings", None) or getattr(recipe, "training", None)
     trainer_args = getattr(recipe, "trainer_args", None)
     trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
     transform_obj = getattr(recipe, "transform", None)
+    transform_kind = str(getattr(transform_obj, "kind", None) or "").strip().lower()
     es_cfg = getattr(transform_obj, "es", None)
     has_harness = bool(str(getattr(transform_obj, "harness", None) or "").strip())
+    mopd_ext_or_partitioned = (
+        transform_kind == "mopd"
+        and (
+            (
+                bool(str(trainer_args_map.get("vllm_server_base_url") or "").strip())
+                and bool(getattr(transform_obj, "teacher_server_urls", None))
+            )
+            or bool(
+                os.environ.get("ACTUATOR_TRAINING_STAGE")
+                and os.environ.get("ACTUATOR_VLLM_SERVER")
+            )
+        )
+    )
     return {
         "quantization": getattr(recipe, "quantization", None),
         "engine": getattr(settings, "engine", None),
@@ -1239,11 +1284,13 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
         "experts_in_4bit": getattr(settings, "experts_in_4bit", None) is True,
         "ple_cpu_offload": getattr(settings, "ple_cpu_offload", None) is True,
         "use_vllm": bool(getattr(settings, "use_vllm", False))
-        or getattr(settings, "vllm_mode", None) is not None,
+        or getattr(settings, "vllm_mode", None) is not None
+        or transform_kind == "mopd",
+        "requires_two_cuda_gpus": transform_kind == "mopd" and not mopd_ext_or_partitioned,
         "es_rollout_backend": getattr(es_cfg, "rollout_backend", None),
         "optim": str(getattr(settings, "optim", None) or ""),
         "fsdp": bool(getattr(settings, "fsdp", False)) or bool(trainer_args_map.get("fsdp")),
-        "harness_cuda_steps": ("transform.harness",) if has_harness else (),
+        "harness_cuda_steps": () if (not has_harness or is_local_mlx) else ("transform.harness",),
     }
 
 
@@ -1283,6 +1330,7 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         "experts_in_4bit": False,
         "ple_cpu_offload": False,
         "use_vllm": False,
+        "requires_two_cuda_gpus": False,
         "es_rollout_backend": None,
         "optim": "",
         "fsdp": False,
@@ -1343,8 +1391,22 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
                 merged[flag] = True
 
         exec_mode = str(cfg_map.get("execution_mode") or "").strip().lower()
+        step_mopd = (
+            kind == "mopd"
+            or bool(sub_fields and sub_fields.get("requires_two_cuda_gpus"))
+            or (
+                kind == "distill"
+                and (
+                    cfg_map.get("async_distill") is True
+                    or str(cfg_map.get("vllm_mode") or "").strip().lower() == "async"
+                )
+            )
+        )
+        if step_mopd:
+            merged["requires_two_cuda_gpus"] = True
         step_vllm = (
-            bool(sub_fields and sub_fields["use_vllm"])
+            step_mopd
+            or bool(sub_fields and sub_fields["use_vllm"])
             or bool(cfg_map.get("use_vllm"))
             or cfg_map.get("vllm_mode") is not None
             or cfg_map.get("vllm_sleep_level") is not None
@@ -1365,7 +1427,10 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         if _is_cuda_only_optim(step_optim) or (step_optim and not merged["optim"]):
             merged["optim"] = step_optim
 
-        # Harness weight-training blocks require CUDA (never exempted for MLX).
+        # Harness weight-training blocks require CUDA except strictly non-container local MLX
+        # harness-adapter RL (no harbor:, no Docker/Podman sandbox, no vLLM).
+        from actuator.recipes.stages import is_local_mlx_harness_step
+
         weights_frozen = bool(cfg_map.get("weights_frozen") is True)
         wt = cfg_map.get("weight_train")
         weight_train_off = wt is False or (
@@ -1375,10 +1440,15 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         cfg_has_harness = bool(
             str(cfg_map.get("harness") or "").strip() or cfg_map.get("harnesses")
         )
-        is_cuda_harness_step = not weights_frozen and (
-            kind == "harness_adapter"
-            or (kind == "coopt" and not weight_train_off)
-            or (kind == "grpo" and (sub_has_harness or cfg_has_harness))
+        is_local_mlx = is_local_mlx_harness_step(step)
+        is_cuda_harness_step = (
+            not weights_frozen
+            and not is_local_mlx
+            and (
+                kind == "harness_adapter"
+                or (kind == "coopt" and not weight_train_off)
+                or (kind == "grpo" and (sub_has_harness or cfg_has_harness))
+            )
         )
         if is_cuda_harness_step and kind not in harness_cuda_steps:
             harness_cuda_steps.append(kind)
@@ -1404,6 +1474,7 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
                 ("quantization: nf4", quantization == "nf4"),
                 ("training.device: cuda", fields["device"] == "cuda"),
                 ("training.use_vllm", fields["use_vllm"]),
+                ("transform.kind: mopd (>=2 CUDA GPUs)", bool(fields.get("requires_two_cuda_gpus"))),
                 ("transform.es.rollout_backend: vllm", fields["es_rollout_backend"] == "vllm"),
             )
             if active
@@ -1423,6 +1494,7 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
             ("training.activation_offloading", fields["activation_offloading"]),
             ("training.expandable_segments", fields["expandable_segments"]),
             ("training.use_vllm", fields["use_vllm"]),
+            ("transform.kind: mopd (>=2 CUDA GPUs)", bool(fields.get("requires_two_cuda_gpus"))),
             ("transform.es.rollout_backend: vllm", fields["es_rollout_backend"] == "vllm"),
             ("fsdp", fields["fsdp"]),
         )
@@ -1449,6 +1521,10 @@ def recipe_hardware_requirement(recipe: Any) -> str | None:
         return "Needs a Linux computer with Docker"
     fields = _extract_hardware_fields(recipe)
     machine = detect()
+    if fields.get("requires_two_cuda_gpus"):
+        cuda_gpus = len(machine.gpu_ids or machine.gpu_memory_gib) if machine.kind == "cuda" else 0
+        if machine.kind != "cuda" or cuda_gpus < 2:
+            return "Needs 2 or more NVIDIA graphics cards"
     if (
         fields["engine"] == "mlx"
         or fields["quantization"] == "affine4"
@@ -1507,6 +1583,17 @@ def hardware_recipe_refusal(recipe: Any) -> Any | None:
         return platform_refusal
     fields = _extract_hardware_fields(recipe)
     machine = detect()
+    if fields.get("requires_two_cuda_gpus"):
+        cuda_gpus = len(machine.gpu_ids or machine.gpu_memory_gib) if machine.kind == "cuda" else 0
+        if machine.kind != "cuda" or cuda_gpus < 2:
+            from actuator.errors import ActuatorRefusal
+
+            here = _WORDS.get(machine.kind, machine.kind)
+            return ActuatorRefusal(
+                f"This recipe requires 2 or more NVIDIA graphics cards (transform.kind: mopd), "
+                f"and this computer has {cuda_gpus} CUDA GPU(s) ({here}). Run on a host with "
+                "2+ NVIDIA GPUs or switch to single-GPU on-policy distill. Nothing was run."
+            )
     if (
         fields["engine"] == "mlx"
         or fields["quantization"] == "affine4"
