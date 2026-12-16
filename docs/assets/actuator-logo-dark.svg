@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="72" viewBox="0 0 320 72" fill="none" role="img" aria-label="Actuator">
+  <defs>
+    <linearGradient id="act-top-d" x1="6" y1="36" x2="66" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5d8ef0"/>
+      <stop offset="50%" stop-color="#8380da"/>
+      <stop offset="100%" stop-color="#be95e0"/>
+    </linearGradient>
+    <linearGradient id="act-mid-d" x1="6" y1="36" x2="66" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4e7ee0"/>
+      <stop offset="50%" stop-color="#7471ca"/>
+      <stop offset="100%" stop-color="#ac84d2"/>
+    </linearGradient>
+    <linearGradient id="act-bot-d" x1="6" y1="36" x2="66" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3f6ed4"/>
+      <stop offset="50%" stop-color="#6462be"/>
+      <stop offset="100%" stop-color="#9972c4"/>
+    </linearGradient>
+    <linearGradient id="act-edge-d" x1="6" y1="36" x2="66" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e3578"/>
+      <stop offset="50%" stop-color="#2c2b66"/>
+      <stop offset="100%" stop-color="#4e3472"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(8, 4)">
+    <!-- Bottom layer -->
+    <path d="M 36.80 36.68 L 55.41 46.29 Q 59.50 48.40 55.41 50.51 L 36.80 60.12 Q 32.00 62.60 27.20 60.12 L 8.59 50.51 Q 4.50 48.40 8.59 46.29 L 27.20 36.68 Q 32.00 34.20 36.80 36.68 Z" fill="url(#act-edge-d)"/>
+    <path d="M 36.80 34.08 L 55.41 43.69 Q 59.50 45.80 55.41 47.91 L 36.80 57.52 Q 32.00 60.00 27.20 57.52 L 8.59 47.91 Q 4.50 45.80 8.59 43.69 L 27.20 34.08 Q 32.00 31.60 36.80 34.08 Z" fill="url(#act-bot-d)" stroke="#dfe5fa" stroke-opacity="0.35" stroke-width="0.9"/>
+
+    <!-- Middle layer -->
+    <path d="M 36.80 22.88 L 55.41 32.49 Q 59.50 34.60 55.41 36.71 L 36.80 46.32 Q 32.00 48.80 27.20 46.32 L 8.59 36.71 Q 4.50 34.60 8.59 32.49 L 27.20 22.88 Q 32.00 20.40 36.80 22.88 Z" fill="url(#act-edge-d)"/>
+    <path d="M 36.80 20.28 L 55.41 29.89 Q 59.50 32.00 55.41 34.11 L 36.80 43.72 Q 32.00 46.20 27.20 43.72 L 8.59 34.11 Q 4.50 32.00 8.59 29.89 L 27.20 20.28 Q 32.00 17.80 36.80 20.28 Z" fill="url(#act-mid-d)" stroke="#e4e9fc" stroke-opacity="0.45" stroke-width="0.9"/>
+
+    <!-- Top layer -->
+    <path d="M 36.80 9.08 L 55.41 18.69 Q 59.50 20.80 55.41 22.91 L 36.80 32.52 Q 32.00 35.00 27.20 32.52 L 8.59 22.91 Q 4.50 20.80 8.59 18.69 L 27.20 9.08 Q 32.00 6.60 36.80 9.08 Z" fill="url(#act-edge-d)"/>
+    <path d="M 36.80 6.48 L 55.41 16.09 Q 59.50 18.20 55.41 20.31 L 36.80 29.92 Q 32.00 32.40 27.20 29.92 L 8.59 20.31 Q 4.50 18.20 8.59 16.09 L 27.20 6.48 Q 32.00 4.00 36.80 6.48 Z" fill="url(#act-top-d)" stroke="#edf0ff" stroke-opacity="0.6" stroke-width="0.9"/>
+
+    <!-- Subtle top grid lines echoing the desktop app icon -->
+    <path d="M 20.2 12.1 L 43.8 24.3 M 43.8 12.1 L 20.2 24.3" stroke="#ffffff" stroke-opacity="0.32" stroke-width="0.8"/>
+  </g>
+
+  <text x="86" y="49" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="42" font-weight="700" letter-spacing="-1.2">Actuator</text>
+</svg>

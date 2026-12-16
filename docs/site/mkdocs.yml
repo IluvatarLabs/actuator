@@ -91,6 +91,7 @@ nav:
 exclude_docs: |
   *
   !/README.md
+  !/docs/assets/**
   !/docs/quickstart.md
   !/docs/recipes.md
   !/docs/rl.md
