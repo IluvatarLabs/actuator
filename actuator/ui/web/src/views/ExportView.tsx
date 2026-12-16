@@ -86,6 +86,9 @@ const addsToOllama = (entry: ExportEntry) => typeof entry.request.ollama === "st
 /** The fields an export request names its way out by (the server's export options' `request`). */
 const WAY_OUT = [
   "gguf",
+  "lora_gguf",
+  "lora_dtype",
+  "base_gguf",
   "quant",
   "ollama",
   "merged",
@@ -102,7 +105,17 @@ const WAY_OUT = [
 ];
 
 /** The forms `actuator export` writes, by their flags (`jobs.FORMATS`). */
-const FORMS = ["gguf", "merged", "torchao", "vllm", "mlx", "adapter"];
+const FORMS = ["gguf", "lora-gguf", "merged", "torchao", "vllm", "mlx", "adapter"];
+
+/** Whether an export job writes a direct llama.cpp --lora GGUF adapter (not a standalone full-model GGUF). */
+function isLoraGgufJob(job: JobSummary): boolean {
+  const r = (job.request || {}) as Record<string, unknown>;
+  return (
+    r.lora_gguf === true ||
+    r.format === "lora-gguf" ||
+    (job.command || []).includes("--lora-gguf")
+  );
+}
 
 /** An export job's own words: the label of the way out it took, as the server lists it; else
  * what it wrote, from its request and the command it ran (which always names its form, `format`
@@ -113,8 +126,16 @@ export function exportLabel(job: JobSummary, ways: ExportEntry[]): string {
   const way = ways.find((e) => WAY_OUT.every((k) => (e.request[k] ?? null) === (r[k] ?? null)));
   if (way) return way.label;
   if (typeof r.ollama === "string") return `Ollama, ${r.ollama}`;
+  if (isLoraGgufJob(job)) {
+    const dtype = typeof r.lora_dtype === "string" && r.lora_dtype.trim() ? r.lora_dtype.trim().toLowerCase() : "q8_0";
+    return dtype !== "q8_0" ? `GGUF LoRA Adapter (${dtype.toUpperCase()})` : "GGUF LoRA Adapter (llama.cpp --lora)";
+  }
   const ran = (job.command || []).find((w) => FORMS.includes(w.replace(/^--/, "")) && w.startsWith("--"));
-  const form = FORMS.find((f) => r[f] !== undefined && r[f] !== null && r[f] !== false) ?? (ran ? ran.slice(2) : null);
+  const form =
+    FORMS.find((f) => {
+      const key = f.replace(/-/g, "_");
+      return (r[f] !== undefined && r[f] !== null && r[f] !== false) || (r[key] !== undefined && r[key] !== null && r[key] !== false);
+    }) ?? (ran ? ran.slice(2) : null);
   const level = r.quant;
   const trimmed = r.trim_vocab != null && r.trim_vocab !== false && r.trim_vocab !== "" ? ", vocabulary trimmed" : "";
   if (form === "gguf" && typeof r.target_vram === "string") return `GGUF, sized to fit ${r.target_vram.replace(/(\d)([A-Za-z])/, "$1 $2")}${trimmed}`;
@@ -143,13 +164,15 @@ export function exportLabel(job: JobSummary, ways: ExportEntry[]): string {
 
 /** A finished GGUF export's comparison with the full-size model, under its name in the list. */
 function ExportQualityLine({ job }: { job: JobSummary }) {
-  // A full-size file is the model it would be compared with: nothing to say under it.
+  // A full-size file is the model it would be compared with, and a direct llama.cpp --lora GGUF
+  // adapter is not a standalone full-model GGUF expecting standalone KLD: nothing to say under it.
   const asked = job.request?.quant;
   const level = typeof asked === "string" ? asked.toLowerCase() : null;
   const fullSize = level !== null && ["f16", "bf16", "f32"].includes(level);
+  const loraGguf = isLoraGgufJob(job);
   // Sized to a memory asked (its name says which), or to a quality floor alone.
   const sizedTo = typeof job.request?.target_vram === "string" && job.request.target_vram.trim() !== "";
-  return <QualityText quality={useQuality(fullSize ? null : job)} sizedTo={sizedTo} />;
+  return <QualityText quality={useQuality(fullSize || loraGguf ? null : job)} sizedTo={sizedTo} />;
 }
 
 /** Who a bundle is marked for (`acl_scope`: public, org, tenant:<id>, group:<id>), in words. */
@@ -522,7 +545,13 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
             {opts.main.map((e) => (
               <div key={e.id} className="export-card">
                 <strong>{e.label}</strong>
-                <span className="muted">{e.size_bytes != null ? `About ${formatBytes(e.size_bytes)}` : ""}</span>
+                <span className="muted">
+                  {e.size_bytes != null
+                    ? `About ${formatBytes(e.size_bytes)}`
+                    : e.id === "lora-gguf"
+                      ? "Loads in llama.cpp with --lora (no 16-bit base required)"
+                      : ""}
+                </span>
                 {addsToOllama(e) && (
                   <div className="export-name">
                     <label className="muted" htmlFor="ollama-name">

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 84,
+  "count": 86,
   "categories": [
     "sft",
     "vision",
@@ -156,6 +156,28 @@
       "hardware": "1x 16-24 GB CUDA GPU (RTX 4080, RTX 3090, 24 GB L4)",
       "path": "recipes/catalog/sft/continued-pretraining.yaml",
       "description": "Trains on every word of raw documents so the model learns your field's language, including the word tables (embeddings and output layer) beside a 4-bit LoRA adapter; the verdict reports how well it predicts held-back text and whether it forgot general skills."
+    },
+    {
+      "id": "sft/qwen4-35b-gguf-8gb",
+      "category": "sft",
+      "title": "Qwen4-35B-A3B Packed-GGUF LoRA SFT (8 GB GPU)",
+      "model": "unsloth/Qwen4-35B-A3B-GGUF",
+      "method": "sft",
+      "min_vram_gb": 8,
+      "hardware": "1x 8-16 GB CUDA GPU (RTX 4060, RTX 3070, free Colab 15 GB GPU) + 32-64 GB RAM / NVMe",
+      "path": "recipes/catalog/sft/qwen4-35b-gguf-8gb.yaml",
+      "description": "Train Qwen4-35B-A3B directly from packed GGUF shards in <= 8 GB VRAM with 3-tier layer streaming, in-process Paired Verdict, and direct Q8_0 llama.cpp --lora GGUF export."
+    },
+    {
+      "id": "sft/deepseek-v4.1-flash-gguf-16gb",
+      "category": "sft",
+      "title": "DeepSeek-V4.1-Flash Packed-GGUF LoRA SFT (16-24 GB GPU)",
+      "model": "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (RTX 4080, RTX 3090, RTX 4090) + 64 GB+ RAM + fast NVMe SSD",
+      "path": "recipes/catalog/sft/deepseek-v4.1-flash-gguf-16gb.yaml",
+      "description": "Fine-tune DeepSeek-V4.1-Flash directly from packed GGUF shards using 3-tier VRAM/RAM/SSD layer streaming, SSD-mmapped Engram tables, and direct Q8_0 llama.cpp --lora GGUF export."
     },
     {
       "id": "vision/gemma4-e2b-vision-qlora",

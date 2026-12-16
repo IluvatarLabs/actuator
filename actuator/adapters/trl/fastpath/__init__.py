@@ -167,6 +167,40 @@ def _hub_kernels_active(model: Any) -> bool:
     return bool(getattr(base, "use_kernels", False) or getattr(model, "use_kernels", False))
 
 
+def _is_packed_gguf(recipe: Any, model: Any = None) -> bool:
+    """Whether ``recipe`` / ``model`` uses packed GGUF linear weights."""
+    from actuator.recipes.schema import is_gguf_source
+
+    settings = getattr(recipe, "trainer_settings", None)
+    if getattr(settings, "gguf_packed", "auto") is False:
+        return False
+    if is_gguf_source(getattr(recipe, "model", None), getattr(recipe, "gguf_file", None)):
+        return True
+    if model is not None:
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        if getattr(base, "_actuator_gguf_manifest", None) is not None:
+            return True
+    return False
+
+
+def _is_streamed(recipe: Any, model: Any = None) -> bool:
+    """Whether 3-tier layer streaming is active on ``recipe`` or ``model``."""
+    from actuator.recipes.schema import offload_layers_active
+
+    settings = getattr(recipe, "trainer_settings", None)
+    if offload_layers_active(getattr(settings, "offload_layers", None)):
+        return True
+    if model is not None:
+        try:
+            from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
+
+            if is_layer_streamed(model):
+                return True
+        except ImportError:
+            pass
+    return False
+
+
 _TREE_ATTN_IMPLEMENTATIONS: frozenset[str] = frozenset({"tree_fa3"})
 _HUB_FLASH_ATTN_PREFIXES: tuple[str, ...] = (
     "kernels-community/flash-attn",
@@ -222,6 +256,12 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         return "disabled while A-GEM gradient conflict projection runs two backward passes"
     if part in ("compile_layers", "fused_lora", "fused_loss") and _uses_graft_routing(recipe):
         return "disabled while GRAFT gradient routing wraps MLPs with split-moment backward"
+    if part == "compile_layers" and _is_streamed(recipe, model):
+        return "disabled while training.offload_layers streams decoder layers across memory tiers"
+    if part == "fused_lora" and _is_packed_gguf(recipe, model):
+        return "disabled on packed GGUF base linears (ActuatorGGUFLinear runs Triton packed kernels)"
+    if part == "fused_nf4" and _is_packed_gguf(recipe, model):
+        return "disabled on packed GGUF base linears (native GGUF Triton kernels own dequant/GEMM)"
     if part == "compile_layers" and getattr(
         getattr(recipe, "trainer_settings", None), "moe_chunk_size", 0
     ):
@@ -305,7 +345,12 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         why_not = attention.sdpa_unavailable()
         if why_not is not None:
             return why_not
-        problem = attention_model_problem(recipe.model, include_sink=True, **shared)
+        problem = attention_model_problem(
+            recipe.model,
+            include_sink=True,
+            gguf_file=getattr(recipe, "gguf_file", None),
+            **shared,
+        )
         if problem is not None:
             return (
                 f"Actuator's attention function is not this model's attention: {problem}; the "
@@ -334,7 +379,12 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
 
 
 def attention_model_problem(
-    model: str, *, include_sink: bool = False, read_hub: bool = True, **shared: Any
+    model: str,
+    *,
+    include_sink: bool = False,
+    read_hub: bool = True,
+    gguf_file: str | None = None,
+    **shared: Any,
 ) -> str | None:
     """Trait-based check of whether ``model``'s attention takes Actuator's attention function,
     in one clause, or ``None``."""
@@ -342,14 +392,41 @@ def attention_model_problem(
 
     from actuator.adapters.trl.fastpath import attention
     from actuator.adapters.trl.fastpath.families import family
-    from actuator.recipes.schema import hub_source
+    from actuator.recipes.schema import hub_source, is_gguf_source
 
     source, revision = hub_source(model)
     local_only = {"local_files_only": True} if not read_hub else {}
     try:
-        config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
-    except (OSError, ValueError) as exc:
-        if not read_hub and isinstance(exc, OSError):
+        if is_gguf_source(model, gguf_file):
+            try:
+                from actuator.adapters.trl.models.deepseek_v41 import register_deepseek_v41
+
+                register_deepseek_v41()
+            except ImportError:
+                pass
+            from actuator.adapters.trl.fastpath.gguf_packed import load_gguf_model_config
+
+            # Preflight attention check never triggers multi-GB GGUF shard downloads: inspect
+            # local or already-cached GGUF headers only, preserving @revision on Hub repos.
+            local_src = Path(source).expanduser()
+            gguf_src = str(local_src) if local_src.exists() else model
+            config = load_gguf_model_config(
+                gguf_src,
+                gguf_file=gguf_file,
+                trust_remote_code=bool(shared.get("trust_remote_code", False)),
+                local_files_only=True,
+            )
+        else:
+            config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
+    except (OSError, ValueError, ImportError) as exc:
+        if isinstance(exc, OSError) and (
+            not read_hub
+            or (
+                is_gguf_source(model, gguf_file)
+                and gguf_file is not None
+                and not Path(source).expanduser().exists()
+            )
+        ):
             return None
         from actuator.errors import ActuatorRefusal, _diagnosis
 
@@ -378,7 +455,12 @@ def attention_implementation(recipe: Any) -> str | None:
     if _why_not(recipe, "fast_attention") is not None:
         return None
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-    if attention_model_problem(recipe.model, **shared) is not None:
+    if (
+        attention_model_problem(
+            recipe.model, gguf_file=getattr(recipe, "gguf_file", None), **shared
+        )
+        is not None
+    ):
         return None
     from actuator.adapters.trl.fastpath import attention
 

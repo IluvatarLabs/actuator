@@ -824,10 +824,15 @@ def tools_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> str 
         if cloned is None
         else f"the chat template cloned from {cloned} (training.chat_template)"
     )
+    from actuator.recipes.schema import is_gguf_source
+
     try:
         tokenizer = _tokenizer(recipe, images=False, read_hub=read_hub)
-    except OSError:
-        if not read_hub:
+    except (FileNotFoundError, OSError):
+        if not read_hub or (
+            is_gguf_source(recipe.model, getattr(recipe, "gguf_file", None))
+            and recipe.tokenizer is None
+        ):
             return None
         raise
     if not supports_tool_calling(tokenizer):
@@ -3505,11 +3510,13 @@ class HarborOpenEnvRolloutWorker:
         from actuator.adapters.trl.harness_grpo import route_group_to_harness
         from actuator.harness.contracts import RolloutRequest
 
+        start_offset = max(0, int(self._loop_kwargs.get("dataset_start_index") or 0))
         group_seq = 0
         try:
             while not self._stop_event.is_set():
-                task_dir = self.task_dirs[group_seq % len(self.task_dirs)]
-                group_id_str = f"g{group_seq}-{task_dir.name}"
+                prompt_idx = start_offset + group_seq
+                task_dir = self.task_dirs[prompt_idx % len(self.task_dirs)]
+                group_id_str = f"g{prompt_idx}-{task_dir.name}"
                 chosen_harness = route_group_to_harness(
                     group_id_str,
                     self.harness_order,
@@ -3530,7 +3537,7 @@ class HarborOpenEnvRolloutWorker:
                         attempt_idx=attempt_idx,
                         harness_patch_dir=self.harness_patch_dir,
                         guard_url=guard_url,
-                        seed=self.seed + group_seq * self.num_generations + attempt_idx,
+                        seed=self.seed + prompt_idx * self.num_generations + attempt_idx,
                         capture_tokens=True,
                     )
                     for attempt_idx in range(self.num_generations)

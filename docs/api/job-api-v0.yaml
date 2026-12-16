@@ -171,12 +171,12 @@ info:
     it is refused before any process starts, with code `engine_missing`, facts `{"engine", "for"}` and remedies `[{"addon":
     "engine"}, {"command": "pip install ..."}]` (pip''s line for the extras this computer''s engine needs, in the form of
     the README''s install line): every run (`recipe`, `pipeline`, `train`, `resume`, `search`), `eval`, `merge`, `abliterate`,
-    `convert`, `steer`, `diff`, `data-filter`, every `export` but the adapter''s, `data-validate` with a `model`, `generate`
-    with the `transformers` backend, the training preview, chat, and the Hugging Face sign-in and Hub search (`/v0/hub/*`).
-    `actuator train` refuses the same way. The add-on''s `ready` is `true` where training can run, even when the add-on is
-    not wholly installed (llama.cpp''s tools, or a library only some features use, still to install); a part still missing
-    is refused where it is needed, naming the add-on.'
-  version: 0.3.5
+    `convert`, `steer`, `diff`, `data-filter`, every `export` but the adapter''s and direct GGUF LoRA''s, `data-validate`
+    with a `model`, `generate` with the `transformers` backend, the training preview, chat, and the Hugging Face sign-in and
+    Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The add-on''s `ready` is `true` where training can run,
+    even when the add-on is not wholly installed (llama.cpp''s tools, or a library only some features use, still to install);
+    a part still missing is refused where it is needed, naming the add-on.'
+  version: 0.3.6
 paths:
   /mcp:
     post:
@@ -705,9 +705,13 @@ paths:
 
         ``null`` where no recipe was compiled. ``estimate``
 
-        is the plan''s memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null`` where it
+        is the plan''s memory, ``{"peak_gib", "basis", "toggles", "fit", "host_ram_bytes",
 
-        cannot be estimated; ``fit`` is the verdict this exact plan gets from the run''s own start-up
+        "ssd_mmap_bytes", "resident_layers", "offloaded_layers"}``, or ``null`` where it
+
+        cannot be estimated (accepting local ``.gguf`` model paths and Hub GGUF repositories
+
+        paired with ``gguf_file``); ``fit`` is the verdict this exact plan gets from the run''s own start-up
 
         check (``launch.check_before_download``, the check that refuses a run that does not fit
 
@@ -880,9 +884,17 @@ paths:
 
         the add-on offered on Linux only).
 
-        ``export`` accepts local model directories or Hugging Face Hub IDs; ``eval`` accepts local
+        ``export`` and ``eval`` accept local model directories, single ``.gguf`` files, or Hugging
 
-        model directories, single ``.gguf`` files, or Hugging Face Hub IDs. ``export``, ``push``,
+        Face Hub IDs (``export`` also supports ``lora-gguf`` via ``lora_gguf: true`` or
+
+        ``format: "lora-gguf"`` with ``lora_dtype`` and optional ``base_gguf``, requiring neither
+
+        a 16-bit base model nor the training engine); ``train`` accepts local model directories,
+
+        ``.gguf`` files, or Hugging Face Hub IDs (including Hub GGUF repos with ``gguf_file``,
+
+        ``gguf_packed``, ``offload_layers``, ``engram_offload``, and ``vram_limit_gb``). ``export``, ``push``,
 
         ``eval`` and ``diff`` take ``job``, a finished job''s id, in place of ``artifact``: the model that job saved; an ``eval``
         given
@@ -1368,9 +1380,14 @@ paths:
 
         ``main`` is the ways out (Add to Ollama, where Ollama is installed; Save the File small
 
-        ``q4_k_m`` and full ``f16``), offered on Linux and Apple Silicon Macs, where Actuator
+        ``q4_k_m`` and full ``f16``; or direct ``GGUF LoRA Adapter (llama.cpp --lora)`` when a run
 
-        fetches llama.cpp''s export tools (the export downloads them the first time); Actuator does
+        trained on a packed ``.gguf`` base where 16-bit merging is unavailable), offered on Linux and Apple Silicon Macs,
+        where Actuator
+
+        fetches llama.cpp''s export tools (the export downloads them the first time; direct GGUF LoRA
+
+        requires neither llama.cpp tools nor a 16-bit base); Actuator does
 
         not fetch them on Windows yet, so adding to Ollama and saving the one file are not offered
 
@@ -1386,7 +1403,8 @@ paths:
 
         MLX (full, 4-bit, 8-bit, plus mixed 4/6-bit and MXFP4 when mlx-lm is installed) on Apple
 
-        silicon, the LoRA adapter where the run kept one, torchao''s schemes where torchao is
+        silicon, direct GGUF LoRA Adapter (``lora-gguf``, default ``q8_0``) and the LoRA adapter where the run kept one, torchao''s
+        schemes where torchao is
 
         installed and llm-compressor''s (including FP8_BLOCK and AutoRound W4A16) where its
 

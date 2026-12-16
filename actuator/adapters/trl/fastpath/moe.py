@@ -8,8 +8,10 @@ model-name whitelists:
    checkpointing during gradient computation) to cap grouped-GEMM backward activation spikes on
    long contexts while preserving bit-exact forward and backward outputs.
 2. :func:`build_ple_cpu_load_kwargs` / :func:`ensure_ple_on_cpu`: detects large per-layer or
-   n-gram embedding tables (``ple_layer_ids`` / ``ngram_embedding`` / ``engram_embedding``) and
-   keeps them frozen in host CPU RAM while placing all active layers on the target CUDA device.
+   n-gram/engram embedding tables (``ple_layer_ids`` / ``engram_layer_ids`` /
+   ``ngram_embedding`` / ``engram_embedding`` / ``per_layer_token_embd`` /
+   ``embed_tokens_per_layer``) and keeps them frozen in host CPU RAM while placing all active
+   layers on the target CUDA device.
 
 No heavy ML libraries are imported at module load time.
 """
@@ -32,6 +34,8 @@ _MOE_CHUNK_STATE_ATTR = "_actuator_moe_chunk_state"
 _PLE_OFFLOAD_NAME_TOKENS: tuple[str, ...] = (
     "ngram_embedding",
     "engram_embedding",
+    "per_layer_token_embd",
+    "embed_tokens_per_layer",
 )
 
 
@@ -292,19 +296,32 @@ def build_ple_cpu_load_kwargs(
     trust_remote_code: bool = False,
     max_gpu_memory_gib: int | None = None,
 ) -> dict[str, Any]:
-    """Return ``from_pretrained`` placement kwargs keeping PLE/n-gram tables in CPU RAM.
+    """Return ``from_pretrained`` placement kwargs keeping PLE/engram tables in CPU RAM.
 
-    Returns an empty dict when ``config`` declares no ``ple_layer_ids`` or when ``target_device``
-    is not CUDA.
+    Returns an empty dict when ``config`` declares neither ``ple_layer_ids`` nor
+    ``engram_layer_ids``, or when ``target_device`` is not CUDA.
     """
     import torch
 
     dev = torch.device(target_device)
     if dev.type != "cuda":
         return {}
-    text_cfg = getattr(config, "text_config", config)
-    ple_layer_ids = getattr(text_cfg, "ple_layer_ids", None) or []
-    if not ple_layer_ids:
+    text_cfg = (
+        config.get_text_config()
+        if hasattr(config, "get_text_config")
+        else getattr(config, "text_config", config)
+    )
+    ple_layer_ids = (
+        getattr(text_cfg, "ple_layer_ids", None)
+        or getattr(config, "ple_layer_ids", None)
+        or []
+    )
+    engram_layer_ids = (
+        getattr(text_cfg, "engram_layer_ids", None)
+        or getattr(config, "engram_layer_ids", None)
+        or []
+    )
+    if not ple_layer_ids and not engram_layer_ids:
         return {}
 
     target_idx = 0 if dev.index is None else int(dev.index)
@@ -425,6 +442,11 @@ def ensure_ple_on_cpu(model: Any, *, execution_device: Any = None) -> list[str]:
 
     offloaded_set: set[str] = set()
     for mod_name, mod in model.named_modules():
+        if getattr(mod, "_actuator_frozen_table", False):
+            if mod_name and mod_name not in offloaded_set:
+                offloaded_set.add(mod_name)
+                offloaded.append(mod_name)
+            continue
         if _is_ple_path(mod_name):
             for p_name, param in list(mod.named_parameters(recurse=False)):
                 if param.is_meta:
@@ -497,7 +519,11 @@ def ensure_ple_on_cpu(model: Any, *, execution_device: Any = None) -> list[str]:
 
     if exec_dev is not None and exec_dev.type == "cuda":
         for mod_name, mod in model.named_modules():
-            if _is_ple_path(mod_name) or mod_name in kept_offload_hooks:
+            if (
+                _is_ple_path(mod_name)
+                or mod_name in kept_offload_hooks
+                or getattr(mod, "_actuator_frozen_table", False)
+            ):
                 continue
             if getattr(getattr(mod, "_hf_hook", None), "offload", False):
                 continue

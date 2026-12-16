@@ -1041,7 +1041,13 @@ def _templated(recipe: ApplianceRecipe, *, read_hub: bool = True) -> tuple[int, 
                         else _tokenizer(recipe, images=False, read_hub=False)
                     )
                 except OSError:
-                    if not read_hub:
+                    from actuator.recipes.schema import hub_source
+
+                    if not read_hub or (
+                        _is_packed_gguf_recipe(recipe)
+                        and recipe.gguf_file
+                        and not Path(hub_source(recipe.model)[0]).expanduser().exists()
+                    ):
                         return (0, 0, "", "")
                     raise
                 frame = template_frame(tokenizer, tpl)
@@ -1305,7 +1311,10 @@ def _reasoning_markers(tokenizer: Any) -> tuple[str, ...] | None:
     base_prefix = _common_prefix_length(first, second)
 
     def _triggers(content: str) -> bool:
-        full = _rendered(tokenizer, [*user, {"role": "assistant", "content": content}])
+        try:
+            full = _rendered(tokenizer, [*user, {"role": "assistant", "content": content}])
+        except Exception:  # noqa: BLE001 - template may reject multimodal special tokens in text
+            return False
         own = min(_common_prefix_length(full, first), _common_prefix_length(full, second))
         return own < base_prefix
 
@@ -1646,7 +1655,9 @@ def launch_read_back(trainer: Any) -> dict[str, Any]:
     return out
 
 
-def liger_unavailable(model: str, *, read_hub: bool = True, **shared: Any) -> str | None:
+def liger_unavailable(
+    model: str, *, read_hub: bool = True, gguf_file: str | None = None, **shared: Any
+) -> str | None:
     """Why Liger cannot run for ``model`` here, or ``None``: torch sees no CUDA device,
     liger-kernel is not importable (TRL's own check, floor 0.8.2, ``trl/import_utils.py:24``;
     transformers' floor of 0.3.0 would pass an install TRL's DPO and GRPO then refuse), or
@@ -1660,14 +1671,20 @@ def liger_unavailable(model: str, *, read_hub: bool = True, **shared: Any) -> st
     from transformers import AutoConfig
     from trl.import_utils import is_liger_kernel_available
 
-    from actuator.recipes.schema import hub_source
+    from actuator.recipes.schema import hub_source, is_gguf_source
 
     if not torch.cuda.is_available():
         return "torch sees no CUDA device here"
+    if is_gguf_source(model, gguf_file):
+        return (
+            "Liger kernels do not operate on packed GGUF weights "
+            "(native Triton GGUF kernels run instead)"
+        )
     if not is_liger_kernel_available():
         return f"liger-kernel >= 0.8.2 cannot be imported here: {install_command('cuda')}"
     from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 
+    _register_custom_models()
     source, revision = hub_source(model)
     local_only = {"local_files_only": True} if not read_hub else {}
     try:
@@ -1688,7 +1705,12 @@ def liger_unavailable(model: str, *, read_hub: bool = True, **shared: Any) -> st
 
 
 def padding_free_unavailable(
-    *, model: str, engine: str | None = None, read_hub: bool = True, **shared: Any
+    *,
+    model: str,
+    engine: str | None = None,
+    read_hub: bool = True,
+    gguf_file: str | None = None,
+    **shared: Any,
 ) -> str | None:
     """Why ``training.padding_free`` cannot run here, or ``None``: torch sees no CUDA device,
     or transformers' Hub-kernel loader cannot load :data:`PADDING_FREE_ATTENTION` (kernels
@@ -1725,9 +1747,9 @@ def padding_free_unavailable(
                 f"attention function can run, and it cannot run here: {why_not.rstrip('.')}."
             )
         problem = (
-            attention_model_problem(model, **shared)
+            attention_model_problem(model, gguf_file=gguf_file, **shared)
             if read_hub
-            else attention_model_problem(model, read_hub=False, **shared)
+            else attention_model_problem(model, read_hub=False, gguf_file=gguf_file, **shared)
         )
         if problem is not None:
             return (
@@ -2139,20 +2161,34 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
         return
 
     def vocabulary(
-        key: str, tokenizer_id: str, model_id: str, **shared: Any
+        key: str,
+        tokenizer_id: str,
+        model_id: str,
+        *,
+        is_student: bool = False,
+        **shared: Any,
     ) -> tuple[dict[str, int], int] | None:
         (tok, tok_rev), (cfg, cfg_rev) = hub_source(tokenizer_id), hub_source(model_id)
         tokenizers = loaders("distill", None)[1]  # text: rows with images are not distilled
         local_only = {"local_files_only": True} if not read_hub else {}
         try:  # a typo, or a model not cached while offline: the library's reason, by name
-            config = AutoConfig.from_pretrained(
-                cfg, revision=cfg_rev, **local_only, **shared
-            ).get_text_config()
-            vocab = tokenizers.from_pretrained(
-                tok, revision=tok_rev, **local_only, **shared
-            ).get_vocab()
+            if is_student:
+                config = _load_model_config(recipe, read_hub=read_hub).get_text_config()
+                vocab = _tokenizer(recipe, images=False, read_hub=read_hub).get_vocab()
+            else:
+                config = AutoConfig.from_pretrained(
+                    cfg, revision=cfg_rev, **local_only, **shared
+                ).get_text_config()
+                vocab = tokenizers.from_pretrained(
+                    tok, revision=tok_rev, **local_only, **shared
+                ).get_vocab()
         except OSError as exc:
-            if not read_hub:
+            if not read_hub or (
+                is_student
+                and _is_packed_gguf_recipe(recipe)
+                and recipe.gguf_file
+                and not Path(cfg).expanduser().exists()
+            ):
                 return None
             reason = " ".join(str(exc).split())
             raise FlowError(f"{key}: {model_id!r} cannot be read here ({reason}). Nothing was "
@@ -2162,7 +2198,9 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     # The student's loads take model_args' trust_remote_code, as _tokenizer's does; the
     # teacher's do not, since model_args describe the trained model.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-    student = vocabulary("model", recipe.tokenizer or recipe.model, recipe.model, **shared)
+    student = vocabulary(
+        "model", recipe.tokenizer or recipe.model, recipe.model, is_student=True, **shared
+    )
     if student is None:
         return
     for label, teacher_id in teachers_to_check:
@@ -2226,6 +2264,101 @@ def _refuse_image_rows(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
         )
 
 
+def _is_packed_gguf_recipe(recipe: ApplianceRecipe) -> bool:
+    """Whether ``recipe`` loads a packed GGUF model directly on CUDA."""
+    from actuator.recipes.schema import is_gguf_source
+
+    if recipe.trainer_settings.gguf_packed is False:
+        return False
+    return is_gguf_source(recipe.model, recipe.gguf_file)
+
+
+def _register_custom_models() -> None:
+    """Register clean-room in-tree model architectures (e.g. ``deepseek_v41``) lazily."""
+    try:
+        from actuator.adapters.trl.models.deepseek_v41 import register_deepseek_v41
+
+        register_deepseek_v41()
+    except ImportError:
+        pass
+
+
+def _resolve_gguf_local_source(
+    recipe: ApplianceRecipe, *, read_hub: bool = True, allow_download: bool = False
+) -> tuple[str, str | None]:
+    """Return ``(local_gguf_or_dir_path, repo_id_or_None)`` for a packed-GGUF recipe.
+
+    Preflight callers leave ``allow_download=False`` so multi-GB GGUF shards are never
+    downloaded before ``pipeline.download``.
+    """
+    from actuator.recipes.schema import hub_source
+
+    source, _revision = hub_source(recipe.model)
+    local = Path(source).expanduser()
+    if local.exists():
+        return str(local), None
+    if recipe.gguf_file and allow_download and read_hub:
+        from actuator.adapters.trl.methods import pinned_snapshot
+        from actuator.compress._gguf_contracts import expand_gguf_shard_patterns
+
+        snapshot = pinned_snapshot(
+            recipe.model,
+            expand_gguf_shard_patterns(recipe.gguf_file),
+            gguf_file=recipe.gguf_file,
+        )
+        return str(snapshot), source
+    return recipe.model, source
+
+
+def _install_device_move_guard() -> None:
+    """Ensure ``transformers.Trainer._move_model_to_device`` never calls ``.to("cuda")`` on
+    models with streamed/offloaded layers (idempotent one-time patch)."""
+    from transformers import Trainer
+
+    if getattr(Trainer, "_actuator_device_move_guarded", False):
+        return
+    orig_move = Trainer._move_model_to_device
+
+    def _guarded_move(self: Any, model: Any, device: Any) -> Any:
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        if getattr(model, "_actuator_prevent_device_move", False) or getattr(
+            base, "_actuator_prevent_device_move", False
+        ):
+            return model
+        return orig_move(self, model, device)
+
+    Trainer._move_model_to_device = _guarded_move
+    Trainer._actuator_device_move_guarded = True
+
+
+def _load_model_config(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Any:
+    """Unified GGUF-aware ``PretrainedConfig`` loader used across pre-load checks."""
+    from transformers import AutoConfig
+
+    from actuator.recipes.schema import hub_source
+
+    _register_custom_models()
+    shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+    if _is_packed_gguf_recipe(recipe):
+        from actuator.adapters.trl.fastpath.gguf_packed import load_gguf_model_config
+
+        # Preflight config inspection never downloads multi-GB GGUF shards: inspect local or
+        # already-cached shards only.
+        gguf_src, _repo_id = _resolve_gguf_local_source(
+            recipe, read_hub=read_hub, allow_download=False
+        )
+        return load_gguf_model_config(
+            gguf_src,
+            gguf_file=recipe.gguf_file,
+            tokenizer=recipe.tokenizer,
+            trust_remote_code=bool(shared.get("trust_remote_code", False)),
+            local_files_only=True,
+        )
+    source, revision = hub_source(recipe.model)
+    local_only = {"local_files_only": True} if not read_hub else {}
+    return AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
+
+
 def _refuse_quantized_base(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """A base model whose checkpoint is already quantized (its ``config.json`` carries a
     ``quantization_config``, as a Hub FP8 or GPTQ repository's does), refused before anything is
@@ -2277,6 +2410,9 @@ def _refuse_quantized_base(recipe: ApplianceRecipe, *, read_hub: bool = True) ->
     from actuator.recipes.pipeline import FlowError
     from actuator.recipes.schema import hub_source
 
+    if _is_packed_gguf_recipe(recipe):
+        return
+    _register_custom_models()
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     try:
@@ -2463,7 +2599,18 @@ def _refuse_assistant_only_loss(recipe: ApplianceRecipe, *, read_hub: bool = Tru
     if not recipe.trainer_settings.assistant_only_loss:
         return
     if read_hub:
-        tokenizer = _tokenizer(recipe, images=False)
+        try:
+            tokenizer = _tokenizer(recipe, images=False)
+        except OSError:
+            from actuator.recipes.schema import hub_source
+
+            if (
+                _is_packed_gguf_recipe(recipe)
+                and recipe.gguf_file
+                and not Path(hub_source(recipe.model)[0]).expanduser().exists()
+            ):
+                return
+            raise
         dataset = load_dataset_for(recipe)  # the rows as the trainer gets them
         _assistant_only_loss(recipe, tokenizer, dataset, refusal="Nothing was run.")
         return
@@ -2636,6 +2783,8 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
     # nf4 by name: the mlx engine's affine4 (the schema takes it on that engine alone) is
     # mlx-lm's own quantization, which needs neither CUDA nor bitsandbytes, and an mlx run is
     # asked here too wherever torch is installed beside mlx-lm.
+    from actuator.recipes.schema import offload_layers_active
+
     nf4 = recipe.quantization == "nf4"
     cuda_only = [
         name
@@ -2644,6 +2793,9 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             ("training.fp8_training", settings.fp8_training is not None),
             ("training.experts_in_4bit", settings.experts_in_4bit is True),
             ("training.ple_cpu_offload", settings.ple_cpu_offload is True),
+            ("training.offload_layers", offload_layers_active(settings.offload_layers)),
+            ("training.engram_offload", settings.engram_offload in ("gpu", "ram", "ssd")),
+            ("training.gguf_packed", _is_packed_gguf_recipe(recipe)),
             ("training.use_liger_kernel", settings.use_liger_kernel),
             ("training.padding_free", settings.padding_free),
             ("training.activation_offloading", settings.activation_offloading),
@@ -2671,7 +2823,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             raise FlowError(f"{label}: {exc} {extra} Nothing was run.") from None
     # The model's config reads take model_args' trust_remote_code, as _tokenizer's load does.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-    if read_hub and (
+    if read_hub and not _is_packed_gguf_recipe(recipe) and (
         settings.use_liger_kernel or (settings.padding_free and settings.engine == "actuator")
     ):
         # Surface gated/private/missing/offline Hub access failures cleanly through plain_error
@@ -2687,7 +2839,9 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             if plain_error(exc) is not None:
                 raise
     if settings.use_liger_kernel:
-        why_not = liger_unavailable(recipe.model, read_hub=read_hub, **shared)
+        why_not = liger_unavailable(
+            recipe.model, read_hub=read_hub, gguf_file=recipe.gguf_file, **shared
+        )
         if why_not:
             raise FlowError(
                 f"training.use_liger_kernel: {why_not}. Switch it off, or run where it can. "
@@ -2695,7 +2849,11 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             )
     if settings.padding_free and settings.engine != "unsloth":  # Unsloth brings its attention
         why_not = padding_free_unavailable(
-            engine=settings.engine, model=recipe.model, read_hub=read_hub, **shared
+            engine=settings.engine,
+            model=recipe.model,
+            read_hub=read_hub,
+            gguf_file=recipe.gguf_file,
+            **shared,
         )
         if why_not:
             raise FlowError(f"training.padding_free: {why_not} Nothing was run.")
@@ -2883,12 +3041,10 @@ def _output_head_module_ids(model: Any) -> set[int]:
     candidates: list[Any] = [model]
     get_base = getattr(model, "get_base_model", None)
     if callable(get_base):
-        try:
+        with contextlib.suppress(Exception):
             base = get_base()
             if base is not None:
                 candidates.append(base)
-        except Exception:  # noqa: BLE001
-            pass
     raw_base = getattr(model, "base_model", None)
     if raw_base is not None:
         candidates.append(raw_base)
@@ -3029,14 +3185,12 @@ def _enable_blackwell_qat_bias_grad(model: Any, scheme: str) -> int:
 
 def _cuda_sm_version() -> int | None:
     """Return the active CUDA GPU's integer SM capability (e.g. 89, 100, 120), or ``None``."""
-    try:
+    with contextlib.suppress(Exception):
         import torch
 
         if torch.cuda.is_available():
             major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
             return int(major) * 10 + int(minor)
-    except Exception:  # noqa: BLE001 - fall back to stdlib nvidia-smi detection
-        pass
     from actuator.recipes import hardware
 
     caps = hardware.detect().compute_caps_sm
@@ -3530,7 +3684,7 @@ def _set_expandable_segments(on: bool) -> None:
         torch._C._accelerator_setAllocatorSettings(value)
 
 
-def _nf4(recipe: ApplianceRecipe) -> Any:
+def _nf4(recipe: ApplianceRecipe, *, cpu_offload: bool = False) -> Any:
     """transformers' ``BitsAndBytesConfig`` for ``quantization: nf4``: the object TRL's QLoRA
     example builds (4-bit NormalFloat, double quantization), computing in the declared
     ``training.dtype`` (or ``sft.dtype``), else bfloat16. Under FSDP the 4-bit weights are
@@ -3549,6 +3703,7 @@ def _nf4(recipe: ApplianceRecipe) -> Any:
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=compute,
         **({"bnb_4bit_quant_storage": compute} if is_fsdp_enabled() else {}),
+        **({"llm_int8_enable_fp32_cpu_offload": True} if cpu_offload else {}),
     )
 
 
@@ -3629,11 +3784,14 @@ def _dequantized(recipe: ApplianceRecipe, *, read_hub: bool = True) -> dict[str,
     ``methods.build_method_trainer``'s KTO); the merge's base reads it off the base's own
     configuration (``methods.merge_onto_base``). Not by :func:`gather_sharded`, whose folder was
     written from the loaded, full-precision model."""
+    if _is_packed_gguf_recipe(recipe):
+        return {}
     from transformers import AutoConfig
 
     from actuator.adapters.loading import dequantized
     from actuator.recipes.schema import hub_source
 
+    _register_custom_models()
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     local_only = {"local_files_only": True} if not read_hub else {}
@@ -3645,11 +3803,14 @@ def _stored_4bit(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool:
     revision as :func:`_dequantized` reads it: its base trains held in 4 bits whether or not
     ``quantization:`` is declared. ``False`` where the configuration cannot be read here (the
     network, remote code), which the model's load then names."""
+    if _is_packed_gguf_recipe(recipe):
+        return False
     from transformers import AutoConfig
 
     from actuator.adapters.loading import stored_in_4bit
     from actuator.recipes.schema import hub_source
 
+    _register_custom_models()
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     local_only = {"local_files_only": True} if not read_hub else {}
@@ -3806,7 +3967,7 @@ def build_trainer(
     engine = settings.engine or "trl"
     kind = recipe.transform.kind
     images = _images(recipe)
-    tokenizer = _tokenizer(recipe, images=images)
+    tokenizer = _tokenizer(recipe, images=images, allow_gguf_download=True)
     harness = kind == "grpo" and trains_on_harness(recipe)
     defer_model_load = harness and not uses_harness_sleep_wake(recipe)
     if defer_model_load:
@@ -3825,6 +3986,8 @@ def build_trainer(
     else:
         model = _load_model(recipe, tokenizer, images=images)
         keep_router = _loaded_router_config(model)
+    if getattr(model, "_actuator_prevent_device_move", False):
+        _install_device_move_guard()
     tasks = trains_on_tasks(recipe)
     managed_env = (trains_on_managed_env(recipe) or harness) and recipe.transform.dataset is None
     dataset = None if (tasks or managed_env) else load_dataset_for(recipe)
@@ -3935,6 +4098,15 @@ def build_trainer(
         if settings.fp8_training is not None:
             trainer.add_callback(_fp8_restore_callback())
         keep_router(trainer)
+        from actuator.adapters.trl.methods import install_packed_gguf_loss
+        from actuator.recipes.schema import offload_layers_active
+
+        base_for_meta = (
+            trainer.model.get_base_model()
+            if hasattr(trainer.model, "get_base_model")
+            else trainer.model
+        )
+        gguf_manifest = getattr(base_for_meta, "_actuator_gguf_manifest", None)
         trainer.actuator_engine = engine
         trainer.actuator_trainer_args = tuple(recipe.trainer_args)
         trainer.actuator_lora_args = tuple(recipe.lora_args)
@@ -3950,6 +4122,15 @@ def build_trainer(
             "experts_in_4bit": settings.experts_in_4bit,
             "moe_chunk_size": settings.moe_chunk_size,
             "ple_cpu_offload": settings.ple_cpu_offload,
+            "gguf_packed": _is_packed_gguf_recipe(recipe),
+            "offload_layers": settings.offload_layers,
+            "engram_offload": settings.engram_offload,
+            "vram_limit_gb": settings.vram_limit_gb,
+            **(
+                {"gguf_quant_summary": gguf_manifest.quant_summary}
+                if gguf_manifest is not None and gguf_manifest.quant_summary
+                else {}
+            ),
             **(
                 {"trsd": dict(trainer.actuator_trsd)}
                 if isinstance(getattr(trainer, "actuator_trsd", None), Mapping)
@@ -3974,10 +4155,46 @@ def build_trainer(
             trainer.actuator_moe_chunk = patch_chunked_moe_mlp(
                 trainer.model, chunk_size=int(settings.moe_chunk_size)
             )
+        # Install fastpath BEFORE install_layer_stream so fastpath parts never inspect 0-byte
+        # unbound streamed tensors.
         if engine == "actuator":
             from actuator.adapters.trl.fastpath import install
 
             install(trainer, recipe)
+        install_packed_gguf_loss(trainer, trainer.model)
+        if (
+            offload_layers_active(settings.offload_layers)
+            and engine != "unsloth"
+            and appliance_device(recipe) == "cuda"
+        ):
+            import torch
+            from transformers.integrations import is_fsdp_enabled
+
+            if torch.cuda.is_available() and not is_fsdp_enabled():
+                from actuator.adapters.trl.fastpath.layer_stream import install_layer_stream
+
+                base_mod = (
+                    trainer.model.get_base_model()
+                    if hasattr(trainer.model, "get_base_model")
+                    else trainer.model
+                )
+                exec_dev = getattr(
+                    base_mod, "_actuator_execution_device", f"cuda:{torch.cuda.current_device()}"
+                )
+                vram_lim = getattr(base_mod, "_actuator_vram_limit_bytes", None)
+                tier_specs = getattr(base_mod, "_actuator_tier_specs", None)
+                lora_params = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
+                install_layer_stream(
+                    trainer.model,
+                    offload_layers=settings.offload_layers,
+                    device=exec_dev,
+                    vram_limit_bytes=vram_lim,
+                    tier_specs=tier_specs,
+                    seq_len=int(settings.max_length or 2048),
+                    batch_size=int(settings.per_device_train_batch_size or 1),
+                    lora_params=lora_params,
+                )
+                trainer.actuator_layer_stream = True
     except Exception as exc:
         workdir.cleanup()
         # PEFT failing to apply the run's own adapter: TRL's trainers do it with get_peft_model, and
@@ -4021,6 +4238,118 @@ def train_kwargs(recipe: ApplianceRecipe) -> dict[str, Any]:
     return {"resume_from_checkpoint": str(path)} if path else {}
 
 
+def _quantize_streamed_nf4_layerwise(
+    model: Any,
+    recipe: ApplianceRecipe,
+    exec_dev: Any,
+    *,
+    quantize_linears: bool = True,
+    quantize_experts: bool = True,
+) -> None:
+    """Quantize decoder-layer ``nn.Linear`` (and optional 3D MoE expert parameters) of a
+    CPU-loaded HF model into bitsandbytes 4-bit NF4 one layer at a time on ``exec_dev`` and move
+    the quantized 4-bit payloads + ``quant_state`` back to CPU before :func:`install_layer_stream`.
+
+    Peak GPU allocation stays at ~1 layer (~50-200 MiB) with zero ``accelerate`` meta-tensor hooks.
+    """
+    import bitsandbytes as bnb
+    import torch
+
+    from actuator.adapters.trl.fastpath.layer_stream import _discover_decoder_layers
+
+    dtype = recipe.trainer_settings.dtype
+    compute = getattr(torch, dtype) if dtype is not None else torch.bfloat16
+    output_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    skip_ids: set[int] = {id(output_emb)} if output_emb is not None else set()
+
+    replace_parameter_4bit = None
+
+    layers = _discover_decoder_layers(model)
+    for layer in layers:
+        if quantize_linears:
+            # Collect linear children first so setattr does not mutate during iteration.
+            linear_targets: list[tuple[Any, str, torch.nn.Linear]] = []
+            for parent in layer.modules():
+                for child_name, child in list(parent.named_children()):
+                    if (
+                        isinstance(child, torch.nn.Linear)
+                        and not isinstance(child, bnb.nn.Linear4bit)
+                        and id(child) not in skip_ids
+                    ):
+                        linear_targets.append((parent, child_name, child))
+
+            for parent, child_name, child in linear_targets:
+                has_bias = child.bias is not None
+                lin4 = bnb.nn.Linear4bit(
+                    child.in_features,
+                    child.out_features,
+                    bias=has_bias,
+                    compute_dtype=compute,
+                    compress_statistics=True,
+                    quant_type="nf4",
+                )
+                lin4.weight = bnb.nn.Params4bit(
+                    child.weight.data.detach().cpu(),
+                    requires_grad=False,
+                    quant_type="nf4",
+                    compress_statistics=True,
+                )
+                if has_bias and child.bias is not None:
+                    lin4.bias = torch.nn.Parameter(
+                        child.bias.data.detach().to(device="cpu", dtype=compute),
+                        requires_grad=False,
+                    )
+                lin4.to(exec_dev)
+                lin4.weight.data = lin4.weight.data.to("cpu")
+                qstate = getattr(lin4.weight, "quant_state", None)
+                if qstate is not None and hasattr(qstate, "to"):
+                    qstate.to("cpu")
+                if lin4.bias is not None:
+                    lin4.bias.data = lin4.bias.data.to("cpu")
+                setattr(parent, child_name, lin4)
+                child.weight.data = torch.empty(0, device="cpu")
+                if child.bias is not None:
+                    child.bias.data = torch.empty(0, device="cpu")
+
+        if quantize_experts:
+            for sub_name, sub_mod in list(layer.named_modules()):
+                for p_name, param in list(sub_mod.named_parameters(recurse=False)):
+                    full_name = f"{sub_name}.{p_name}" if sub_name else p_name
+                    if not _expert(full_name, param):
+                        continue
+                    if replace_parameter_4bit is None:
+                        from bitsandbytes.nn.parametrize import (
+                            replace_parameter_4bit as _rep4,
+                        )
+
+                        replace_parameter_4bit = _rep4
+                    param.data = param.data.to(exec_dev)
+                    replace_parameter_4bit(
+                        sub_mod,
+                        p_name,
+                        compress_statistics=True,
+                        quant_type="nf4",
+                    )
+                    # Move the newly parametrized 4-bit storage and quant_state back to CPU.
+                    for new_p in sub_mod.parameters(recurse=True):
+                        if new_p.device != torch.device("cpu"):
+                            new_p.data = new_p.data.to("cpu")
+                        qs = getattr(new_p, "quant_state", None)
+                        if qs is not None and hasattr(qs, "to"):
+                            qs.to("cpu")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if quantize_linears:
+        from transformers.quantizers import AutoHfQuantizer
+
+        qcfg = _nf4(recipe)
+        model.is_loaded_in_4bit = True
+        model.is_quantized = True
+        model.config.quantization_config = qcfg
+        model.hf_quantizer = AutoHfQuantizer.from_config(qcfg)
+
+
 def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any:
     """The TRL and actuator engines' model: the class ``loading.loaders`` gives the run
     (:func:`_classes`: a reward model's one-score head, else the causal language model, with
@@ -4062,9 +4391,68 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     import torch
     from transformers.integrations import is_fsdp_enabled
 
-    from actuator.recipes.schema import hub_source
+    from actuator.recipes import hardware
+    from actuator.recipes.schema import hub_source, offload_layers_active
 
+    _register_custom_models()
     settings = recipe.trainer_settings
+    vram_limit_bytes: int | None = None
+    vram_cap_gib = hardware.vram_limit_gib(settings.vram_limit_gb)
+    if vram_cap_gib is not None and torch.cuda.is_available() and appliance_device(recipe) == "cuda":
+        from actuator.adapters.trl.fastpath.layer_stream import apply_vram_limit
+
+        vram_limit_bytes = apply_vram_limit(vram_cap_gib, device=torch.cuda.current_device())
+
+    if _is_packed_gguf_recipe(recipe):
+        from actuator.adapters.trl.fastpath.frozen_tables import install_frozen_tables
+        from actuator.adapters.trl.fastpath.gguf_packed import (
+            install_packed_gguf_experts,
+            load_packed_gguf_model,
+        )
+
+        shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+        gguf_src, repo_id = _resolve_gguf_local_source(
+            recipe, read_hub=True, allow_download=True
+        )
+        exec_device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
+        if settings.dtype is not None:
+            compute_dtype = getattr(torch, settings.dtype)
+        elif torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+            compute_dtype = torch.bfloat16
+        else:
+            compute_dtype = torch.float16
+        gguf_attn = None
+        if settings.engine == "actuator":
+            from actuator.adapters.trl.fastpath import attention_implementation
+
+            gguf_attn = attention_implementation(recipe)
+        model, manifest, tier_specs = load_packed_gguf_model(
+            gguf_src,
+            gguf_file=recipe.gguf_file,
+            device=exec_device,
+            compute_dtype=compute_dtype,
+            offload_layers=settings.offload_layers or "none",
+            engram_offload=settings.engram_offload or "auto",
+            vram_limit_bytes=vram_limit_bytes,
+            trust_remote_code=bool(shared.get("trust_remote_code", False)),
+            repo_id=repo_id,
+            attn_implementation=gguf_attn,
+        )
+        install_packed_gguf_experts(model)
+        model._actuator_gguf_manifest = manifest
+        model._actuator_tier_specs = tier_specs
+        model._actuator_execution_device = exec_device
+        model._actuator_vram_limit_bytes = vram_limit_bytes
+        model._actuator_prevent_device_move = True
+        install_frozen_tables(
+            model,
+            mode=settings.engram_offload or "auto",
+            device=exec_device,
+            tier_specs=tier_specs,
+            vram_limit_bytes=vram_limit_bytes,
+        )
+        return model
+
     unpack = _dequantized(recipe)
     options = {**_model_options(recipe), **unpack}
     stored_4bit = _stored_4bit(recipe)
@@ -4073,6 +4461,12 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
         explicit_experts if explicit_experts is not None else (recipe.quantization is not None)
     )
     experts = bool(want_experts) and not stored_4bit and not is_fsdp_enabled()
+    streamed = (
+        offload_layers_active(settings.offload_layers)
+        and not is_fsdp_enabled()
+        and appliance_device(recipe) == "cuda"
+        and torch.cuda.is_available()
+    )
     ple_offload_active = (
         settings.ple_cpu_offload is True
         and not is_fsdp_enabled()
@@ -4093,12 +4487,43 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
             trust_remote_code=bool(shared.get("trust_remote_code", False)),
         )
         options.update(ple_kwargs)
-    if recipe.quantization is not None and not stored_4bit:
+    streamed_cpu_load = False
+    streamed_layerwise_nf4 = False
+    streamed_auto_map = False
+    if streamed and "device_map" not in options:
+        if not stored_4bit and not unpack:
+            # Load standard HF checkpoints cleanly on CPU with zero accelerate hooks so
+            # bitsandbytes never hits meta-tensor dispatch crashes and GPU peak stays tiny
+            # before install_layer_stream() packs streamed layers.
+            options["device_map"] = {"": "cpu"}
+            streamed_cpu_load = True
+            streamed_layerwise_nf4 = recipe.quantization is not None
+        elif stored_4bit or experts:
+            from actuator.adapters.trl.fastpath.frozen_tables import _available_host_ram_bytes
+
+            target_idx = torch.cuda.current_device()
+            gpu_total_bytes = (
+                vram_limit_bytes
+                if vram_limit_bytes is not None
+                else int(torch.cuda.mem_get_info(target_idx)[1])
+            )
+            gpu_budget_mib = max(512, int((gpu_total_bytes * 0.75) // (1024**2)))
+            ram_budget_gib = max(4, int((_available_host_ram_bytes() * 0.85) // (1024**3)))
+            max_mem: dict[int | str, str] = {
+                i: "0MiB" for i in range(torch.cuda.device_count()) if i != target_idx
+            }
+            max_mem[target_idx] = f"{gpu_budget_mib}MiB"
+            max_mem["cpu"] = f"{ram_budget_gib}GiB"
+            options["device_map"] = "auto"
+            options["max_memory"] = max_mem
+            streamed_auto_map = True
+    if recipe.quantization is not None and not stored_4bit and not streamed_layerwise_nf4:
         if "quantization_config" not in options:
             # No device_map: transformers' bitsandbytes quantizer then places the whole model
             # on the current CUDA device (quantizer_bnb_4bit.py `update_device_map`), the one
-            # device the appliance trains on.
-            options["quantization_config"] = _nf4(recipe)
+            # device the appliance trains on. With streamed offload, enable CPU overflow so large
+            # models never OOM during from_pretrained before install_layer_stream runs.
+            options["quantization_config"] = _nf4(recipe, cpu_offload=streamed_auto_map)
         elif experts and "device_map" not in options:  # MXFP4, unpacked: its experts held in 4 bits on the training device
             options["device_map"] = {"": torch.cuda.current_device()}
     elif experts and "device_map" not in options and torch.cuda.is_available():
@@ -4124,9 +4549,49 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
 
         packs = getattr(fastpath, "packs_experts", None)
         packing = packed_mxfp4() if packs is not None and packs(recipe) else None
-    holding = _experts_in_4bit() if experts and packing is None else contextlib.nullcontext()
+    holding = (
+        _experts_in_4bit()
+        if experts and packing is None and not streamed_cpu_load
+        else contextlib.nullcontext()
+    )
     with packing or holding:
         model = loader.from_pretrained(source, revision=revision, **options)
+    if streamed_layerwise_nf4 or (streamed_cpu_load and experts and packing is None):
+        _quantize_streamed_nf4_layerwise(
+            model,
+            recipe,
+            torch.device("cuda", torch.cuda.current_device()),
+            quantize_linears=streamed_layerwise_nf4,
+            quantize_experts=experts and packing is None,
+        )
+    if streamed_auto_map or streamed_cpu_load:
+        try:
+            from accelerate.hooks import remove_hook_from_module
+
+            remove_hook_from_module(model, recurse=True)
+        except ImportError:
+            pass
+        if hasattr(model, "hf_device_map"):
+            try:
+                delattr(model, "hf_device_map")
+            except Exception:
+                pass
+        from actuator.adapters.trl.fastpath.layer_stream import _discover_decoder_layers
+
+        exec_dev = torch.device("cuda", torch.cuda.current_device())
+        layer_mod_ids: set[int] = set()
+        for layer in _discover_decoder_layers(model):
+            for sub in layer.modules():
+                layer_mod_ids.add(id(sub))
+        for mod in model.modules():
+            if id(mod) in layer_mod_ids or getattr(mod, "_actuator_frozen_table", False):
+                continue
+            for _p_name, param in list(mod.named_parameters(recurse=False)):
+                if param is not None and not param.is_meta and param.device != exec_dev:
+                    param.data = param.data.to(exec_dev)
+            for b_name, buf in list(mod.named_buffers(recurse=False)):
+                if buf is not None and not buf.is_meta and buf.device != exec_dev:
+                    mod._buffers[b_name] = buf.to(exec_dev)
     from actuator.adapters.loading import bind_hybrid_kernels
 
     bind_hybrid_kernels(model)
@@ -4169,10 +4634,29 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
         or experts
         or ("device_map" in options)
     )
-    if settings.device is not None and not held_4bit and not is_fsdp_enabled():
+    if streamed:
+        exec_device = f"cuda:{torch.cuda.current_device()}"
+        model._actuator_execution_device = exec_device
+        model._actuator_vram_limit_bytes = vram_limit_bytes
+        model._actuator_prevent_device_move = True
+    elif settings.device is not None and not held_4bit and not is_fsdp_enabled():
         model.to(settings.device)
         if getattr(model, "use_kernels", False) and hasattr(model, "set_use_kernels"):
             model.set_use_kernels(True)
+    if (
+        settings.engram_offload not in (None, "none")
+        and not is_fsdp_enabled()
+        and appliance_device(recipe) == "cuda"
+        and torch.cuda.is_available()
+    ):
+        from actuator.adapters.trl.fastpath.frozen_tables import install_frozen_tables
+
+        install_frozen_tables(
+            model,
+            mode=settings.engram_offload,
+            device=f"cuda:{torch.cuda.current_device()}",
+            vram_limit_bytes=vram_limit_bytes,
+        )
     template = template_source(recipe)
     if template is not None:
         from trl import clone_chat_template
@@ -4207,7 +4691,13 @@ def _output_dir(recipe: ApplianceRecipe, run_dir: Path | None, scratch: str) -> 
     return folder or scratch
 
 
-def _tokenizer(recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True) -> Any:
+def _tokenizer(
+    recipe: ApplianceRecipe,
+    *,
+    images: bool,
+    read_hub: bool = True,
+    allow_gguf_download: bool = False,
+) -> Any:
     """The run's tokenizer (``tokenizer:``, else the model's, at its pinned revision), its pad
     token the end-of-sequence token where the checkpoint names none; with ``images``
     (:func:`_images`) the processor that encodes the model's images and text, in its place
@@ -4224,11 +4714,26 @@ def _tokenizer(recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True) 
     from actuator.adapters.loading import loaders
     from actuator.recipes.schema import hub_source
 
-    source, revision = hub_source(recipe.tokenizer or recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     local_only = {"local_files_only": True} if not read_hub else {}
-    _, encoder = _classes(recipe, images=images, read_hub=read_hub)
-    tokenizer = encoder.from_pretrained(source, revision=revision, **local_only, **shared)
+    if _is_packed_gguf_recipe(recipe):
+        from actuator.adapters.trl.fastpath.gguf_packed import load_gguf_tokenizer
+
+        gguf_src, _repo_id = _resolve_gguf_local_source(
+            recipe, read_hub=read_hub, allow_download=allow_gguf_download
+        )
+        gguf_local_only = (not read_hub) if (allow_gguf_download or recipe.tokenizer) else True
+        tokenizer = load_gguf_tokenizer(
+            gguf_src,
+            gguf_file=recipe.gguf_file,
+            tokenizer=recipe.tokenizer,
+            trust_remote_code=bool(shared.get("trust_remote_code", False)),
+            local_files_only=gguf_local_only,
+        )
+    else:
+        source, revision = hub_source(recipe.tokenizer or recipe.model)
+        _, encoder = _classes(recipe, images=images, read_hub=read_hub)
+        tokenizer = encoder.from_pretrained(source, revision=revision, **local_only, **shared)
     text = getattr(tokenizer, "tokenizer", tokenizer) if images else tokenizer
     if text.pad_token is None:
         text.pad_token = text.eos_token
@@ -5035,6 +5540,11 @@ def discard_scratch(trainer: Any) -> None:
     from actuator.adapters.trl.progress import ROWS
 
     model = getattr(trainer, "model", None)
+    if model is not None and getattr(trainer, "actuator_layer_stream", False):
+        with contextlib.suppress(Exception):
+            from actuator.adapters.trl.fastpath.layer_stream import uninstall_layer_stream
+
+            uninstall_layer_stream(model)
     if model is not None and getattr(trainer, "actuator_moe_chunk", None) is not None:
         from actuator.adapters.trl.fastpath import unpatch_chunked_moe_mlp
 
@@ -5352,7 +5862,7 @@ def _prepare_circuit_breaker(recipe: ApplianceRecipe) -> tuple[Any, Any, Any, li
     )
     from actuator.adapters.trl.methods import peft_config_for
 
-    tokenizer = _tokenizer(recipe, images=False)
+    tokenizer = _tokenizer(recipe, images=False, allow_gguf_download=True)
     base_model = _load_model(recipe, tokenizer, images=False)
 
     settings = recipe.trainer_settings
@@ -5562,10 +6072,31 @@ def run_single_process(
     is_processor = hasattr(tokenizer, "tokenizer")
     text_tok = tokenizer.tokenizer if is_processor else tokenizer
     processor = tokenizer if is_processor else None
-    eval_batch = recipe.evaluation.batch if recipe.evaluation is not None else 4
-    canary_batch = recipe.evaluation.batch if recipe.evaluation is not None else 16
+    from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
+    from actuator.recipes.schema import offload_layers_active
+
+    streamed_eval = is_layer_streamed(trainer.model) or offload_layers_active(
+        recipe.trainer_settings.offload_layers
+    )
+    declared_eval_batch = (
+        recipe.evaluation.batch_size if recipe.evaluation is not None else None
+    )
+    eval_batch = (
+        declared_eval_batch
+        if declared_eval_batch is not None
+        else (1 if streamed_eval else (recipe.evaluation.batch if recipe.evaluation is not None else 4))
+    )
+    canary_batch = (
+        declared_eval_batch
+        if declared_eval_batch is not None
+        else (1 if streamed_eval else (recipe.evaluation.batch if recipe.evaluation is not None else 16))
+    )
     effective_reward = _effective_reward(recipe)
     reading = run_profile(trainer.model, recipe.run.seed)
+    if declared_eval_batch is None and streamed_eval:
+        from dataclasses import replace
+
+        reading = replace(reading, batch_size=1)
     numerics = {"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch}
 
     baseline_heldout = None
@@ -6073,6 +6604,10 @@ def _save_single_process_artifact(
 ) -> dict[str, Any]:
     """Save adapter or merged/full weights from the unified single-process run."""
     model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper=False)
+    base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    gguf_manifest = getattr(base_model, "_actuator_gguf_manifest", None) or getattr(
+        model, "_actuator_gguf_manifest", None
+    )
     base: dict[str, Any] = {
         "performed": False,
         "formats": [],
@@ -6080,10 +6615,20 @@ def _save_single_process_artifact(
         "blocked": gate.blocks_export,
     }
 
+    def _maybe_write_manifest(dest_dir: Path) -> None:
+        if gguf_manifest is not None:
+            from actuator.compress._gguf_contracts import write_gguf_base_manifest
+
+            write_gguf_base_manifest(dest_dir, gguf_manifest)
+
+    def _save_with_manifest(pair: tuple[Any, Any], dest_dir: Path) -> None:
+        save_model_and_tokenizer(pair, dest_dir)
+        _maybe_write_manifest(dest_dir)
+
     if gate.blocks_export:
         kept_dir = run_dir / (adapter_dir_name if recipe.lora is not None else scored_export_name)
         report = export_backend_native(
-            (model, tokenizer), kept_dir, exporter=save_model_and_tokenizer
+            (model, tokenizer), kept_dir, exporter=_save_with_manifest
         )
         base["kept"] = report.as_dict()
         base["note"] = (
@@ -6092,10 +6637,49 @@ def _save_single_process_artifact(
         )
         return base
 
+    if recipe.lora is not None and export_mode == "lora-gguf":
+        from actuator.actuators.export import export_lora_gguf
+
+        adapter_target = run_dir / export_adapter_dir_name
+        adapter_report = export_backend_native(
+            (model, tokenizer), adapter_target, exporter=_save_with_manifest
+        )
+        lora_dtype = (
+            getattr(recipe.export, "lora_dtype", "q8_0") if recipe.export is not None else "q8_0"
+        )
+        gguf_out_dir = run_dir / "export-lora-gguf"
+        gguf_out_dir.mkdir(parents=True, exist_ok=True)
+        gguf_out_path = gguf_out_dir / f"adapter-{lora_dtype}.gguf"
+        base_gguf = (
+            gguf_manifest.base_gguf_paths[0]
+            if gguf_manifest is not None and gguf_manifest.base_gguf_paths
+            else None
+        )
+        gguf_report = export_lora_gguf(
+            adapter_target,
+            gguf_out_path,
+            manifest=gguf_manifest,
+            base_gguf=base_gguf,
+            lora_dtype=lora_dtype,
+        )
+        base.update(gguf_report.as_dict())
+        base["adapter_path"] = str(adapter_target)
+        base["adapter_digest"] = adapter_report.digest
+        base["lora_gguf_path"] = gguf_report.path
+        base["lora_dtype"] = lora_dtype
+        base["performed"] = True
+        base["formats"] = ["lora-gguf", "adapter"]
+        base["note"] = (
+            f"saved GGUF LoRA adapter ({lora_dtype}) at {gguf_report.path}; "
+            f"identity {gguf_report.digest} "
+            f"(PEFT adapter + base manifest at {adapter_target})."
+        )
+        return base
+
     if recipe.lora is not None and export_mode == "adapter":
         target = run_dir / export_adapter_dir_name
         report = export_backend_native(
-            (model, tokenizer), target, exporter=save_model_and_tokenizer
+            (model, tokenizer), target, exporter=_save_with_manifest
         )
         base.update(report.as_dict())
         base["performed"] = True
@@ -6108,7 +6692,21 @@ def _save_single_process_artifact(
 
     # Full fine-tuning OR explicit export_mode="merged".
     if recipe.lora is not None:
-        save_model_and_tokenizer((model, tokenizer), run_dir / adapter_dir_name)
+        _save_with_manifest((model, tokenizer), run_dir / adapter_dir_name)
+        if gguf_manifest is not None:
+            target = run_dir / export_adapter_dir_name
+            report = export_backend_native(
+                (model, tokenizer), target, exporter=_save_with_manifest
+            )
+            base.update(report.as_dict())
+            base["performed"] = True
+            base["formats"] = ["adapter"]
+            base["note"] = (
+                f"saved packed-GGUF LoRA adapter at {report.path} (16-bit merge is unavailable "
+                f"without a 16-bit base; run `actuator export {report.path} --lora-gguf --out <dir>` "
+                "or `--export lora-gguf` for a llama.cpp --lora GGUF adapter)."
+            )
+            return base
         held4 = (
             recipe.quantization is not None
             or getattr(model, "is_loaded_in_4bit", False)

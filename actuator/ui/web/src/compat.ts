@@ -56,6 +56,31 @@ const FINDINGS: Record<string, { says: string; remedies?: RemedyItem[] }> = {
   vocab_trim_requires_gguf: { says: "Trimming unused words works on GGUF files only." },
   vocab_trim_after_quantization: { says: "Unused words are trimmed from a file made smaller, never from a full-size one." },
   vocab_trim_hashed_ple: { says: "This model's unused words cannot be trimmed: it looks words up by their numbers inside its layers." },
+  gguf_requires_lora: {
+    says: "Packed GGUF training requires a LoRA adapter; full fine-tuning is not supported on quantized GGUF weights.",
+    remedies: [{ set: { full_finetuning: false } }],
+  },
+  gguf_fp8_incompatible: {
+    says: "FP8 training requires 16-bit base weights and cannot be combined with a packed GGUF model.",
+  },
+  gguf_qat_incompatible: {
+    says: "Quantization-aware training requires 16-bit base weights and cannot be combined with a packed GGUF model.",
+  },
+  gguf_merged_export_incompatible: {
+    says: "Saving a merged 16-bit model is not available when training on a packed GGUF base. Save a GGUF LoRA adapter or standard adapter instead.",
+    remedies: [{ set: { export: "lora-gguf" } }, { set: { export: "adapter" } }],
+  },
+  gguf_mutating_lora_init_incompatible: {
+    says: "Base-mutating LoRA initialization cannot run on frozen packed GGUF base weights. Use standard LoRA initialization.",
+  },
+  offload_layers_requires_grad_ckpt: {
+    says: "Layer offloading requires gradient checkpointing to stay enabled so streamed layers compute exact gradients.",
+    remedies: [{ set: { gradient_checkpointing: true } }, { set: { offload_layers: "none" } }],
+  },
+  offload_layers_fsdp_incompatible: {
+    says: "Layer offloading streams layers on a single GPU and cannot be combined with multi-GPU FSDP2 sharding.",
+    remedies: [{ set: { offload_layers: "none" } }],
+  },
 };
 
 /** A finding in the screens' words; the check's own sentence where its code has none. */

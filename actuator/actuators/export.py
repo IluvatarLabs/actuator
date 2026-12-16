@@ -41,6 +41,7 @@ __all__ = [
     "export_gguf",
     "export_harness_bundle",
     "export_harness_patch",
+    "export_lora_gguf",
     "export_mlx",
     "inspect_artifact",
 ]
@@ -296,6 +297,96 @@ def export_gguf(
         target,
         format_name="gguf",
         exporter_name=converter_name or _callable_name(converter),
+        invoke=invoke,
+        validate=validate,
+    )
+
+
+def export_lora_gguf(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    manifest: Any = None,
+    base_gguf: str | Path | None = None,
+    lora_dtype: str = "q8_0",
+    converter: Callable[..., Any] | None = None,
+    converter_name: str | None = None,
+) -> ExportArtifact:
+    """Export a PEFT LoRA adapter directly to a validated ``llama.cpp --lora`` GGUF file.
+
+    Uses :func:`actuator.compress.lora_gguf.export_peft_to_lora_gguf` by default (zero 16-bit
+    base model, zero ``llama.cpp`` git clone) and verifies GGUF magic, v2/v3 header,
+    ``tensor_count >= 1``, ``general.type == "adapter"``, and ``adapter.type == "lora"`` before
+    publishing atomically.
+    """
+    from actuator.compress._gguf_io import kv_get, read_gguf_header
+    from actuator.compress.lora_gguf import export_peft_to_lora_gguf
+    from actuator.errors import ActuatorRefusal
+
+    target = Path(destination)
+    if target.suffix.lower() != ".gguf":
+        raise ExportRefused("GGUF LoRA export destination must end in .gguf")
+    if converter is not None and not callable(converter):
+        raise ExportRefused("GGUF LoRA converter must be callable")
+
+    active_converter = converter or export_peft_to_lora_gguf
+    resolved_exporter = converter_name or _callable_name(active_converter)
+
+    def invoke(path: Path) -> None:
+        if converter is not None:
+            converter(source, path, lora_dtype=lora_dtype)
+        else:
+            export_peft_to_lora_gguf(
+                source,
+                path,
+                manifest=manifest,
+                base_gguf=base_gguf,
+                lora_dtype=lora_dtype,
+            )
+
+    def validate(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            raise ExportRefused(f"the GGUF LoRA converter produced no file at {path}")
+        try:
+            header = read_gguf_header(path)
+        except (ActuatorRefusal, EOFError, ValueError, OSError) as exc:
+            raise ExportRefused(f"GGUF LoRA output failed header validation: {exc}") from exc
+        if header.version not in (2, 3):
+            raise ExportRefused(
+                f"GGUF LoRA output declares unsupported GGUF version {header.version}"
+            )
+        if header.tensor_count < 1:
+            raise ExportRefused("GGUF LoRA output declares no tensors")
+        general_type = kv_get(header, "general.type")
+        if general_type != "adapter":
+            raise ExportRefused(
+                f"GGUF LoRA output must declare general.type='adapter', got {general_type!r}"
+            )
+        adapter_type = kv_get(header, "adapter.type")
+        if adapter_type != "lora":
+            raise ExportRefused(
+                f"GGUF LoRA output must declare adapter.type='lora', got {adapter_type!r}"
+            )
+        arch = kv_get(header, "general.architecture")
+        if not isinstance(arch, str) or not arch.strip():
+            raise ExportRefused("GGUF LoRA output is missing non-empty general.architecture")
+        alpha = kv_get(header, "adapter.lora.alpha")
+        return {
+            "artifact_kind": "file",
+            "gguf_version": header.version,
+            "tensor_count": header.tensor_count,
+            "metadata_kv_count": header.kv_count,
+            "architecture": arch,
+            "general_type": general_type,
+            "adapter_type": adapter_type,
+            "lora_alpha": float(alpha) if alpha is not None else None,
+            "lora_dtype": str(lora_dtype).strip().lower(),
+        }
+
+    return _publish(
+        target,
+        format_name="lora-gguf",
+        exporter_name=resolved_exporter,
         invoke=invoke,
         validate=validate,
     )

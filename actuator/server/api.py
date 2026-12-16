@@ -363,7 +363,7 @@ each request that needs it is refused before any process starts, with code `engi
 facts `{"engine", "for"}` and remedies `[{"addon": "engine"}, {"command": "pip install ..."}]` \
 (pip's line for the extras this computer's engine needs, in the form of the README's install \
 line): every run (`recipe`, `pipeline`, `train`, `resume`, `search`), `eval`, `merge`, \
-`abliterate`, `convert`, `steer`, `diff`, `data-filter`, every `export` but the adapter's, \
+`abliterate`, `convert`, `steer`, `diff`, `data-filter`, every `export` but the adapter's and direct GGUF LoRA's, \
 `data-validate` with a `model`, \
 `generate` with the `transformers` backend, the training preview, chat, and the Hugging Face \
 sign-in and Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The add-on's \
@@ -2278,7 +2278,8 @@ def _learn_model_meta(key: tuple[str, bool]) -> dict[str, Any]:
 
 
 def _preview_hub_models(body: dict[str, Any]) -> list[str]:
-    """Remote Hub model ids named in a train preview request (local directories excluded)."""
+    """Remote Hub model ids named in a train preview request (local directories and ``.gguf`` files
+    excluded)."""
     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
     raw = (
         body.get("model"),
@@ -2293,7 +2294,13 @@ def _preview_hub_models(body: dict[str, Any]) -> list[str]:
         if not isinstance(item, str) or not item.strip():
             continue
         spec = item.strip()
-        if spec in found or Path(spec).expanduser().is_dir():
+        candidate = Path(spec).expanduser()
+        if (
+            spec in found
+            or candidate.is_dir()
+            or candidate.is_file()
+            or spec.lower().endswith(".gguf")
+        ):
             continue
         found.append(spec)
     return found
@@ -2640,8 +2647,10 @@ def _build_cli_command(source_display: str, flags: list[str]) -> str:
 
 def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -> None:
     """Run ``compat.validate_block("train", ...)`` when ``qat_scheme``, ``qat_warmup_steps``,
-    ``fp8_training``, or ``quantization`` is active so Studio surfaces structured compatibility
-    refusals or caveat notes pre-run."""
+    ``fp8_training``, ``quantization``, packed GGUF inputs, or 3-tier layer/engram offloading are
+    active so Studio surfaces structured compatibility refusals or caveat notes pre-run."""
+    from actuator.recipes.schema import is_gguf_source
+
     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
     quant = body.get("quant") or body.get("quantization") or overrides.get("quantization")
     qat = body.get("qat_scheme") or overrides.get("training.qat_scheme")
@@ -2651,6 +2660,25 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
     fp8_training = body.get("fp8_training") or overrides.get("training.fp8_training")
     engine_opt = body.get("engine") or overrides.get("training.engine")
     model_opt = body.get("model") or overrides.get("model")
+    gguf_file = body.get("gguf_file") or overrides.get("gguf_file")
+    gguf_packed = body.get("gguf_packed")
+    if gguf_packed is None:
+        gguf_packed = overrides.get("training.gguf_packed")
+    offload_layers = body.get("offload_layers")
+    if offload_layers is None:
+        offload_layers = overrides.get("training.offload_layers")
+    engram_offload = body.get("engram_offload")
+    if engram_offload is None:
+        engram_offload = overrides.get("training.engram_offload")
+    export_mode = body.get("export") or overrides.get("export_mode")
+    grad_ckpt = body.get("gradient_checkpointing")
+    if grad_ckpt is None:
+        grad_ckpt = overrides.get("training.gradient_checkpointing")
+    full_ft = body.get("full_finetuning")
+    gpus_opt = body.get("gpus")
+    fsdp_offload = body.get("fsdp_offload")
+    is_es_full = body.get("goal") == "es" and body.get("es_lora") is not True
+    lora_present: bool = not (full_ft is True or is_es_full)
 
     if isinstance(preview.get("recipe"), str):
         import yaml
@@ -2659,6 +2687,10 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
             compiled = yaml.safe_load(preview["recipe"])
             if isinstance(compiled, dict):
                 quant = quant or compiled.get("quantization")
+                gguf_file = gguf_file or compiled.get("gguf_file")
+                export_mode = export_mode or compiled.get("export_mode")
+                if "lora" in compiled:
+                    lora_present = compiled.get("lora") is not None
                 training_blk = compiled.get("training")
                 if isinstance(training_blk, dict):
                     qat = qat or training_blk.get("qat_scheme")
@@ -2666,17 +2698,39 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
                         qat_warmup = training_blk.get("qat_warmup_steps")
                     fp8_training = fp8_training or training_blk.get("fp8_training")
                     engine_opt = engine_opt or training_blk.get("engine")
+                    if gguf_packed is None:
+                        gguf_packed = training_blk.get("gguf_packed")
+                    if offload_layers is None:
+                        offload_layers = training_blk.get("offload_layers")
+                    if engram_offload is None:
+                        engram_offload = training_blk.get("engram_offload")
+                    if grad_ckpt is None:
+                        grad_ckpt = training_blk.get("gradient_checkpointing")
                 model_opt = model_opt or compiled.get("model")
 
-    if quant is None and qat is None and qat_warmup is None and fp8_training is None:
+    is_gguf = is_gguf_source(
+        str(model_opt) if isinstance(model_opt, str) else None,
+        str(gguf_file) if isinstance(gguf_file, str) else None,
+    )
+    if (
+        quant is None
+        and qat is None
+        and qat_warmup is None
+        and fp8_training is None
+        and not is_gguf
+        and offload_layers is None
+        and engram_offload is None
+        and gguf_packed is None
+    ):
         return
 
     from actuator.recipes import compat, hardware
 
+    gguf_file_str = str(gguf_file).strip() if isinstance(gguf_file, str) and gguf_file.strip() else None
     traits = (
-        compat.inspect_model_traits(str(model_opt), allow_hub=False)
+        compat.inspect_model_traits(str(model_opt), allow_hub=False, gguf_file=gguf_file_str)
         if isinstance(model_opt, str) and model_opt.strip()
-        else compat.ModelTraits(source="<preview>", artifact_kind="hf-16bit")
+        else compat.ModelTraits(source="<preview>", artifact_kind="gguf" if is_gguf else "hf-16bit")
     )
     machine = hardware.detect()
     host_os, host_arch = _host_for_machine(machine)
@@ -2689,6 +2743,22 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
         train_opts["qat_warmup_steps"] = qat_warmup
     if fp8_training is not None:
         train_opts["fp8_training"] = fp8_training
+    if offload_layers is not None:
+        train_opts["offload_layers"] = offload_layers
+    if engram_offload is not None:
+        train_opts["engram_offload"] = engram_offload
+    if gguf_packed is not None:
+        train_opts["gguf_packed"] = gguf_packed
+    if export_mode is not None:
+        train_opts["export_mode"] = export_mode
+    if grad_ckpt is not None:
+        train_opts["gradient_checkpointing"] = grad_ckpt
+    if lora_present is not None:
+        train_opts["lora"] = lora_present
+    if gpus_opt is not None:
+        train_opts["gpus"] = gpus_opt
+    if fsdp_offload is not None:
+        train_opts["fsdp_offload"] = fsdp_offload
     report = compat.validate_block(
         "train",
         traits,
@@ -2711,6 +2781,22 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
             if issue.state in ("degraded", "ordered") and issue.message not in notes:
                 notes.append(issue.message)
         preview["plan"] = {**preview["plan"], "notes": notes}
+
+
+def _attach_tiered_estimate(parsed_doc: dict[str, Any], preview: dict[str, Any]) -> None:
+    """Attach 3-tier memory fit breakdown (``host_ram_bytes``, ``ssd_mmap_bytes``,
+    ``resident_layers``, ``offloaded_layers``) to ``preview['estimate']`` when available."""
+    estimate_obj = preview.get("estimate")
+    if not isinstance(estimate_obj, dict):
+        return
+    from actuator.recipes import memory
+
+    with suppress(Exception):
+        _, est, _ = memory._estimated(parsed_doc)
+        estimate_obj["host_ram_bytes"] = int(est.host_ram_bytes)
+        estimate_obj["ssd_mmap_bytes"] = int(est.ssd_mmap_bytes)
+        estimate_obj["resident_layers"] = int(est.resident_layers)
+        estimate_obj["offloaded_layers"] = int(est.offloaded_layers)
 
 
 def _sanitize_preview_source_text(
@@ -2885,18 +2971,19 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
             preview["recipe"] = recipe_yaml
         recipe_compat_dict: dict[str, Any] | None = None
         if isinstance(preview.get("recipe"), str):
+            import yaml
+
             from actuator.recipes import compat, hardware
             from actuator.recipes.stages import is_pipeline_document as is_steps_pipeline_document
 
-            validate_recipe_compat = getattr(compat, "validate_recipe_compatibility", None)
-            if callable(validate_recipe_compat):
-                import yaml
-
-                try:
-                    parsed_doc = yaml.safe_load(preview["recipe"])
-                except yaml.YAMLError:
-                    parsed_doc = None
-                if isinstance(parsed_doc, dict) and not is_steps_pipeline_document(parsed_doc):
+            try:
+                parsed_doc = yaml.safe_load(preview["recipe"])
+            except yaml.YAMLError:
+                parsed_doc = None
+            if isinstance(parsed_doc, dict) and not is_steps_pipeline_document(parsed_doc):
+                _attach_tiered_estimate(parsed_doc, preview)
+                validate_recipe_compat = getattr(compat, "validate_recipe_compatibility", None)
+                if callable(validate_recipe_compat):
                     compat_report = validate_recipe_compat(
                         parsed_doc,
                         host_kind=hardware.detect().kind,
@@ -4438,8 +4525,10 @@ def create_app(
         changes Actuator makes to the run, never one that stops the run (that is ``refused``, code
         ``incompatible``, with its remedies), a rule that holds, or the order of the run's own steps;
         ``null`` where no recipe was compiled. ``estimate``
-        is the plan's memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null`` where it
-        cannot be estimated; ``fit`` is the verdict this exact plan gets from the run's own start-up
+        is the plan's memory, ``{"peak_gib", "basis", "toggles", "fit", "host_ram_bytes",
+        "ssd_mmap_bytes", "resident_layers", "offloaded_layers"}``, or ``null`` where it
+        cannot be estimated (accepting local ``.gguf`` model paths and Hub GGUF repositories
+        paired with ``gguf_file``); ``fit`` is the verdict this exact plan gets from the run's own start-up
         check (``launch.check_before_download``, the check that refuses a run that does not fit
         before anything downloads): ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``,
         ``fit`` one of ``fits``, ``fits_low_memory``, ``too_big`` or ``not_checked``, ``peak_gib``
@@ -4609,8 +4698,12 @@ def create_app(
         and a ``resume`` of such a pipeline are refused before any process starts where neither
         vLLM nor compressed-tensors is installed (``addon_missing`` naming ``{"addon": "vllm"}``,
         the add-on offered on Linux only).
-        ``export`` accepts local model directories or Hugging Face Hub IDs; ``eval`` accepts local
-        model directories, single ``.gguf`` files, or Hugging Face Hub IDs. ``export``, ``push``,
+        ``export`` and ``eval`` accept local model directories, single ``.gguf`` files, or Hugging
+        Face Hub IDs (``export`` also supports ``lora-gguf`` via ``lora_gguf: true`` or
+        ``format: "lora-gguf"`` with ``lora_dtype`` and optional ``base_gguf``, requiring neither
+        a 16-bit base model nor the training engine); ``train`` accepts local model directories,
+        ``.gguf`` files, or Hugging Face Hub IDs (including Hub GGUF repos with ``gguf_file``,
+        ``gguf_packed``, ``offload_layers``, ``engram_offload``, and ``vram_limit_gb``). ``export``, ``push``,
         ``eval`` and ``diff`` take ``job``, a finished job's id, in place of ``artifact``: the model that job saved; an ``eval`` given
         ``job`` and no ``against`` judges it against the model its run started from (refused with
         code ``no_original_model`` when that cannot be told); a LoRA adapter kept alone is judged
@@ -4797,8 +4890,10 @@ def create_app(
         this computer, or Ollama is not installed; ``null`` when ready and nothing is missing. On a
         held run ``reason`` is the run's check in plain words (``gate_plain`` of its documents).
         ``main`` is the ways out (Add to Ollama, where Ollama is installed; Save the File small
-        ``q4_k_m`` and full ``f16``), offered on Linux and Apple Silicon Macs, where Actuator
-        fetches llama.cpp's export tools (the export downloads them the first time); Actuator does
+        ``q4_k_m`` and full ``f16``; or direct ``GGUF LoRA Adapter (llama.cpp --lora)`` when a run
+        trained on a packed ``.gguf`` base where 16-bit merging is unavailable), offered on Linux and Apple Silicon Macs, where Actuator
+        fetches llama.cpp's export tools (the export downloads them the first time; direct GGUF LoRA
+        requires neither llama.cpp tools nor a 16-bit base); Actuator does
         not fetch them on Windows yet, so adding to Ollama and saving the one file are not offered
         there (make the file in WSL). On a held
         run each entry's ``command`` is the line Export Anyway runs (with ``--export-anyway``),
@@ -4806,7 +4901,7 @@ def create_app(
         ``actuator export`` writes on this machine:
         the other GGUF types (including dynamic VRAM-budgeted GGUF with assistant-dense imatrix),
         MLX (full, 4-bit, 8-bit, plus mixed 4/6-bit and MXFP4 when mlx-lm is installed) on Apple
-        silicon, the LoRA adapter where the run kept one, torchao's schemes where torchao is
+        silicon, direct GGUF LoRA Adapter (``lora-gguf``, default ``q8_0``) and the LoRA adapter where the run kept one, torchao's schemes where torchao is
         installed and llm-compressor's (including FP8_BLOCK and AutoRound W4A16) where its
         environment is. For a LoRA adapter kept alone (a run's ``export-adapter``, the default), the
         adapter is always offered and every other way only where the training engine is installed,

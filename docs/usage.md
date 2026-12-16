@@ -24,9 +24,9 @@ Actuator's documentation is organized into crisp, task-focused guides. Pick the 
 
 Also browse:
 - **[12 Free 1-Click Colab Notebooks](../notebooks/README.md)** — run on a free 15 GB Colab GPU or Kaggle GPU
-- **[84 Production YAML Recipes](../recipes/catalog/README.md)** — 62 training, preference, RL/ES, embeddings/rerankers, safety, science, and distillation configs (33M to 70B FSDP2 + Apple Silicon MLX), 11 compression & quantization recipes, and 11 agent-harness & Company Brain pipelines
+- **[86 Production YAML Recipes](../recipes/catalog/README.md)** — 64 training, preference, RL/ES, embeddings/rerankers, safety, science, and distillation configs (33M to 70B+ FSDP2 + single-GPU 8–16 GB packed-GGUF 3-tier streaming + Apple Silicon MLX), 11 compression & quantization recipes, and 11 agent-harness & Company Brain pipelines
 - **[Catastrophic Forgetting Study](forgetting-study.md)** — 2-seed `Qwen2.5-7B-Instruct` `ifeval` preservation study
-- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.3.5`) and verified benchmarks
+- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.3.6`) and verified benchmarks
 - **[OpenAPI Job Contract](api/job-api-v0.yaml)** — HTTP + SSE schema for custom integrations
 - **[SKILL.md](../SKILL.md)** — load it into Claude Code, Codex, Cursor or another coding agent to drive Actuator
 

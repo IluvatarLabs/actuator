@@ -43,12 +43,14 @@ import math
 import os
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 
 __all__ = [
+    "HostOffload",
     "OffloadedCheckpoint",
     "checkpoint",
     "clear_staging",
@@ -56,8 +58,10 @@ __all__ = [
     "counts",
     "estimate_layer_bytes_per_token",
     "forwarding",
+    "forwarding_scope",
     "install",
     "register",
+    "replay_scope",
     "replaying",
     "resolve_skip_setting",
     "summary_for",
@@ -872,8 +876,30 @@ def replaying() -> Any:
 
 
 def forwarding() -> bool:
-    """Whether a forward of :class:`OffloadedCheckpoint` is running (:data:`_FORWARDING`)."""
+    """Whether a forward of :class:`OffloadedCheckpoint` (or streamed checkpoint) is running."""
     return _FORWARDING
+
+
+@contextmanager
+def forwarding_scope() -> Iterator[None]:
+    """Mark the current dynamic scope as a checkpoint no-grad forward pass."""
+    global _FORWARDING
+    previous, _FORWARDING = _FORWARDING, True
+    try:
+        yield
+    finally:
+        _FORWARDING = previous
+
+
+@contextmanager
+def replay_scope(layer: Any) -> Iterator[None]:
+    """Mark the current thread as replaying ``layer`` during checkpoint backward."""
+    previous = replaying()
+    _STATE.layer = layer
+    try:
+        yield
+    finally:
+        _STATE.layer = previous
 
 
 def checkpoint(function: Any, *args: Any, **kwargs: Any) -> Any:
@@ -884,6 +910,8 @@ def checkpoint(function: Any, *args: Any, **kwargs: Any) -> Any:
     bound function's ``__self__``; transformers 5.23's own call, ``partial(forward, self)``, has
     none, and goes to the function this one replaced, as for a layer not registered here."""
     layer = getattr(getattr(function, "func", None), "__self__", None)
+    if layer is not None and getattr(layer, "_actuator_stream_managed", False):
+        return function(*args)
     if layer is None or layer not in _LAYERS or _TORCH_ONLY & set(kwargs):
         return _REPLACED[0](function, *args, **kwargs)
     if not torch.is_grad_enabled():
@@ -1160,6 +1188,9 @@ class _Host:
 
     def __del__(self) -> None:
         self.release()
+
+
+HostOffload = _Host
 
 
 def _take(nbytes: int) -> torch.Tensor:

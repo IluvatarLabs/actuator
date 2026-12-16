@@ -1893,8 +1893,45 @@ def _refuse_before_spending_with_compat(
 
 
 def _check_recipe_compat(recipe: ApplianceRecipe) -> list[str]:
-    """Run declarative recipe compatibility validation and return warning strings."""
+    """Run declarative recipe compatibility validation (including ``BLOCKS["train"]``) and return warnings."""
     from actuator.recipes import compat, hardware
+
+    traits = compat.inspect_model_traits(recipe.model, gguf_file=recipe.gguf_file)
+    warnings: list[str] = []
+
+    validate_blk = getattr(compat, "validate_block", None)
+    if validate_blk is not None:
+        settings = recipe.trainer_settings
+        blk_opts: dict[str, Any] = {
+            "quantization": recipe.quantization,
+            "qat_scheme": settings.qat_scheme,
+            "qat_warmup_steps": settings.qat_warmup_steps,
+            "fp8_training": settings.fp8_training,
+            "offload_layers": settings.offload_layers,
+            "gradient_checkpointing": (
+                recipe.training.gradient_checkpointing if recipe.training is not None else None
+            ),
+            "engine": settings.engine,
+            "method": recipe.transform.kind,
+            "kind": recipe.transform.kind,
+            "lora": recipe.lora is not None,
+            "lora_args": dict(recipe.lora_args),
+            "trainer_args": dict(recipe.trainer_args),
+            "engine_args": dict(recipe.engine_args),
+            "export_mode": recipe.export_mode,
+            "packing": settings.packing,
+            "distill_on_policy": settings.distill_on_policy,
+            "route_flagged": settings.route_flagged,
+            "vllm": bool(settings.use_vllm),
+            "training": recipe.training.model_dump(exclude_none=True) if recipe.training is not None else {},
+            "transform": recipe.transform.model_dump(exclude_none=True),
+            "control": dict(recipe.control or {}),
+            "export": recipe.export.model_dump(exclude_none=True) if recipe.export is not None else {},
+        }
+        blk_report = validate_blk("train", traits, options=blk_opts)
+        if blk_report.state == "incompatible":
+            blk_report.raise_if_incompatible()
+        warnings.extend(issue.message for issue in blk_report.issues if issue.state == "degraded")
 
     fn = getattr(compat, "validate_recipe_compatibility", None)
     if fn is not None:
@@ -1902,10 +1939,12 @@ def _check_recipe_compat(recipe: ApplianceRecipe) -> list[str]:
         compat_report = fn(
             recipe,
             host_kind=hardware.detect().kind,
+            model_traits=traits,
             allow_custom_runtime=allow_custom,
         )
         compat_report.raise_if_blocked()
-        return [finding.message for finding in compat_report.warnings]
+        warnings.extend(finding.message for finding in compat_report.warnings)
+        return list(dict.fromkeys(warnings))
 
     # Standalone fallback when compat.validate_recipe_compatibility is not present:
     ctrl = recipe.control_config()
@@ -1918,7 +1957,7 @@ def _check_recipe_compat(recipe: ApplianceRecipe) -> list[str]:
                 "Enable --preserve-kl or --adaptive-kl, or set project_conflicts: false.",
                 code="incompatible_block",
             )
-    return []
+    return warnings
 
 
 def mac_cannot(recipe: ApplianceRecipe) -> list[tuple[str, str, str, str]]:
@@ -3724,9 +3763,13 @@ def _download_detail(recipe: ApplianceRecipe) -> str:
     )
 
 
-def _weights(recipe: ApplianceRecipe) -> tuple[str, ...]:
+def _weights(recipe: ApplianceRecipe, *, role: str = "model") -> tuple[str, ...]:
     from actuator.adapters.trl.methods import HF_WEIGHTS
 
+    if role == "model" and getattr(recipe, "gguf_file", None):
+        from actuator.compress._gguf_contracts import expand_gguf_shard_patterns
+
+        return expand_gguf_shard_patterns(str(recipe.gguf_file))
     if _engine(recipe) == "mlx":
         from actuator.adapters.mlx import MLX_WEIGHTS
 
@@ -3737,8 +3780,10 @@ def _weights(recipe: ApplianceRecipe) -> tuple[str, ...]:
 def _download_total(recipe: ApplianceRecipe) -> int | None:
     from actuator.adapters.trl.methods import snapshot_bytes
 
-    models = dict.fromkeys(model for _role, model in _models(recipe))  # a teacher fetched once
-    sizes = [snapshot_bytes(model, _weights(recipe)) for model in models]
+    seen: dict[str, tuple[str, ...]] = {}
+    for role, model in _models(recipe):
+        seen.setdefault(model, _weights(recipe, role=role))
+    sizes = [snapshot_bytes(model, patterns) for model, patterns in seen.items()]
     return None if None in sizes else sum(size or 0 for size in sizes)
 
 
@@ -3751,7 +3796,7 @@ def download(
     for role, model in _models(recipe):
         try:
             report = None if on_bytes is None else functools.partial(on_bytes, role)
-            pinned_snapshot(model, _weights(recipe), on_bytes=report)
+            pinned_snapshot(model, _weights(recipe, role=role), on_bytes=report)
         except ActuatorRefusal:
             raise
         except Exception as exc:
@@ -3805,12 +3850,17 @@ def _bind_original_sources(recipe: ApplianceRecipe) -> ApplianceRecipe:
         return recipe
     from actuator.adapters.trl.methods import HF_WEIGHTS, source_binding
 
-    if _engine(recipe) == "mlx":
-        from actuator.adapters.mlx import MLX_WEIGHTS as weights
-    else:
-        weights = HF_WEIGHTS
+    if getattr(recipe, "gguf_file", None):
+        from actuator.compress._gguf_contracts import expand_gguf_shard_patterns
 
-    model = source_binding(recipe.model, weights)
+        model_weights: Sequence[str] = expand_gguf_shard_patterns(str(recipe.gguf_file))
+    elif _engine(recipe) == "mlx":
+        from actuator.adapters.mlx import MLX_WEIGHTS as model_weights
+    else:
+        model_weights = HF_WEIGHTS
+    teacher_weights = HF_WEIGHTS if _engine(recipe) != "mlx" else model_weights
+
+    model = source_binding(recipe.model, model_weights)
     by_locator = {recipe.model: model}
 
     def binding(spec: str, source_weights: Sequence[str] = ()) -> dict[str, str]:
@@ -3829,10 +3879,10 @@ def _bind_original_sources(recipe: ApplianceRecipe) -> ApplianceRecipe:
             if recipe.trainer_settings.chat_template is not None
             else {}
         ),
-        **({"teacher": binding(teacher, weights)} if teacher is not None else {}),
+        **({"teacher": binding(teacher, teacher_weights)} if teacher is not None else {}),
         **(
             {
-                f"teacher:{tid}": binding(spec, weights)
+                f"teacher:{tid}": binding(spec, teacher_weights)
                 for tid, spec in sorted(recipe.transform.teacher_models.items())
             }
             if recipe.transform.teacher_models
@@ -4588,6 +4638,19 @@ def run_pipeline(
                 "after training on query-grouped held-out splits. Use --eval fast or --no-eval. "
                 "Nothing was run."
             )
+        from actuator.recipes.schema import is_gguf_source
+
+        if is_gguf_source(active.model, active.gguf_file) and active.trainer_settings.gguf_packed is not False:
+            # Packed GGUF strict mode trains in-process, exports GGUF LoRA, then runs
+            # llama-server --lora paired evaluation via judge_lora_gguf (zero 16-bit base).
+            run_dir = claim_run_dir(target_root, new_run_id=new_run_id, overwrite=overwrite)
+            (run_dir / PHASES_FILE).write_text("", encoding="utf-8")
+            gguf_strict_recipe = active
+            if gguf_strict_recipe.export_mode != "lora-gguf" and gguf_strict_recipe.lora is not None:
+                gguf_strict_recipe = gguf_strict_recipe.model_copy(update={"export_mode": "lora-gguf"})
+            res = _run_fast_pipeline(gguf_strict_recipe, run_dir=run_dir, verbose=verbose)
+            _attach_strict_gguf_lora_verdict(gguf_strict_recipe, run_dir, res)
+            return res
         return _run_strict_pipeline(
             active,
             report_root=target_root,
@@ -6291,10 +6354,38 @@ def _run_fast_pipeline(
         or recipe.trainer_settings.experts_in_4bit is True
         or prequant_4bit
     )
+    from actuator.recipes.schema import is_gguf_source
+
+    is_gguf_fast = is_gguf_source(recipe.model, recipe.gguf_file) and (
+        recipe.trainer_settings.gguf_packed is not False
+    )
     judged_precision: str | None = None
     export_precision: str | None = None
     judged_model_note: str | None = None
-    if is_4bit_fast:
+    if is_gguf_fast:
+        gguf_quant = str(
+            (outcome.get("training") or {}).get("gguf_quant_summary")
+            or numerics.get("gguf_quant")
+            or (Path(str(recipe.gguf_file)).stem if recipe.gguf_file else Path(str(recipe.model)).stem)
+        )
+        judged_precision = f"packed GGUF ({gguf_quant})"
+        export_formats = export.get("formats") or []
+        if "lora-gguf" in export_formats or recipe.export_mode == "lora-gguf":
+            lora_dt = getattr(recipe.export, "lora_dtype", "q8_0") if recipe.export is not None else "q8_0"
+            export_precision = f"GGUF LoRA adapter ({lora_dt})"
+            judged_model_note = (
+                f"Judged in memory on {judged_precision} + LoRA adapter; exported as a direct "
+                f"llama.cpp --lora GGUF adapter ({lora_dt}). Pass --eval strict to run paired "
+                "llama-server --lora verification on the exported GGUF adapter."
+            )
+        else:
+            export_precision = "PEFT LoRA adapter"
+            judged_model_note = (
+                f"Judged in memory on {judged_precision} + LoRA adapter. Export with "
+                "`--export lora-gguf` or `actuator export <run> --lora-gguf` to produce a "
+                "llama.cpp --lora GGUF adapter."
+            )
+    elif is_4bit_fast:
         judged_precision = (
             "4-bit nf4"
             if recipe.quantization == "nf4"
@@ -6335,7 +6426,11 @@ def _run_fast_pipeline(
 
     if heldout_block is not None:
         # Which two models were scored: the model as it trains, before and after.
-        held = "4-bit nf4" if recipe.quantization else numerics.get("dtype")
+        held = (
+            judged_precision
+            if is_gguf_fast and judged_precision
+            else ("4-bit nf4" if recipe.quantization else numerics.get("dtype"))
+        )
         heldout_block["scored"] = (
             {
                 "original": f"{recipe.model} as it trains ({held}), with the adapter off",
@@ -6347,7 +6442,7 @@ def _run_fast_pipeline(
                 "trained": f"the trained model ({held})",
             }
         )
-        if is_4bit_fast:
+        if is_4bit_fast or is_gguf_fast:
             heldout_block["judged_precision"] = judged_precision
             heldout_block["export_precision"] = export_precision
             heldout_block["judged_model_note"] = judged_model_note
@@ -6495,6 +6590,63 @@ def _fast_evidence(
 # ---------------------------------------------------------------------------
 # Strict exact-artifact pipeline & multi-process launch compatibility
 # ---------------------------------------------------------------------------
+
+
+def _attach_strict_gguf_lora_verdict(
+    recipe: ApplianceRecipe, run_dir: Path, res: PipelineResult
+) -> None:
+    """For ``--eval strict`` on packed-GGUF runs, run ``judge_lora_gguf`` via ``llama-server --lora``
+    and record its paired verdict inside ``receipt.json``."""
+    from actuator.compress._gguf_contracts import read_gguf_base_manifest
+
+    adapter_dir = run_dir / EXPORT_ADAPTER_DIR
+    manifest = read_gguf_base_manifest(adapter_dir) or read_gguf_base_manifest(run_dir / ADAPTER_DIR)
+    base_gguf: Path | None = None
+    if manifest is not None and manifest.base_gguf_paths:
+        cand = Path(manifest.base_gguf_paths[0])
+        if cand.is_file():
+            base_gguf = cand
+    if base_gguf is None:
+        local = Path(recipe.model).expanduser()
+        if local.is_file() and local.suffix.lower() == ".gguf":
+            base_gguf = local
+        elif local.is_dir() and recipe.gguf_file and (local / recipe.gguf_file).is_file():
+            base_gguf = local / recipe.gguf_file
+
+    lora_gguf_dir = run_dir / "export-lora-gguf"
+    lora_gguf: Path | None = None
+    if lora_gguf_dir.is_dir():
+        ggufs = sorted(lora_gguf_dir.glob("*.gguf"))
+        if ggufs:
+            lora_gguf = ggufs[0]
+    if base_gguf is None or lora_gguf is None:
+        return
+
+    from actuator.eval.quantized import judge_lora_gguf
+
+    prompts: list[str] | None = None
+    heldout = (res.receipt or {}).get("heldout") if isinstance(res.receipt, Mapping) else None
+    if isinstance(heldout, Mapping):
+        examples = heldout.get("examples")
+        if isinstance(examples, list):
+            extracted = [
+                str(ex.get("prompt"))
+                for ex in examples
+                if isinstance(ex, Mapping) and ex.get("prompt")
+            ]
+            if extracted:
+                prompts = extracted
+
+    verdict = judge_lora_gguf(
+        base_gguf,
+        lora_gguf,
+        prompts=prompts,
+        output_dir=run_dir / "eval-lora-gguf",
+    )
+    if res.receipt is not None and res.receipt_path is not None:
+        res.receipt["eval_mode"] = "strict"
+        res.receipt["quantized_lora_verdict"] = verdict
+        write_receipt(run_dir, res.receipt)
 
 
 def _run_strict_pipeline(

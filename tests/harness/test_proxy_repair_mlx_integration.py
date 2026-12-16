@@ -677,7 +677,7 @@ def test_pipeline_executes_trace_repair_trace_sft_and_skillopt_sleep(tmp_path: P
     index_payload = json.loads(
         (REPO_ROOT / "recipes" / "catalog" / "index.json").read_text(encoding="utf-8")
     )
-    assert index_payload["count"] == len(index_payload["recipes"]) == 84
+    assert index_payload["count"] == len(index_payload["recipes"]) == 86
 
 
 # ---------------------------------------------------------------------------

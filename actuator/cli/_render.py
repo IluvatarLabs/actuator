@@ -303,11 +303,19 @@ def render_account(
         from actuator.adapters.loading import holds_processor, loader_names
 
         kind = dict(document.get("run") or {}).get("transform")
-        images = holds_processor(model)
-        load, encode = loader_names(kind, images=images)
-        loads = f"{load}.from_pretrained({model!r}) loads it" + (
-            f", with {encode}.from_pretrained({model!r})" if images else ""
-        )
+        if str(model).lower().endswith(".gguf"):
+            base_ref = str(
+                dict(document.get("run") or {}).get("model")
+                or dict(document.get("model") or {}).get("name")
+                or "<base.gguf>"
+            )
+            loads = f"llama-cli -m {base_ref!r} --lora {model!r}   (or llama-server --lora)"
+        else:
+            images = holds_processor(model)
+            load, encode = loader_names(kind, images=images)
+            loads = f"{load}.from_pretrained({model!r}) loads it" + (
+                f", with {encode}.from_pretrained({model!r})" if images else ""
+            )
         if kind == "reward":
             scores = "PROMPTS: a file of prompts; your model scores the answers written to them"
             commands = [f"actuator train PROMPTS --reward rm:{model}   ({scores})", loads]

@@ -62,6 +62,7 @@ __all__ = [
     "ENGINE_KINDS",
     "ES_DEFAULT_STEPS",
     "EXPORT_FORMATS",
+    "EXPORT_MODES",
     "FAST_PATH_OPTIONS",
     "FAST_PATH_PARTS",
     "GRPO_NUM_GENERATIONS",
@@ -103,10 +104,12 @@ __all__ = [
     "async_loss_problem",
     "default_save_steps",
     "hub_source",
+    "is_gguf_source",
     "load_recipe",
     "load_recipe_or_pipeline",
     "merge_control",
     "normalize_control_dict",
+    "offload_layers_active",
     "parse_recipe",
     "recipe_config_dict",
     "resolve_distill_teacher",
@@ -121,10 +124,12 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 EvalMode = Literal["fast", "strict", "none"]
-ExportMode = Literal["adapter", "merged"]
+ExportMode = Literal["adapter", "merged", "lora-gguf"]
+EXPORT_MODES: tuple[str, ...] = ("adapter", "merged", "lora-gguf")
 EXPORT_FORMATS: tuple[str, ...] = (
     "adapter",
     "merged",
+    "lora-gguf",
     "gguf",
     "vllm",
     "mlx",
@@ -416,6 +421,110 @@ def _normalize_reward_normalization(value: Any) -> Any:
 
 def _is_managed_env(environment: str | None) -> bool:
     return bool(environment) and str(environment).startswith(MANAGED_ENV_PREFIXES)
+
+
+def _normalize_gguf_packed(value: Any) -> Any:
+    """Normalize ``training.gguf_packed`` accepting ``auto``, ``True``, ``False``, ``"true"``, ``"false"``."""
+    if value is None:
+        return "auto"
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "auto":
+            return "auto"
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    raise ValueError(
+        f"training.gguf_packed must be 'auto', true, or false, got {value!r}"
+    )
+
+
+def _normalize_offload_layers(value: Any) -> Any:
+    """Normalize ``training.offload_layers`` safely under PyYAML 1.1 (where unquoted ``off`` parses as ``False``)."""
+    if value is None:
+        return None
+    if value is False:
+        return "none"
+    if value is True:
+        raise ValueError(  # noqa: TRY004
+            "training.offload_layers cannot be boolean true; use 'none', 'auto', or a non-negative integer"
+        )
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(
+                f"training.offload_layers must be 'none', 'auto', or >= 0, got {value!r}"
+            )
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("none", "off"):
+            return "none"
+        if low == "auto":
+            return "auto"
+        if low.isdigit():
+            return int(low)
+    raise ValueError(
+        f"training.offload_layers must be 'none', 'auto', or a non-negative integer, got {value!r}"
+    )
+
+
+def _normalize_engram_offload(value: Any) -> Any:
+    """Normalize ``training.engram_offload`` safely under PyYAML 1.1 (where unquoted ``off`` parses as ``False``)."""
+    if value is None:
+        return None
+    if value is False:
+        return "none"
+    if value is True:
+        raise ValueError(  # noqa: TRY004
+            "training.engram_offload cannot be boolean true; use 'auto', 'gpu', 'ram', 'ssd', or 'none'"
+        )
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "off":
+            return "none"
+        if low in ("auto", "gpu", "ram", "ssd", "none"):
+            return low
+    raise ValueError(
+        f"training.engram_offload must be 'auto', 'gpu', 'ram', 'ssd', or 'none', got {value!r}"
+    )
+
+
+def _reject_bool_vram_limit_gb(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004
+            f"training.vram_limit_gb must be a positive number in GiB, not {value!r}"
+        )
+    return value
+
+
+def offload_layers_active(value: Any) -> bool:
+    """Return True when ``training.offload_layers`` enables layer streaming (``"auto"`` or ``int > 0``)."""
+    if value == "auto":
+        return True
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def is_gguf_source(model: str | None, gguf_file: str | None = None) -> bool:
+    """Return True when ``(model, gguf_file)`` points to a packed GGUF model (local or Hub)."""
+    if gguf_file and str(gguf_file).strip():
+        return True
+    if not model:
+        return False
+    raw = str(model).strip()
+    if raw.lower().endswith(".gguf"):
+        return True
+    try:
+        local = Path(raw).expanduser()
+        if local.is_dir() and not (local / "config.json").is_file() and not (
+            local / "adapter_config.json"
+        ).is_file():
+            return any(p.is_file() and p.suffix.lower() == ".gguf" for p in local.iterdir())
+    except OSError:
+        return False
+    return False
 
 
 def default_save_steps(budget_steps: int | None) -> int:
@@ -1192,6 +1301,20 @@ class TransformSection(_Strict):
                         f"transform.{key} cannot combine with transform.external_agent: its "
                         "tasks are the data and each task's own check is the reward"
                     )
+            if self.harness is not None or bool(self.harnesses):
+                conflict_key = "harness" if self.harness is not None else "harnesses"
+                raise ValueError(
+                    f"transform.{conflict_key} cannot combine with transform.external_agent: "
+                    "external-harness GRPO runs inside a Harbor container task set "
+                    "(transform.environment: harbor:...), while transform.external_agent runs "
+                    "an outside agent program over task.md tasks"
+                )
+            for key in ("efficiency_shaping", "guard"):
+                if getattr(self, key):
+                    raise ValueError(
+                        f"transform.{key} applies only to external-harness GRPO "
+                        "(transform.harness), not transform.external_agent"
+                    )
             managed_env = True
         if self.dataset is None and not managed_env and self.kind != "circuit_breaker":
             raise ValueError(
@@ -1456,6 +1579,7 @@ class ExportSection(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     format: str = Field(default="adapter", min_length=1)
+    lora_dtype: Literal["q8_0", "f16", "bf16", "f32"] = "q8_0"
     imatrix: bool | None = None
     target_vram: str | int | None = None
     max_kld: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
@@ -1629,6 +1753,27 @@ class TrainingSettings(_Strict):
 
     ple_cpu_offload: bool | None = None
     """Keep frozen per-layer / n-gram embedding tables in host CPU RAM during CUDA training."""
+
+    gguf_packed: Annotated[Literal["auto"] | bool, BeforeValidator(_normalize_gguf_packed)] = "auto"
+    """Load packed GGUF weights directly on CUDA without 16-bit inflation (``auto``, ``true``, or ``false``)."""
+
+    offload_layers: Annotated[
+        Literal["none", "auto"] | Annotated[int, Field(ge=0)] | None,
+        BeforeValidator(_normalize_offload_layers),
+    ] = None
+    """3-tier single-GPU layer streaming (``none``, ``auto``, or integer count of layers offloaded)."""
+
+    engram_offload: Annotated[
+        Literal["auto", "gpu", "ram", "ssd", "none"] | None,
+        BeforeValidator(_normalize_engram_offload),
+    ] = None
+    """Tier placement for frozen Engram / PLE embedding tables (``auto``, ``gpu``, ``ram``, ``ssd``, or ``none``)."""
+
+    vram_limit_gb: Annotated[
+        float | None,
+        BeforeValidator(_reject_bool_vram_limit_gb),
+    ] = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Optional hard per-process CUDA VRAM cap in GiB (or ``ACTUATOR_VRAM_LIMIT_GB``)."""
 
     device: Literal["cpu", "mps", "cuda"] | None = None
     """Explicit training device, declared together with ``dtype``."""
@@ -1925,6 +2070,9 @@ class ApplianceRecipe(_Strict):
     model: str = Field(min_length=1)
     """Local model path or Hugging Face Hub id (optionally pinned as ``owner/repo@revision``)."""
 
+    gguf_file: str | None = Field(default=None, min_length=1)
+    """Optional GGUF filename (or first shard path) inside a Hub GGUF repository."""
+
     tokenizer: str | None = None
     training: TrainingSettings | None = None
     lora: LoRASettings | None = None
@@ -1941,8 +2089,8 @@ class ApplianceRecipe(_Strict):
     strict_gate: bool = False
     """Advisory ship-gate by default; set True to block export on regression or looping."""
 
-    export_mode: Literal["adapter", "merged"] = "adapter"
-    """Save LoRA adapter by default (``adapter``) or full 16-bit merged weights (``merged``)."""
+    export_mode: ExportMode = "adapter"
+    """Save LoRA adapter (``adapter``), full 16-bit merged weights (``merged``), or direct llama.cpp GGUF LoRA (``lora-gguf``)."""
 
     canary: bool | str | tuple[str, ...] | list[str] = False
     """Run built-in retention canary suites (``true``/``general``, ``science``, ``safety``, or comma-separated)."""
@@ -2078,7 +2226,7 @@ class ApplianceRecipe(_Strict):
         raw_export = payload.get("export")
         if isinstance(raw_export, Mapping):
             fmt = raw_export.get("format")
-            if fmt in ("adapter", "merged") and "export_mode" not in payload:
+            if fmt in EXPORT_MODES and "export_mode" not in payload:
                 payload["export_mode"] = fmt
         raw_transform = payload.get("transform")
         if isinstance(raw_transform, Mapping) and raw_transform.get("kind") == "distill":
@@ -2373,6 +2521,30 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 f"training.ple_cpu_offload is CUDA-only and cannot run on {settings.device!r}"
             )
+        if offload_layers_active(settings.offload_layers):
+            if settings.device not in (None, "cuda"):
+                raise ValueError(
+                    f"training.offload_layers is CUDA-only and cannot run on {settings.device!r}"
+                )
+            if (
+                (self.training is not None and self.training.gradient_checkpointing is False)
+                or self.trainer_args.get("gradient_checkpointing") is False
+            ):
+                raise ValueError(
+                    "training.offload_layers requires training.gradient_checkpointing: true "
+                    "(cannot be false when streaming decoder layers)"
+                )
+        if settings.engram_offload in ("gpu", "ram", "ssd") and settings.device not in (None, "cuda"):
+            raise ValueError(
+                f"training.engram_offload ({settings.engram_offload!r}) is CUDA-only and cannot "
+                f"run on {settings.device!r}"
+            )
+        if self.export_mode == "lora-gguf" and self.lora is None:
+            raise ValueError("export_mode: lora-gguf requires a lora: adapter")
+        if settings.gguf_packed is True and not is_gguf_source(self.model, self.gguf_file):
+            raise ValueError(
+                "training.gguf_packed: true requires a .gguf model path or gguf_file to be set"
+            )
         if settings.lora_merge_aware == "bf16" and (
             self.quantization in ("nf4", "affine4")
             or settings.experts_in_4bit is True
@@ -2534,6 +2706,14 @@ class ApplianceRecipe(_Strict):
                 for k in ("experts_in_4bit", "ple_cpu_offload")
                 if getattr(settings, k, None) is True
             ]
+            if offload_layers_active(settings.offload_layers):
+                unsloth_unsupported.append("training.offload_layers")
+            if settings.engram_offload not in (None, "none"):
+                unsloth_unsupported.append("training.engram_offload")
+            if settings.gguf_packed is True or (
+                settings.gguf_packed is not False and is_gguf_source(self.model, self.gguf_file)
+            ):
+                unsloth_unsupported.append("training.gguf_packed")
             if unsloth_unsupported:
                 raise ValueError(
                     f"training.engine: unsloth cannot run with {', '.join(unsloth_unsupported)}; "
@@ -2542,9 +2722,15 @@ class ApplianceRecipe(_Strict):
         if engine == "mlx":
             hard = [
                 f"training.{k}"
-                for k in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training")
+                for k in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training", "vram_limit_gb")
                 if k in declared and getattr(self.training, k, None) not in (None, False, 0)
             ]
+            if offload_layers_active(settings.offload_layers):
+                hard.append("training.offload_layers")
+            if settings.engram_offload not in (None, "none"):
+                hard.append("training.engram_offload")
+            if settings.gguf_packed is True or is_gguf_source(self.model, self.gguf_file):
+                hard.append("packed GGUF training")
             if self.quantization == "nf4":
                 hard.append("quantization: nf4 (use quantization: affine4 on Apple Silicon MLX)")
             if self.lora is not None and self.lora.targets != "all-linear":
@@ -2687,6 +2873,15 @@ class ApplianceRecipe(_Strict):
         if values.get("save_steps") == 0:
             values["save_steps"] = None
             values["save_total_limit"] = None
+
+        # Auto-enable gradient checkpointing when layer streaming is active (unless explicitly False,
+        # which _validate_training_settings refuses).
+        if offload_layers_active(values.get("offload_layers")) and values.get("gradient_checkpointing") is None:
+            values["gradient_checkpointing"] = True
+
+        # Backward compatibility: ple_cpu_offload: true aliases engram_offload: "ram" when unset.
+        if values.get("ple_cpu_offload") is True and values.get("engram_offload") is None:
+            values["engram_offload"] = "ram"
 
         # On trl/unsloth with padding_free and no packing, omit default max_length
         engine = values.get("engine") or "trl"

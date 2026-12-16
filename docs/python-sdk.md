@@ -443,7 +443,7 @@ from actuator import CompressedKVCache
 cache = CompressedKVCache.for_model(model, "int4")  # or "int3"
 output_ids = model.generate(
     input_ids,
-    past_key_values=cache,
+    cache=cache,  # use past_key_values=cache on transformers < 5.24
     cache_implementation=None,
     use_cache=True,
     max_new_tokens=256,

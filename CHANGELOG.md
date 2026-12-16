@@ -4,6 +4,21 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.6
+
+Actuator `0.3.6` expands the catalog to **86 production recipes across 10 categories**, adding **Direct Packed-GGUF LoRA Fine-Tuning, 3-Tier Layer Streaming, SSD Engram Offload & Direct GGUF LoRA Export** plus **Compressed KV Cache `transformers 5.25+/6.0` compatibility**.
+
+### Direct Packed-GGUF LoRA Fine-Tuning, 3-Tier Layer Streaming, SSD Engram Offload & Direct GGUF LoRA Export
+- **Direct packed-GGUF LoRA training (`--gguf-file` / `training.gguf_packed`, auto-detected for `.gguf` inputs):** Clean-room Apache-2.0 Triton on-the-fly dequantization (`Q4_K`, `Q6_K`, `Q8_0`, `Q5_K`, `Q3_K`, `IQ4_XS`, `IQ2_XS`, `IQ1_M`, `MXFP4`) and chunked LM-head cross-entropy directly over packed GGUF tensors (including sharded GGUF files, Gated DeltaNet hybrids, and MoE experts), eliminating full fp16/bf16 weight materialization.
+- **Independent 3-tier single-GPU layer streaming (`--offload-layers none|auto|<N>`, `--vram-limit-gb`) & SSD Engram/PLE tables (`--engram-offload`):** Streams frozen transformer layers across GPU VRAM (Tier 1), pinned host RAM (Tier 2), and `O_DIRECT` NVMe SSD slabs (Tier 3) with async CUDA double-buffering across both packed-GGUF and standard HF NF4/bf16 models — keeping zero overhead when disabled (`none`, default) — while automatically memory-mapping sparse Engram/PLE lookup tables directly from SSD.
+- **One-pass Direct GGUF LoRA export (`--export lora-gguf`, `actuator export --lora-gguf`) & live `llama-server --lora` verification:** Writes `general.type=adapter` / `adapter.type=lora` GGUF files directly from PEFT LoRA adapters in pure Python (`f32`/`f16`/`bf16`/`q8_0`, including 3D MoE/grouped attention projections) without requiring base-weight merges or `llama.cpp` conversion scripts, verified end-to-end against `llama-server --lora` (`eval/quantized.py`).
+- **Two new starter recipes & full Studio wiring:** Adds `sft/qwen4-35b-gguf-8gb.yaml` and `sft/deepseek-v4.1-flash-gguf-16gb.yaml` plus Studio UI controls (`offload_layers`, `vram_limit_gb`, `engram_offload`, `lora-gguf` export) and OpenAPI schema updates.
+
+### Compressed KV Cache Compatibility
+- **`transformers 5.25+/6.0` `cache` kwarg & PEFT unwrapping:** Automatically detects the `cache` vs `past_key_values` kwarg in `actuator/adapters/inference/kv_cache.py` and `chat.py`, preserving `PreTrainedModel` identity during in-place PEFT unwrapping across both `transformers 5.15` and `5.26+`.
+
+---
+
 ## v0.3.5
 
 Actuator `0.3.5` expands the catalog to **84 production recipes across 10 categories**, adding **On-Policy Distillation (`--goal sdpo`, `--goal mopd`, `SKALD`, `TRSD`, `Uni-MOPD`)**, the **4-Dialect Capture Proxy, Localized Trace Repair & Apple Silicon MLX Harness RL**, **Modular Bi-Encoder Embeddings & Cross-Encoder Rerankers (`--goal embed`, `--goal rerank`)**, the **Two-Layer Company Brain**, **WRHT Compressed KV Cache**, and **Spellbreaker / Circuit-Breaker / Qwen3.5 / GRAFT Core Hardening**.

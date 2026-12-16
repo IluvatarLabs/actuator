@@ -33,6 +33,7 @@ __all__ = [
     "ATTN_IMPL_NAME",
     "KV_CACHE_MODES",
     "CompressedKVCache",
+    "cache_generate_kwarg",
     "enable_compressed_kv_attention",
     "model_uses_compressed_kv_attention",
     "normalize_kv_cache_mode",
@@ -650,7 +651,7 @@ def _get_triton_kernels() -> dict[str, Any] | None:
                 other=0.0,
             ).to(tl.float32)
 
-            if USE_FP16_DOT:  # noqa: SIM108 - Triton constexpr branch
+            if USE_FP16_DOT:
                 q_mat = q_mat_f32.to(tl.float16)
             else:
                 q_mat = q_mat_f32.to(tl.bfloat16)
@@ -682,7 +683,7 @@ def _get_triton_kernels() -> dict[str, Any] | None:
                     | (((kp1[:, :, None] >> shifts) & 1) << 1)
                     | (((kp2[:, :, None] >> shifts) & 1) << 2)
                 )
-                if USE_FP16_DOT:  # noqa: SIM108 - Triton constexpr branch
+                if USE_FP16_DOT:
                     k_q = tl.reshape(k_int, (BLOCK_N, HEAD_DIM)).to(tl.float16)
                 else:
                     k_q = tl.reshape(k_int, (BLOCK_N, HEAD_DIM)).to(tl.bfloat16)
@@ -1592,9 +1593,6 @@ def _is_prompt_learning_peft(model: Any) -> bool:
 
 def _unwrap_base_model(model: Any) -> Any:
     """Unwrap PEFT wrappers down to the underlying ``PreTrainedModel``."""
-    # Models loaded via transformers' model.load_adapter(...) already hold adapters in place.
-    if getattr(model, "_hf_peft_config_loaded", False):
-        return model
     getter = getattr(model, "get_base_model", None)
     if callable(getter):
         try:
@@ -1603,7 +1601,17 @@ def _unwrap_base_model(model: Any) -> Any:
             unwrapped = None
         if unwrapped is not None:
             return unwrapped
+    # PreTrainedModel instances holding in-place adapters (load_adapter / inject_adapter_in_model)
+    # define base_model_prefix on their class (never via BaseTuner.__getattr__) and must not be
+    # stripped down to their inner backbone (.base_model).
+    if getattr(model, "__dict__", {}).get("_hf_peft_config_loaded", False) or hasattr(
+        type(model), "base_model_prefix"
+    ):
+        return model
     if getattr(model, "peft_config", None) is not None:
+        inner = getattr(model, "model", None)
+        if inner is not None and inner is not model:
+            return inner
         base = getattr(model, "base_model", None)
         if base is not None:
             return getattr(base, "model", base)
@@ -1827,6 +1835,43 @@ def enable_compressed_kv_attention(model: Any) -> str | None:
     return prev
 
 
+def cache_generate_kwarg(model: Any = None) -> str:
+    """Return the ``generate()`` keyword name for an explicit KV cache.
+
+    Returns ``"cache"`` on ``transformers >= 5.24`` / ``6.x`` (avoiding the
+    ``past_key_values`` deprecation warning and staying forward-compatible with
+    ``transformers 6.0``), and ``"past_key_values"`` on earlier ``transformers 5.x``
+    releases. Does not import ``transformers`` unless already loaded.
+    """
+    target = _unwrap_base_model(model) if model is not None else None
+    if "transformers" in sys.modules:
+        with contextlib.suppress(ImportError, AttributeError, TypeError, ValueError):
+            from transformers.generation.utils import GenerationMixin
+
+            if (
+                target is None
+                or isinstance(model, GenerationMixin)
+                or isinstance(target, GenerationMixin)
+            ):
+                params = inspect.signature(
+                    GenerationMixin.prepare_inputs_for_generation
+                ).parameters
+                return "cache" if "cache" in params else "past_key_values"
+    if target is not None:
+        for attr in ("prepare_inputs_for_generation", "generate"):
+            fn = getattr(target, attr, None)
+            if callable(fn):
+                try:
+                    params = inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    continue
+                if "cache" in params:
+                    return "cache"
+                if "past_key_values" in params:
+                    return "past_key_values"
+    return "past_key_values"
+
+
 # =============================================================================
 # Lazy transformers.cache_utils.Cache & CacheLayerMixin Implementation
 # =============================================================================
@@ -1930,7 +1975,7 @@ def _build_cache_classes() -> tuple[type, type]:
             return cached
 
         import torch
-        import transformers.cache_utils as cache_utils
+        from transformers import cache_utils
         from transformers.cache_utils import Cache, CacheLayerMixin, DynamicCache, DynamicLayer
 
         linear_attn_mixin = getattr(cache_utils, "LinearAttentionCacheLayerMixin", None)

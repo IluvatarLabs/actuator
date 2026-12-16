@@ -914,6 +914,17 @@ def check(
     check_gpus(gpus, fsdp_offload=fsdp_offload)
     _validate_vllm_gpu_memory_utilization(recipe)
     count = 1 if gpus is None else gpus
+    from actuator.recipes.schema import offload_layers_active
+
+    if count > 1 and offload_layers_active(
+        getattr(getattr(recipe, "trainer_settings", None), "offload_layers", None)
+    ):
+        raise ActuatorRefusal(
+            "training.offload_layers is single-GPU 3-tier layer streaming and cannot combine with "
+            f"--gpus {count} (FSDP2/DDP). Use --gpus 1 with --offload-layers auto, or use "
+            "--fsdp-offload for multi-GPU sharded CPU offload. Nothing was run.",
+            code="compat_conflict",
+        )
     if getattr(getattr(recipe, "transform", None), "kind", None) == "es":
         _check_es_gpu_budget(recipe, count)
     _refuse_vllm(recipe)
@@ -1047,6 +1058,13 @@ def needs_subprocess(recipe: Any, args: Any) -> bool:
     engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
     if engine == "unsloth":
         return True
+    from actuator.recipes.schema import is_gguf_source
+
+    if (
+        is_gguf_source(getattr(recipe, "model", None), getattr(recipe, "gguf_file", None))
+        and getattr(getattr(recipe, "trainer_settings", None), "gguf_packed", "auto") is not False
+    ):
+        return False
     return _eval_mode_of(recipe, args) == "strict"
 
 
@@ -1822,10 +1840,11 @@ def _shared_or_whole(
     sizes = [size for _, size in cards]
     smallest = min(sizes) if sizes and None not in sizes else None
     try:
+        gguf_file = getattr(recipe, "gguf_file", None)
         config = (
-            memory.read_config(recipe.model)
+            memory.read_config(recipe.model, gguf_file=gguf_file)
             if read_hub
-            else memory.read_config(recipe.model, read_hub=False)
+            else memory.read_config(recipe.model, read_hub=False, gguf_file=gguf_file)
         )
         settings = (
             memory.settings_of(recipe)
@@ -1924,7 +1943,12 @@ def _check_fit(
     gib = memory.GIB
     settings = recipe.trainer_settings
     mac = not cards and hardware.detect().kind == "mps"
-    sizes: list[int | None] = [size for _, size in cards]
+    vram_cap_gib = hardware.vram_limit_gib(getattr(settings, "vram_limit_gb", None))
+    vram_cap_bytes = int(vram_cap_gib * gib) if vram_cap_gib is not None else None
+    sizes: list[int | None] = [
+        (min(size, vram_cap_bytes) if (size is not None and vram_cap_bytes is not None) else size)
+        for _, size in cards
+    ]
     if mac and (settings.engine == "mlx" or settings.device == "mps"):
         sizes = [hardware.mac_room()]
 
@@ -1971,10 +1995,11 @@ def _check_fit(
     )
     room = int(card * (1 - vllm))
     try:
+        gguf_file = getattr(recipe, "gguf_file", None)
         config = (
-            memory.read_config(recipe.model)
+            memory.read_config(recipe.model, gguf_file=gguf_file)
             if read_hub
-            else memory.read_config(recipe.model, read_hub=False)
+            else memory.read_config(recipe.model, read_hub=False, gguf_file=gguf_file)
         )
         s = memory.as_loaded(
             config,
@@ -2029,6 +2054,10 @@ def _check_fit(
         return "" if offload else f"{lead}{share / gib:.1f} GiB"
 
     if here.floor > room:
+        from dataclasses import replace as _dc_replace
+
+        from actuator.recipes.schema import offload_layers_active
+
         named = []
         quantized = recipe.quantization or memory.stored_quantization(config)
         lowered = memory.low_keys(s).get("quantization", quantized)
@@ -2036,6 +2065,25 @@ def _check_fit(
             recipe, cards, low, offload, lowered, read_hub=read_hub
         ):
             named.append(f"--low-memory{at(low.floor, ' needs at least ')}")
+        suggest_offload_layers = False
+        if (
+            processes == 1
+            and not mac
+            and not offload_layers_active(settings.offload_layers)
+            and settings.engine != "unsloth"
+            and recipe.lora is not None
+        ):
+            try:
+                streamed_s = _dc_replace(s, offload_layers="auto", gradient_checkpointing=True)
+                streamed_e = memory.estimate(config, streamed_s)
+                streamed_share = memory.share(streamed_e, 1, card)
+                if streamed_share.floor <= room:
+                    suggest_offload_layers = True
+                    named.append(
+                        f"--offload-layers auto{at(streamed_share.floor, ' streams layers in about ')}"
+                    )
+            except memory.Unavailable:
+                pass
         if off and off.floor <= room and _admitted(
             recipe, cards, off, True, quantized, read_hub=read_hub
         ):
@@ -2088,6 +2136,11 @@ def _check_fit(
             | ({} if offload else {"need_gib": round(here.floor / gib, 1)}),
             remedies=(
                 [{"recipe": "low-memory"}] if any(n.startswith("--low-memory") for n in named)
+                else []
+            )
+            + (
+                [{"set": {"training.offload_layers": "auto"}}]
+                if suggest_offload_layers
                 else []
             )
             + [{"choose": "model"}],
@@ -2147,6 +2200,16 @@ def _check_fit(
     named = [pair]
     if low:
         named.append(f"--low-memory{at(low.need, ': about ')}")
+    from actuator.recipes.schema import offload_layers_active
+
+    if (
+        processes == 1
+        and not mac
+        and not offload_layers_active(settings.offload_layers)
+        and settings.engine != "unsloth"
+        and recipe.lora is not None
+    ):
+        named.append("--offload-layers auto streams decoder layers from RAM/SSD to fit in VRAM")
     if off:
         named.append("--fsdp-offload keeps the parameters in CPU memory")
     _warn_fit_once(
@@ -2273,19 +2336,33 @@ def _refuse_whole_loads(
     from actuator.eval.spec import lm_eval_task
     from actuator.recipes import hardware, memory
     from actuator.recipes.pipeline import _scoring_numerics
+    from actuator.recipes.schema import is_gguf_source, offload_layers_active
 
     settings = recipe.trainer_settings
+    gguf_file = getattr(recipe, "gguf_file", None)
+    packed_gguf = is_gguf_source(recipe.model, gguf_file) and settings.gguf_packed is not False
+    streamed = offload_layers_active(settings.offload_layers)
+    engram_offloaded = settings.engram_offload in ("auto", "ram", "ssd")
+    if packed_gguf or streamed:
+        # Packed GGUF and 3-tier layer streaming never materialize a full 16-bit copy of the model
+        # in host RAM or VRAM (eval runs in-process on the packed/streamed model or via
+        # llama-server --lora under --eval strict; overflow layers stream directly from SSD).
+        return
     try:
         config = (
-            memory.read_config(recipe.model)
+            memory.read_config(recipe.model, gguf_file=gguf_file)
             if read_hub
-            else memory.read_config(recipe.model, read_hub=False)
+            else memory.read_config(recipe.model, read_hub=False, gguf_file=gguf_file)
         )
         quantization = quantization or memory.stored_quantization(config)
         device, dtype = _scoring_numerics(recipe)
         loaded = memory.weights(config, dtype=dtype)
         base = settings.dtype or (None if recipe.lora is not None else "float32")
         built = memory.weights(config, dtype=base, quantization=quantization, sharded=sharded)
+        if engram_offloaded and isinstance(config.get(memory._GGUF_META), dict):
+            frozen_bytes = int(config[memory._GGUF_META].get("frozen_table_bytes", 0))
+            loaded = max(0, loaded - frozen_bytes)
+            built = max(0, built - frozen_bytes)
     except memory.Unavailable:
         return
     measured = loaded + memory.OVERHEAD

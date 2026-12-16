@@ -57,7 +57,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from actuator.data.rows import SUFFIXES
@@ -132,7 +132,7 @@ FOLDER_SOURCES = (
     "compress-search",
 )
 ROWS_KINDS = ("train", "data-validate", "data-split", "data-filter")
-FORMATS = ("gguf", "merged", "torchao", "vllm", "mlx", "adapter")
+FORMATS = ("gguf", "merged", "torchao", "vllm", "mlx", "adapter", "lora-gguf")
 BY_JOB = ("export", "push", "eval", "diff")
 RUNS = (
     "train",
@@ -1223,8 +1223,17 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
 
 
 def _named_form(body: dict[str, Any]) -> str | None:
-    """The export form the request names by its own option (``gguf: true``, ``vllm: "W4A16"``)."""
-    return next((form for form in FORMATS if body.get(form) not in (None, False)), None)
+    """The export form the request names by its own option (``gguf: true``, ``lora_gguf: true``,
+    ``vllm: "W4A16"``)."""
+    return next(
+        (
+            form
+            for form in FORMATS
+            if body.get(form) not in (None, False)
+            or body.get(form.replace("-", "_")) not in (None, False)
+        ),
+        None,
+    )
 
 
 def export_form(body: dict[str, Any]) -> str:
@@ -1267,20 +1276,60 @@ def _generation_spec(body: dict[str, Any]) -> str:
     return yaml.safe_dump(spec, sort_keys=False)
 
 
-def _validate_model_source(kind: str, source_key: str, raw: str) -> str:
-    """Validate and resolve a model/artifact source for ``FOLDER_SOURCES`` kinds.
+def _validate_gguf_file_arg(raw: Any, *, field: str = "gguf_file") -> str:
+    """Validate a GGUF filename (or relative shard path inside a Hub GGUF repository)."""
+    if not isinstance(raw, str):
+        raise ActuatorRefusal(f"{field} must be a .gguf filename or relative shard path")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "\n" in cleaned
+        or "\r" in cleaned
+        or cleaned.startswith(("/", "\\", "~"))
+        or Path(cleaned).is_absolute()
+        or bool(PureWindowsPath(cleaned).drive)
+        or ".." in cleaned.replace("\\", "/").split("/")
+        or not cleaned.lower().endswith(".gguf")
+    ):
+        raise ActuatorRefusal(f"{field} {raw!r} is not a valid .gguf filename")
+    return cleaned
 
-    * ``eval`` accepts local model directories, single ``.gguf`` files (verifying the resolved
-      target also ends in ``.gguf`` to prevent symlink-extension spoofing), and Hugging Face Hub
-      IDs (``quantize.is_hub_repo_id``).
+
+def _validate_local_gguf_file(raw: Any, *, field: str = "base_gguf") -> str:
+    """Validate a local ``.gguf`` file path (refusing directories, Hub IDs, and symlinks to
+    non-``.gguf`` targets)."""
+    if not isinstance(raw, str):
+        raise ActuatorRefusal(f"{field} {raw!r} is not a valid .gguf file path")
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ActuatorRefusal(f"{field} {raw!r} is not a valid .gguf file path")
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_file():
+        raise ActuatorRefusal(f"{field} {raw!r} is not a local .gguf file this server can read")
+    resolved = candidate.resolve()
+    if candidate.suffix.lower() != ".gguf" or resolved.suffix.lower() != ".gguf":
+        raise ActuatorRefusal(f"{field} {raw!r} is not a local .gguf file this server can read")
+    return str(resolved)
+
+
+def _validate_model_source(
+    kind: str, source_key: str, raw: str, *, gguf_file: str | None = None
+) -> str:
+    """Validate and resolve a model/artifact source for ``FOLDER_SOURCES``, ``train``, and ``export``.
+
+    * ``eval`` and ``train`` accept local model directories, single ``.gguf`` files (verifying the
+      resolved target also ends in ``.gguf`` to prevent symlink-extension spoofing), and Hugging
+      Face Hub IDs (``quantize.is_hub_repo_id``, including Hub GGUF repos paired with
+      ``gguf_file``).
     * ``export``, ``compress-rotate``, ``compress-prune``, ``compress-recover``,
       ``compress-draft-head``, and ``compress-search`` accept local directories and Hugging Face
-      Hub IDs (all require Hugging Face directories, never ``.gguf`` files).
+      Hub IDs.
     * ``push`` accepts local directories only.
     """
     from actuator.actuators import quantize
 
-    file_or_dir_hub_kinds = ("eval",)
+    file_or_dir_hub_kinds = ("eval", "train")
     dir_or_hub_kinds = (
         "export",
         "compress-rotate",
@@ -1293,6 +1342,8 @@ def _validate_model_source(kind: str, source_key: str, raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
         raise ActuatorRefusal(f"{source_key} {raw!r} is not a valid path or identifier")
+    if gguf_file is not None:
+        _validate_gguf_file_arg(gguf_file, field="gguf_file")
     candidate = Path(cleaned).expanduser()
     if candidate.is_dir():
         return str(candidate.resolve())
@@ -1471,6 +1522,7 @@ def job_request(
         )
 
     options: list[str] = []
+    effective_body = body
     if kind == "train":
         mode = body.get("mode")
         if mode is not None and mode not in named.modes():
@@ -1478,9 +1530,50 @@ def job_request(
         named.compose([name for name in (mode, body.get("recipe")) if isinstance(name, str)])
         if mode is not None:
             options.append(f"--{mode}")
-        options += named.override_argv(body.get("overrides") or {})
-        options += _train_options(body)
-    options += option_argv(kind, body)
+        raw_gguf_file = body.get("gguf_file")
+        validated_gguf_file = (
+            _validate_gguf_file_arg(raw_gguf_file, field="gguf_file")
+            if raw_gguf_file is not None
+            else None
+        )
+        raw_overrides = body.get("overrides")
+        validated_override_gguf = None
+        if isinstance(raw_overrides, dict) and raw_overrides.get("gguf_file") is not None:
+            validated_override_gguf = _validate_gguf_file_arg(
+                raw_overrides["gguf_file"], field="overrides.gguf_file"
+            )
+            if validated_override_gguf != raw_overrides["gguf_file"]:
+                effective_body = {
+                    **effective_body,
+                    "overrides": {**raw_overrides, "gguf_file": validated_override_gguf},
+                }
+        raw_model = body.get("model")
+        if raw_model is not None:
+            if not isinstance(raw_model, str):
+                raise ActuatorRefusal(f"model {raw_model!r} is not a valid path or identifier")
+            resolved_model = _validate_model_source(
+                "train",
+                "model",
+                raw_model,
+                gguf_file=validated_gguf_file or validated_override_gguf,
+            )
+            if resolved_model != raw_model or validated_gguf_file != raw_gguf_file:
+                effective_body = {**effective_body, "model": resolved_model}
+                if validated_gguf_file is not None:
+                    effective_body["gguf_file"] = validated_gguf_file
+        elif validated_gguf_file is not None and validated_gguf_file != raw_gguf_file:
+            effective_body = {**effective_body, "gguf_file": validated_gguf_file}
+        options += named.override_argv(effective_body.get("overrides") or {})
+        options += _train_options(effective_body)
+    elif kind in ("recipe", "pipeline") and body.get("gguf_file") is not None:
+        validated_gguf_file = _validate_gguf_file_arg(body["gguf_file"], field="gguf_file")
+        if validated_gguf_file != body["gguf_file"]:
+            effective_body = {**effective_body, "gguf_file": validated_gguf_file}
+    elif kind == "export" and body.get("base_gguf") is not None:
+        resolved_base = _validate_local_gguf_file(body["base_gguf"], field="base_gguf")
+        if resolved_base != body["base_gguf"]:
+            effective_body = {**effective_body, "base_gguf": resolved_base}
+    options += option_argv(kind, effective_body)
     return source, text, options
 
 
@@ -1543,7 +1636,7 @@ def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bo
         return True, "trl"
     if kind == "export":
         form = export_form(body)
-        if form == "adapter":
+        if form in ("adapter", "lora-gguf"):
             return False, None
         if form == "gguf" and body.get("converter") and not body.get("imatrix"):
             # A converter given runs as given, on a whole model: only an adapter kept alone,

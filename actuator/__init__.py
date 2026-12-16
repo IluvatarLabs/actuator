@@ -518,6 +518,11 @@ def train(
     data: str | Path | Sequence[str | Path] | None = None,
     *,
     model: str | None = None,
+    gguf_file: str | None = None,
+    gguf_packed: str | bool | None = None,
+    offload_layers: str | int | None = None,
+    engram_offload: str | None = None,
+    vram_limit_gb: float | None = None,
     goal: str | None = None,
     method: str | None = None,
     engine: str | None = None,  # None: the engine `actuator train` picks for this computer
@@ -598,6 +603,21 @@ def train(
     argv: list[str] = ["train", *sources]
     if model is not None:
         argv += ["--model", str(model)]
+    if gguf_file is not None:
+        argv += ["--gguf-file", str(gguf_file)]
+    if gguf_packed is not None:
+        packed_val = (
+            "true" if gguf_packed is True else ("false" if gguf_packed is False else str(gguf_packed))
+        )
+        argv += ["--gguf-packed", packed_val]
+    if offload_layers is not None:
+        offload_val = "none" if offload_layers is False else str(offload_layers)
+        argv += ["--offload-layers", offload_val]
+    if engram_offload is not None:
+        engram_val = "none" if engram_offload is False else str(engram_offload)
+        argv += ["--engram-offload", engram_val]
+    if vram_limit_gb is not None:
+        argv += ["--vram-limit-gb", str(vram_limit_gb)]
     if goal is not None:
         argv += ["--goal", str(goal)]
     if method is not None:

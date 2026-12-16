@@ -66,6 +66,7 @@ from actuator.actuators.export import (
     export_backend_native,
     export_harness_bundle,
     export_harness_patch,
+    export_lora_gguf,
 )
 from actuator.actuators.quantize import (
     EXPORT_LOG,
@@ -144,6 +145,14 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         help="the LoRA adapter a run kept, unmerged, to load beside the original model",
     )
     form.add_argument(
+        "--lora-gguf",
+        action="store_true",
+        help=(
+            "a llama.cpp --lora GGUF adapter written directly from a PEFT LoRA adapter "
+            "(no 16-bit base model required)"
+        ),
+    )
+    form.add_argument(
         "--bundle",
         action="store_true",
         help=(
@@ -158,6 +167,24 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "a harness patch delivery bundle (<out>/bundle/) with harness patch diffs, "
             "verifiers manifest, verdict, and SHA-256 bundle_manifest.json"
+        ),
+    )
+    parser.add_argument(
+        "--lora-dtype",
+        default=None,
+        choices=("q8_0", "f16", "bf16", "f32"),
+        help=(
+            "with --lora-gguf: tensor precision for the exported LoRA GGUF "
+            "(default q8_0; tensors whose inner dimension is not a multiple of 32 fall back to f16)"
+        ),
+    )
+    parser.add_argument(
+        "--base-gguf",
+        default=None,
+        metavar="FILE",
+        help=(
+            "with --lora-gguf: optional base .gguf file used to derive architecture and verify "
+            "tensor shapes when exporting an adapter without actuator_gguf_base.json"
         ),
     )
     parser.add_argument(
@@ -601,14 +628,22 @@ def _precheck_export_compat(args: Any, artifact_spec: str, *, cpu_moe: str | int
         if args.torchao:
             block_name = "export-torchao"
             opts = {"scheme": args.torchao}
+    elif getattr(args, "lora_gguf", False):
+        block_name = "export-lora-gguf"
+        opts = {
+            "lora_dtype": getattr(args, "lora_dtype", None) or "q8_0",
+            "base_gguf": getattr(args, "base_gguf", None),
+        }
 
     if block_name is None:
         return
+    if block_name == "export-lora-gguf" and block_name not in getattr(compat, "BLOCKS", {}):
+        return
 
     traits = compat.inspect_model_traits(artifact_spec, allow_hub=True)
-    # `actuator export` automatically merges LoRA adapters before quantization, so compat checks
-    # run against the post-merge hf-16bit artifact kind.
-    if traits.artifact_kind == "peft-adapter":
+    # `actuator export` automatically merges LoRA adapters before full-model quantization formats,
+    # except `--lora-gguf` which converts the PEFT adapter directly without loading a 16-bit base.
+    if traits.artifact_kind == "peft-adapter" and block_name != "export-lora-gguf":
         traits = dataclasses.replace(traits, artifact_kind="hf-16bit")
     report = compat.validate_block(
         block_name,
@@ -1002,6 +1037,21 @@ def _export(args: Any) -> int:
             f"{', '.join(mlx_only)} go with --mlx. Leave {them} out, or export --mlx. "
             f"Nothing was exported."
         )
+    lora_gguf_flag = bool(getattr(args, "lora_gguf", False))
+    lora_gguf_only = [
+        flag
+        for flag, value in (
+            ("--lora-dtype", getattr(args, "lora_dtype", None)),
+            ("--base-gguf", getattr(args, "base_gguf", None)),
+        )
+        if value is not None
+    ]
+    if lora_gguf_only and not lora_gguf_flag:
+        them = "it" if len(lora_gguf_only) == 1 else "them"
+        raise ActuatorRefusal(
+            f"{', '.join(lora_gguf_only)} go with --lora-gguf. Leave {them} out, or export "
+            f"--lora-gguf. Nothing was exported."
+        )
     if kv_quant is not None and args.mlx:
         raise ActuatorRefusal(
             "--kv-quant is not supported on --mlx exports (MLX KV-cache quantization is applied "
@@ -1146,7 +1196,7 @@ def _export(args: Any) -> int:
                 + (f": the run in {run} exported it itself" if run is not None else "")
                 + ". Leave out --export-anyway. Nothing was exported."
             )
-        if args.adapter:
+        if args.adapter or lora_gguf_flag:
             return _write(args, adapter, out, run, blocked=blocked, adapter=adapter)
         return _write(args, adapter, out, run, blocked=blocked, kept_as=adapter)
     from actuator.recipes.pipeline import SCORED_EXPORT
@@ -1193,6 +1243,8 @@ def _write(
     source = kept_as or model
     if args.gguf:
         return _gguf(args, model, out, run, blocked=blocked, kept_as=kept_as)
+    if getattr(args, "lora_gguf", False):
+        return _lora_gguf(args, adapter or model, out, run, blocked=blocked, has_adapter=adapter is not None)
     if args.adapter and adapter is None and run is None:
         raise ActuatorRefusal(
             f"--adapter copies a LoRA adapter, and {model} is neither a LoRA adapter directory "
@@ -1324,6 +1376,86 @@ def _write(
     else:
         for line in [*labelled("Saved", [f"{artifact.path} ({what})"]),
                      *labelled("Next", [then])]:
+            print(line)
+    return 0
+
+
+def _lora_gguf(
+    args: Any,
+    model: Path,
+    out: Path,
+    run: Path | None,
+    *,
+    blocked: bool,
+    has_adapter: bool,
+) -> int:
+    """Convert a PEFT LoRA adapter directly into a ``llama.cpp --lora`` GGUF file without
+    loading or merging a 16-bit base model (:func:`_whole` is never invoked)."""
+    from actuator.compress._gguf_contracts import read_gguf_base_manifest
+
+    if run is not None and _blended(run):
+        raise ActuatorRefusal(
+            f"This run blended its trained model back toward the original (transform.merge_back), "
+            f"so the model its gate judged is the blend, and an adapter alone is not that model: "
+            f"the run keeps none. Export the whole model instead: actuator export {model} --gguf "
+            f"--out <dir>. Nothing was exported."
+        )
+
+    adapter_dir = model
+    if not has_adapter:
+        if run is not None and (run / "export-adapter" / "adapter_config.json").is_file():
+            adapter_dir = run / "export-adapter"
+        elif not (adapter_dir / "adapter_config.json").is_file():
+            raise ActuatorRefusal(
+                f"--lora-gguf converts a PEFT LoRA adapter directly to llama.cpp --lora GGUF "
+                f"(without loading a 16-bit base model), and {model} is not a LoRA adapter "
+                f"directory (missing adapter_config.json). Give a LoRA run directory, its "
+                f"export-adapter directory, or any PEFT LoRA adapter directory. Nothing was exported."
+            )
+
+    lora_dtype = str(getattr(args, "lora_dtype", None) or "q8_0").strip().lower()
+    base_gguf = getattr(args, "base_gguf", None)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "adapter.gguf"
+    try:
+        artifact = export_lora_gguf(
+            adapter_dir,
+            target,
+            base_gguf=base_gguf,
+            lora_dtype=lora_dtype,
+        )
+    except ExportRefused as exc:
+        raise ActuatorRefusal(f"{exc}. Nothing was exported.") from exc
+
+    _record_blocked(out, run, adapter_dir, blocked)
+    manifest = read_gguf_base_manifest(adapter_dir)
+    if base_gguf:
+        base_hint = str(base_gguf)
+    elif manifest is not None and manifest.base_gguf_paths:
+        base_hint = manifest.base_gguf_paths[0]
+    elif manifest is not None and manifest.base_gguf_file:
+        base_hint = manifest.base_gguf_file
+    else:
+        base_hint = "<base-model.gguf>"
+
+    what = f"your LoRA adapter for llama.cpp ({lora_dtype})"
+    if blocked:
+        what += f"; exported though the run's gate blocked it ({BLOCKED_RECORD} beside it says so)"
+    then = f"llama-server -m {base_hint} --lora {artifact.path}"
+
+    if args.verbose:
+        meta = artifact.metadata
+        with open(artifact.path, "rb") as stream:
+            file_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        print(f"  wrote {artifact.path}")
+        print(f"    sha256 of {Path(artifact.path).name}: {file_sha256}")
+        print(
+            f"    GGUF v{meta['gguf_version']}, {meta['tensor_count']} tensors, "
+            f"{meta.get('architecture', '?')}, {lora_dtype}"
+        )
+        print(f"  next: {then}")
+    else:
+        for line in [*labelled("Saved", [f"{artifact.path} ({what})"]), *labelled("Next", [then])]:
             print(line)
     return 0
 

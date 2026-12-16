@@ -182,6 +182,34 @@ class Machine:
         )
 
 
+def vram_limit_gib(declared: float | None = None) -> float | None:
+    """Resolve effective per-GPU VRAM cap in GiB from ``declared`` or ``ACTUATOR_VRAM_LIMIT_GB``."""
+    if declared is not None and not isinstance(declared, bool):
+        try:
+            val = float(declared)
+            if val > 0.0 and val == val and val != float("inf"):
+                return val
+        except (TypeError, ValueError):
+            pass
+    raw = os.environ.get("ACTUATOR_VRAM_LIMIT_GB", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0.0 and val == val and val != float("inf"):
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def apply_vram_cap_gib(gib: float | None, limit_gib: float | None = None) -> float | None:
+    """Cap ``gib`` by :func:`vram_limit_gib` when set."""
+    if gib is None:
+        return None
+    cap = vram_limit_gib(limit_gib)
+    return min(gib, cap) if cap is not None else gib
+
+
 def host_memory() -> int | None:
     """This computer's memory in bytes, ``os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")``
     (an Apple Silicon Mac's unified memory, as ``sysctl hw.memsize`` reports it); ``None`` where
@@ -357,12 +385,17 @@ def detect() -> Machine:
     visible = _visible(cards, os.environ.get("CUDA_VISIBLE_DEVICES"))
     if not visible:
         return Machine("cpu")
+    env_cap = vram_limit_gib()
+    capped = [
+        (card, (min(gib, env_cap) if (gib is not None and env_cap is not None) else gib), cap)
+        for card, gib, cap in visible
+    ]
     return Machine(
         "cuda",
-        tuple(gib for _, gib, _ in visible if gib is not None),
-        tuple(card for card, _, _ in visible),
-        tuple(gib for _, gib, _ in visible),
-        tuple(cap for _, _, cap in visible),
+        tuple(gib for _, gib, _ in capped if gib is not None),
+        tuple(card for card, _, _ in capped),
+        tuple(gib for _, gib, _ in capped),
+        tuple(cap for _, _, cap in capped),
     )
 
 
@@ -1173,10 +1206,16 @@ def vllm_4bit_unavailable(*, server: bool, disk_lora_sync: bool = False) -> str 
     )
 
 
-def training_cards(machine: Machine, processes: int) -> list[float | None]:
+def training_cards(
+    machine: Machine, processes: int, *, vram_limit_gb: float | None = None
+) -> list[float | None]:
     """The memory of the cards a run of ``processes`` trains on: the first of ``card_memory_gib``
-    (``gpu_memory_gib`` for a machine described without the per-card list)."""
+    (``gpu_memory_gib`` for a machine described without the per-card list), capped by
+    ``vram_limit_gb`` / ``ACTUATOR_VRAM_LIMIT_GB`` when set."""
     cards = list(machine.card_memory_gib or machine.gpu_memory_gib)
+    cap = vram_limit_gib(vram_limit_gb)
+    if cap is not None:
+        cards = [min(c, cap) if c is not None else None for c in cards]
     return cards[: max(processes, 1)]
 
 
@@ -1207,14 +1246,20 @@ def _is_cuda_only_optim(optim: str) -> bool:
 
 def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
     """Read hardware-relevant recipe keys from a single-stage recipe or mapping."""
+    from actuator.recipes.schema import is_gguf_source, offload_layers_active
     from actuator.recipes.stages import is_local_mlx_harness_recipe
 
+    if not isinstance(recipe, Mapping) and hasattr(recipe, "recipe") and not hasattr(recipe, "steps"):
+        recipe = recipe.recipe
     is_local_mlx = is_local_mlx_harness_recipe(recipe)
     if isinstance(recipe, Mapping):
         training = recipe.get("training")
         training_map = training if isinstance(training, Mapping) else {}
         trainer_args = recipe.get("trainer_args")
         trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+        model_val = recipe.get("model")
+        gguf_file_val = recipe.get("gguf_file")
+        engram_val = training_map.get("engram_offload")
         transform = recipe.get("transform")
         transform_map = transform if isinstance(transform, Mapping) else {}
         transform_kind = str(transform_map.get("kind") or "").strip().lower()
@@ -1244,6 +1289,18 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
             "activation_offloading": bool(training_map.get("activation_offloading")),
             "experts_in_4bit": training_map.get("experts_in_4bit") is True,
             "ple_cpu_offload": training_map.get("ple_cpu_offload") is True,
+            "offload_layers": offload_layers_active(training_map.get("offload_layers")),
+            "engram_offload": engram_val in ("gpu", "ram", "ssd"),
+            "gguf_packed": (
+                training_map.get("gguf_packed") is True
+                or (
+                    training_map.get("gguf_packed") is not False
+                    and is_gguf_source(
+                        str(model_val) if model_val is not None else None,
+                        str(gguf_file_val) if gguf_file_val is not None else None,
+                    )
+                )
+            ),
             "use_vllm": bool(training_map.get("use_vllm"))
             or training_map.get("vllm_mode") is not None
             or transform_kind == "mopd",
@@ -1256,6 +1313,8 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
     settings = getattr(recipe, "trainer_settings", None) or getattr(recipe, "training", None)
     trainer_args = getattr(recipe, "trainer_args", None)
     trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+    engram_val = getattr(settings, "engram_offload", None)
+    gguf_packed_val = getattr(settings, "gguf_packed", "auto")
     transform_obj = getattr(recipe, "transform", None)
     transform_kind = str(getattr(transform_obj, "kind", None) or "").strip().lower()
     es_cfg = getattr(transform_obj, "es", None)
@@ -1283,6 +1342,18 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
         "activation_offloading": bool(getattr(settings, "activation_offloading", False)),
         "experts_in_4bit": getattr(settings, "experts_in_4bit", None) is True,
         "ple_cpu_offload": getattr(settings, "ple_cpu_offload", None) is True,
+        "offload_layers": offload_layers_active(getattr(settings, "offload_layers", None)),
+        "engram_offload": engram_val in ("gpu", "ram", "ssd"),
+        "gguf_packed": (
+            gguf_packed_val is True
+            or (
+                gguf_packed_val is not False
+                and is_gguf_source(
+                    getattr(recipe, "model", None),
+                    getattr(recipe, "gguf_file", None),
+                )
+            )
+        ),
         "use_vllm": bool(getattr(settings, "use_vllm", False))
         or getattr(settings, "vllm_mode", None) is not None
         or transform_kind == "mopd",
@@ -1319,6 +1390,8 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
     if raw_steps is None:
         return _extract_single_hardware_fields(recipe)
 
+    from actuator.recipes.schema import offload_layers_active
+
     merged: dict[str, Any] = {
         "quantization": None,
         "engine": None,
@@ -1329,6 +1402,9 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         "activation_offloading": False,
         "experts_in_4bit": False,
         "ple_cpu_offload": False,
+        "offload_layers": False,
+        "engram_offload": False,
+        "gguf_packed": False,
         "use_vllm": False,
         "requires_two_cuda_gpus": False,
         "es_rollout_backend": None,
@@ -1389,6 +1465,19 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         ):
             if (sub_fields and sub_fields[flag]) or cfg_map.get(flag) is True:
                 merged[flag] = True
+
+        if (sub_fields and sub_fields["offload_layers"]) or offload_layers_active(
+            cfg_map.get("offload_layers")
+        ):
+            merged["offload_layers"] = True
+        if (sub_fields and sub_fields["engram_offload"]) or cfg_map.get("engram_offload") in (
+            "gpu",
+            "ram",
+            "ssd",
+        ):
+            merged["engram_offload"] = True
+        if (sub_fields and sub_fields["gguf_packed"]) or cfg_map.get("gguf_packed") is True:
+            merged["gguf_packed"] = True
 
         exec_mode = str(cfg_map.get("execution_mode") or "").strip().lower()
         step_mopd = (
@@ -1489,6 +1578,9 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
             ("training.device: cuda", fields["device"] == "cuda"),
             ("training.experts_in_4bit", fields["experts_in_4bit"]),
             ("training.ple_cpu_offload", fields["ple_cpu_offload"]),
+            ("training.offload_layers", fields["offload_layers"]),
+            ("training.engram_offload", fields["engram_offload"]),
+            ("training.gguf_packed", fields["gguf_packed"]),
             ("training.use_liger_kernel", fields["use_liger_kernel"]),
             ("training.padding_free", fields["padding_free"]),
             ("training.activation_offloading", fields["activation_offloading"]),

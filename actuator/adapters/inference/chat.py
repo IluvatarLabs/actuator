@@ -490,9 +490,14 @@ def _make_answer_fn(
             # turn; a new dict each turn, which the pipeline adds to (image_text_to_text.py:390-392).
             extra_gen: dict[str, Any] = {}
             if kv_mode is not None:
-                from actuator.adapters.inference.kv_cache import CompressedKVCache
+                from actuator.adapters.inference.kv_cache import (
+                    CompressedKVCache,
+                    cache_generate_kwarg,
+                )
 
-                extra_gen["past_key_values"] = CompressedKVCache(mode=kv_mode, model=model)
+                extra_gen[cache_generate_kwarg(model)] = CompressedKVCache(
+                    mode=kv_mode, model=model
+                )
                 extra_gen["cache_implementation"] = None
                 extra_gen["use_cache"] = True
             if images:

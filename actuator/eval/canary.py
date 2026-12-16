@@ -1072,7 +1072,9 @@ def _batched_greedy_generate(
         for row in rows
     ]
     order = sorted(range(len(prompt_seqs)), key=lambda i: len(prompt_seqs[i]))
-    target_device = device or _model_device(model)
+    target_device = (
+        device if (device is not None and str(device) != "meta") else _model_device(model)
+    )
     context = _context(model)
 
     settings: dict[str, Any] = {

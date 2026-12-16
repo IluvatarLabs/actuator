@@ -76,6 +76,8 @@ from actuator.recipes.schema import (
     TrainingSettings,
     async_loss_problem,
     hub_source,
+    is_gguf_source,
+    offload_layers_active,
     parse_recipe,
     steps_for_epochs,
     training_defaults,
@@ -1456,9 +1458,11 @@ def compile_train(
         canary_value: bool | str = (
             True if canary_suites == ("general",) else ",".join(canary_suites)
         )
+        gguf_file = typed.get("gguf_file") or getattr(args, "gguf_file", None)
         document: dict[str, Any] = {
             "run": {},
             "model": model,
+            **({"gguf_file": gguf_file} if gguf_file else {}),
             "transform": transform_block,
             "budget": {},
             "eval_mode": eval_mode,
@@ -1728,12 +1732,12 @@ def compile_train(
                 if getattr(args, "fsdp_offload", False)
                 else cuda_levers_unavailable(
                     liger=True, bitsandbytes=False, padding_free=False, model=model,
-                    engine=engine, **shared,
+                    engine=engine, gguf_file=gguf_file, **shared,
                 )
             ),
             "training.padding_free": lambda: off_cuda or cuda_levers_unavailable(
                 liger=False, bitsandbytes=False, padding_free=True, model=model, engine=engine,
-                **shared,
+                gguf_file=gguf_file, **shared,
             ),
             "training.expandable_segments": lambda: off_cuda or no_cuda,
             "training.use_vllm": vllm_unavailable,
@@ -1956,7 +1960,14 @@ def compile_train(
     model_notes: list[str] = []
     if args.model:
         model = _model("model", args.model, model_notes, unpinned)
-        if (full or (kind == "es" and not use_lora)) and _stored_in_4bit(model):  # before the run's own check, in the switch's words
+        gguf_arg = typed.get("gguf_file") or getattr(args, "gguf_file", None)
+        if full and is_gguf_source(model, gguf_arg):
+            raise ActuatorRefusal(
+                f"--full-finetuning trains every weight of the model, and {args.model} is a packed "
+                "GGUF model where only a LoRA adapter trains. Leave out --full-finetuning to train "
+                "a LoRA adapter on it, or train a 16-bit HF checkpoint. Nothing was written."
+            )
+        if (full or (kind == "es" and not use_lora)) and _stored_in_4bit(model, gguf_file=gguf_arg):  # before the run's own check, in the switch's words
             if kind == "es" and not full:
                 raise ActuatorRefusal(
                     f"Full-parameter ES cannot perturb 4-bit quantized weights in place, and "
@@ -2279,9 +2290,13 @@ def _engine(
             for name, value in typed.items()
             if (
                 name.removeprefix("training.")
-                in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training")
+                in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training", "vram_limit_gb")
                 and value not in (False, None, 0)
             )
+            or (name == "training.offload_layers" and offload_layers_active(value))
+            or (name == "training.engram_offload" and value not in (None, "none"))
+            or (name == "training.gguf_packed" and value is True)
+            or (name == "gguf_file" and bool(value))
             or (name in ("trainer_args", "lora_args", "model_args") and value)
             or (name == "lora.targets" and value not in (None, "all-linear"))
         ]
@@ -2666,7 +2681,9 @@ def _one_process(
     from actuator.adapters.trl.methods import group_size_problem
     from actuator.recipes import memory
 
-    cards = hardware.training_cards(machine, gpus)
+    cards = hardware.training_cards(
+        machine, gpus, vram_limit_gb=(document.get("training") or {}).get("vram_limit_gb")
+    )
     if not cards or None in cards:
         return "this machine reports no memory for its GPUs (nvidia-smi), so no GPU is known to hold the training"
     training = {**document["training"], "vllm_mode": "async"}
@@ -2676,7 +2693,9 @@ def _one_process(
         source=str(out / RECIPE_FILENAME),
     )
     try:
-        config = memory.read_config(str(document["model"]))
+        config = memory.read_config(
+            str(document["model"]), gguf_file=document.get("gguf_file")
+        )
         e = memory.estimate(
             config,
             memory.as_loaded(config, memory.settings_of(recipe, strict_eval=strict_eval)),
@@ -2768,11 +2787,18 @@ def _fit_memory(
 
     batch_key = "training.per_device_train_batch_size"
     steps_key = "training.gradient_accumulation_steps"
-    if machine.kind != "cuda" or engine == "mlx" or {batch_key, steps_key} & set(typed):
+    batch_typed = bool({batch_key, steps_key} & set(typed))
+    training_doc = document.get("training") or {}
+    is_gguf_offloaded = is_gguf_source(
+        str(document.get("model", "")), document.get("gguf_file")
+    ) and offload_layers_active(training_doc.get("offload_layers"))
+    if machine.kind != "cuda" or engine == "mlx" or (batch_typed and not is_gguf_offloaded):
         return
     if (typed.get("trainer_args") or {}).get("auto_find_batch_size"):
         return  # the user's own batch search, which starts from the batch as it is
-    cards = hardware.training_cards(machine, gpus)
+    cards = hardware.training_cards(
+        machine, gpus, vram_limit_gb=(document.get("training") or {}).get("vram_limit_gb")
+    )
     if not cards or None in cards:
         return
     card = int(min(cards) * memory.GIB)
@@ -2784,7 +2810,9 @@ def _fit_memory(
     )
     refit = memory.refittable(kind, document.get("trainer_args"))
     try:
-        config = memory.read_config(str(document["model"]))
+        config = memory.read_config(
+            str(document["model"]), gguf_file=document.get("gguf_file")
+        )
         # A checkpoint stored in 4 bits reads its own quantization (no second one is written).
         s = memory.as_loaded(config, memory.settings_of(recipe, strict_eval=strict_eval))
         # The estimate raises Unavailable only from the model's config and its count, which this
@@ -2795,7 +2823,7 @@ def _fit_memory(
     if first.need is not None and first.need <= room:
         return
     if first.need is None and first.floor <= room:
-        if refit:
+        if refit and not batch_typed:
             _floor_batch(document, comments, warned, s, kind, gpus)
         return
     if not refit:
@@ -2804,12 +2832,127 @@ def _fit_memory(
     against = f"{'the GPU' if gpus == 1 else 'the smallest GPU'}'s {min(cards):.1f} GiB" + (
         f" less the {vllm:g} of it {whose}" if vllm else ""
     )
-    found = memory.fit_batch(config, s, gpus, card, room, offload=offload)
+    found = (
+        None
+        if batch_typed
+        else memory.fit_batch(config, s, gpus, card, room, offload=offload)
+    )
     levers: dict[str, Any] = {}
     skipped: list[str] = []
     spill = ""
-    if found is None:  # the 4-bit step
+    if found is None:  # packed-GGUF offloaded tight-VRAM step, else the 4-bit QLoRA step
         training = document.get("training") or {}
+        if s.gguf_source and s.gguf_packed is not False:
+            if not offload_layers_active(training.get("offload_layers")) or not s.lora:
+                return  # packed GGUF is already natively quantized; never attach bitsandbytes nf4
+            gguf_levers: dict[str, Any] = {}
+            cand = s
+            if "training.optim" not in typed and "8bit" not in (cand.optim or ""):
+                why_opt = available["training.optim"]()
+                if why_opt:
+                    skipped.append(f"training.optim ({why_opt})")
+                else:
+                    gguf_levers["training.optim"] = "paged_adamw_8bit"
+                    cand = replace(cand, optim="paged_adamw_8bit")
+
+            def _try_cand(c_set: Any) -> Any:
+                if batch_typed or first.need is None:
+                    c_est = memory.estimate(config, c_set)
+                    c_share = memory.share(c_est, gpus, card, offload=offload)
+                    ok = (
+                        c_share.floor <= room
+                        if first.need is None
+                        else (c_share.need is not None and c_share.need <= room)
+                    )
+                    return (c_set, c_est, c_share) if ok else None
+                return memory.fit_batch(config, c_set, gpus, card, room, offload=offload)
+
+            if gguf_levers:
+                found = _try_cand(cand)
+            if found is None and "lora.targets" not in typed and cand.lora_targets == "all-linear":
+                gguf_arch = str(
+                    (config.get("_actuator_gguf_meta") or {}).get("arch")
+                    or config.get("model_type")
+                    or ""
+                ).lower()
+                attn_targets = (
+                    ("wq_a", "wq_b", "wkv", "wo_a", "wo_b")
+                    if gguf_arch in ("deepseek41", "deepseek_v41")
+                    else ("q_proj", "k_proj", "v_proj", "o_proj")
+                )
+                cand_attn = replace(cand, lora_targets=attn_targets, lora_experts=False)
+                found_attn = _try_cand(cand_attn)
+                if found_attn is not None:
+                    found = found_attn
+                    gguf_levers["lora.targets"] = list(attn_targets)
+            if found is None or not gguf_levers:
+                return
+            fitted, _, each = found
+            factor = s.batch // fitted.batch
+            training = document["training"]
+            steps = int(training.get("gradient_accumulation_steps", 1)) * factor
+            rows = fitted.batch * steps * gpus
+            default = next((c for c in comments if c.startswith(f"{batch_key}=")), "")
+            reason = default.partition(": default chosen because ")[2]
+            batch = ""
+            if factor > 1:
+                training["per_device_train_batch_size"] = fitted.batch
+                training["gradient_accumulation_steps"] = steps
+                comments[:] = [
+                    c for c in comments if not c.startswith((f"{batch_key}=", f"{steps_key}="))
+                ]
+                batch = (
+                    f"{batch_key}={fitted.batch}, {steps_key}={steps}: the default is {s.batch} "
+                    f"per device" + (f" ({reason})" if reason else "")
+                )
+            for key, value in gguf_levers.items():
+                _put(document, key, value)
+            where = "this GPU" if gpus == 1 else "these GPUs"
+            if "lora.targets" in gguf_levers:
+                t_list = ", ".join(str(t) for t in gguf_levers["lora.targets"])
+                warned.append(
+                    (
+                        (
+                            f"all-linear MoE LoRA exceeds {where}'s VRAM budget under packed-GGUF "
+                            f"layer offloading, so LoRA targets narrowed to attention projections "
+                            f"({t_list}); pass --lora-targets to override"
+                        ),
+                        (
+                            f"To fit {where} with layer offloading, LoRA adapts attention "
+                            f"projections instead of every MoE expert."
+                        ),
+                    )
+                )
+            if factor > 1:
+                said = (
+                    f"to fit {where}, it trains on {fitted.batch} examples at a time"
+                    f"{' on each GPU' if gpus > 1 else ''} instead of {s.batch}, {steps} times "
+                    f"for each step, so each step still learns from {rows} examples"
+                )
+                warned.append((said, said[0].upper() + said[1:] + "."))
+
+            def _about_gguf(share: int | None) -> str:
+                return "" if offload or share is None else f" about {share / gib:.1f} GiB"
+
+            written = ", ".join(f"{key}={value}" for key, value in gguf_levers.items())
+            comments.append(
+                f"{written}: packed-GGUF offloaded MoE tight-VRAM fit against {against} "
+                f"(needs{_about_gguf(each.need if each.need is not None else each.floor)} "
+                f"{each.where}; override with --optim / --lora-targets)"
+                + (f"; not written: {', '.join(skipped)}" if skipped else "")
+            )
+            if batch:
+                comments.append(
+                    f"{batch}; with the packed-GGUF tight-VRAM levers {fitted.batch} at a time "
+                    f"and {steps} accumulation steps fit, keeping {rows} rows per optimizer step"
+                )
+            if first.need is None and not batch_typed:
+                _floor_batch(document, comments, warned, fitted, kind, gpus)
+            return
+
+        if batch_typed:
+            return
+
         if (
             "quantization" in typed
             or s.quantization is not None
@@ -3768,12 +3911,18 @@ def _not_taken_by(
     if engine == "mlx" and (
         (key == "quantization" and value != "affine4")
         or (
-            field in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training")
+            field in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training", "vram_limit_gb")
             and value not in (None, False, 0)
         )
+        or (field == "offload_layers" and offload_layers_active(value))
+        or (field == "engram_offload" and value not in (None, "none"))
+        or (field == "gguf_packed" and value is True)
+        or (key == "gguf_file" and bool(value))
     ):
         return "the mlx engine"
     if key == "quantization":
+        if is_gguf_source(str(document.get("model", "")), document.get("gguf_file")):
+            return "a packed GGUF model, which is already quantized,"
         if (document.get("training") or {}).get("qat_scheme") is not None:
             return "training.qat_scheme (QAT requires 16-bit base weights)"
         if (document.get("training") or {}).get("fp8_training") is not None:
@@ -3794,14 +3943,16 @@ def _not_taken_by(
     return None if kinds is None or kind in kinds[0] else kind
 
 
-def _stored_in_4bit(model: str) -> bool:
+def _stored_in_4bit(model: str, *, gguf_file: str | None = None) -> bool:
     """Whether ``model``'s checkpoint is stored in bitsandbytes 4-bit
     (``memory.stored_quantization``, from its config), so ``train`` writes no second
     quantization beside it; ``False`` where its config cannot be read."""
+    if is_gguf_source(model, gguf_file):
+        return False
     from actuator.recipes import memory
 
     try:
-        return memory.stored_quantization(memory.read_config(model)) is not None
+        return memory.stored_quantization(memory.read_config(model, gguf_file=gguf_file)) is not None
     except memory.Unavailable:
         return False
 

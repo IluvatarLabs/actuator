@@ -238,6 +238,11 @@ def config_problem(config: Any) -> str | None:
             f"this model uses non-full attention layers ({', '.join(non_full)}), which Actuator's "
             f"attention route leaves to transformers' own attention"
         )
+    if getattr(text, "kv_lora_rank", None) is not None or getattr(text, "qk_nope_head_dim", None) is not None:
+        return (
+            "this model uses Multi-Head Latent Attention (MLA), which Actuator's "
+            "attention route leaves to the model's own attention"
+        )
     if getattr(text, "num_attention_heads", None) is None:
         return f"this {key!r} config declares no num_attention_heads"
     return None

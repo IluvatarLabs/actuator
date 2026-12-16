@@ -50,6 +50,7 @@ PASSTHROUGHS = ("trainer_args", "lora_args", "model_args", "engine_args")
 _FIELDS = {  # key -> (the model that owns the field, the field)
     STEPS: (BudgetSection, BudgetSection.model_fields["steps"]),
     EPOCHS: (BudgetSection, BudgetSection.model_fields["epochs"]),
+    "gguf_file": (ApplianceRecipe, ApplianceRecipe.model_fields["gguf_file"]),
     "quantization": (ApplianceRecipe, ApplianceRecipe.model_fields["quantization"]),
     **{f"lora.{name}": (LoRASettings, field) for name, field in LoRASettings.model_fields.items()},
     **{f"training.{name}": (TrainingSettings, field)
@@ -247,7 +248,8 @@ def as_yaml(value: Any) -> str:
 
 
 def _boolean(schema: Mapping[str, Any]) -> bool:
-    return any(b.get("type") == "boolean" for b in schema.get("anyOf", [schema]))
+    branches = [b for b in schema.get("anyOf", [schema]) if b.get("type") != "null"]
+    return bool(branches) and all(b.get("type") == "boolean" for b in branches)
 
 
 def _value(key: str, text: str) -> Any:

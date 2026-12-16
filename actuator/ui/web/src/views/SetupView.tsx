@@ -1670,6 +1670,8 @@ function modelGroups(models: ModelCatalogEntry[], device: string | null | undefi
 
 function ModelRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unknown) => void }) {
   const { catalog, doctor, go, everySetting, options } = useApp();
+  const listed = optionMap(options);
+  const ggufFileOpt = listed.get(BIND.ggufFile) ?? null;
   const chosen = draftModel(draft, catalog);
   const models = catalog?.models ?? [];
   const inCatalog = chosen ? models.some((m) => m.id === chosen) : true;
@@ -1681,84 +1683,114 @@ function ModelRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unkno
   // Nothing to show as chosen (none picked, none recommended): the server is still finding one
   // (`awaitsModel`), or has none to recommend here. The list's first model is never shown instead.
   const finding = chosen === null && awaitsModel({}, options, catalog);
+  const chosenIsLocalGguf = typeof draft.values.model === "string" && draft.values.model.trim().toLowerCase().endsWith(".gguf");
+  const showGgufFile =
+    ggufFileOpt !== null &&
+    !chosenIsLocalGguf &&
+    (other ||
+      draft.values[BIND.ggufFile] !== undefined ||
+      (typeof chosen === "string" && /-gguf\b/i.test(chosen)));
 
   return (
-    <div className="g-row is-model">
-      <label className="g-label" htmlFor="setup-model">
-        Starting model
-      </label>
-      <div className="g-field">
-        {other || models.length === 0 ? (
-          <input
-            id="setup-model"
-            className="input mono"
-            placeholder="owner/name, or a folder on this computer"
-            spellCheck={false}
-            value={typeof draft.values.model === "string" ? draft.values.model : ""}
-            onChange={(e) => set(BIND.model, e.target.value.trim() ? e.target.value : undefined)}
-          />
-        ) : (
-          <select
-            id="setup-model"
-            className="select"
-            value={chosen ?? ""}
-            onChange={(e) => {
-              if (e.target.value === "__other") {
-                setOther(true);
-                set(BIND.model, undefined);
-              } else set(BIND.model, e.target.value); // chosen: it stays, even when the recommendation changes
-            }}
-          >
-            {chosen === null && (
-              <option value="" disabled>
-                {finding ? "Finding the best model for this computer…" : "Choose a starting model"}
-              </option>
-            )}
-            {/* Models this computer cannot train go after the others, under a heading saying why, so the
-                list warns before one is picked and a chosen name stays short enough for the menu. */}
-            {modelGroups(models, catalog?.device).map(([needs, group]) => {
-              const options = group.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {(m.name || modelShort(m.id)) + (m.size_label ? ` · ${m.size_label}` : "") + (m.id === recommended ? " (recommended here)" : "")}
+    <>
+      <div className="g-row is-model">
+        <label className="g-label" htmlFor="setup-model">
+          Starting model
+        </label>
+        <div className="g-field">
+          {other || models.length === 0 ? (
+            <input
+              id="setup-model"
+              className="input mono"
+              placeholder="owner/name, local folder, or .gguf file"
+              spellCheck={false}
+              value={typeof draft.values.model === "string" ? draft.values.model : ""}
+              onChange={(e) => set(BIND.model, e.target.value.trim() ? e.target.value : undefined)}
+            />
+          ) : (
+            <select
+              id="setup-model"
+              className="select"
+              value={chosen ?? ""}
+              onChange={(e) => {
+                if (e.target.value === "__other") {
+                  setOther(true);
+                  set(BIND.model, undefined);
+                } else set(BIND.model, e.target.value); // chosen: it stays, even when the recommendation changes
+              }}
+            >
+              {chosen === null && (
+                <option value="" disabled>
+                  {finding ? "Finding the best model for this computer…" : "Choose a starting model"}
                 </option>
-              ));
-              return needs ? (
-                <optgroup key={needs} label={needs}>
-                  {options}
-                </optgroup>
-              ) : (
-                options
-              );
-            })}
-            <option value="__other">Another Model…</option>
-          </select>
-        )}
-        <div className="g-meta" title={chosen === recommended && catalog?.default?.reason ? catalog.default.reason : undefined}>
-          {/* Where the line is too long for its column it breaks between its parts, never inside one. */}
-          {[chosen, fit ? FIT_WORDS[fit.fit] ?? words(fit.fit) : null, fit ? (fit.downloaded ? "Downloaded" : "Downloads when training starts") : null]
-            .filter(Boolean)
-            .map((part, i, all) => (
-              <Fragment key={i}>
-                <span className="nowrap">{i < all.length - 1 ? `${part} ·` : part}</span>
-                {i < all.length - 1 && " "}
-              </Fragment>
-            ))}
-          {entry?.gated && <span className="tone-warn"> · <span className="nowrap">Needs access on Hugging Face</span></span>}
-          {mark && <span className="tone-warn"> · <span className="nowrap">{mark}</span></span>}
-          {everySetting && <code className="flag">--model</code>}
+              )}
+              {/* Models this computer cannot train go after the others, under a heading saying why, so the
+                  list warns before one is picked and a chosen name stays short enough for the menu. */}
+              {modelGroups(models, catalog?.device).map(([needs, group]) => {
+                const options = group.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {(m.name || modelShort(m.id)) + (m.size_label ? ` · ${m.size_label}` : "") + (m.id === recommended ? " (recommended here)" : "")}
+                  </option>
+                ));
+                return needs ? (
+                  <optgroup key={needs} label={needs}>
+                    {options}
+                  </optgroup>
+                ) : (
+                  options
+                );
+              })}
+              <option value="__other">Another Model…</option>
+            </select>
+          )}
+          <div className="g-meta" title={chosen === recommended && catalog?.default?.reason ? catalog.default.reason : undefined}>
+            {/* Where the line is too long for its column it breaks between its parts, never inside one. */}
+            {[chosen, fit ? FIT_WORDS[fit.fit] ?? words(fit.fit) : null, fit ? (fit.downloaded ? "Downloaded" : "Downloads when training starts") : null]
+              .filter(Boolean)
+              .map((part, i, all) => (
+                <Fragment key={i}>
+                  <span className="nowrap">{i < all.length - 1 ? `${part} ·` : part}</span>
+                  {i < all.length - 1 && " "}
+                </Fragment>
+              ))}
+            {entry?.gated && <span className="tone-warn"> · <span className="nowrap">Needs access on Hugging Face</span></span>}
+            {mark && <span className="tone-warn"> · <span className="nowrap">{mark}</span></span>}
+            {everySetting && <code className="flag">--model</code>}
+          </div>
+        </div>
+        <div className="g-actions">
+          {other && models.length > 0 && (
+            <button type="button" className="btn btn-sm" onClick={() => setOther(false)}>
+              From the List
+            </button>
+          )}
+          <button type="button" className="btn btn-sm" onClick={() => go({ to: "library", page: "models" })}>
+            Browse…
+          </button>
         </div>
       </div>
-      <div className="g-actions">
-        {other && models.length > 0 && (
-          <button type="button" className="btn btn-sm" onClick={() => setOther(false)}>
-            From the List
-          </button>
-        )}
-        <button type="button" className="btn btn-sm" onClick={() => go({ to: "library", page: "models" })}>
-          Browse…
-        </button>
-      </div>
-    </div>
+      {showGgufFile && ggufFileOpt && (
+        <div className="g-row">
+          <label className="g-label" htmlFor="setup-gguf-file">
+            GGUF file
+          </label>
+          <div>
+            <input
+              id="setup-gguf-file"
+              className="input mono"
+              placeholder="Optional: e.g. Q4_K_M/model-00001-of-00002.gguf"
+              spellCheck={false}
+              value={typeof draft.values[BIND.ggufFile] === "string" ? String(draft.values[BIND.ggufFile]) : ""}
+              onChange={(e) => set(BIND.ggufFile, e.target.value.trim() ? e.target.value.trim() : undefined)}
+            />
+            <div className="g-meta">
+              {optionHelp(ggufFileOpt)}
+              {everySetting && <code className="flag">{ggufFileOpt.flag}</code>}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1871,9 +1903,21 @@ function AdvancedGrid({
   const fp8Opt = listed.get(BIND.fp8Training) ?? null;
   const qatSchemeOpt = listed.get(BIND.qatScheme) ?? null;
   const qatWarmupOpt = listed.get(BIND.qatWarmupSteps) ?? null;
+  const offloadLayersOpt = listed.get(BIND.offloadLayers) ?? null;
+  const engramOffloadOpt = listed.get(BIND.engramOffload) ?? null;
   const gpuCount = doctor?.gpus?.length ?? 0;
   const onNvidia = doctor?.device === "cuda" || gpuCount > 0;
   const hasQatScheme = Boolean(draft.values[BIND.qatScheme]);
+  const showOffloadLayers = !isEs && offloadLayersOpt !== null && (onNvidia || draft.values[offloadLayersOpt.name] !== undefined);
+  const showEngramOffload = !isEs && engramOffloadOpt !== null && (onNvidia || draft.values[engramOffloadOpt.name] !== undefined);
+  const rawOffload = offloadLayersOpt ? draft.values[offloadLayersOpt.name] : undefined;
+  const offloadMode =
+    rawOffload === undefined || rawOffload === "none" || rawOffload === "off" || rawOffload === false
+      ? "none"
+      : rawOffload === "auto"
+        ? "auto"
+        : "custom";
+  const offloadCustomCount = offloadMode === "custom" ? String(rawOffload ?? "") : "";
   const showFp8 = !isEs && fp8Opt !== null && ((onNvidia && adaptation !== "4bit") || draft.values[fp8Opt.name] !== undefined);
   const showQatScheme =
     !isEs &&
@@ -2086,6 +2130,62 @@ function AdvancedGrid({
           {everySetting && <code className="flag">{preserveSafetyOpt.flag}</code>}
         </label>
       )}
+      {showOffloadLayers && offloadLayersOpt && (
+        <label className="adv-field" title={optionHelp(offloadLayersOpt)}>
+          <span>Layer Offloading</span>
+          <select
+            className="select"
+            aria-label="Layer Offloading"
+            value={offloadMode}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next === "none") set(offloadLayersOpt.name, undefined);
+              else if (next === "auto") set(offloadLayersOpt.name, "auto");
+              else set(offloadLayersOpt.name, typeof rawOffload === "number" && rawOffload > 0 ? rawOffload : 8);
+            }}
+          >
+            <option value="none">Off (default)</option>
+            <option value="auto">Auto (VRAM → RAM → SSD)</option>
+            <option value="custom">Custom layer count…</option>
+          </select>
+          {offloadMode === "custom" && (
+            <input
+              type="number"
+              min={1}
+              step={1}
+              className="input is-number"
+              aria-label="Number of offloaded layers"
+              placeholder="e.g. 16"
+              value={offloadCustomCount}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                if (!e.target.value.trim()) set(offloadLayersOpt.name, undefined);
+                else if (Number.isInteger(n) && n > 0) set(offloadLayersOpt.name, n);
+              }}
+            />
+          )}
+          {everySetting && <code className="flag">{offloadLayersOpt.flag}</code>}
+        </label>
+      )}
+      {showEngramOffload && engramOffloadOpt && (
+        <label className="adv-field" title={optionHelp(engramOffloadOpt)}>
+          <span>Engram / PLE Tables</span>
+          <select
+            className="select"
+            aria-label="Engram / PLE Tables"
+            value={typeof draft.values[engramOffloadOpt.name] === "string" ? String(draft.values[engramOffloadOpt.name]) : ""}
+            onChange={(e) => set(engramOffloadOpt.name, e.target.value || undefined)}
+          >
+            <option value="">Default</option>
+            <option value="auto">Auto (GPU → RAM → SSD)</option>
+            <option value="gpu">GPU VRAM</option>
+            <option value="ram">Host RAM</option>
+            <option value="ssd">SSD mmap</option>
+            <option value="none">Off</option>
+          </select>
+          {everySetting && <code className="flag">{engramOffloadOpt.flag}</code>}
+        </label>
+      )}
       {showFp8 && fp8Opt && (
         <label className="adv-field" title={optionHelp(fp8Opt)}>
           <span>FP8 Training</span>
@@ -2160,7 +2260,7 @@ function RunPreview(
   props: SetupViewProps & { engineSaid: boolean; label: string; run: () => void; blocked: string | null; onRemedy: (r: RemedyItem) => (() => void) | null },
 ) {
   const { preview, previewError, previewLoading, draft, setDraft } = props;
-  const { catalog, everySetting, options, doctor } = useApp();
+  const { catalog, doctor, everySetting, options } = useApp();
   const plan = preview?.plan ?? null;
   const refused = preview?.refused ?? null;
   const compat = preview?.compatibility ?? null;
@@ -2193,6 +2293,27 @@ function RunPreview(
   const fitPeak = fit?.peak_gib ?? null;
   const peak = fitPeak ?? preview?.estimate?.peak_gib ?? null;
   const memory = fitPeak !== null ? fit?.memory_gib ?? null : null;
+  const hostRamBytes = preview?.estimate?.host_ram_bytes ?? 0;
+  const ssdMmapBytes = preview?.estimate?.ssd_mmap_bytes ?? 0;
+  const residentLayers = preview?.estimate?.resident_layers ?? 0;
+  const offloadedLayers = preview?.estimate?.offloaded_layers ?? 0;
+  const tieredActive = hostRamBytes > 0 || ssdMmapBytes > 0 || offloadedLayers > 0;
+  const offloadVal = draft.values[BIND.offloadLayers];
+  const offloadOn = offloadVal !== undefined && offloadVal !== "none" && offloadVal !== "off" && offloadVal !== false;
+  const onNvidia = doctor?.device === "cuda" || (doctor?.gpus?.length ?? 0) > 0;
+  const refusalOffersOffload = Boolean(
+    shownRefusal?.remedies?.some(
+      (r) => r.set && ("training.offload_layers" in r.set || BIND.offloadLayers in r.set),
+    ),
+  );
+  const quickOffload =
+    judged &&
+    (judged.fit === "too_big" || judged.fit === "fits_low_memory") &&
+    !offloadOn &&
+    !refusalOffersOffload &&
+    onNvidia
+      ? props.onRemedy({ set: { [BIND.offloadLayers]: "auto" } })
+      : null;
   const peakLabel =
     fitPeak !== null && fit?.basis === "measured"
       ? "Measured peak memory"
@@ -2256,7 +2377,38 @@ function RunPreview(
               <span style={{ width: `${Math.min(100, (peak / memory) * 100)}%` }} />
             </div>
           ) : null}
+          {tieredActive && (
+            <>
+              {(residentLayers > 0 || offloadedLayers > 0) && (
+                <div className="rp-line">
+                  <span>Layers</span>
+                  <strong>
+                    {residentLayers} VRAM · {offloadedLayers} streamed
+                  </strong>
+                </div>
+              )}
+              {hostRamBytes > 0 && (
+                <div className="rp-line">
+                  <span>Host RAM (Tier 2)</span>
+                  <strong>{formatBytes(hostRamBytes)}</strong>
+                </div>
+              )}
+              {ssdMmapBytes > 0 && (
+                <div className="rp-line">
+                  <span>SSD stream / mmap (Tier 3)</span>
+                  <strong>{formatBytes(ssdMmapBytes)}</strong>
+                </div>
+              )}
+            </>
+          )}
           {reason && <p className="rp-reason">{reason}</p>}
+          {quickOffload && (
+            <div className="refusal-actions">
+              <button type="button" className="btn btn-sm" onClick={quickOffload}>
+                Enable Auto Layer Offloading
+              </button>
+            </div>
+          )}
         </div>
       ) : catalogPeak !== null ? (
         <div className="rp-line">

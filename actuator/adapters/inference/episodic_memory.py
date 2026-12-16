@@ -877,8 +877,7 @@ def _build_chunks(
                 sent = -1
                 for sep in (". ", "! ", "? ", "؟ ", "。", "！", "？"):
                     found = document.rfind(sep, min_end, raw_end)
-                    if found > sent:
-                        sent = found
+                    sent = max(sent, found)
                 if sent != -1:
                     end = sent + 1
                 else:
@@ -979,7 +978,7 @@ def _scan_terms_into_chunks(
                     ):
                         if not allow_plural:
                             continue
-                        if next_ch == "s" and (
+                        is_plural_s = next_ch == "s" and (
                             end + 1 == doc_len
                             or not (
                                 doc_lower[end + 1] in ascii_tok
@@ -988,9 +987,8 @@ def _scan_terms_into_chunks(
                                     and _is_boundary_token_char(doc_lower[end + 1])
                                 )
                             )
-                        ):
-                            pass
-                        elif (
+                        )
+                        is_plural_es = (
                             next_ch == "e"
                             and end + 1 < doc_len
                             and doc_lower[end + 1] == "s"
@@ -1004,9 +1002,8 @@ def _scan_terms_into_chunks(
                                     )
                                 )
                             )
-                        ):
-                            pass
-                        else:
+                        )
+                        if not (is_plural_s or is_plural_es):
                             continue
 
                 while c_idx < n_chunks and chunk_ends[c_idx] <= idx:
@@ -1904,13 +1901,13 @@ class MemoryRecord:
         if "text" not in data or not isinstance(data["text"], str):
             raise ValueError(f"Invalid text: {data.get('text')!r}")
         text = data["text"]
-        timestamp = data["timestamp"] if "timestamp" in data else ""
+        timestamp = data.get("timestamp", "")
         if not isinstance(timestamp, str):
             raise ValueError(f"Invalid timestamp: {timestamp!r}")
-        role = data["role"] if "role" in data else "user"
+        role = data.get("role", "user")
         if not isinstance(role, str):
             raise ValueError(f"Invalid role: {role!r}")
-        preceding_context = data["preceding_context"] if "preceding_context" in data else ""
+        preceding_context = data.get("preceding_context", "")
         if not isinstance(preceding_context, str):
             raise ValueError(f"Invalid preceding_context: {preceding_context!r}")
         return cls(
@@ -1942,7 +1939,7 @@ class _RecordMeta:
 
 
 def _utc_timestamp() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _trim_tail_context(text: str, max_chars: int = 240) -> str:
@@ -1974,9 +1971,8 @@ def _is_speaker_sentence(raw_rhs: str, *, require_terminal_punct: bool = False) 
     n_words = len(words)
     if n_words < 3:
         return False
-    if not ends_sentence:
-        if n_words < 4 or _SPEAKER_CLAUSE_RE.search(rhs) is None:
-            return False
+    if not ends_sentence and (n_words < 4 or _SPEAKER_CLAUSE_RE.search(rhs) is None):
+        return False
     alpha_words = 0
     for word in words:
         if "://" in word:
@@ -2458,19 +2454,19 @@ class EpisodicMemory:
 
             matched = False
             if diff_concrete:
-                if old_meta.index_terms == new_meta.index_terms and overlap_count >= 1:
-                    matched = True
-                elif (
-                    overlap_count >= 2
-                    and overlap_ratio >= 0.5
-                    and (weighted_jaccard >= 0.45 or weighted_overlap >= 0.65)
-                ):
-                    matched = True
-                elif (
-                    new_meta.has_update_cue
-                    and overlap_count >= 1
-                    and overlap_ratio >= 0.5
-                    and weighted_overlap >= 0.45
+                if (
+                    (old_meta.index_terms == new_meta.index_terms and overlap_count >= 1)
+                    or (
+                        overlap_count >= 2
+                        and overlap_ratio >= 0.5
+                        and (weighted_jaccard >= 0.45 or weighted_overlap >= 0.65)
+                    )
+                    or (
+                        new_meta.has_update_cue
+                        and overlap_count >= 1
+                        and overlap_ratio >= 0.5
+                        and weighted_overlap >= 0.45
+                    )
                 ):
                     matched = True
             elif new_meta.has_update_cue:
@@ -2945,11 +2941,10 @@ def _count_term_occurrences(text_lower: str, term: _QueryTerm) -> int:
                 if _is_boundary_token_char(next_ch):
                     if not allow_plural:
                         continue
-                    if next_ch == "s" and (
+                    is_plural_s = next_ch == "s" and (
                         end + 1 == text_len or not _is_boundary_token_char(text_lower[end + 1])
-                    ):
-                        pass
-                    elif (
+                    )
+                    is_plural_es = (
                         next_ch == "e"
                         and end + 1 < text_len
                         and text_lower[end + 1] == "s"
@@ -2957,9 +2952,8 @@ def _count_term_occurrences(text_lower: str, term: _QueryTerm) -> int:
                             end + 2 == text_len
                             or not _is_boundary_token_char(text_lower[end + 2])
                         )
-                    ):
-                        pass
-                    else:
+                    )
+                    if not (is_plural_s or is_plural_es):
                         continue
             total += 1
     return total

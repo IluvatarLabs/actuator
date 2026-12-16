@@ -170,7 +170,7 @@ EXIT_INDETERMINATE = 4
 """Completed search whose verdict is indeterminate."""
 
 EVAL_MODES = ("fast", "strict", "none")
-EXPORT_MODES = ("adapter", "merged")
+EXPORT_MODES = ("adapter", "merged", "lora-gguf")
 DEFAULT_EVAL_MODE = "fast"
 DEFAULT_EXPORT_MODE = "adapter"
 _EXAMPLE_PREFIX = "example:"
@@ -439,7 +439,11 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
         dest="export_mode",
         choices=EXPORT_MODES,
         default=None,
-        help="artifact to write after training: adapter (default for LoRA, <1s) or merged (full 16-bit; default for full-parameter ES)",
+        help=(
+            "artifact to write after training: adapter (default for LoRA, <1s), merged "
+            "(full 16-bit; default for full-parameter ES), or lora-gguf (direct llama.cpp "
+            "--lora GGUF adapter)"
+        ),
     )
     eval_group.add_argument(
         "--canary",
@@ -920,6 +924,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="MODEL",
         help="for pipeline recipes: override the recipe's input model directory or Hub ID",
+    )
+    run.add_argument(
+        "--gguf-file",
+        dest="gguf_file",
+        default=None,
+        metavar="FILE",
+        help="override the recipe's GGUF filename (or first shard path) inside a Hub GGUF repository",
     )
     run.add_argument(
         "--data",
@@ -3632,6 +3643,7 @@ def _apply_cli_overrides_to_recipe(
     early_stop: bool = False,
     safety_audit: bool = False,
     epistemic: bool = False,
+    gguf_file: str | None = None,
     allow_high_lr: bool = False,
 ) -> Any:
     """Return recipe updated with explicit CLI v2 flags when supported."""
@@ -3644,6 +3656,8 @@ def _apply_cli_overrides_to_recipe(
         updates["strict_gate"] = True
     if export_mode is not None:
         updates["export_mode"] = export_mode
+    if gguf_file is not None:
+        updates["gguf_file"] = gguf_file
     suites = normalize_canary_suites(canary)
     if suites:
         updates["canary"] = True if suites == ("general",) else ",".join(suites)
@@ -4065,6 +4079,7 @@ def _cmd_run(args: Any) -> int:
         early_stop=early_stop,
         safety_audit=safety_audit,
         epistemic=epistemic,
+        gguf_file=getattr(args, "gguf_file", None),
         allow_high_lr=allow_high_lr,
     )
     owned = getattr(args, "owned", None)
@@ -4357,6 +4372,9 @@ def _cmd_run_dry_run(
         raw["strict_gate"] = True
     if export_mode is not None:
         raw["export_mode"] = export_mode
+    gguf_file_arg = getattr(args, "gguf_file", None)
+    if gguf_file_arg is not None:
+        raw["gguf_file"] = gguf_file_arg
     suites = normalize_canary_suites(canary)
     if suites:
         raw["canary"] = True if suites == ("general",) else ",".join(suites)

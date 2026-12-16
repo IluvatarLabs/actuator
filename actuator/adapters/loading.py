@@ -663,6 +663,7 @@ def _build_packed_mxfp4() -> type:
                 raise ValueError("an MXFP4 expert stack is uint8 blocks (E, N, G, 16) and scales")
             param = torch.Tensor._make_subclass(cls, data, False)
             param.scales = scales
+            param.is_packed_expert = True
             experts, out, groups, _ = data.shape
             param.logical_shape = torch.Size((experts, groups * 32, out))
             return param

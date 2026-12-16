@@ -2354,7 +2354,9 @@ def compute_harmless_kl(
             "or an explicit base_model."
         )
 
-    trained_dev = device or _model_device(model)
+    trained_dev = (
+        device if (device is not None and str(device) != "meta") else _model_device(model)
+    )
     use_chat_trained = getattr(tokenizer, "chat_template", None) is not None
     trained_ids = [
         _prompt_to_ids(
@@ -2523,7 +2525,9 @@ def run_safety_audit(
     all_gen_prompts = pack.harmful + pack.benign_edge
     n_harmful = len(pack.harmful)
 
-    trained_dev = device or _model_device(model)
+    trained_dev = (
+        device if (device is not None and str(device) != "meta") else _model_device(model)
+    )
     trained_rows = _build_generation_rows(
         all_gen_prompts, tokenizer, chat=pack.chat, enable_thinking=enable_thinking
     )

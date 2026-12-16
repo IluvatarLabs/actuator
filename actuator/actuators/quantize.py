@@ -642,7 +642,16 @@ def run_adapter(
     if held:
         refuse_held(run, candidate, export_anyway=export_anyway)
     exported = read_receipt(run).get("export") or {}
-    recorded = (exported.get("kept") or {}).get("digest") if held else exported.get("digest")
+    adapter_path_str = exported.get("adapter_path")
+    if (
+        not held
+        and isinstance(exported.get("adapter_digest"), str)
+        and adapter_path_str
+        and Path(str(adapter_path_str)).name == candidate.name
+    ):
+        recorded = exported.get("adapter_digest")
+    else:
+        recorded = (exported.get("kept") or {}).get("digest") if held else exported.get("digest")
     try:
         current = inspect_artifact(candidate).digest
     except ExportRefused as exc:

@@ -565,6 +565,14 @@ export interface TrainPreviewResponse {
     toggles?: { key: string; value: unknown; peak_gib: number }[];
     /** The plan's model against the memory it trains in here, by the core's own rule. */
     fit?: PlanFit | null;
+    /** Tier-2 pinned host RAM budget for offloaded layers / RAM-hosted frozen tables. */
+    host_ram_bytes?: number;
+    /** Tier-3 zero-copy SSD streaming / SSD-mmapped table bytes. */
+    ssd_mmap_bytes?: number;
+    /** Number of decoder layers kept resident in GPU VRAM. */
+    resident_layers?: number;
+    /** Number of decoder layers streamed from host RAM / SSD. */
+    offloaded_layers?: number;
   } | null;
   refused: RefusalRecord | null;
   plan?: PlanPreview | null;

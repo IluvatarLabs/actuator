@@ -297,7 +297,12 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
     # Offloaded by transformers' own test (modeling_utils.py:3462-3463) on accelerate's map, which
     # transformers dispatches only for more than one device (modeling_utils.py:4366-4368) and
     # accelerate's dispatch sets (big_modeling.py:518).
-    spilled = "cpu" in set(getattr(model, "hf_device_map", {}).values())
+    from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
+
+    spilled = (
+        "cpu" in set(getattr(model, "hf_device_map", {}).values())
+        or is_layer_streamed(model)
+    )
     if batch is None and spilled and (declared is None or declared.batch_size is None):
         batch = 1  # lm-eval's Transformers backend's default (module docstring)
     if batch is not None:
@@ -756,10 +761,26 @@ def _heldout(
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     if pad is None:
         pad = 0
+    from actuator.adapters.trl.fastpath.layer_stream import (
+        has_ssd_streamed_layers,
+        is_layer_streamed,
+    )
+
     bound, shown = plan["max_new_tokens"], rows[: plan["examples"]]
     if bound is None:  # the answers shown: the model's own length (heldout.ANSWER_FLOOR)
         gen_cfg = getattr(model, "generation_config", None)
         bound = max(getattr(gen_cfg, "max_new_tokens", None) or 0, ANSWER_FLOOR)
+        if is_layer_streamed(model) and metric in ("nll", "margin"):
+            # On layer-streamed models (35B-400B streaming from RAM/SSD per token),
+            # 5 x 1024 autoregressive preview tokens can take hours while the statistical
+            # paired verdict comes from single-pass NLL/margin. Keep paired side-by-side
+            # previews fast and identical across baseline and trained runs.
+            if has_ssd_streamed_layers(model):
+                bound = min(bound, 8)
+                shown = shown[: min(len(shown), 1)]
+            else:
+                bound = min(bound, 64)
+                shown = shown[: min(len(shown), 2)]
 
     def generated(
         asked: Sequence[Mapping[str, Any]], *, sampled: bool = False
@@ -1502,6 +1523,13 @@ def _fused_nll_parts(model: Any) -> tuple[Any, Any] | None:
     if not hasattr(unwrapped, "get_output_embeddings"):
         return None
     head = unwrapped.get_output_embeddings()
+    try:
+        from actuator.adapters.trl.fastpath.gguf_packed import is_gguf_output_head
+
+        if is_gguf_output_head(head):
+            return None
+    except ImportError:
+        pass
     if type(head) is not torch.nn.Linear:
         return None
     weight = getattr(head, "weight", None)
@@ -1532,6 +1560,84 @@ def _import_liger_ce() -> Any:
         return None
 
 
+def _packed_gguf_completion_nll(
+    model: Any,
+    examples: Sequence[tuple[list[int], list[int]]],
+    batch_size: int,
+    device: str,
+    pad: int,
+    *,
+    chunk_size: int = 128,
+) -> list[tuple[float, int]] | None:
+    """Chunked no-grad completion NLL for packed-GGUF ``ActuatorGGUFOutputHead`` models.
+
+    Prevents materializing full ``(B, T, V)`` logits during in-process Paired Verdict on
+    large-vocabulary GGUF checkpoints (e.g. Qwen4 248K vocab on 8 GiB VRAM).
+    """
+    try:
+        from actuator.adapters.trl.fastpath.gguf_packed import is_gguf_output_head
+    except ImportError:
+        return None
+
+    unwrapped = model.get_base_model() if hasattr(model, "get_base_model") else model
+    head = unwrapped.get_output_embeddings() if hasattr(unwrapped, "get_output_embeddings") else None
+    if head is None or not is_gguf_output_head(head):
+        return None
+    backbone = getattr(unwrapped, "model", None) or getattr(unwrapped, "base_model", None)
+    if backbone is None or backbone is unwrapped:
+        return None
+
+    import torch
+    import torch.nn.functional as F
+
+    no_cache = _no_cache_kwargs(backbone)
+    scored: list[tuple[float, int]] = []
+    with torch.no_grad():
+        for input_ids, attention, labels in _padded(examples, batch_size, pad):
+            dev_ids = input_ids.to(device)
+            dev_attn = attention.to(device)
+            backbone_out = backbone(input_ids=dev_ids, attention_mask=dev_attn, **no_cache)
+            last_hidden = getattr(backbone_out, "last_hidden_state", None)
+            if last_hidden is None:
+                return None
+            hidden = last_hidden[:, :-1]
+            targets = labels[:, 1:].to(hidden.device)
+            kept = targets != -100
+            flat_kept = kept.reshape(-1)
+            idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+            counted = kept.sum(dim=1)
+            if idx.numel() == 0:
+                scored.extend((0.0, 0) for _ in range(targets.size(0)))
+                continue
+            hidden_kept = hidden.reshape(-1, hidden.shape[-1]).index_select(0, idx)
+            targets_kept = targets.reshape(-1).index_select(0, idx)
+            from actuator.adapters.trl.fastpath.loss import (
+                _project_packed_head_tiled,
+                _softcap_of,
+            )
+
+            softcap = _softcap_of(unwrapped)
+            loss_parts = []
+            for start in range(0, hidden_kept.size(0), chunk_size):
+                h_chunk = hidden_kept[start : start + chunk_size]
+                t_chunk = targets_kept[start : start + chunk_size]
+                logits_chunk = _project_packed_head_tiled(
+                    head, h_chunk, softcap=softcap or None
+                )
+                loss_parts.append(
+                    F.cross_entropy(logits_chunk, t_chunk, ignore_index=-100, reduction="none")
+                )
+            token_losses_f32 = torch.cat(loss_parts, dim=0)
+            row_sums = (
+                token_losses_f32.new_zeros(flat_kept.shape)
+                .index_copy(0, idx, token_losses_f32)
+                .view(targets.shape)
+                .sum(dim=1)
+            )
+            scored.extend(zip(row_sums.tolist(), counted.tolist(), strict=True))
+    return scored
+
+
 def _fused_completion_nll(
     model: Any, examples: Sequence[tuple[list[int], list[int]]], batch_size: int, device: str,
     pad: int,
@@ -1548,7 +1654,7 @@ def _fused_completion_nll(
         return None
     parts = _fused_nll_parts(model)
     if parts is None:
-        return None
+        return _packed_gguf_completion_nll(model, examples, batch_size, device, pad)
     backbone, head = parts
     import importlib.util
 
@@ -1770,14 +1876,36 @@ def _greedy_detailed(
 
 
 def _model_device(model: Any) -> str:
-    """Resolve the input device for an already-loaded model."""
+    """Resolve the active execution input device for an already-loaded model.
+
+    Handles streamed/offloaded models whose embeddings or early layers live on CPU/disk by
+    checking ``_actuator_execution_device`` first and preferring any active CUDA parameter
+    device over CPU-offloaded tensors.
+    """
+    candidates = [model]
+    if hasattr(model, "get_base_model"):
+        try:
+            base = model.get_base_model()
+            if base is not None and base is not model:
+                candidates.append(base)
+        except Exception:  # noqa: BLE001
+            pass
+    for obj in candidates:
+        exec_dev = getattr(obj, "_actuator_execution_device", None)
+        if exec_dev is not None and str(exec_dev) != "meta":
+            return str(exec_dev)
+    first_non_meta: str | None = None
+    if hasattr(model, "parameters"):
+        for param in model.parameters():
+            if param.device.type == "cuda":
+                return str(param.device)
+            if first_non_meta is None and param.device.type != "meta":
+                first_non_meta = str(param.device)
     dev = getattr(model, "device", None)
     if dev is not None and str(dev) != "meta":
         return str(dev)
-    if hasattr(model, "parameters"):
-        for param in model.parameters():
-            if param.device.type != "meta":
-                return str(param.device)
+    if first_non_meta is not None:
+        return first_non_meta
     return "cpu"
 
 
@@ -1933,7 +2061,7 @@ def score_in_process(
     metric: str | None = None,
     batch_size: int = 4,
     max_length: int = 1024,
-    max_new_tokens: int = 1024,
+    max_new_tokens: int | None = None,
     examples: int = 5,
     use_adapter: bool = True,
     reward: str | Any | None = None,

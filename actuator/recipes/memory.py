@@ -54,6 +54,8 @@ from actuator.recipes.schema import (
     ApplianceRecipe,
     ESSection,
     hub_source,
+    is_gguf_source,
+    offload_layers_active,
     parse_recipe,
     run_dtype,
     training_defaults,
@@ -216,6 +218,16 @@ class Settings:
     when False (default ``--eval fast``), evaluation runs in-process in loaded precision."""
     experts_in_4bit: bool | None = None
     """``training.experts_in_4bit``: explicit override for holding 3D MoE experts in 4-bit NF4."""
+    gguf_packed: str | bool = "auto"
+    """``training.gguf_packed``: ``auto``, ``True``, or ``False``."""
+    offload_layers: str | int | None = None
+    """``training.offload_layers``: ``none``, ``auto``, or integer count of offloaded layers."""
+    engram_offload: str | None = None
+    """``training.engram_offload``: ``auto``, ``gpu``, ``ram``, ``ssd``, or ``none``."""
+    vram_limit_gb: float | None = None
+    """Optional hard per-process CUDA VRAM cap in GiB."""
+    gguf_source: bool = False
+    """True when the recipe targets a packed GGUF model."""
     lora_merge_aware: str | None = None
     """Optional merge-aware LoRA mode (for example ``bf16``), disabling ``fused_lora``."""
     moe_router: str | None = None
@@ -262,6 +274,14 @@ class Estimate:
     general engine, loading the model on the CPU and moving it to the GPU, which holds the
     tensor being moved twice. ``0`` elsewhere: on CUDA the model is loaded where it trains and
     scored as it trained (``scoring``)."""
+    host_ram_bytes: int = 0
+    """Tier-2 pinned host RAM budget for offloaded decoder layers and RAM-hosted frozen tables."""
+    ssd_mmap_bytes: int = 0
+    """Tier-3 zero-copy SSD streaming / SSD-mmapped table bytes."""
+    offloaded_layers: int = 0
+    """Number of decoder layers streamed from Tier-2 RAM / Tier-3 SSD."""
+    resident_layers: int = 0
+    """Number of decoder layers kept resident in GPU VRAM."""
 
     @property
     def floor(self) -> int:
@@ -933,6 +953,9 @@ def weights(
 ) -> int:
     """Bytes of a model's weights as loaded in ``dtype`` (``None``: checkpoint's precision)
     and optional 4-bit ``quantization`` / ``experts_in_4bit``."""
+    gguf_meta = config.get(_GGUF_META)
+    if isinstance(gguf_meta, Mapping):
+        return int(gguf_meta.get("total_bytes", 0))
     if _has_counted(config):
         c = _counted(config)
         width = _BYTES[dtype or c.dtype]
@@ -1034,6 +1057,105 @@ def _es_activation_terms(shape: _Shape, s: Settings, width: int) -> int:
     return kv_cache + max_layer_fp32
 
 
+def _apply_3tier_budget(
+    *,
+    base_gpu: int,
+    n_layers: int,
+    non_layer_bytes: int,
+    layer_sizes: Sequence[int],
+    frozen_table_bytes: int,
+    s: Settings,
+    fixed_other_gpu: int,
+) -> tuple[int, int, int, int, int]:
+    """Compute ``(gpu_base_bytes, host_ram_bytes, ssd_mmap_bytes, resident_layers, offloaded_layers)``.
+
+    Applies Tier-2/Tier-3 budgeting for ``engram_offload`` and ``offload_layers`` cleanly on both
+    packed GGUF and standard HF checkpoints.
+    """
+    from actuator.recipes import hardware
+
+    host_total = hardware.host_memory()
+    gpu_cap_gib = hardware.vram_limit_gib(s.vram_limit_gb)
+    if gpu_cap_gib is None:
+        cards = hardware.training_cards(hardware.detect(), 1, vram_limit_gb=s.vram_limit_gb)
+        gpu_cap_gib = cards[0] if cards else None
+    gpu_budget = int(gpu_cap_gib * GIB) if gpu_cap_gib is not None else None
+
+    host_ram = 0
+    ssd_mmap = 0
+    gpu_frozen = frozen_table_bytes
+    if frozen_table_bytes > 0:
+        engram_mode = s.engram_offload or ("auto" if s.gguf_source else "gpu")
+        if engram_mode == "ram":
+            host_ram += frozen_table_bytes
+            gpu_frozen = 0
+        elif engram_mode == "ssd":
+            ssd_mmap += frozen_table_bytes
+            gpu_frozen = 0
+        elif engram_mode == "auto":
+            if gpu_budget is not None and frozen_table_bytes <= int(gpu_budget * 0.05):
+                gpu_frozen = frozen_table_bytes
+            elif host_total is not None and frozen_table_bytes <= int(host_total * 0.50):
+                host_ram += frozen_table_bytes
+                gpu_frozen = 0
+            else:
+                ssd_mmap += frozen_table_bytes
+                gpu_frozen = 0
+
+    if not offload_layers_active(s.offload_layers) or n_layers <= 0 or not layer_sizes:
+        total_gpu = (
+            non_layer_bytes + sum(layer_sizes) + gpu_frozen
+            if layer_sizes
+            else max(0, base_gpu - (frozen_table_bytes - gpu_frozen))
+        )
+        return total_gpu, host_ram, ssd_mmap, n_layers, 0
+
+    max_layer = max(layer_sizes)
+    all_layers_bytes = sum(layer_sizes)
+    fixed_cost = non_layer_bytes + gpu_frozen + fixed_other_gpu
+    if isinstance(s.offload_layers, int) and not isinstance(s.offload_layers, bool):
+        n_offloaded = min(max(0, s.offload_layers), n_layers)
+        n_resident = n_layers - n_offloaded
+    else:
+        # "auto": pack as many layers as fit within ~90% of GPU budget leaving 2 streaming slots.
+        if gpu_budget is not None:
+            if fixed_cost + all_layers_bytes <= int(gpu_budget * 0.90):
+                n_resident = n_layers
+                n_offloaded = 0
+            else:
+                avail = max(0, int(gpu_budget * 0.90) - fixed_cost - 2 * max_layer)
+                used = 0
+                n_resident = 0
+                for sz in layer_sizes:
+                    if used + sz <= avail:
+                        used += sz
+                        n_resident += 1
+                    else:
+                        break
+                n_offloaded = n_layers - n_resident
+        else:
+            n_resident = 0
+            n_offloaded = n_layers
+
+    resident_bytes = sum(layer_sizes[:n_resident])
+    pool_bytes = (2 * max_layer) if n_offloaded > 0 else 0
+    offloaded_bytes = sum(layer_sizes[n_resident:])
+    if offloaded_bytes > 0:
+        if host_total is not None:
+            ram_cap = int(host_total * 0.75)
+            ram_room = max(0, ram_cap - host_ram)
+            tier2 = min(offloaded_bytes, ram_room)
+            tier3 = offloaded_bytes - tier2
+        else:
+            tier2 = offloaded_bytes
+            tier3 = 0
+        host_ram += tier2
+        ssd_mmap += tier3
+
+    gpu_base = non_layer_bytes + gpu_frozen + resident_bytes + pool_bytes
+    return gpu_base, host_ram, ssd_mmap, n_resident, n_offloaded
+
+
 _TWO_LAYER_MLP_MODEL_TYPES = frozenset(
     {
         "gpt2",
@@ -1089,25 +1211,32 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     """Estimate memory terms in bytes for ``config`` under ``s``.
 
     Computes all terms including activations generically from standard HF config fields for
-    dense, GQA, MoE, and multimodal models, on both CUDA GPUs and Apple Silicon MLX.
+    dense, GQA, MoE, and multimodal models, on both CUDA GPUs and Apple Silicon MLX, as well
+    as packed GGUF checkpoints and 3-tier VRAM / host-RAM / SSD layer streaming.
     """
     _check_stored_quantization(config)
     if _has_counted(config):
         return _counted_estimate(_counted(config), s, config=config)
     shape = _shape(config)
-    if shape.stored4 and not s.lora:
-        raise Unavailable("the checkpoint is stored in 4 bits, where only a LoRA adapter trains")
+    gguf_meta = config.get(_GGUF_META) if isinstance(config.get(_GGUF_META), Mapping) else None
+    use_gguf_packed = gguf_meta is not None and s.gguf_packed is not False
+    if (shape.stored4 or use_gguf_packed) and not s.lora:
+        raise Unavailable(
+            "a packed GGUF checkpoint trains LoRA adapters only (add lora: {})"
+            if use_gguf_packed
+            else "the checkpoint is stored in 4 bits, where only a LoRA adapter trains"
+        )
     is_mlx = s.engine == "mlx"
     is_graft = (not s.lora) and s.graft_branch_width > 0
     dtype = s.dtype or shape.dtype
     width = _BYTES[dtype]
     experts_4bit = s.experts_in_4bit if s.lora else False
     base4 = (s.quantization or ("nf4" if shape.stored4 else None)) if s.lora else None
-    quantized = base4 is not None
+    quantized = base4 is not None or use_gguf_packed
     packed = shape.mxfp4 and base4 == "nf4" and s.engine == "actuator" and experts_4bit is not False
-    linear4 = quantized and (shape.stored4 or not shape.mxfp4)
+    linear4 = (base4 is not None and (shape.stored4 or not shape.mxfp4)) or use_gguf_packed
     experts_held4 = (experts_4bit is True) or (experts_4bit is None and quantized)
-    experts_unadapted = experts_held4 and not shape.stored4 and (not packed or s.vllm)
+    experts_unadapted = experts_held4 and not shape.stored4 and not use_gguf_packed and (not packed or s.vllm)
     adapters = (
         s.lora_r * shape.adapter_features(s, experts_held4=experts_unadapted) if s.lora else 0
     )
@@ -1125,17 +1254,20 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         trained_width = 4 if dtype == "float16" else width
     else:
         trained_width = width
-    base = _base(
-        shape, width, base4, sharded=False, packed_mxfp4=packed, experts_4bit=experts_4bit
-    )
-    base_sharded = _base(
-        shape, width, base4, sharded=True, packed_mxfp4=False, experts_4bit=experts_4bit
-    )
+    if use_gguf_packed and gguf_meta is not None:
+        base = int(gguf_meta.get("total_bytes", 0))
+        base_sharded = base
+    else:
+        base = _base(
+            shape, width, base4, sharded=False, packed_mxfp4=packed, experts_4bit=experts_4bit
+        )
+        base_sharded = _base(
+            shape, width, base4, sharded=True, packed_mxfp4=False, experts_4bit=experts_4bit
+        )
     reward = s.kind == "reward"
     leaves = _layout_leaves(shape, reward)
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
     eight = (not is_mlx) and s.optim is not None and "8bit" in s.optim
-    weights_bytes = base + (adapters + graft_params) * trained_width + saved * width
     if s.kind == "es":
         gradients = 0
         optimizer = 0
@@ -1155,28 +1287,66 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
             2 if eight else 2 * width
         )
         activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
-    whole = shape.parameters * width
+        # Layer streaming offloads inter-layer checkpoint activations to pinned host RAM
+        # (OffloadedCheckpoint), keeping only active-layer working activations on GPU.
+        if offload_layers_active(s.offload_layers) and activations is not None:
+            activations = max(during, loss)
+    whole = base if use_gguf_packed else shape.parameters * width
     overhead, after = _outside(
         s, base=base, whole=whole, largest=max(n for _, n in leaves) * width, width=width
     )
-    unit_linear = (
-        int(shape.dense_linear / shape.layers * (_per_4bit(base4) if linear4 else width))
-        + int(shape.expert_params / shape.layers * width)
+    if use_gguf_packed and gguf_meta is not None:
+        raw_layer_map = gguf_meta.get("layer_bytes") or {}
+        layer_sizes = [int(raw_layer_map.get(i, 0)) for i in range(shape.layers)]
+        non_layer_bytes = int(gguf_meta.get("non_layer_bytes", 0))
+        frozen_table_bytes = int(gguf_meta.get("frozen_table_bytes", 0))
+    else:
+        embed_bytes = shape.vocab * shape.hidden * width * (1 if shape.tied else 2)
+        non_layer_bytes = min(base, embed_bytes)
+        per_layer = max(0, (base - non_layer_bytes) // max(1, shape.layers))
+        layer_sizes = [per_layer] * shape.layers
+        frozen_table_bytes = 0
+    gpu_base, host_ram_bytes, ssd_mmap_bytes, resident_layers, offloaded_layers = (
+        _apply_3tier_budget(
+            base_gpu=base,
+            n_layers=shape.layers,
+            non_layer_bytes=non_layer_bytes,
+            layer_sizes=layer_sizes,
+            frozen_table_bytes=frozen_table_bytes,
+            s=s,
+            fixed_other_gpu=(
+                (adapters + graft_params) * trained_width
+                + saved * width
+                + gradients
+                + optimizer
+                + (activations or 0)
+                + overhead
+            ),
+        )
     )
-    unit = unit_linear + (adapters + graft_params) // shape.layers * trained_width
+    weights_bytes = gpu_base + (adapters + graft_params) * trained_width + saved * width
+    unit_linear = (
+        max(layer_sizes, default=0)
+        if use_gguf_packed
+        else (
+            int(shape.dense_linear / shape.layers * (_per_4bit(base4) if linear4 else width))
+            + int(shape.expert_params / shape.layers * width)
+        )
+    )
+    unit = unit_linear + (adapters + graft_params) // max(1, shape.layers) * trained_width
     head = shape.vocab * shape.hidden * width
     gathered = max(during + 2 * unit, loss + head + unit) - max(during, loss)
     parted = (
         _parted(leaves, s.modules_to_save, shape.vocab * shape.hidden)
-        if shape.tied and not reward
+        if shape.tied and not reward and not use_gguf_packed
         else 0
     )
-    strict_scoring = (shape.parameters + parted) * width + overhead
+    strict_scoring = (gpu_base if use_gguf_packed else (shape.parameters + parted) * width) + overhead
     # The Mac engine scores the original and the fused model as stored (16 bits), not the 4 bits
     # it may train on (adapters/mlx `evaluate_pair`).
-    fast_scoring = (whole if is_mlx else base) + overhead
+    fast_scoring = (whole if is_mlx else gpu_base) + overhead
     scoring = strict_scoring if s.strict_eval else fast_scoring
-    frozen = s.teacher + s.reward_model + (base if s.reference else 0)
+    frozen = s.teacher + s.reward_model + (gpu_base if s.reference else 0)
     experts_delta = max(base_sharded - base, 0)
     return Estimate(
         dtype=dtype,
@@ -1194,6 +1364,10 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         saved=saved,
         strict_scoring=strict_scoring,
         after=after,
+        host_ram_bytes=host_ram_bytes,
+        ssd_mmap_bytes=ssd_mmap_bytes,
+        offloaded_layers=offloaded_layers,
+        resident_layers=resident_layers,
     )
 
 
@@ -1524,6 +1698,26 @@ def _counted_estimate(
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
     eight = (not is_mlx) and s.optim is not None and "8bit" in s.optim
     weights_bytes = base + (adapters + graft_params) * trained_width + saved * width
+    gpu_base = base
+    host_ram_bytes = 0
+    ssd_mmap_bytes = 0
+    resident_layers = c.layers
+    offloaded_layers = 0
+    if offload_layers_active(s.offload_layers) and c.layers > 0:
+        embed_bytes = min(base, c.vocab * c.hidden * width * (1 if c.tied else 2))
+        per_layer = max(0, (base - embed_bytes) // c.layers)
+        gpu_base, host_ram_bytes, ssd_mmap_bytes, resident_layers, offloaded_layers = (
+            _apply_3tier_budget(
+                base_gpu=base,
+                n_layers=c.layers,
+                non_layer_bytes=embed_bytes,
+                layer_sizes=[per_layer] * c.layers,
+                frozen_table_bytes=0,
+                s=s,
+                fixed_other_gpu=(adapters + graft_params) * trained_width + saved * width + OVERHEAD,
+            )
+        )
+        weights_bytes = gpu_base + (adapters + graft_params) * trained_width + saved * width
     whole = c.parameters * width
     overhead, after = _outside(
         s,
@@ -1559,6 +1753,8 @@ def _counted_estimate(
             activations, during, loss = _activation_terms(
                 shape, s, width, quantized=base4 is not None
             )
+            if offload_layers_active(s.offload_layers) and activations is not None:
+                activations = max(during, loss)
         else:
             activations, during, loss = None, 0, 0
     layer_bytes = (sharded * per + (c.quantizable - sharded) * width) / c.layers
@@ -1572,9 +1768,9 @@ def _counted_estimate(
     )
     parted = _parted(leaves, s.modules_to_save, c.vocab * c.hidden) if c.tied and not reward else 0
     strict_scoring = (c.parameters + parted) * width + overhead
-    fast_scoring = (whole if is_mlx else base) + overhead
+    fast_scoring = (whole if is_mlx else gpu_base) + overhead
     scoring = strict_scoring if s.strict_eval else fast_scoring
-    frozen = s.teacher + s.reward_model + (base if s.reference else 0)
+    frozen = s.teacher + s.reward_model + (gpu_base if s.reference else 0)
     return Estimate(
         dtype=dtype,
         weights=weights_bytes,
@@ -1591,6 +1787,10 @@ def _counted_estimate(
         saved=saved,
         strict_scoring=strict_scoring,
         after=after,
+        host_ram_bytes=host_ram_bytes,
+        ssd_mmap_bytes=ssd_mmap_bytes,
+        offloaded_layers=offloaded_layers,
+        resident_layers=resident_layers,
     )
 
 
@@ -1685,7 +1885,7 @@ def _estimated(
     document: Mapping[str, Any],
 ) -> tuple[Settings, Estimate, list[tuple[dict[str, Any], Estimate]]]:
     recipe = parse_recipe(document)
-    config = read_config(recipe.model)
+    config = read_config(recipe.model, gguf_file=recipe.gguf_file)
     s = as_loaded(config, settings_of(recipe))
     return s, estimate(config, s), _lower(config, s)
 
@@ -1839,6 +2039,11 @@ def settings_of(
         device=t.device,
         strict_eval=strict_eval or recipe.eval_mode == "strict",
         experts_in_4bit=t.experts_in_4bit,
+        gguf_packed=t.gguf_packed,
+        offload_layers=t.offload_layers,
+        engram_offload=t.engram_offload,
+        vram_limit_gb=t.vram_limit_gb,
+        gguf_source=is_gguf_source(recipe.model, recipe.gguf_file),
         lora_merge_aware=getattr(t, "lora_merge_aware", None),
         moe_router=getattr(t, "moe_router", None),
         graft_branch_width=graft_branch_width,
@@ -1917,10 +2122,199 @@ def basis(s: Settings) -> str:
     return f"{label} with {method}{where} at batch {s.batch} x {s.length} {what}{pairs}"
 
 
-def read_config(model: str, *, read_hub: bool = True) -> dict[str, Any]:
-    """Read ``model``'s ``config.json``; attach exact safetensors header counts when the
-    checkpoint is multimodal, stored in MXFP4, or lacks standard config shape fields.
-    With ``read_hub=False`` (dry runs), reads only local folders and the local Hugging Face cache."""
+_GGUF_META = "_actuator_gguf_meta"
+_GGUF_BLK_RE = re.compile(r"^blk\.(\d+)\.")
+_GGUF_FROZEN_TABLE_TOKENS = (
+    "per_layer_token_embd",
+    "embed_tokens_per_layer",
+    "engram",
+    "ngram_embedding",
+)
+
+
+def _gguf_kv_int(kv_map: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        entry = kv_map.get(key)
+        if entry is None:
+            continue
+        try:
+            val = entry.decode()
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+                return int(val)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _gguf_kv_int_list(kv_map: Mapping[str, Any], *keys: str) -> list[int]:
+    for key in keys:
+        entry = kv_map.get(key)
+        if entry is None:
+            continue
+        try:
+            val = entry.decode()
+            if isinstance(val, (list, tuple)):
+                return [int(x) for x in val if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        except Exception:  # noqa: BLE001
+            continue
+    return []
+
+
+def _read_gguf_config(
+    model: str, *, gguf_file: str | None = None, read_hub: bool = True
+) -> dict[str, Any]:
+    """Synthesize a model config + exact packed layer byte counts from local/cached ``.gguf`` headers."""
+    from actuator.compress._gguf_contracts import resolve_gguf_shard_paths
+    from actuator.compress._gguf_io import read_gguf_header
+
+    shards: tuple[Path, ...] = ()
+    local = Path(model).expanduser()
+    if local.is_file() and local.suffix.lower() == ".gguf":
+        shards = resolve_gguf_shard_paths(local)
+    elif local.is_dir():
+        target = (local / gguf_file) if gguf_file else local
+        shards = resolve_gguf_shard_paths(target)
+    elif gguf_file:
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            repo, revision = hub_source(model)
+            cached = try_to_load_from_cache(repo, gguf_file, revision=revision)
+            if isinstance(cached, str) and Path(cached).is_file():
+                shards = resolve_gguf_shard_paths(Path(cached))
+        except Exception:  # noqa: BLE001
+            shards = ()
+
+    if not shards:
+        raise Unavailable(
+            f"{model} ({gguf_file or 'GGUF'}) is not downloaded locally yet; packed GGUF header "
+            "memory counts are computed once the shard is available locally"
+        )
+
+    kv_map: dict[str, Any] = {}
+    layer_bytes: dict[int, int] = {}
+    non_layer_bytes = 0
+    frozen_table_bytes = 0
+    total_bytes = 0
+    param_count = 0
+    ple_layers: set[int] = set()
+    engram_layers: set[int] = set()
+    type_bytes: Counter[str] = Counter()
+    has_output_weight = False
+
+    for shard in shards:
+        try:
+            hdr = read_gguf_header(shard)
+        except Exception as exc:  # noqa: BLE001
+            raise Unavailable(f"could not read GGUF header from {shard.name}: {exc}") from None
+        for k, v in hdr.kv_map.items():
+            kv_map.setdefault(k, v)
+        for t in hdr.tensors:
+            if t.name == "output.weight":
+                has_output_weight = True
+            total_bytes += t.nbytes
+            param_count += math.prod(int(d) for d in t.dims) if t.dims else 0
+            type_bytes[t.type_name] += t.nbytes
+            lower_name = t.name.lower()
+            blk_match = _GGUF_BLK_RE.match(t.name)
+            is_frozen = any(tok in lower_name for tok in _GGUF_FROZEN_TABLE_TOKENS)
+            if is_frozen:
+                frozen_table_bytes += t.nbytes
+                if blk_match is not None:
+                    idx = int(blk_match.group(1))
+                    if "engram" in lower_name or "ngram" in lower_name:
+                        engram_layers.add(idx)
+                    else:
+                        ple_layers.add(idx)
+            elif blk_match is not None:
+                idx = int(blk_match.group(1))
+                layer_bytes[idx] = layer_bytes.get(idx, 0) + t.nbytes
+            else:
+                non_layer_bytes += t.nbytes
+
+    arch_entry = kv_map.get("general.architecture")
+    arch = str(arch_entry.decode()).strip().lower() if arch_entry is not None else "llama"
+    raw_block_count = _gguf_kv_int(kv_map, f"{arch}.block_count")
+    nextn = (
+        (_gguf_kv_int(kv_map, f"{arch}.nextn_predict_layers") or 0)
+        if arch == "qwen4exp"
+        else 0
+    )
+    n_layers = (
+        max(1, raw_block_count - nextn)
+        if raw_block_count is not None
+        else (max(layer_bytes) + 1 if layer_bytes else 1)
+    )
+    if nextn > 0:
+        layer_bytes = {k: v for k, v in layer_bytes.items() if k < n_layers}
+    hidden = _gguf_kv_int(kv_map, f"{arch}.embedding_length") or 4096
+    inter = _gguf_kv_int(kv_map, f"{arch}.feed_forward_length") or hidden * 4
+    heads = _gguf_kv_int(kv_map, f"{arch}.attention.head_count") or max(1, hidden // 128)
+    kv_heads = _gguf_kv_int(kv_map, f"{arch}.attention.head_count_kv") or heads
+    head_dim = _gguf_kv_int(kv_map, f"{arch}.attention.key_length") or max(1, hidden // heads)
+    vocab = _gguf_kv_int(kv_map, f"{arch}.vocab_size")
+    if vocab is None:
+        tok_entry = kv_map.get("tokenizer.ggml.tokens")
+        if tok_entry is not None:
+            try:
+                vocab = len(tok_entry.decode())
+            except Exception:  # noqa: BLE001
+                vocab = None
+    vocab = vocab or 32000
+    n_experts = _gguf_kv_int(kv_map, f"{arch}.expert_count")
+    experts_used = _gguf_kv_int(kv_map, f"{arch}.expert_used_count")
+    moe_inter = _gguf_kv_int(kv_map, f"{arch}.expert_feed_forward_length")
+
+    kv_ple = _gguf_kv_int_list(kv_map, f"{arch}.ple_layer_ids", f"{arch}.ple.layers")
+    kv_engram = _gguf_kv_int_list(kv_map, f"{arch}.engram_layer_ids")
+    ple_ids = sorted(ple_layers | set(kv_ple))
+    engram_ids = sorted(engram_layers | set(kv_engram))
+    dominant_quant = type_bytes.most_common(1)[0][0] if type_bytes else "gguf"
+
+    cfg: dict[str, Any] = {
+        "model_type": arch,
+        "num_hidden_layers": n_layers,
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab,
+        "torch_dtype": "bfloat16",
+        "tie_word_embeddings": not has_output_weight,
+        _GGUF_META: {
+            "arch": arch,
+            "total_bytes": total_bytes,
+            "non_layer_bytes": non_layer_bytes,
+            "layer_bytes": layer_bytes,
+            "frozen_table_bytes": frozen_table_bytes,
+            "param_count": param_count,
+            "quant_summary": dominant_quant,
+            "shard_count": len(shards),
+        },
+    }
+    if n_experts:
+        cfg["num_local_experts"] = n_experts
+    if experts_used:
+        cfg["num_experts_per_tok"] = experts_used
+    if moe_inter:
+        cfg["moe_intermediate_size"] = moe_inter
+    if ple_ids:
+        cfg["ple_layer_ids"] = ple_ids
+    if engram_ids:
+        cfg["engram_layer_ids"] = engram_ids
+    return cfg
+
+
+def read_config(
+    model: str, *, read_hub: bool = True, gguf_file: str | None = None
+) -> dict[str, Any]:
+    """Read ``model``'s ``config.json`` (or packed ``.gguf`` shard headers); attach exact
+    safetensors header counts when the checkpoint is multimodal, stored in MXFP4, or lacks
+    standard config shape fields. With ``read_hub=False`` (dry runs), reads only local folders
+    and the local Hugging Face cache."""
+    if is_gguf_source(model, gguf_file):
+        return _read_gguf_config(model, gguf_file=gguf_file, read_hub=read_hub)
     config = _config_json(model, read_hub=read_hub)
     shape = _extract_shape(config)
     needs_count = (
@@ -2379,6 +2773,17 @@ def describe(document: Mapping[str, Any], *, gpus: int = 1) -> str:
                 )
             ),
         ]
+    if main.host_ram_bytes or main.ssd_mmap_bytes:
+        tier_parts = [f"VRAM {gib(main.weights)} GiB"]
+        if main.host_ram_bytes:
+            tier_parts.append(f"Tier-2 host RAM {gib(main.host_ram_bytes)} GiB")
+        if main.ssd_mmap_bytes:
+            tier_parts.append(f"Tier-3 SSD mmap/stream {gib(main.ssd_mmap_bytes)} GiB")
+        if main.offloaded_layers:
+            tier_parts.append(
+                f"layers: {main.resident_layers} resident / {main.offloaded_layers} streamed"
+            )
+        lines.append("3-tier memory placement: " + ", ".join(tier_parts) + ".")
     if s.lora and s.modules_to_save:
         named_mods = ", ".join(s.modules_to_save)
         lines.append(

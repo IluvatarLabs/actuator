@@ -40,7 +40,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +71,7 @@ __all__ = [
     "evaluate_rollout_sanity",
     "judge_artifact",
     "judge_export",
+    "judge_lora_gguf",
 ]
 
 SCHEMA = "actuator.quantized/v1"
@@ -762,8 +763,25 @@ def detect_runtime(quantized_path: str | Path) -> str:
 def _tool(name: str, *, tools_dir: Path | None = None) -> Path:
     """One of llama.cpp's programs where the installer or auto-bootstrap put them, as
     ``actuator export`` finds ``llama-quantize``: ``<sys.prefix>/llama.cpp`` or
-    ``~/.cache/actuator/llama.cpp``."""
+    ``~/.cache/actuator/llama.cpp``. For ``llama-server``, honors an explicit
+    ``ACTUATOR_LLAMA_SERVER_BIN`` environment override (for example a host CUDA build)."""
     from actuator.actuators._gguf_tools import LLAMA_CPP, locate_tools
+
+    if name == "llama-server":
+        env_bin = os.environ.get("ACTUATOR_LLAMA_SERVER_BIN", "").strip()
+        if env_bin:
+            cand = Path(env_bin).expanduser()
+            if not cand.is_file():
+                resolved_which = shutil.which(env_bin)
+                if resolved_which:
+                    cand = Path(resolved_which)
+            if not cand.is_file():
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: ACTUATOR_LLAMA_SERVER_BIN points to {env_bin!r}, which does not exist.",
+                    code="export_tools_missing",
+                    facts={"tool": "llama-server", "env": "ACTUATOR_LLAMA_SERVER_BIN", "path": env_bin},
+                )
+            return cand.absolute()
 
     exe = f"{name}.exe" if os.name == "nt" and not name.endswith(".exe") else name
     if tools_dir is not None:
@@ -939,6 +957,30 @@ def _server_json(
         ) from exc
 
 
+def _scaled_startup_timeout(model_file: Path, base_timeout: float = 900.0) -> float:
+    """Scale ``llama-server`` startup timeout cleanly for large multi-shard GGUF models (35B–230B+)."""
+    env_raw = os.environ.get("ACTUATOR_LLAMA_SERVER_STARTUP_TIMEOUT", "").strip()
+    if env_raw:
+        try:
+            val = float(env_raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    from actuator.compress._gguf_contracts import resolve_gguf_shard_paths
+
+    shards = resolve_gguf_shard_paths(model_file) or ((model_file,) if model_file.is_file() else ())
+    total_bytes = 0
+    for shard in shards:
+        try:
+            total_bytes += shard.stat().st_size
+        except OSError:
+            pass
+    total_gib = total_bytes / float(1024**3)
+    scaled = 600.0 + total_gib * 15.0
+    return min(3600.0, max(float(base_timeout), scaled))
+
+
 def _gguf_rollouts(
     server_bin: Path,
     model_file: Path,
@@ -951,21 +993,40 @@ def _gguf_rollouts(
     log: Path | None,
     cwd: Path,
     template_kwargs: Mapping[str, Any] | None = None,
-    startup_timeout: float = 900.0,
+    startup_timeout: float | None = None,
+    lora_gguf: str | Path | None = None,
+    timings_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[list[int]], list[str], list[bool]]:
     """Run greedy ``rollout_tokens``-token completions for ``prompts`` using a temporary loopback
     ``llama-server`` process with one slot (``-np 1``, so the whole ``-c`` is that slot's),
-    terminating it before returning. A prompt given as chat turns is laid out by the file's own
-    chat template, as llama-server lays out a chat (``/apply-template``, its chat completion
-    without the generation; ``template_kwargs`` such as ``enable_thinking``); text is continued
-    as written. Each prompt is then tokenized as the server's completion tokenizes it
-    (``add_special`` and ``parse_special``, server-context.cpp) and sent as those token ids; a
-    prompt longer than the window less the rollout keeps its last tokens (and a leading BOS), so
-    the 16-bit and the quantized runs read the same ids and none is refused for its length. The
-    returned ids are the generated ones without a final end-of-generation token, which
-    llama-server appends to them (``process_token``), as the PyTorch rollouts drop it."""
+    terminating it before returning. When ``lora_gguf`` is provided, passes ``--lora <path>``
+    to load a GGUF LoRA adapter on top of ``model_file``. A prompt given as chat turns is laid
+    out by the file's own chat template, as llama-server lays out a chat (``/apply-template``,
+    its chat completion without the generation; ``template_kwargs`` such as ``enable_thinking``);
+    text is continued as written. Each prompt is then tokenized as the server's completion
+    tokenizes it (``add_special`` and ``parse_special``, server-context.cpp) and sent as those
+    token ids; a prompt longer than the window less the rollout keeps its last tokens (and a
+    leading BOS), so the reference and adapted/quantized runs read the same ids and none is
+    refused for its length. The returned ids are the generated ones without a final
+    end-of-generation token, which llama-server appends to them (``process_token``), as the
+    PyTorch rollouts drop it."""
     import shlex
 
+    resolved_lora: Path | None = None
+    if lora_gguf is not None:
+        resolved_lora = Path(lora_gguf).expanduser().absolute()
+        if not resolved_lora.is_file():
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: LoRA GGUF file not found at {resolved_lora}.",
+                code="incompatible_block",
+                facts={"lora_gguf": str(resolved_lora)},
+            )
+
+    effective_startup = (
+        float(startup_timeout)
+        if startup_timeout is not None
+        else _scaled_startup_timeout(model_file)
+    )
     port = _free_port()
     ctx = max(eval_context, rollout_tokens + 256)
     cmd = [
@@ -983,6 +1044,8 @@ def _gguf_rollouts(
         "--no-webui",
         *_gguf_kv_and_moe_flags(kv_quant, cpu_moe),
     ]
+    if resolved_lora is not None:
+        cmd += ["--lora", str(resolved_lora)]
     srv_log = cwd / f"llama-server-{port}.log"
     with srv_log.open("w", encoding="utf-8") as sink:
         proc = subprocess.Popen(
@@ -990,9 +1053,9 @@ def _gguf_rollouts(
         )
     base_url = f"http://127.0.0.1:{port}"
     try:
-        # Waits while the server loads its file (a large 16-bit file read from disk takes
-        # minutes); a server that exits ends the wait at once.
-        deadline = time.monotonic() + startup_timeout
+        # Waits while the server loads its file (a large 16-bit or 35B/230B MoE file read from
+        # disk takes minutes); a server that exits ends the wait at once.
+        deadline = time.monotonic() + effective_startup
         ready = False
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -1045,6 +1108,7 @@ def _gguf_rollouts(
             if len(ids) > room:
                 head = bos if bos and ids[: len(bos)] == bos else []
                 ids = head + ids[len(ids) - (room - len(head)) :]
+            t0 = time.monotonic()
             resp = _server_json(
                 f"{base_url}/completion",
                 {
@@ -1060,6 +1124,7 @@ def _gguf_rollouts(
                 log,
                 timeout=_COMPLETION_WAIT,
             )
+            wall_s = max(1e-6, time.monotonic() - t0)
             content = str(resp.get("content") or "")
             raw_tokens = resp.get("tokens")
             if not isinstance(raw_tokens, list):
@@ -1074,6 +1139,40 @@ def _gguf_rollouts(
             token_seqs.append(seq[:rollout_tokens])
             texts.append(content)
             stopped.append(eos_flag)
+            if timings_out is not None:
+                raw_t = resp.get("timings")
+                if isinstance(raw_t, Mapping):
+                    timings_out.append(
+                        {
+                            "prompt_n": int(raw_t.get("prompt_n") or len(ids)),
+                            "predicted_n": int(raw_t.get("predicted_n") or len(raw_tokens)),
+                            "prompt_ms": float(raw_t.get("prompt_ms") or 0.0),
+                            "predicted_ms": float(raw_t.get("predicted_ms") or 0.0),
+                            "prompt_per_second": (
+                                float(raw_t["prompt_per_second"])
+                                if raw_t.get("prompt_per_second") is not None
+                                else None
+                            ),
+                            "predicted_per_second": (
+                                float(raw_t["predicted_per_second"])
+                                if raw_t.get("predicted_per_second") is not None
+                                else None
+                            ),
+                            "wall_seconds": wall_s,
+                        }
+                    )
+                else:
+                    timings_out.append(
+                        {
+                            "prompt_n": len(ids),
+                            "predicted_n": len(raw_tokens),
+                            "prompt_ms": 0.0,
+                            "predicted_ms": wall_s * 1000.0,
+                            "prompt_per_second": None,
+                            "predicted_per_second": len(raw_tokens) / wall_s if raw_tokens else None,
+                            "wall_seconds": wall_s,
+                        }
+                    )
         return token_seqs, texts, stopped
     finally:
         proc.terminate()
@@ -1093,6 +1192,9 @@ def _gguf_rollouts(
                 srv_log.unlink()
             except OSError:
                 pass
+
+
+_run_llama_server_rollouts = _gguf_rollouts
 
 
 def _tokenize_ids(
@@ -1716,6 +1818,365 @@ def judge_export(
         document["agent_verdict"] = agent_verdict_doc
 
     _write_quantized_json(out, document)
+    return document
+
+
+_DEFAULT_LORA_GGUF_PROMPTS: tuple[str, ...] = (
+    "Explain in two concise sentences why version control matters for software teams.",
+    "List three prime numbers greater than 20 and verify each is prime.",
+    "Write a single Python function named add(a, b) that returns their sum.",
+    "Summarize the difference between RAM and SSD storage in one short paragraph.",
+)
+
+
+def _aggregate_rollout_speed(timings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize tokens/second across per-prompt ``llama-server`` completion timings."""
+    total_prompt_n = sum(int(t.get("prompt_n") or 0) for t in timings)
+    total_prompt_ms = sum(float(t.get("prompt_ms") or 0.0) for t in timings)
+    total_pred_n = sum(int(t.get("predicted_n") or 0) for t in timings)
+    total_pred_ms = sum(float(t.get("predicted_ms") or 0.0) for t in timings)
+
+    if total_prompt_n > 0 and total_prompt_ms > 0.0:
+        prompt_tps: float | None = total_prompt_n / (total_prompt_ms / 1000.0)
+    else:
+        prompt_rates = [
+            float(t["prompt_per_second"])
+            for t in timings
+            if t.get("prompt_per_second") is not None and math.isfinite(float(t["prompt_per_second"]))
+        ]
+        prompt_tps = (math.fsum(prompt_rates) / len(prompt_rates)) if prompt_rates else None
+
+    if total_pred_n > 0 and total_pred_ms > 0.0:
+        gen_tps: float | None = total_pred_n / (total_pred_ms / 1000.0)
+    else:
+        gen_rates = [
+            float(t["predicted_per_second"])
+            for t in timings
+            if t.get("predicted_per_second") is not None
+            and math.isfinite(float(t["predicted_per_second"]))
+        ]
+        gen_tps = (math.fsum(gen_rates) / len(gen_rates)) if gen_rates else None
+
+    return {
+        "prompt_tokens_per_second": prompt_tps,
+        "generated_tokens_per_second": gen_tps,
+        "prompt_tokens": total_prompt_n,
+        "generated_tokens": total_pred_n,
+    }
+
+
+def judge_lora_gguf(
+    base_gguf: str | Path,
+    lora_gguf: str | Path,
+    *,
+    prompts: Sequence[str | Mapping[str, Any] | Sequence[Mapping[str, Any]]] | None = None,
+    max_tokens: int = 128,
+    output_dir: str | Path | None = None,
+    data_file: str | Path | None = None,
+    run_dir: str | Path | None = None,
+    calibration_file: str | Path | None = None,
+    max_prompts: int = 16,
+    context: int = CONTEXT,
+    kv_quant: str | None = None,
+    cpu_moe: int | None = None,
+    tools_dir: Path | None = None,
+    log: Path | None = None,
+    verbose: bool = True,
+    template_kwargs: Mapping[str, Any] | None = None,
+    startup_timeout: float | None = None,
+    scorer: Callable[[Any, str], bool | float] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run a paired ``base.gguf`` vs ``base.gguf + --lora adapter.gguf`` verdict via ``llama-server``.
+
+    Starts ``llama-server`` sequentially — first on ``base_gguf`` alone, then (after clean
+    termination) on ``base_gguf --lora lora_gguf`` — so two model instances never coexist in
+    VRAM or RAM and **zero** 16-bit GGUF reference is required. Computes paired token divergence
+    (confirming the adapter is loaded and active), EOS/repetition-loop/garbage sanity checks,
+    McNemar/Wilson paired statistics (on generation health and, when ``scorer`` is supplied, on
+    task accuracy), and prompt/generation throughput.
+    """
+    from actuator.compress._gguf_io import kv_get, read_gguf_header
+    from actuator.eval import sanity as eval_sanity
+    from actuator.eval import stats as eval_stats
+
+    if kwargs:
+        unknown = ", ".join(sorted(kwargs))
+        raise TypeError(f"judge_lora_gguf() got unexpected keyword argument(s): {unknown}")
+
+    base_path = Path(base_gguf).expanduser().absolute()
+    lora_path = Path(lora_gguf).expanduser().absolute()
+    if not base_path.is_file():
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: base GGUF file not found at {base_path}.",
+            code="incompatible_block",
+            facts={"base_gguf": str(base_path)},
+        )
+    if not lora_path.is_file():
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: LoRA GGUF file not found at {lora_path}.",
+            code="incompatible_block",
+            facts={"lora_gguf": str(lora_path)},
+        )
+    lora_header = read_gguf_header(lora_path)
+    if kv_get(lora_header, "general.type") != "adapter" or kv_get(lora_header, "adapter.type") != "lora":
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: {lora_path.name} is not a llama.cpp LoRA adapter GGUF "
+            f"(general.type={kv_get(lora_header, 'general.type')!r}, "
+            f"adapter.type={kv_get(lora_header, 'adapter.type')!r}).",
+            code="incompatible_block",
+            facts={"lora_gguf": str(lora_path)},
+        )
+
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: max_tokens must be a positive integer, got {max_tokens!r}."
+        )
+    if cpu_moe is not None and (not isinstance(cpu_moe, int) or isinstance(cpu_moe, bool) or cpu_moe < 0):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: cpu_moe must be a non-negative integer, got {cpu_moe!r}."
+        )
+    norm_kv = _normalize_kv_quant("gguf", kv_quant)
+    kv_str = str(norm_kv) if norm_kv is not None else None
+    eval_context = max(int(context), int(max_tokens) + 256)
+    tools_root = None if tools_dir is None else Path(tools_dir).expanduser().absolute()
+    server_bin = _tool("llama-server", tools_dir=tools_root)
+
+    run_path = None if run_dir is None else Path(run_dir).expanduser().absolute()
+    active_prompts: list[str | list[dict[str, Any]]] = []
+    if prompts is not None:
+        for item in prompts:
+            if isinstance(item, str):
+                if item.strip():
+                    active_prompts.append(item)
+            elif isinstance(item, Mapping):
+                q = _rollout_question(item)
+                if q.strip() if isinstance(q, str) else bool(q):
+                    active_prompts.append(q)
+            elif isinstance(item, Sequence):
+                turns = [dict(t) for t in item if isinstance(t, Mapping)]
+                if turns:
+                    active_prompts.append(turns)
+    elif data_file is not None or run_path is not None:
+        _, _, _, loaded_prompts = _load_eval_rows(run_path, data_file, calibration_file)
+        active_prompts = list(loaded_prompts)
+    else:
+        active_prompts = list(_DEFAULT_LORA_GGUF_PROMPTS)
+
+    active_prompts = active_prompts[: max(1, int(max_prompts))]
+    if not active_prompts:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: no non-empty prompts were provided for LoRA GGUF evaluation."
+        )
+
+    out = Path(output_dir).expanduser().absolute() if output_dir is not None else None
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+    work_parent = out if out is not None else lora_path.parent
+
+    base_timings: list[dict[str, Any]] = []
+    lora_timings: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix=".actuator-lora-judge-", dir=work_parent) as work:
+        started = Path(work) / "tools"
+        started.mkdir()
+        if verbose:
+            print(
+                f"  running {len(active_prompts)} greedy rollout(s) on base {base_path.name} (llama-server)",
+                flush=True,
+            )
+        base_seqs, base_texts, base_eos = _gguf_rollouts(
+            server_bin,
+            base_path,
+            active_prompts,
+            rollout_tokens=max_tokens,
+            eval_context=eval_context,
+            kv_quant=kv_str,
+            cpu_moe=cpu_moe,
+            log=log,
+            cwd=started,
+            template_kwargs=template_kwargs,
+            startup_timeout=startup_timeout,
+            lora_gguf=None,
+            timings_out=base_timings,
+        )
+        if verbose:
+            print(
+                f"  running {len(active_prompts)} greedy rollout(s) on {base_path.name} + --lora {lora_path.name} (llama-server)",
+                flush=True,
+            )
+        lora_seqs, lora_texts, lora_eos = _gguf_rollouts(
+            server_bin,
+            base_path,
+            active_prompts,
+            rollout_tokens=max_tokens,
+            eval_context=eval_context,
+            kv_quant=kv_str,
+            cpu_moe=cpu_moe,
+            log=log,
+            cwd=started,
+            template_kwargs=template_kwargs,
+            startup_timeout=startup_timeout,
+            lora_gguf=lora_path,
+            timings_out=lora_timings,
+        )
+
+    rollout_comparison = compute_rollout_divergence(
+        base_seqs, lora_seqs, rollout_tokens=max_tokens
+    )
+    sanity_report = evaluate_rollout_sanity(
+        base_texts,
+        lora_texts,
+        eos_ref=base_eos,
+        eos_quant=lora_eos,
+        rollout_tokens=max_tokens,
+    )
+
+    n = len(active_prompts)
+    changed_prompts = sum(1 for b, a in zip(base_seqs, lora_seqs, strict=True) if b != a)
+    full_eos = int(max_tokens) >= 128 or all(base_eos)
+    base_health = [
+        not eval_sanity.inspect_reply(txt, eos_stopped=eos if full_eos else None)["failed"]
+        for txt, eos in zip(base_texts, base_eos, strict=True)
+    ]
+    lora_health = [
+        not eval_sanity.inspect_reply(txt, eos_stopped=eos if full_eos else None)["failed"]
+        for txt, eos in zip(lora_texts, lora_eos, strict=True)
+    ]
+    health_stats = eval_stats.paired_verdict_statistics(base_health, lora_health)
+    base_health_hits = sum(1 for ok in base_health if ok)
+    lora_health_hits = sum(1 for ok in lora_health if ok)
+    paired_verdict: dict[str, Any] = {
+        "generation_health": {
+            "n": n,
+            "base_passed": base_health_hits,
+            "lora_passed": lora_health_hits,
+            "base_rate": base_health_hits / n,
+            "lora_rate": lora_health_hits / n,
+            "base_wilson_ci": list(eval_stats.wilson_interval(base_health_hits, n)),
+            "lora_wilson_ci": list(eval_stats.wilson_interval(lora_health_hits, n)),
+            "statistics": health_stats,
+        }
+    }
+
+    task_regressed = False
+    if scorer is not None:
+        base_scores = [scorer(prompt, text) for prompt, text in zip(active_prompts, base_texts, strict=True)]
+        lora_scores = [scorer(prompt, text) for prompt, text in zip(active_prompts, lora_texts, strict=True)]
+        if eval_stats.is_binary_outcomes(base_scores, lora_scores):
+            task_stats = eval_stats.paired_verdict_statistics(base_scores, lora_scores)
+            b_hits = sum(1 for s in base_scores if bool(s))
+            l_hits = sum(1 for s in lora_scores if bool(s))
+            task_regressed = bool(
+                task_stats
+                and eval_stats.significant_regression(
+                    better=int(task_stats["gains"]), worse=int(task_stats["losses"])
+                )
+            )
+            paired_verdict["task"] = {
+                "kind": "binary",
+                "n": n,
+                "base_hits": b_hits,
+                "lora_hits": l_hits,
+                "base_rate": b_hits / n,
+                "lora_rate": l_hits / n,
+                "base_wilson_ci": list(eval_stats.wilson_interval(b_hits, n)),
+                "lora_wilson_ci": list(eval_stats.wilson_interval(l_hits, n)),
+                "statistics": task_stats,
+                "significant_improvement": bool(
+                    task_stats
+                    and eval_stats.significant_improvement(
+                        better=int(task_stats["gains"]), worse=int(task_stats["losses"])
+                    )
+                ),
+                "significant_regression": task_regressed,
+            }
+        else:
+            b_floats = [float(s) for s in base_scores]
+            l_floats = [float(s) for s in lora_scores]
+            cont_stats = eval_stats.continuous_paired_test(b_floats, l_floats)
+            task_regressed = bool(eval_stats.continuous_significant_regression(cont_stats))
+            paired_verdict["task"] = {
+                "kind": "continuous",
+                "n": n,
+                "base_mean": math.fsum(b_floats) / n,
+                "lora_mean": math.fsum(l_floats) / n,
+                "statistics": cont_stats,
+                "significant_improvement": bool(
+                    eval_stats.continuous_significant_improvement(cont_stats)
+                ),
+                "significant_regression": task_regressed,
+            }
+
+    base_speed = _aggregate_rollout_speed(base_timings)
+    lora_speed = _aggregate_rollout_speed(lora_timings)
+    gen_ratio: float | None = None
+    if (
+        base_speed["generated_tokens_per_second"]
+        and lora_speed["generated_tokens_per_second"]
+        and base_speed["generated_tokens_per_second"] > 0
+    ):
+        gen_ratio = (
+            lora_speed["generated_tokens_per_second"] / base_speed["generated_tokens_per_second"]
+        )
+
+    verdict = "passed" if (sanity_report["passed"] and not task_regressed) else "failed"
+    document: dict[str, Any] = {
+        "schema": SCHEMA,
+        "runtime": "gguf-lora",
+        "base_gguf": _identity(base_path, format_name="gguf"),
+        "lora_gguf": _identity(lora_path, format_name="lora-gguf"),
+        "lora_metadata": {
+            "architecture": kv_get(lora_header, "general.architecture"),
+            "alpha": kv_get(lora_header, "adapter.lora.alpha"),
+            "tensor_count": lora_header.tensor_count,
+            "base_gguf_provenance": kv_get(lora_header, "adapter.actuator.base_gguf"),
+        },
+        "context": eval_context,
+        "max_tokens": int(max_tokens),
+        "n_prompts": n,
+        "rollout_comparison": rollout_comparison,
+        "adapter_effect": {
+            "n_prompts": n,
+            "changed_prompts": changed_prompts,
+            "change_rate": changed_prompts / n,
+        },
+        "sanity": sanity_report,
+        "paired_verdict": paired_verdict,
+        "speed": {
+            "base": base_speed,
+            "lora": lora_speed,
+            "lora_vs_base_gen_ratio": gen_ratio,
+        },
+        "verdict": verdict,
+        "outputs": [
+            {
+                "prompt": p,
+                "base_text": bt,
+                "lora_text": lt,
+                "base_eos": be,
+                "lora_eos": le,
+                "changed": bs != ls,
+            }
+            for p, bt, lt, be, le, bs, ls in zip(
+                active_prompts,
+                base_texts,
+                lora_texts,
+                base_eos,
+                lora_eos,
+                base_seqs,
+                lora_seqs,
+                strict=True,
+            )
+        ],
+    }
+    if kv_str is not None:
+        document["kv_quant"] = kv_str
+    if cpu_moe is not None:
+        document["cpu_moe"] = cpu_moe
+
+    if out is not None:
+        _write_quantized_json(out, document)
     return document
 
 

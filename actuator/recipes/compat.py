@@ -328,7 +328,7 @@ class BlockContract:
 BLOCKS: dict[str, BlockContract] = {
     "train": BlockContract(
         name="train",
-        accepts=frozenset({"hf-16bit", "peft-adapter"}),
+        accepts=frozenset({"hf-16bit", "peft-adapter", "gguf"}),
         emits="peft-adapter",
         invalidates_basis=False,
         changes_expert_count=False,
@@ -444,6 +444,18 @@ BLOCKS: dict[str, BlockContract] = {
         allowed_hosts=_ALL_HOSTS,
         min_sm=None,
         allowed_kv_dtypes=GGUF_KV_DTYPES,
+        offline_safe=True,
+    ),
+    "export-lora-gguf": BlockContract(
+        name="export-lora-gguf",
+        accepts=frozenset({"peft-adapter"}),
+        emits="gguf",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
         offline_safe=True,
     ),
     "export-vllm": BlockContract(
@@ -797,6 +809,9 @@ class ModelTraits:
     offline_reason: str | None = None
     config_loaded: bool = False
     num_hidden_layers: int | None = None
+    has_engram: bool = False
+    has_ple: bool = False
+    gguf_file: str | None = None
     hidden_act: str | None = None
     is_hybrid: bool = False
     layer_types: tuple[str, ...] | None = None
@@ -1101,19 +1116,123 @@ def _traits_from_config(
     )
 
 
-def inspect_model_traits(source: str | Path, *, allow_hub: bool = False) -> ModelTraits:
-    """Inspect model metadata from local disk or Hub ``config.json`` without importing torch."""
+def _traits_from_gguf(
+    source: str,
+    shard_path: Path,
+    *,
+    blocked_run_dir: str | None = None,
+    gguf_file: str | None = None,
+) -> ModelTraits:
+    """Populate :class:`ModelTraits` from a local ``.gguf`` shard header (zero torch)."""
+    from actuator.compress._gguf_contracts import resolve_gguf_shard_paths
+    from actuator.compress._gguf_io import read_gguf_header
+
+    shards = resolve_gguf_shard_paths(shard_path) or ((shard_path,) if shard_path.is_file() else ())
+    if not shards:
+        return ModelTraits(
+            source=source,
+            artifact_kind="gguf",
+            blocked_run_dir=blocked_run_dir,
+            config_loaded=False,
+            gguf_file=gguf_file,
+        )
+    kv_map: dict[str, Any] = {}
+    has_engram = False
+    has_ple = False
+    has_output_weight = False
+    for shard in shards:
+        try:
+            hdr = read_gguf_header(shard)
+        except Exception:  # noqa: BLE001
+            return ModelTraits(
+                source=source,
+                artifact_kind="gguf",
+                blocked_run_dir=blocked_run_dir,
+                config_loaded=False,
+                gguf_file=gguf_file,
+            )
+        for k, v in hdr.kv_map.items():
+            kv_map.setdefault(k, v)
+        for t in hdr.tensors:
+            low = t.name.lower()
+            if t.name == "output.weight":
+                has_output_weight = True
+            if "engram" in low or "ngram_embedding" in low:
+                has_engram = True
+            if "per_layer_token_embd" in low or "embed_tokens_per_layer" in low:
+                has_ple = True
+
+    def _kv_int(key: str) -> int | None:
+        entry = kv_map.get(key)
+        if entry is None:
+            return None
+        try:
+            val = entry.decode()
+            return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    arch_entry = kv_map.get("general.architecture")
+    arch = str(arch_entry.decode()).strip().lower() if arch_entry is not None else None
+    n_layers = _kv_int(f"{arch}.block_count") if arch else None
+    hidden = _kv_int(f"{arch}.embedding_length") if arch else None
+    heads = _kv_int(f"{arch}.attention.head_count") if arch else None
+    kv_heads = (_kv_int(f"{arch}.attention.head_count_kv") if arch else None) or heads
+    head_dim = _kv_int(f"{arch}.attention.key_length") if arch else None
+    if head_dim is None and hidden and heads:
+        head_dim = hidden // heads
+    vocab = _kv_int(f"{arch}.vocab_size") if arch else None
+    if vocab is None and "tokenizer.ggml.tokens" in kv_map:
+        try:
+            vocab = len(kv_map["tokenizer.ggml.tokens"].decode())
+        except Exception:  # noqa: BLE001
+            vocab = None
+    n_experts = _kv_int(f"{arch}.expert_count") if arch else None
+    is_moe = bool(n_experts and n_experts > 1)
+    is_mla = bool(arch and ("deepseek" in arch) and _kv_int(f"{arch}.attention.kv_lora_rank"))
+    if arch and f"{arch}.engram_layer_ids" in kv_map:
+        has_engram = True
+    if arch and f"{arch}.ple_layer_ids" in kv_map:
+        has_ple = True
+    return ModelTraits(
+        source=source,
+        artifact_kind="gguf",
+        model_type=arch,
+        hidden_size=hidden,
+        head_dim=head_dim,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        tie_word_embeddings=not has_output_weight,
+        is_moe=is_moe,
+        is_mla=is_mla,
+        blocked_run_dir=blocked_run_dir,
+        vocab_size=vocab,
+        config_loaded=True,
+        num_hidden_layers=n_layers,
+        has_engram=has_engram,
+        has_ple=has_ple,
+        gguf_file=gguf_file,
+    )
+
+
+def inspect_model_traits(
+    source: str | Path, *, allow_hub: bool = False, gguf_file: str | None = None
+) -> ModelTraits:
+    """Inspect model metadata from local disk, GGUF headers, or Hub ``config.json`` without importing torch."""
     raw = str(source)
     path = Path(raw).expanduser()
 
     # 1. Single .gguf file (existing or by extension).
     if path.suffix.lower() == ".gguf":
         blocked = _find_blocked_run_dir(path.parent) if path.parent.exists() else None
+        if path.is_file():
+            return _traits_from_gguf(raw, path, blocked_run_dir=blocked, gguf_file=gguf_file)
         return ModelTraits(
             source=raw,
             artifact_kind="gguf",
             blocked_run_dir=blocked,
-            config_loaded=path.is_file(),
+            config_loaded=False,
+            gguf_file=gguf_file,
         )
 
     # 2. Existing local directory (model folder, adapter folder, or Actuator run folder).
@@ -1123,17 +1242,18 @@ def inspect_model_traits(source: str | Path, *, allow_hub: bool = False) -> Mode
         if blocked is None:
             blocked = _find_blocked_run_dir(resolved)
 
+        if gguf_file and (resolved / gguf_file).is_file():
+            return _traits_from_gguf(
+                raw, resolved / gguf_file, blocked_run_dir=blocked, gguf_file=gguf_file
+            )
+
         # Directory holding .gguf files with no config.json.
         if not (resolved / "config.json").is_file() and not (
             resolved / "adapter_config.json"
         ).is_file():
-            if any(p.suffix.lower() == ".gguf" for p in resolved.iterdir() if p.is_file()):
-                return ModelTraits(
-                    source=raw,
-                    artifact_kind="gguf",
-                    blocked_run_dir=blocked,
-                    config_loaded=True,
-                )
+            ggufs = sorted(p for p in resolved.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+            if ggufs:
+                return _traits_from_gguf(raw, ggufs[0], blocked_run_dir=blocked, gguf_file=gguf_file)
 
         # Unmerged PEFT adapter directory (adapter_config.json without config.json).
         if (resolved / "adapter_config.json").is_file() and not (resolved / "config.json").is_file():
@@ -1199,6 +1319,21 @@ def inspect_model_traits(source: str | Path, *, allow_hub: bool = False) -> Mode
 
     # 4. External Hugging Face Hub ID (check local cache first; fetch only config.json if allow_hub).
     repo, revision = _split_hub_source(raw)
+    if gguf_file:
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached_gguf = try_to_load_from_cache(repo, gguf_file, revision=revision)
+            if isinstance(cached_gguf, str) and Path(cached_gguf).is_file():
+                return _traits_from_gguf(raw, Path(cached_gguf), gguf_file=gguf_file)
+        except Exception:  # noqa: BLE001
+            pass
+        return ModelTraits(
+            source=raw,
+            artifact_kind="gguf",
+            config_loaded=False,
+            gguf_file=gguf_file,
+        )
     try:
         from huggingface_hub import hf_hub_download, try_to_load_from_cache
     except ImportError:
@@ -1703,6 +1838,156 @@ def validate_block(
         fp8_train = opts.get("fp8_training")
         if fp8_train is None and isinstance(training_cfg, Mapping):
             fp8_train = training_cfg.get("fp8_training")
+        offload_layers_opt = (
+            opts.get("offload_layers")
+            if opts.get("offload_layers") is not None
+            else training_cfg.get("offload_layers")
+        )
+        grad_ckpt_opt = (
+            opts.get("gradient_checkpointing")
+            if "gradient_checkpointing" in opts
+            else training_cfg.get("gradient_checkpointing")
+        )
+        export_dict = opts.get("export") if isinstance(opts.get("export"), Mapping) else {}
+        export_mode_opt = str(
+            opts.get("export_mode") or export_dict.get("format") or ""
+        ).strip().lower()
+
+        from actuator.recipes.schema import offload_layers_active as _offload_active
+
+        if _offload_active(offload_layers_opt):
+            if grad_ckpt_opt is False or trainer_args.get("gradient_checkpointing") is False:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`training.offload_layers` requires `training.gradient_checkpointing: true` "
+                            "because GPU layer slabs are released during forward and recomputed in backward."
+                        ),
+                        remedy="Set `training.gradient_checkpointing: true` or disable `offload_layers`.",
+                        facts={"offload_layers": offload_layers_opt, "gradient_checkpointing": False},
+                    )
+                )
+            gpus_val = opts.get("gpus") or training_cfg.get("gpus")
+            dist_val = opts.get("distributed") or training_cfg.get("distributed")
+            fsdp_val = (
+                opts.get("fsdp")
+                or opts.get("fsdp_offload")
+                or training_cfg.get("fsdp")
+                or trainer_args.get("fsdp")
+            )
+            if (isinstance(gpus_val, int) and gpus_val > 1) or dist_val in ("fsdp", "fsdp2") or fsdp_val:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`training.offload_layers` is single-GPU 3-tier layer streaming and cannot "
+                            "combine with FSDP2 multi-GPU sharding."
+                        ),
+                        remedy="Use single-GPU `--offload-layers auto` or multi-GPU `--fsdp-offload`, not both.",
+                        facts={"offload_layers": offload_layers_opt},
+                    )
+                )
+
+        if traits.artifact_kind == "gguf":
+            if not uses_lora:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "Packed GGUF training requires a LoRA adapter; full fine-tuning is not "
+                            "supported on quantized GGUF base weights."
+                        ),
+                        remedy="Add a `lora:` block (default in `actuator train`), or train a 16-bit HF model.",
+                        facts={"artifact_kind": "gguf", "lora": False},
+                    )
+                )
+            if fp8_train is not None:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"FP8 linear training (`fp8_training: {fp8_train}`) requires 16-bit base "
+                            "weights and cannot combine with a packed GGUF base."
+                        ),
+                        remedy="Remove `training.fp8_training` when training on a packed GGUF model.",
+                        facts={"artifact_kind": "gguf", "fp8_training": fp8_train},
+                    )
+                )
+            if qat is not None:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Quantization-aware training (`qat_scheme: {qat}`) requires 16-bit base "
+                            "weights and cannot combine with an already-quantized packed GGUF base."
+                        ),
+                        remedy="Remove `training.qat_scheme` when training on a packed GGUF model.",
+                        facts={"artifact_kind": "gguf", "qat_scheme": qat},
+                    )
+                )
+            if export_mode_opt == "merged":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`export_mode: merged` writes a 16-bit merged HF checkpoint, which is "
+                            "not available when training on a packed GGUF base (no 16-bit base weights)."
+                        ),
+                        remedy="Use `--export lora-gguf` (direct llama.cpp --lora adapter) or `--export adapter`.",
+                        facts={"artifact_kind": "gguf", "export_mode": "merged"},
+                    )
+                )
+            init_lora = (
+                lora_args.get("init_lora_weights")
+                if isinstance(lora_args, Mapping)
+                else None
+            )
+            if isinstance(init_lora, str) and init_lora.strip().lower().startswith(
+                ("pissa", "olora", "corda", "loftq")
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Base-mutating LoRA initialization (`init_lora_weights: {init_lora!r}`) "
+                            "cannot run on frozen packed GGUF base weights."
+                        ),
+                        remedy="Use standard LoRA initialization (omit `init_lora_weights` or set `true`/`gaussian`).",
+                        facts={"artifact_kind": "gguf", "init_lora_weights": init_lora},
+                    )
+                )
+            gguf_packed_opt = (
+                opts.get("gguf_packed")
+                if opts.get("gguf_packed") is not None
+                else training_cfg.get("gguf_packed")
+            )
+            effective_engine = engine or training_cfg.get("engine")
+            if effective_engine == "unsloth" and gguf_packed_opt is not False:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message="Packed GGUF training cannot run on `training.engine: unsloth`.",
+                        remedy="Use `training.engine: actuator` or `training.engine: trl`.",
+                        facts={"artifact_kind": "gguf", "engine": "unsloth"},
+                    )
+                )
 
         if qat_warmup is not None:
             if isinstance(qat_warmup, bool) or not isinstance(qat_warmup, int) or qat_warmup < 0:
@@ -6660,27 +6945,47 @@ def validate_recipe_compatibility(
     recipe: Any,
     *,
     host_kind: str | None = None,
-    model_traits: Mapping[str, Any] | None = None,
+    model_traits: Mapping[str, Any] | ModelTraits | None = None,
     allow_custom_runtime: bool = False,
 ) -> CompatibilityReport:
     """Validate an :class:`ApplianceRecipe` or plain recipe dict before loading weights."""
-    traits = dict(model_traits or {})
+    traits_obj: ModelTraits | None = model_traits if isinstance(model_traits, ModelTraits) else None
+    if traits_obj is not None:
+        traits: dict[str, Any] = {
+            "artifact_kind": traits_obj.artifact_kind,
+            "model_type": traits_obj.model_type,
+            "architectures": list(traits_obj.architectures),
+            "is_moe": traits_obj.is_moe,
+            "is_mla": traits_obj.is_mla,
+            "has_processor": traits_obj.has_processor,
+            "has_engram": traits_obj.has_engram,
+            "has_ple": traits_obj.has_ple,
+        }
+    else:
+        traits = dict(model_traits or {})
     host = _normalize_host(host_kind)
     cc = _compute_capability(traits, None)
     findings: list[CompatibilityFinding] = []
 
+    from actuator.recipes.schema import is_gguf_source, offload_layers_active
+
     quantization = _get_attr_or_key(recipe, "quantization")
     lora = _get_attr_or_key(recipe, "lora")
+    lora_args = _as_mapping(_get_attr_or_key(recipe, "lora_args"))
+    trainer_args = _as_mapping(_get_attr_or_key(recipe, "trainer_args"))
     training_raw = _get_attr_or_key(recipe, "training")
     # If ApplianceRecipe, trainer_settings resolves defaults, while training holds explicit values.
     training = _as_mapping(training_raw)
     transform = _as_mapping(_get_attr_or_key(recipe, "transform"))
     control = _as_mapping(_get_attr_or_key(recipe, "control"))
     export = _as_mapping(_get_attr_or_key(recipe, "export"))
+    model_spec = _get_attr_or_key(recipe, "model")
+    gguf_file = _get_attr_or_key(recipe, "gguf_file")
 
     kind = str(transform.get("kind") or "sft").strip().lower().replace("-", "_")
     qat_scheme = training.get("qat_scheme")
     fp8_training = training.get("fp8_training")
+    offload_layers = training.get("offload_layers")
     engine = training.get("engine")
     declared_device = _normalize_host(training.get("device"))
     effective_host = declared_device or host
@@ -6688,6 +6993,117 @@ def validate_recipe_compatibility(
     export_format = str(
         export.get("format") or _get_attr_or_key(recipe, "export_mode") or "adapter"
     ).strip().lower()
+    is_gguf = (
+        traits.get("artifact_kind") == "gguf"
+        or is_gguf_source(
+            str(model_spec) if model_spec is not None else None,
+            str(gguf_file) if gguf_file is not None else None,
+        )
+    )
+    if is_gguf:
+        if lora is None:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="gguf_requires_lora",
+                    message=(
+                        "Packed GGUF training requires a LoRA adapter; full fine-tuning is not "
+                        "supported on quantized GGUF base weights."
+                    ),
+                    remedy="Add a `lora:` block (default in `actuator train`), or train a 16-bit HF model.",
+                )
+            )
+        if fp8_training:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="gguf_fp8_incompatible",
+                    message=(
+                        f"FP8 linear training (training.fp8_training={fp8_training!r}) requires 16-bit "
+                        "base weights and cannot combine with a packed GGUF model."
+                    ),
+                    remedy="Remove training.fp8_training when training on a packed GGUF model.",
+                )
+            )
+        if qat_scheme:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train", "qat"),
+                    code="gguf_qat_incompatible",
+                    message=(
+                        f"Quantization-aware training (training.qat_scheme={qat_scheme!r}) requires "
+                        "16-bit base weights and cannot combine with a packed GGUF model."
+                    ),
+                    remedy="Remove training.qat_scheme when training on a packed GGUF model.",
+                )
+            )
+        if export_format == "merged":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="gguf_merged_export_incompatible",
+                    message=(
+                        "export_mode='merged' requires a 16-bit base checkpoint to merge into, "
+                        "which is not present for packed GGUF training."
+                    ),
+                    remedy="Use `--export lora-gguf` or `--export adapter`.",
+                )
+            )
+        init_lora = lora_args.get("init_lora_weights")
+        if isinstance(init_lora, str) and init_lora.strip().lower().startswith(
+            ("pissa", "olora", "corda", "loftq")
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="gguf_mutating_lora_init_incompatible",
+                    message=(
+                        f"Base-mutating LoRA initialization (lora_args.init_lora_weights={init_lora!r}) "
+                        "is incompatible with frozen packed GGUF base weights."
+                    ),
+                    remedy="Remove `lora_args.init_lora_weights` or use standard LoRA initialization.",
+                )
+            )
+        if engine == "unsloth" and training.get("gguf_packed") is not False:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train", "unsloth"),
+                    code="gguf_unsloth_incompatible",
+                    message="Packed GGUF training cannot run on `training.engine: unsloth`.",
+                    remedy="Use `training.engine: actuator` or `training.engine: trl`.",
+                )
+            )
+    if offload_layers_active(offload_layers):
+        if training.get("gradient_checkpointing") is False or trainer_args.get("gradient_checkpointing") is False:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="offload_layers_requires_grad_ckpt",
+                    message=(
+                        "training.offload_layers requires training.gradient_checkpointing: true."
+                    ),
+                    remedy="Set training.gradient_checkpointing: true or disable training.offload_layers.",
+                )
+            )
+        if training.get("fsdp") or trainer_args.get("fsdp"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="offload_layers_fsdp_incompatible",
+                    message=(
+                        "training.offload_layers cannot combine with FSDP2 multi-GPU sharding."
+                    ),
+                    remedy="Use single-GPU `--offload-layers auto` or multi-GPU `--fsdp-offload`.",
+                )
+            )
 
     control_enabled = bool(control) and bool(control.get("enabled", True))
     preserve = _as_mapping(control.get("preserve") or control.get("preserve_kl")) if control_enabled else {}
@@ -8882,6 +9298,26 @@ def check_recipe_compatibility(
     # Rule 19: an external agent (transform.external_agent) trains on the exact tokens and
     # log-probabilities the run's own async vLLM server sampled for it.
     if _external_agent_proxy_spec(recipe, transform, trainer_args) is not None:
+        if _attr(transform, "harness") is not None or bool(_attr(transform, "harnesses")):
+            findings.append(
+                CompatFinding(
+                    rule_id="external_agent_harness_conflict",
+                    block_a="external_agent",
+                    block_b="harness",
+                    state="incompatible",
+                    message=(
+                        "transform.external_agent cannot combine with transform.harness / "
+                        "transform.harnesses: external-harness GRPO runs inside Harbor containers "
+                        "while transform.external_agent runs an outside agent program over task.md tasks."
+                    ),
+                    remedy="Choose one: drop transform.harness/harnesses or drop transform.external_agent.",
+                    blocks_run=True,
+                    plain=(
+                        "External-agent training and external-harness training are two separate "
+                        "routes and cannot be enabled in the same recipe."
+                    ),
+                )
+            )
         rl_conflicts: list[str] = []
         if engine == "mlx":
             rl_conflicts.append("engine:mlx")

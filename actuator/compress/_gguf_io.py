@@ -141,6 +141,7 @@ GGML_TYPE_INFO: dict[int, GGMLTypeSpec] = {
         GGMLTypeSpec(41, "q1_0", 128, 18),
         GGMLTypeSpec(42, "q2_0", 64, 18),
         GGMLTypeSpec(43, "f8_e4m3", 1, 1),
+        GGMLTypeSpec(143, "ptq1_0", 128, 28),
     )
 }
 

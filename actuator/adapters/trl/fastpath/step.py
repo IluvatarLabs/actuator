@@ -379,26 +379,35 @@ class _LeanSFT(_LeanStep):
 
         try:
             outputs = model(**inputs, fused_lm_head=True)
-            per_token_loss = -outputs.log_probs  # zero on ignored positions
-            if self.args.loss_type == "dft":
-                per_token_loss = per_token_loss * outputs.log_probs.exp().detach()
-            num_tokens = (
-                outputs.label_mask.sum() if num_items_in_batch is None else num_items_in_batch
-            )
-            divisor = num_tokens.clamp(min=1) if isinstance(num_tokens, torch.Tensor) else max(1, num_tokens)
-            loss = per_token_loss.sum() / divisor
-            weighted_aux_loss = (
-                self.router_aux_loss_coef * outputs.aux_loss if self.aux_loss_enabled else None
-            )
-            if self.args.average_tokens_across_devices and num_items_in_batch is not None:
-                loss = loss * (self.accelerator.num_processes // self.get_tp_size())
-            if weighted_aux_loss is not None:
-                steps = (
-                    self.current_gradient_accumulation_steps
-                    if num_items_in_batch is not None
-                    else 1
+            if getattr(outputs, "log_probs", None) is not None:
+                per_token_loss = -outputs.log_probs  # zero on ignored positions
+                if self.args.loss_type == "dft":
+                    per_token_loss = per_token_loss * outputs.log_probs.exp().detach()
+                num_tokens = (
+                    outputs.label_mask.sum() if num_items_in_batch is None else num_items_in_batch
                 )
-                loss = loss + weighted_aux_loss / steps
+                divisor = (
+                    num_tokens.clamp(min=1)
+                    if isinstance(num_tokens, torch.Tensor)
+                    else max(1, num_tokens)
+                )
+                loss = per_token_loss.sum() / divisor
+                weighted_aux_loss = (
+                    self.router_aux_loss_coef * outputs.aux_loss
+                    if getattr(self, "aux_loss_enabled", False)
+                    else None
+                )
+                if self.args.average_tokens_across_devices and num_items_in_batch is not None:
+                    loss = loss * (self.accelerator.num_processes // self.get_tp_size())
+                if weighted_aux_loss is not None:
+                    steps = (
+                        self.current_gradient_accumulation_steps
+                        if num_items_in_batch is not None
+                        else 1
+                    )
+                    loss = loss + weighted_aux_loss / steps
+            else:
+                loss = outputs.loss
         except ValueError as e:
             if (
                 "Image features and image tokens do not match" in str(e)
@@ -423,13 +432,37 @@ class _LeanSFT(_LeanStep):
         gather = self.accelerator.gather_for_metrics
         found: list[tuple[str, Any]] = []
         with torch.no_grad():
-            num_valid = gather(outputs.label_mask.sum()).sum()
-            entropy_sum = gather(outputs.entropy.detach().sum()).sum()
-            num_correct = gather(outputs.is_top1.sum()).sum()
-            found.append(("entropy", _ratio(entropy_sum, num_valid)))
-            found.append(("mean_token_accuracy", _ratio(num_correct, num_valid)))
-            found.append(("num_tokens", self._actuator_token_count(inputs)))
-            if getattr(self, "aux_loss_enabled", False):
+            if getattr(outputs, "label_mask", None) is not None:
+                num_valid = gather(outputs.label_mask.sum()).sum()
+                entropy_sum = gather(outputs.entropy.detach().sum()).sum()
+                num_correct = gather(outputs.is_top1.sum()).sum()
+                found.append(("entropy", _ratio(entropy_sum, num_valid)))
+                found.append(("mean_token_accuracy", _ratio(num_correct, num_valid)))
+                found.append(("num_tokens", self._actuator_token_count(inputs)))
+            elif getattr(outputs, "num_valid_tokens", None) is not None:
+                counted = gather(outputs.num_valid_tokens).sum()
+                found.append(("entropy", _ratio(gather(outputs.entropy_sum).sum(), counted)))
+                found.append(("num_tokens", self._actuator_token_count(inputs)))
+                right = gather(outputs.num_correct_tokens).sum()
+                found.append(("mean_token_accuracy", _ratio(right, counted)))
+            else:
+                if getattr(outputs, "logits", None) is not None and (
+                    "shift_labels" in inputs or "labels" in inputs
+                ):
+                    from trl.trainer.utils import entropy_from_logits
+
+                    if "shift_labels" in inputs:
+                        logits, target = outputs.logits, inputs["shift_labels"]
+                    else:
+                        logits, target = outputs.logits[..., :-1, :], inputs["labels"][..., 1:]
+                    scored = target != -100
+                    entropy = (entropy_from_logits(logits) * scored).sum()
+                    right = ((logits.argmax(dim=-1) == target) & scored).sum()
+                    total = gather(scored.sum()).sum()
+                    found.append(("entropy", _ratio(gather(entropy).sum(), total)))
+                    found.append(("mean_token_accuracy", _ratio(gather(right).sum(), total)))
+                found.append(("num_tokens", self._actuator_token_count(inputs)))
+            if getattr(self, "aux_loss_enabled", False) and getattr(outputs, "aux_loss", None) is not None:
                 found.append(("aux_loss", gather(outputs.aux_loss.detach()).mean()))
         return found
 

@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (84 total across 10 categories: 62 training, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines) across **33M to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (86 total across 10 categories: 64 training, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines) across **33M to 70B+** models, single consumer GPUs (including 8–16 GB packed-GGUF 3-tier streaming), multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -39,6 +39,8 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [mistral-7b-full-finetune.yaml](sft/mistral-7b-full-finetune.yaml) | `mistralai/Mistral-7B-Instruct-v0.3` | Full bf16 weights | 48 GB | 80 GB GPU or 2× 24 GB FSDP2 |
 | [apple-silicon-mlx-qwen3-4b.yaml](sft/apple-silicon-mlx-qwen3-4b.yaml) | `Qwen/Qwen3-4B` | MLX 4-bit affine LoRA | 16 GB unified | Apple M1 / Apple M2 / Apple M3 / Apple M4 |
 | [continued-pretraining.yaml](sft/continued-pretraining.yaml) | `Qwen/Qwen3-4B` | Your field's raw text, every word trained (4-bit QLoRA + word tables) | 16 GB | RTX 4080 / RTX 3090 / 24 GB L4 |
+| [qwen4-35b-gguf-8gb.yaml](sft/qwen4-35b-gguf-8gb.yaml) | Packed GGUF (`Qwen4-35B-A3B` Q4_K) | Direct packed-GGUF LoRA + 3-tier layer streaming + `lora-gguf` export | 8 GB | RTX 3060 / RTX 4060 / 8 GB GPU + 48 GB RAM |
+| [deepseek-v4.1-flash-gguf-16gb.yaml](sft/deepseek-v4.1-flash-gguf-16gb.yaml) | Packed GGUF (`DeepSeek-V4.1-Flash` IQ1_M) | Direct packed-GGUF LoRA + 3-tier RAM/NVMe streaming + SSD Engram | 16 GB | 16 GB GPU + 96 GB RAM + NVMe SSD |
 
 ## Vision-Language Fine-Tuning (`vision/`)
 

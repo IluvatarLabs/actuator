@@ -365,6 +365,42 @@ def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, A
     }
 
 
+def _is_gguf_base(model: Path, adapter: Path, job: dict[str, Any]) -> bool:
+    """Whether ``model``/``adapter`` was trained on a packed ``.gguf`` base model (so there is no
+    16-bit base checkpoint to merge into, and direct ``lora-gguf`` is the primary export)."""
+    from actuator.compress._gguf_contracts import GGUF_BASE_MANIFEST
+
+    for candidate in (adapter, model):
+        if (candidate / GGUF_BASE_MANIFEST).is_file():
+            return True
+    try:
+        cfg = json.loads((adapter / "adapter_config.json").read_text(encoding="utf-8"))
+        base_name = str(cfg.get("base_model_name_or_path") or "").strip().lower()
+        if base_name.endswith(".gguf"):
+            return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    req = job.get("request")
+    if isinstance(req, dict):
+        if isinstance(req.get("gguf_file"), str) and req["gguf_file"].strip():
+            return True
+        req_model = str(req.get("model") or "").strip().lower()
+        if req_model.endswith(".gguf"):
+            return True
+    recipe_path = model.parent / "recipe.yaml"
+    if recipe_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            import yaml
+
+            doc = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                if isinstance(doc.get("gguf_file"), str) and doc["gguf_file"].strip():
+                    return True
+                if str(doc.get("model") or "").strip().lower().endswith(".gguf"):
+                    return True
+    return False
+
+
 def _base_folder(adapter: Path) -> Path | None:
     """The folder of the model a LoRA adapter goes onto (its configuration's
     ``base_model_name_or_path``: a folder, or a Hub model in this computer's Hugging Face cache),
@@ -415,7 +451,11 @@ def export_options(
 
     ollama = shutil.which("ollama") is not None
     listed = {"installed": ollama, "names": (ollama_listed() or []) if ollama else []}
-    report = Path(job["report"])
+    report = (
+        Path(job["report"])
+        if job.get("report")
+        else (kept[0].parent if kept is not None else Path())
+    )
     state, reason, model = "ready", None, None
     artifact_kind: str | None = None
     harness_artifact: dict[str, Any] | None = None
@@ -549,15 +589,34 @@ def export_options(
             }
 
         adapter = model if adapter_alone else model.parent / "adapter"
+        has_adapter = adapter_alone or (
+            adapter.is_dir() and (adapter / "adapter_config.json").is_file()
+        )
+        gguf_base = adapter_alone and _is_gguf_base(model, adapter, job)
         if adapter.is_dir() and (
             (model.parent / "receipt.json").is_file() or (report / "receipt.json").is_file()
         ):
             kept_bytes = sum(path.stat().st_size for path in adapter.rglob("*") if path.is_file())
         else:
             kept_bytes = None
-        # Every way out but the adapter itself merges an adapter kept alone first, which takes
-        # the training engine.
-        mergeable = not adapter_alone or merges_here()
+        lora_gguf_entry = (
+            entry(
+                "lora-gguf",
+                "GGUF LoRA Adapter (llama.cpp --lora)",
+                None,
+                artifact=str(adapter),
+                lora_gguf=True,
+                lora_dtype="q8_0",
+            )
+            if has_adapter
+            else None
+        )
+        # Every way out but the adapter / direct GGUF LoRA merges an adapter kept alone first,
+        # which takes a 16-bit base and the training engine. Runs trained on a packed .gguf base
+        # have no 16-bit base to merge into, so GGUF LoRA Adapter is promoted as the primary export.
+        mergeable = False if gguf_base else (not adapter_alone or merges_here())
+        if gguf_base and lora_gguf_entry is not None:
+            main.append(lora_gguf_entry)
         if mergeable and _gguf_here():
             from actuator.actuators.quantize import GGUF_DEFAULT, GGUF_DIRECT, GGUF_TYPES
 
@@ -638,6 +697,8 @@ def export_options(
             # A whole model kept is already the Hugging Face model; an adapter kept alone becomes
             # one merged onto its original, in the original's own precision.
             more.append(entry("merged", "Hugging Face model, merged", weights, merged=True))
+        if not gguf_base and lora_gguf_entry is not None:
+            more.append(lora_gguf_entry)
         if kept_bytes is not None:
             more.append(entry("adapter", "LoRA adapter", kept_bytes, adapter=True))
         if mergeable and find_spec("torchao") is not None:
@@ -663,7 +724,7 @@ def export_options(
                     algorithm="autoround",
                 )
             )
-        if main and not ollama:
+        if main and mergeable and _gguf_here() and not ollama:
             why = (
                 "Ollama is not installed on this computer, so the model cannot be added to it "
                 "here; the saved file opens in Ollama once it is installed, and in LM Studio."

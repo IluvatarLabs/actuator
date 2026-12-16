@@ -78,6 +78,7 @@ checkpoint with the highest mean reward (:func:`best_metric`).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
 import functools
@@ -110,6 +111,7 @@ __all__ = [
     "drop_page_cache",
     "embedding_layers_problem",
     "group_size_problem",
+    "install_packed_gguf_loss",
     "lora_args_problem",
     "lora_kwargs",
     "merge_lora",
@@ -156,7 +158,11 @@ repository's other copies of the weights (``consolidated.safetensors``, a Llama 
 
 
 def pinned_snapshot(
-    model: str, weights: Sequence[str], *, on_bytes: Callable[[int, int], None] | None = None
+    model: str,
+    weights: Sequence[str],
+    *,
+    on_bytes: Callable[[int, int], None] | None = None,
+    gguf_file: str | None = None,
 ) -> Path:
     """The model's files at its pinned revision as a local directory, for the loaders that take
     no revision or drop it: mlx-lm (``lora.py:347-351``), Unsloth's vLLM route
@@ -198,6 +204,10 @@ def pinned_snapshot(
     local = Path(source).expanduser()
     if local.exists():
         return local
+    if gguf_file:
+        from actuator.compress._gguf_contracts import expand_gguf_shard_patterns
+
+        weights = expand_gguf_shard_patterns(gguf_file)
     bars = None if on_bytes is None else _byte_bars(on_bytes)
 
     def fetched(patterns: list[str]) -> Path:
@@ -222,10 +232,17 @@ def pinned_snapshot(
 
     if not weights:
         return fetched(list(LOADER_FILES))
-    for pattern in weights:
-        folder = fetched([*LOADER_FILES, pattern])
-        if any(folder.glob(pattern)):
+    is_gguf_weights = any(str(pat).lower().endswith(".gguf") for pat in weights)
+    if is_gguf_weights:
+        patterns = [*weights, "tokenizer*.json", "tokenizer.model", "special_tokens_map.json", "chat_template*.jinja"]
+        folder = fetched(patterns)
+        if any(any(folder.glob(pattern)) for pattern in weights):
             return folder
+    else:
+        for pattern in weights:
+            folder = fetched([*LOADER_FILES, pattern])
+            if any(folder.glob(pattern)):
+                return folder
     info = HfApi().model_info(source, revision=revision)  # its failure is the fetch's: not caught
     listed = [sibling.rfilename for sibling in info.siblings or ()]
 
@@ -247,11 +264,21 @@ def pinned_snapshot(
             f"which reads them: training.engine: trl in the recipe, or actuator train --engine "
             f"trl. Nothing was run."
         )
+    if is_gguf_weights:
+        raise FlowError(
+            f"{model} holds no GGUF files matching {files} at that revision. Check --gguf-file "
+            "against the repository's file list. Nothing was run."
+        )
+    if holds(("*.gguf", "*/*.gguf")):
+        raise FlowError(
+            f"{model} is a GGUF repository (holds .gguf files rather than safetensors weights). "
+            "Pass --gguf-file <quant/model.gguf> to train a packed GGUF directly, or name the "
+            "original 16-bit model repository. Nothing was run."
+        )
     raise FlowError(
         f"{model} holds no transformers weights ({files} files) at that revision, so there is "
-        f"no model to load: a repository of GGUF files, for one, is for llama.cpp and Ollama. "
-        f"Name the original model's repository instead (a GGUF repository's page usually names "
-        f"the model it was converted from). Nothing was run."
+        f"no model to load. Name a Hugging Face transformers repository or pass --gguf-file for "
+        f"a GGUF repository. Nothing was run."
     )
 
 
@@ -393,7 +420,9 @@ def _byte_bars(on_bytes: Callable[[int, int], None]) -> Any:
     return Bars
 
 
-def source_binding(spec: str, weights: Sequence[str]) -> dict[str, str]:
+def source_binding(
+    spec: str, weights: Sequence[str], *, gguf_file: str | None = None
+) -> dict[str, str]:
     """Bind one declared model/tokenizer/template/teacher source to preparation's bytes.
 
     Hub locations reuse :func:`pinned_snapshot` and carry its resolved commit as both the
@@ -414,7 +443,23 @@ def source_binding(spec: str, weights: Sequence[str]) -> dict[str, str]:
         from actuator.audit.evidence import digest_file
 
         resolved = local.resolve()
-        identity = digest_file(resolved) if resolved.is_file() else inspect_artifact(resolved).digest
+        if resolved.is_file():
+            if resolved.suffix.lower() == ".gguf" and resolved.stat().st_size > 64 * 1024 * 1024:
+                import hashlib
+
+                size = resolved.stat().st_size
+                h = hashlib.sha256()
+                h.update(f"gguf:{size}:".encode("ascii"))
+                chunk = 4 * 1024 * 1024
+                with resolved.open("rb") as fh:
+                    h.update(fh.read(chunk))
+                    fh.seek(max(0, size - chunk))
+                    h.update(fh.read(chunk))
+                identity = f"sha256:{h.hexdigest()}"
+            else:
+                identity = digest_file(resolved)
+        else:
+            identity = inspect_artifact(resolved).digest
         return {
             "declared": spec,
             "effective": spec,
@@ -423,7 +468,7 @@ def source_binding(spec: str, weights: Sequence[str]) -> dict[str, str]:
             "path": str(resolved),
         }
 
-    snapshot = pinned_snapshot(spec, weights)
+    snapshot = pinned_snapshot(spec, weights, gguf_file=gguf_file)
     commit = snapshot.name
     # Keep an already content-pinned Hub spelling intact. A branch, tag or unpinned id becomes
     # the exact commit preparation resolved, so every later loader in this run asks for the
@@ -522,16 +567,36 @@ names out of PEFT's matching for the same pass; this is PEFT's own setting for i
 def _all_linear(model: Any, config: Any, *, exclude_moe_router: bool = False) -> set[str]:
     """``all-linear`` as Unsloth selects it (``memory.all_linear``, the one rule this run's
     adapter and the memory estimate share) out of the layers PEFT's ``all-linear`` takes on
-    ``model`` (every linear layer but the output head, PEFT 0.21.2
-    ``tuners/tuners_utils.py:2430-2490``). A list of names in ``lora.targets`` still reaches any
-    layer."""
+    ``model`` (every linear layer — including packed ``ActuatorGGUFLinear`` — but the output
+    head, PEFT 0.21.2 ``tuners/tuners_utils.py:2430-2490``). A list of names in ``lora.targets``
+    still reaches any layer."""
     import copy
 
     from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
 
     from actuator.recipes.memory import all_linear
 
-    every = _maybe_include_all_linear_layers(copy.copy(config), model).target_modules
+    every = set(_maybe_include_all_linear_layers(copy.copy(config), model).target_modules or ())
+    try:
+        from actuator.adapters.trl.fastpath.gguf_packed import (
+            is_gguf_linear,
+            is_gguf_output_head,
+        )
+    except ImportError:
+        is_gguf_linear = None
+        is_gguf_output_head = None
+
+    if is_gguf_linear is not None:
+        out_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+        for name, module in model.named_modules():
+            if not name or module is out_emb:
+                continue
+            if is_gguf_output_head is not None and is_gguf_output_head(module):
+                continue
+            if is_gguf_linear(module):
+                leaf = name.rsplit(".", 1)[-1]
+                if leaf != "lm_head":
+                    every.add(name)
     settings = getattr(model, "config", None)
     kind = str(getattr(settings, "model_type", "") or "")
     built = " ".join(getattr(settings, "architectures", None) or [])
@@ -582,7 +647,7 @@ def _expert_parameters(model: Any, targets: Any, *, packed: bool = True) -> set[
     its own (:func:`_packed_param_wrapper`), but not where ``packed`` is false: a run that
     generates with vLLM, which holds such a checkpoint in MXFP4 and cannot take a merged 16-bit
     expert weight from the sync, keeps its adapter on the attention, as before."""
-    from actuator.adapters.loading import is_packed_mxfp4
+    from actuator.compress._gguf_contracts import is_packed_expert_param
     from actuator.recipes.memory import MLP_NAMES
 
     wanted = set(MLP_NAMES) if targets == "all-linear" else MLP_NAMES & set(targets)
@@ -593,7 +658,7 @@ def _expert_parameters(model: Any, targets: Any, *, packed: bool = True) -> set[
         own = {
             name
             for name, value in module.named_parameters(recurse=False)
-            if value.ndim == 3 or (packed and is_packed_mxfp4(value))
+            if value.ndim == 3 or (packed and is_packed_expert_param(value))
         }
         if wanted - {"down_proj"}:
             if "gate_up_proj" in own:
@@ -704,7 +769,13 @@ def template_tokens_problem(
     try:
         new, _ = _template_tokens(recipe, read_hub=read_hub)
     except OSError:
-        if not read_hub:
+        from actuator.adapters.trl.appliance import _is_packed_gguf_recipe
+
+        if not read_hub or (
+            _is_packed_gguf_recipe(recipe)
+            and recipe.gguf_file
+            and not Path(hub_source(recipe.model)[0]).expanduser().exists()
+        ):
             return None
         raise
     if not new:
@@ -918,6 +989,16 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
     from actuator.adapters.trl.appliance import experts_held
     from actuator.recipes.memory import experts_adapted, freezes_moe_router
 
+    try:
+        from actuator.adapters.trl.fastpath.gguf_packed import (
+            is_gguf_linear,
+            register_peft_gguf_dispatch,
+        )
+
+        if any(is_gguf_linear(m) for m in model.modules()):
+            register_peft_gguf_dispatch()
+    except ImportError:
+        pass
     if experts_held(model)[0] and any(
         getattr(module, "parametrizations", None) for module in model.modules()
     ):
@@ -940,9 +1021,10 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
 
 
 def _packed_param_wrapper() -> None:
-    """Adapt PEFT's ``ParamWrapper`` to operate on packed MXFP4 expert stacks
-    (``loading.packed_mxfp4``); wrappers of any other parameter run PEFT's own methods. Installed
-    once, before the adapter is applied.
+    """Adapt PEFT's ``ParamWrapper`` to operate on packed 3D MoE expert stacks (both MXFP4
+    ``PackedMxfp4`` and packed GGUF ``ActuatorGGUFExpertParam`` via
+    :func:`actuator.compress._gguf_contracts.is_packed_expert_param`); wrappers of any other
+    parameter run PEFT's own methods. Installed once, before the adapter is applied.
 
     - ``get_param``: reports the stack's logical ``(experts, in, out)`` shape and unpacked dtype,
       so PEFT sizes the adapter as on the unpacked weight.
@@ -954,30 +1036,53 @@ def _packed_param_wrapper() -> None:
     import torch
     from peft.tuners.lora.layer import ParamWrapper, check_adapters_to_merge
 
-    from actuator.adapters.loading import is_packed_mxfp4
+    from actuator.compress._gguf_contracts import (
+        is_packed_expert_param,
+        packed_expert_compute_dtype,
+        packed_expert_logical_shape,
+    )
 
     if getattr(ParamWrapper, "_actuator_packed", False):
         return
     get_param, forward = ParamWrapper.get_param, ParamWrapper.forward
     merge, unmerge = ParamWrapper.merge, ParamWrapper.unmerge
+    move_adapter = ParamWrapper._move_adapter_to_device_of_base_layer
+    try:
+        from peft.tuners._buffer_dict import BufferDict
+
+        adapter_dict_types: tuple[type, ...] = (
+            torch.nn.ModuleDict,
+            torch.nn.ParameterDict,
+            BufferDict,
+        )
+    except ImportError:
+        adapter_dict_types = (torch.nn.ModuleDict, torch.nn.ParameterDict)
 
     class _Logical:
         """A packed stack as PEFT reads a weight: its logical shape and its unpacked dtype."""
 
         def __init__(self, param: Any) -> None:
-            self._param, self.shape = param, param.logical_shape
-            self.ndim, self.dtype = len(self.shape), torch.bfloat16
+            self._param = param
+            logical = packed_expert_logical_shape(param)
+            if logical is None:
+                logical = tuple(int(x) for x in param.logical_shape)
+            self.shape = torch.Size(logical)
+            self.ndim = len(self.shape)
+            self.dtype = packed_expert_compute_dtype(param, torch.bfloat16)
+
+        def size(self, dim: int | None = None) -> Any:
+            return self.shape if dim is None else self.shape[dim]
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._param, name)
 
     def packed_get_param(self: Any) -> Any:
         param = get_param(self)
-        return _Logical(param) if is_packed_mxfp4(param) else param
+        return _Logical(param) if is_packed_expert_param(param) else param
 
     def packed_forward(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
         experts = self.get_base_layer()
-        if not is_packed_mxfp4(getattr(experts, self.parameter_name, None)):
+        if not is_packed_expert_param(getattr(experts, self.parameter_name, None)):
             return forward(self, x, *args, **kwargs)
         self._check_forward_args(x, *args, **kwargs)
         kwargs.pop("adapter_names", None)
@@ -985,7 +1090,7 @@ def _packed_param_wrapper() -> None:
             self.unmerge()
         active = [a for a in self.active_adapters if a in self.lora_A]
         if len(active) > 1:
-            raise ValueError("an expert stack kept in MXFP4 takes one active adapter")
+            raise ValueError("a packed expert stack takes one active adapter")
         on = active and not self.disable_adapters and not self.merged
         slot = f"{self.parameter_name}_lora"
         setattr(experts, slot, self.get_delta_factors(active[0]) if on else None)
@@ -997,7 +1102,7 @@ def _packed_param_wrapper() -> None:
     def packed_merge(self: Any, safe_merge: bool = False, adapter_names: Any = None) -> None:
         base = self.get_base_layer()
         param = getattr(base, self.parameter_name, None)
-        if not is_packed_mxfp4(param):
+        if not is_packed_expert_param(param):
             return merge(self, safe_merge=safe_merge, adapter_names=adapter_names)
         names = [a for a in check_adapters_to_merge(self, adapter_names) if a in self.lora_A]
         if not names:
@@ -1022,9 +1127,594 @@ def _packed_param_wrapper() -> None:
         self.merged_adapters.clear()
         return None
 
+    def packed_move_adapter(
+        self: Any, adapter_name: str, device: Any = None
+    ) -> None:
+        raw = get_param(self)
+        if not is_packed_expert_param(raw):
+            return move_adapter(self, adapter_name, device=device)
+        target_dev = torch.device(device) if device is not None else raw.device
+        if target_dev.type == "meta":
+            # Never move initialized trainable LoRA adapters onto meta (Tier-3 SSD params);
+            # keep them on an active non-meta device (or CPU) so layer_stream moves them cleanly.
+            base_dev = getattr(self.get_base_layer(), "target_device", None)
+            if base_dev is not None and torch.device(base_dev).type != "meta":
+                target_dev = torch.device(base_dev)
+            else:
+                target_dev = None
+        compute_dtype = packed_expert_compute_dtype(raw, torch.bfloat16)
+        # Keep trainable expert LoRA parameters in float32 under float16 mixed precision
+        # so AMP GradScaler never sees FP16 trainable gradients.
+        target_dtype = torch.float32 if compute_dtype == torch.float16 else compute_dtype
+        for adapter_layer_name in self.adapter_layer_names + self.other_param_names:
+            adapter_layer = getattr(self, adapter_layer_name, None)
+            if not isinstance(adapter_layer, adapter_dict_types):
+                continue
+            if adapter_name not in adapter_layer:
+                continue
+            if any(p.device.type == "meta" for p in adapter_layer.parameters()):
+                continue
+            dev = target_dev
+            if dev is None:
+                entry = adapter_layer[adapter_name]
+                first_p = (
+                    next(iter(entry.parameters()), None)
+                    if hasattr(entry, "parameters")
+                    else entry
+                )
+                first_dev = getattr(first_p, "device", None)
+                dev = (
+                    first_dev
+                    if (first_dev is not None and first_dev.type != "meta")
+                    else torch.device("cpu")
+                )
+            if target_dtype.is_floating_point or target_dtype.is_complex:
+                adapter_layer[adapter_name] = adapter_layer[adapter_name].to(
+                    device=dev, dtype=target_dtype
+                )
+            else:
+                adapter_layer[adapter_name] = adapter_layer[adapter_name].to(device=dev)
+
     ParamWrapper.get_param, ParamWrapper.forward = packed_get_param, packed_forward
     ParamWrapper.merge, ParamWrapper.unmerge = packed_merge, packed_unmerge
+    ParamWrapper._move_adapter_to_device_of_base_layer = packed_move_adapter
     ParamWrapper._actuator_packed = True
+
+
+def install_packed_gguf_loss(
+    trainer: Any, model: Any = None, *, chunk_size: int = 256
+) -> bool:
+    """Wire chunked packed-GGUF loss onto a trainer whose ``lm_head`` is an
+    ``ActuatorGGUFOutputHead``.
+
+    - On TRL 1.19+ ``SFTTrainer`` and ``DPOTrainer`` (``add_fused_lm_head`` / ``_fused_forward``):
+      replaces TRL's ``_fused_forward`` (which calls ``F.linear`` on uint8 packed bytes) with a
+      packed-chunked forward backed by :func:`packed_chunked_fused_outputs` returning TRL's
+      ``FusedCausalLMOutput`` (exact ``log_probs``, ``entropy``, ``is_top1``, ``mean_logits``,
+      ``label_mask``, ``aux_loss``, and ``num_items_in_batch`` / ``grad_accum`` scaling across
+      ``_LeanSFT``, ``SFTTrainer`` eval, ``_LeanDPO``, and ``DPOTrainer``).
+    - On older TRL (<1.19) ``SFTTrainer`` (``loss_type="chunked_nll"``) and ``DPOTrainer``
+      (``_get_per_token_logps_and_entropies``): preserves the ``_ChunkedCELMHeadOutput``
+      and ``_get_per_token_logps_and_entropies`` hooks.
+
+    Returns True if installed, False otherwise.
+    """
+    try:
+        from actuator.adapters.trl.fastpath.gguf_packed import is_gguf_output_head
+        from actuator.adapters.trl.fastpath.loss import (
+            _divisor,
+            _has_fused_forward,
+            _moe_aux_loss,
+            _softcap_of,
+            packed_chunked_causal_lm_loss,
+            packed_chunked_fused_outputs,
+        )
+    except ImportError:
+        return False
+
+    if model is None:
+        model = getattr(trainer, "model", None)
+    if model is None:
+        return False
+
+    def _unwrap_causal(candidate: Any) -> Any:
+        acc = getattr(trainer, "accelerator", None)
+        if acc is not None and hasattr(acc, "unwrap_model"):
+            with contextlib.suppress(Exception):
+                candidate = acc.unwrap_model(candidate)
+        return candidate.get_base_model() if hasattr(candidate, "get_base_model") else candidate
+
+    target = _unwrap_causal(model)
+    head = target.get_output_embeddings() if hasattr(target, "get_output_embeddings") else None
+    if head is None or not is_gguf_output_head(head):
+        return False
+
+    import types
+
+    try:
+        from trl.trainer.utils import FusedCausalLMOutput
+    except ImportError:
+        FusedCausalLMOutput = None  # type: ignore[assignment,misc]
+
+    def _is_trl_fused_forward(mod: Any) -> bool:
+        return bool(_has_fused_forward(mod))
+
+    def _attach_packed_forward(
+        causal: Any,
+        causal_head: Any,
+        *,
+        compact_dpo: bool = False,
+        ref_only: bool = False,
+    ) -> bool:
+        backbone = getattr(causal, "base_model", None)
+        if backbone is None or backbone is causal:
+            backbone = getattr(causal, "model", None)
+        if backbone is None or backbone is causal:
+            return False
+        if getattr(causal, "_actuator_packed_gguf_loss", False):
+            return True
+
+        try:
+            from trl.trainer.sft_trainer import _ChunkedCELMHeadOutput
+        except ImportError:
+            from dataclasses import dataclass
+
+            from transformers.modeling_outputs import CausalLMOutputWithPast
+
+            @dataclass
+            class _ChunkedCELMHeadOutput(CausalLMOutputWithPast):  # type: ignore[no-redef]
+                num_correct_tokens: Any = None
+                entropy_sum: Any = None
+                num_valid_tokens: Any = None
+                aux_loss: Any = None
+
+        previous = vars(causal).get("forward")
+        orig_forward = causal.forward
+        forward_sig: inspect.Signature | None = None
+        prev_func = getattr(previous, "__func__", None)
+        prev_code = getattr(prev_func, "__code__", None)
+        prev_code_name = getattr(prev_code, "co_name", None)
+        if (
+            prev_code_name in ("_chunked_ce_forward", "_fused_forward")
+            or _has_fused_forward(causal)
+        ):
+            with contextlib.suppress(Exception):
+                closure_orig = inspect.getclosurevars(prev_func).nonlocals.get(
+                    "original_forward"
+                )
+                if callable(closure_orig):
+                    orig_forward = closure_orig
+            try:
+                forward_sig = inspect.signature(prev_func)
+            except (TypeError, ValueError):
+                forward_sig = None
+        else:
+            try:
+                raw_forward = getattr(causal.forward, "__func__", causal.forward)
+                sig = inspect.signature(raw_forward)
+                if raw_forward is causal.forward and (
+                    not sig.parameters or next(iter(sig.parameters)) != "self"
+                ):
+                    sig = sig.replace(
+                        parameters=[
+                            inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+                            *sig.parameters.values(),
+                        ]
+                    )
+                forward_sig = sig
+            except (TypeError, ValueError):
+                forward_sig = None
+
+        config = getattr(causal, "config", None)
+        text_config = (
+            config.get_text_config()
+            if config is not None and hasattr(config, "get_text_config")
+            else config
+        )
+        softcap = _softcap_of(causal)
+
+        _TRL_ONLY_KWARGS = (
+            "fused_lm_head",
+            "use_token_scaling",
+            "return_token_metrics",
+            "support_ids",
+            "score_ids",
+            "router_aux_loss_coef",
+        )
+
+        def _packed_gguf_forward(
+            self: Any,
+            input_ids: Any = None,
+            attention_mask: Any = None,
+            position_ids: Any = None,
+            past_key_values: Any = None,
+            inputs_embeds: Any = None,
+            labels: Any = None,
+            use_cache: Any = None,
+            output_attentions: Any = None,
+            output_hidden_states: Any = None,
+            return_dict: Any = None,
+            num_items_in_batch: Any = None,
+            shift_labels: Any = None,
+            output_router_logits: Any = None,
+            fused_lm_head: bool = False,
+            router_aux_loss_coef: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            if (
+                (labels is None and shift_labels is None)
+                or kwargs.get("output_logits", False)
+                or past_key_values is not None
+            ):
+                call_kwargs = {k: v for k, v in kwargs.items() if k not in _TRL_ONLY_KWARGS}
+                if output_router_logits is not None:
+                    call_kwargs["output_router_logits"] = output_router_logits
+                if num_items_in_batch is not None:
+                    call_kwargs["num_items_in_batch"] = num_items_in_batch
+                if shift_labels is not None:
+                    call_kwargs["shift_labels"] = shift_labels
+                return orig_forward(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    inputs_embeds=inputs_embeds,
+                    labels=labels,
+                    use_cache=use_cache,
+                    output_attentions=output_attentions,
+                    output_hidden_states=output_hidden_states,
+                    return_dict=return_dict,
+                    **call_kwargs,
+                )
+            if output_router_logits is None:
+                output_router_logits = getattr(text_config, "output_router_logits", False)
+            bb_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k not in ("logits_to_keep", "use_cache", *_TRL_ONLY_KWARGS)
+            }
+            if position_ids is not None:
+                bb_kwargs["position_ids"] = position_ids
+            if inputs_embeds is not None:
+                bb_kwargs["inputs_embeds"] = inputs_embeds
+            if output_attentions is not None:
+                bb_kwargs["output_attentions"] = output_attentions
+            if output_hidden_states is not None:
+                bb_kwargs["output_hidden_states"] = output_hidden_states
+            if output_router_logits:
+                bb_kwargs["output_router_logits"] = True
+            outputs = backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                past_key_values=None,
+                use_cache=False,
+                return_dict=True,
+                **bb_kwargs,
+            )
+            hidden_states = (
+                outputs[0] if isinstance(outputs, tuple) else outputs.last_hidden_state
+            )
+
+            if fused_lm_head and FusedCausalLMOutput is not None:
+                import torch
+
+                if shift_labels is None:
+                    if hidden_states.ndim >= 3 and labels.ndim >= 2:
+                        h_shift = hidden_states[..., :-1, :].contiguous()
+                        targets_2d = labels[..., 1:].contiguous()
+                    else:
+                        h_shift = hidden_states
+                        targets_2d = labels
+                else:
+                    h_shift = hidden_states
+                    targets_2d = shift_labels
+                targets_2d = targets_2d.to(device=h_shift.device, dtype=torch.long)
+                mask = targets_2d != -100
+
+                if compact_dpo:
+                    if (not ref_only) and (torch.is_grad_enabled() or not self.training):
+                        hidden_kept = h_shift[mask]
+                        targets_kept = targets_2d[mask]
+                        if hidden_kept.size(0) == 0:
+                            z_f = h_shift.new_zeros(mask.shape, dtype=torch.float32)
+                            log_probs = z_f
+                            entropy: Any = z_f.clone()
+                            is_top1: Any = h_shift.new_zeros(mask.shape, dtype=torch.bool)
+                            mean_logits: Any = z_f.clone()
+                        else:
+                            lp_k, ent_k, top1_k, mean_k = packed_chunked_fused_outputs(
+                                causal_head,
+                                hidden_kept,
+                                targets_kept,
+                                softcap=softcap or None,
+                                chunk_size=chunk_size,
+                                compute_entropy=True,
+                                compute_top1=True,
+                                compute_mean_logits=True,
+                            )
+                            log_probs = lp_k.new_zeros(mask.shape).masked_scatter(mask, lp_k)
+                            entropy = (
+                                None
+                                if ent_k is None
+                                else ent_k.new_zeros(mask.shape).masked_scatter(mask, ent_k)
+                            )
+                            is_top1 = (
+                                None
+                                if top1_k is None
+                                else top1_k.new_zeros(mask.shape, dtype=torch.bool).masked_scatter(
+                                    mask, top1_k
+                                )
+                            )
+                            mean_logits = (
+                                None
+                                if mean_k is None
+                                else mean_k.new_zeros(mask.shape).masked_scatter(mask, mean_k)
+                            )
+                    else:
+                        flat_kept = mask.reshape(-1)
+                        idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+                        if idx.numel() == 0:
+                            log_probs = h_shift.new_zeros(mask.shape, dtype=torch.float32)
+                        else:
+                            hidden_kept = h_shift.reshape(-1, h_shift.size(-1)).index_select(0, idx)
+                            targets_kept = targets_2d.reshape(-1).index_select(0, idx)
+                            lp_k, _, _, _ = packed_chunked_fused_outputs(
+                                causal_head,
+                                hidden_kept,
+                                targets_kept,
+                                softcap=softcap or None,
+                                chunk_size=chunk_size,
+                                compute_entropy=False,
+                                compute_top1=False,
+                                compute_mean_logits=False,
+                            )
+                            log_probs = (
+                                lp_k.new_zeros(flat_kept.shape).index_copy_(0, idx, lp_k).view(mask.shape)
+                            )
+                        entropy = None
+                        is_top1 = None
+                        mean_logits = None
+                else:
+                    log_probs, entropy, is_top1, mean_logits = packed_chunked_fused_outputs(
+                        causal_head,
+                        h_shift,
+                        targets_2d,
+                        softcap=softcap or None,
+                        chunk_size=chunk_size,
+                        compute_entropy=True,
+                        compute_top1=True,
+                        compute_mean_logits=False,
+                    )
+
+                loss = -log_probs.sum() / _divisor(mask, num_items_in_batch)
+                aux_loss = None
+                if output_router_logits:
+                    loss, aux_loss = _moe_aux_loss(
+                        outputs,
+                        text_config,
+                        attention_mask,
+                        router_aux_loss_coef,
+                        loss,
+                    )
+                return FusedCausalLMOutput(
+                    loss=loss,
+                    log_probs=log_probs,
+                    entropy=entropy,
+                    log_sum_sq_probs=None,
+                    mean_logits=mean_logits,
+                    is_top1=is_top1,
+                    score_log_probs=None,
+                    label_mask=mask,
+                    aux_loss=aux_loss,
+                )
+
+            loss, num_correct_tokens, entropy_sum, num_valid_tokens = packed_chunked_causal_lm_loss(
+                causal_head,
+                hidden_states,
+                labels,
+                shift_labels=shift_labels,
+                num_items_in_batch=num_items_in_batch,
+                softcap=softcap or None,
+                chunk_size=chunk_size,
+                return_metrics=True,
+            )
+            aux_loss = getattr(outputs, "aux_loss", None)
+            if (
+                aux_loss is None
+                and output_router_logits
+                and getattr(outputs, "router_logits", None) is not None
+            ):
+                from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
+
+                num_experts = (
+                    getattr(self, "num_experts", None)
+                    or getattr(text_config, "num_experts", None)
+                    or getattr(text_config, "num_local_experts", None)
+                    or getattr(text_config, "n_routed_experts", None)
+                )
+                top_k = getattr(text_config, "num_experts_per_tok", None)
+                if num_experts and top_k:
+                    aux_loss = load_balancing_loss_func(
+                        outputs.router_logits,
+                        num_experts,
+                        top_k,
+                        attention_mask,
+                    )
+            if aux_loss is not None and output_router_logits:
+                coef = float(getattr(text_config, "router_aux_loss_coef", 0.0) or 0.0)
+                if coef > 0.0:
+                    loss = loss + coef * aux_loss.to(loss.device, loss.dtype)
+            return _ChunkedCELMHeadOutput(
+                loss=loss,
+                logits=None,
+                past_key_values=getattr(outputs, "past_key_values", None),
+                hidden_states=getattr(outputs, "hidden_states", None),
+                attentions=getattr(outputs, "attentions", None),
+                num_correct_tokens=num_correct_tokens,
+                entropy_sum=entropy_sum,
+                num_valid_tokens=num_valid_tokens,
+                aux_loss=aux_loss,
+            )
+
+        if forward_sig is not None:
+            _packed_gguf_forward.__signature__ = forward_sig
+        _packed_gguf_forward._actuator_original_forward = orig_forward
+        causal.forward = types.MethodType(_packed_gguf_forward, causal)
+        causal._actuator_packed_gguf_loss = True
+        return True
+
+    try:
+        from trl import DPOTrainer
+    except ImportError:
+        DPOTrainer = None  # type: ignore[assignment,misc]
+
+    if DPOTrainer is not None and isinstance(trainer, DPOTrainer):
+        if getattr(trainer, "_actuator_packed_gguf_dpo", False):
+            return True
+        if getattr(trainer, "use_weighting", False) or getattr(trainer, "compute_metrics", None) is not None:
+            return False
+
+        # TRL 1.19+ DPOTrainer uses add_fused_lm_head (_fused_forward -> FusedCausalLMOutput).
+        if FusedCausalLMOutput is not None and (
+            _is_trl_fused_forward(target)
+            or not hasattr(trainer, "_get_per_token_logps_and_entropies")
+        ):
+            ref_model = getattr(trainer, "ref_model", None)
+            models: list[tuple[Any, Any, bool]] = [(target, head, False)]
+            if ref_model is not None:
+                ref_target = _unwrap_causal(ref_model)
+                ref_head = (
+                    ref_target.get_output_embeddings()
+                    if hasattr(ref_target, "get_output_embeddings")
+                    else None
+                )
+                if ref_head is not None and is_gguf_output_head(ref_head):
+                    models.append((ref_target, ref_head, True))
+            installed_any = False
+            for causal_m, head_m, is_ref in models:
+                if _attach_packed_forward(
+                    causal_m, head_m, compact_dpo=True, ref_only=is_ref
+                ):
+                    installed_any = True
+            if installed_any:
+                trainer._actuator_packed_gguf_dpo = True
+            return installed_any
+
+        # Older TRL (<1.19) DPOTrainer fallback using _get_per_token_logps_and_entropies.
+        import torch
+        from trl.trainer.dpo_trainer import _ForwardRedirection
+
+        from actuator.adapters.trl.fastpath.loss import packed_chunked_per_token_logps
+
+        def _packed_gguf_dpo_logps(
+            self: Any,
+            dpo_model: Any,
+            model_kwargs: Any,
+            input_ids: Any,
+            completion_mask: Any,
+            *,
+            compute_entropy: bool = True,
+        ) -> tuple[Any, Any, Any]:
+            unwrapped = self.accelerator.unwrap_model(dpo_model)
+            causal = unwrapped.get_base_model() if hasattr(unwrapped, "get_base_model") else unwrapped
+            dpo_backbone = getattr(causal, "base_model", None)
+            if dpo_backbone is None or dpo_backbone is causal:
+                dpo_backbone = getattr(causal, "model", None)
+            with self.accelerator.autocast():
+                outputs = dpo_backbone(**model_kwargs)
+            kept = completion_mask[:, 1:].bool()
+            dpo_head = (
+                causal.get_output_embeddings()
+                if hasattr(causal, "get_output_embeddings")
+                else getattr(causal, "lm_head", None)
+            )
+            softcap = _softcap_of(causal)
+            if torch.is_grad_enabled():
+                hidden = outputs.last_hidden_state[:, :-1][kept]
+                targets = input_ids[:, 1:][kept]
+                if hidden.size(0) == 0:
+                    zeros = outputs.last_hidden_state.new_zeros(kept.shape, dtype=torch.float32)
+                    return zeros, (zeros.clone() if compute_entropy else None), outputs
+                with self.accelerator.autocast():
+                    res = packed_chunked_per_token_logps(
+                        dpo_head,
+                        hidden,
+                        targets,
+                        softcap=softcap or None,
+                        chunk_size=chunk_size,
+                        compute_entropy=compute_entropy,
+                    )
+                logps, entropies = res if isinstance(res, tuple) else (res, None)
+                per_token_logps = logps.new_zeros(kept.shape).masked_scatter(kept, logps)
+                per_token_entropies = (
+                    None
+                    if entropies is None
+                    else entropies.new_zeros(kept.shape).masked_scatter(kept, entropies)
+                )
+                return per_token_logps, per_token_entropies, outputs
+            flat_kept = kept.reshape(-1)
+            idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+            if idx.numel() == 0:
+                zeros = outputs.last_hidden_state.new_zeros(kept.shape, dtype=torch.float32)
+                return zeros, (zeros.clone() if compute_entropy else None), outputs
+            last_hidden = outputs.last_hidden_state[:, :-1]
+            hidden = last_hidden.reshape(-1, last_hidden.size(-1)).index_select(0, idx)
+            targets = input_ids[:, 1:].reshape(-1).index_select(0, idx)
+            with self.accelerator.autocast():
+                res = packed_chunked_per_token_logps(
+                    dpo_head,
+                    hidden,
+                    targets,
+                    softcap=softcap or None,
+                    chunk_size=chunk_size,
+                    compute_entropy=compute_entropy,
+                )
+            logps, entropies = res if isinstance(res, tuple) else (res, None)
+            per_token_logps = (
+                logps.new_zeros(flat_kept.shape).index_copy_(0, idx, logps).view(kept.shape)
+            )
+            per_token_entropies = (
+                None
+                if entropies is None
+                else entropies.new_zeros(flat_kept.shape)
+                .index_copy_(0, idx, entropies)
+                .view(kept.shape)
+            )
+            return per_token_logps, per_token_entropies, outputs
+
+        if not hasattr(trainer, "_forward_redirection"):
+            trainer._forward_redirection = _ForwardRedirection()
+        trainer.use_liger_kernel = True
+        trainer._actuator_fused_dpo = True
+        trainer._actuator_packed_gguf_dpo = True
+        trainer._get_per_token_logps_and_entropies = types.MethodType(
+            _packed_gguf_dpo_logps, trainer
+        )
+        return True
+
+    try:
+        from trl import SFTTrainer
+    except ImportError:
+        SFTTrainer = None  # type: ignore[assignment,misc]
+
+    trainer_args = getattr(trainer, "args", None)
+    loss_type = getattr(trainer_args, "loss_type", None)
+    trl_fused_head = _is_trl_fused_forward(target)
+    if (
+        SFTTrainer is None
+        or not isinstance(trainer, SFTTrainer)
+        or any(cls.__name__ == "ActuatorDistillTrainer" for cls in type(trainer).__mro__)
+        or getattr(trainer, "compute_loss_func", None) is not None
+        or getattr(trainer, "label_smoother", None) is not None
+        or (
+            loss_type != "chunked_nll"
+            and not (loss_type in ("nll", "dft") and trl_fused_head)
+        )
+        or bool(getattr(trainer_args, "use_liger_kernel", False))
+    ):
+        return False
+
+    return _attach_packed_forward(target, head, compact_dpo=False, ref_only=False)
 
 
 def _lora_config(recipe: ApplianceRecipe) -> Any:
