@@ -11,8 +11,9 @@ import { useApp } from "../context";
 import { canInvoke, chooseFolder } from "../desktop";
 import { EXAMPLE_ONLY_VALUES, HARNESS_VALUES, swapAside } from "../draft";
 import { BIND, optionMap } from "../settings";
+import { serializePipelineDocument } from "../pipelineYaml";
 import { stripPaths } from "../strings";
-import type { CatalogRecipe, CompatFinding, CompatReport, DoctorReport, HarnessPreset, ReadinessItem, SetupDraft } from "../types";
+import type { CatalogRecipe, CompatFinding, CompatReport, DoctorReport, HarnessPreset, PipelineDocument, PipelineStepDraft, ReadinessItem, SetupDraft } from "../types";
 import { installLabel } from "./AddonSheet";
 import { IconAlert, IconCheck, IconSliders } from "./Icons";
 
@@ -142,8 +143,129 @@ function recipeWords(c: CatalogRecipe): string {
   return `Train the model in the harness · ${harness}`;
 }
 
+/** Build a fallback multi-step `steps:` YAML when the user clicks "Customize blocks ->" before
+ * the debounced preview recipe arrives from the server. */
+function synthesizeAgentPipelineYaml(draft: SetupDraft): string {
+  const src = draft.source?.type === "harness" ? draft.source : { type: "harness" as const, taskSource: "", harness: "pi" };
+  const rawTask = src.taskSource.trim();
+  const dataset =
+    /^(harbor|vf|env|openenv):/i.test(rawTask) || /^([A-Za-z]:)?[\\/.~]/.test(rawTask)
+      ? rawTask
+      : `harbor:${rawTask}`;
+  const harness = src.harness || "pi";
+  const mode = currentCooptMode(draft.values);
+  const optimizer = typeof draft.values[BIND.harnessOpt] === "string" && draft.values[BIND.harnessOpt] ? String(draft.values[BIND.harnessOpt]) : "gepa";
+  const reflection = typeof draft.values[BIND.reflectionModel] === "string" ? String(draft.values[BIND.reflectionModel]).trim() : "";
+  const guard = draft.values[BIND.guard] === true;
+  const model = typeof draft.values[BIND.model] === "string" && draft.values[BIND.model] ? String(draft.values[BIND.model]) : undefined;
+
+  const steps: PipelineStepDraft[] = [
+    {
+      id: "hygiene",
+      kind: "verifier_hygiene",
+      config: { dataset, sandbox: "docker", timeout_sec: 120 },
+    },
+    {
+      id: "qualify",
+      kind: "qualify",
+      inputs: { quarantine: { from_step: "hygiene", artifact: "quarantine_report" } },
+      config: { dataset, harness, k_attempts: 3, sandbox: "docker" },
+    },
+  ];
+
+  const evalInputs: Record<string, unknown> = { split: { from_step: "qualify", artifact: "qualified_split" } };
+  const bundleInputs: Record<string, unknown> = {};
+
+  if (mode === "harness_only") {
+    steps.push({
+      id: "refine_harness",
+      kind: "harness_refine",
+      inputs: { split: { from_step: "qualify", artifact: "qualified_split" } },
+      config: {
+        engine: optimizer,
+        harness,
+        weights_frozen: true,
+        ...(reflection ? { reflection_model: reflection } : {}),
+        guard,
+        sandbox: "docker",
+      },
+    });
+    evalInputs.harness_patch = { from_step: "refine_harness", artifact: "harness_patch" };
+    bundleInputs.harness_patch = { from_step: "refine_harness", artifact: "harness_patch" };
+  } else if (mode === "coopt_both") {
+    steps.push({
+      id: "coopt",
+      kind: "coopt",
+      inputs: { split: { from_step: "qualify", artifact: "qualified_split" } },
+      config: {
+        schedule: "alternating",
+        harness_engine: optimizer,
+        harness,
+        cycles: 2,
+        ...(reflection ? { reflection_model: reflection } : {}),
+        run_matched_budget_arm: true,
+        guard,
+        sandbox: "docker",
+      },
+      recipe: {
+        transform: { kind: "grpo", environment: dataset },
+        budget: { steps: 100 },
+        training: { engine: "actuator" },
+      },
+    });
+    evalInputs.adapter = { from_step: "coopt", artifact: "adapter" };
+    evalInputs.harness_patch = { from_step: "coopt", artifact: "harness_patch" };
+    bundleInputs.adapter = { from_step: "coopt", artifact: "adapter" };
+    bundleInputs.harness_patch = { from_step: "coopt", artifact: "harness_patch" };
+  } else {
+    steps.push({
+      id: "train_adapter",
+      kind: "harness_adapter",
+      inputs: { split: { from_step: "qualify", artifact: "qualified_split" } },
+      config: { harness, sandbox: "docker", guard },
+      recipe: {
+        transform: { kind: "grpo", environment: dataset },
+        budget: { steps: 100 },
+        training: { engine: "actuator" },
+      },
+    });
+    evalInputs.adapter = { from_step: "train_adapter", artifact: "adapter" };
+    bundleInputs.adapter = { from_step: "train_adapter", artifact: "adapter" };
+  }
+
+  steps.push({
+    id: "eval_harness",
+    kind: "eval_harness",
+    inputs: evalInputs,
+    config: { harness, k_attempts: 3, sandbox: "docker", ...(mode === "coopt_both" ? { report_attribution: true } : {}) },
+  });
+  bundleInputs.verdict = { from_step: "eval_harness", artifact: "verdict" };
+  steps.push({
+    id: "bundle",
+    kind: "bundle",
+    inputs: bundleInputs,
+    config: { format: mode === "harness_only" ? "harness_patch" : "bundle", include_verifiers_manifest: true },
+  });
+
+  const doc: PipelineDocument = {
+    ...(model ? { model } : {}),
+    harness,
+    acl_scope: "org",
+    steps,
+  };
+  return serializePipelineDocument(doc);
+}
+
 /** Agent Tasks: the source's own panel. */
-export function HarnessSourcePanel({ draft, setDraft }: { draft: SetupDraft; setDraft: Dispatch<SetStateAction<SetupDraft>> }) {
+export function HarnessSourcePanel({
+  draft,
+  setDraft,
+  previewRecipe = null,
+}: {
+  draft: SetupDraft;
+  setDraft: Dispatch<SetStateAction<SetupDraft>>;
+  previewRecipe?: string | null;
+}) {
   const { options, everySetting, recipes, doctor, go } = useApp();
   const listed = optionMap(options);
   const names = new Set(listed.keys());
@@ -180,10 +302,31 @@ export function HarnessSourcePanel({ draft, setDraft }: { draft: SetupDraft; set
       () => undefined,
     );
 
+  const hasTaskSource = src.taskSource.trim().length > 0;
+  const openInBuilder = () => {
+    if (!hasTaskSource) return;
+    const yamlText = previewRecipe && previewRecipe.trim() ? previewRecipe : synthesizeAgentPipelineYaml(draft);
+    go({
+      to: "setup",
+      project: draft.project.trim() || null,
+      kind: "recipe",
+      sourceText: yamlText,
+    });
+  };
+
   return (
     <section className="panel harness-panel" aria-label="Agent tasks">
       <div className="panel-head">
         <h2>Agent Tasks</h2>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={!hasTaskSource}
+          title={!hasTaskSource ? "Enter a task source above to customize its pipeline blocks" : "Open these steps in the Visual Pipeline Builder"}
+          onClick={openInBuilder}
+        >
+          Customize blocks →
+        </button>
       </div>
       <p className="muted harness-intro">
         Improve an AI agent on tasks that check themselves: each task passes or fails on its own, so every change is scored.

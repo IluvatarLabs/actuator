@@ -1,4 +1,4 @@
-"""``actuator data {validate|split|generate|filter|traces|synth-tasks|push|search}``, in the CLI's registration shape.
+"""``actuator data {validate|split|generate|filter|traces|pull|synth-tasks|push|search}``, in the CLI's registration shape.
 
 ``COMMAND``/``HELP``/``add_arguments``/``run`` are what ``actuator/cli/_main.py``
 registers. A refusal raises :class:`~actuator.data.rows.DataRefusal` (exit 2 through the
@@ -575,6 +575,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="emit search results as JSON",
     )
 
+    from actuator.cli.corpus_cli import add_pull_arguments
+
+    pull_p = sub.add_parser(
+        "pull",
+        help="pull traces from SITREP, Langfuse, LangSmith, Braintrust, PostHog, or local files into a corpus",
+    )
+    add_pull_arguments(pull_p)
+
     from actuator.data.concept import register_concept_and_distill_commands
 
     register_concept_and_distill_commands(sub)
@@ -586,6 +594,39 @@ def run(args: argparse.Namespace) -> int:
     handled = run_concept_or_distill_command(args)
     if handled is not None:
         return handled
+    if args.data_command == "pull":
+        from actuator.cli.corpus_cli import build_pull_filters
+        from actuator.data.corpus import pull_trace_corpus
+
+        manifest = pull_trace_corpus(
+            args.source,
+            out_dir=args.out,
+            shape=args.shape,
+            host=args.host,
+            project=args.project,
+            filters=build_pull_filters(args),
+            redact_pii=not bool(args.no_redact_pii),
+            strip_reasoning_blobs=not bool(args.keep_reasoning_blobs),
+            allow_insecure_http=bool(args.allow_insecure_http),
+            allow_private_lan=bool(getattr(args, "allow_private_lan", False)),
+            allow_env_credentials_on_custom_host=bool(getattr(args, "allow_env_credentials", False)),
+            limit=args.limit,
+        )
+        if args.as_json:
+            print(json.dumps(manifest, indent=2, ensure_ascii=False))
+            return 0
+        red = manifest["redaction"]
+        print(
+            f"pulled {manifest['row_count']} {manifest['shape']} row(s) from {manifest['source']} "
+            f"to {manifest['rows_path']}"
+        )
+        print(
+            f"  fetched: {manifest['total_fetched']}, filtered out: {manifest['filtered_out']}, "
+            f"skipped unusable: {manifest['skipped_unusable']}, "
+            f"redacted rows: {red['redacted_rows']} (findings: {red['total_findings']})"
+        )
+        print(f"  manifest: {manifest['manifest_path']}")
+        return 0
     if args.data_command == "traces":
         from actuator.data.traces import import_traces
 

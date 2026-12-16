@@ -83,7 +83,9 @@ __all__ = [
     "ApplianceRecipe",
     "BudgetSection",
     "ESSection",
+    "DecisionSection",
     "EmbedSection",
+    "RouterSection",
     "EvalMode",
     "EvalSection",
     "ExportMode",
@@ -827,6 +829,202 @@ class EmbedSection(_Strict):
         return tuple(sorted(dims))
 
 
+class DecisionSection(_Strict):
+    """Optional ``transform.decision`` parameters for ``transform.kind: decision``."""
+
+    questions: dict[str, dict[str, Any]] | None = None
+    """Optional explicit question schema mapping question names to ``noul`` / ``choice`` / ``score`` definitions (max 64)."""
+
+    max_seq_len: int = Field(default=4096, ge=16, le=32768)
+    """Maximum token length for each rendered decision prompt."""
+
+    read_twice_max_tokens: int = Field(default=3000, ge=0, le=32768)
+    """Duplicate the input block for prompts at or below this token length (0 disables read-twice)."""
+
+    hidden_dim: int = Field(default=256, ge=16, le=4096)
+    """Hidden width of each per-question ``ResidualHead`` MLP."""
+
+    dropout: float = Field(default=0.15, ge=0.0, lt=1.0, allow_inf_nan=False)
+    """Dropout probability inside each ``ResidualHead`` MLP during training."""
+
+    select_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Session-grouped selection fold fraction for head sweep and temperature calibration."""
+
+    report_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Untouched session-grouped report fold fraction for paired Before/After Verdict."""
+
+    batch_size: int = Field(default=64, ge=1, le=2048)
+    """Mini-batch size for cached-feature ``ResidualHead`` training."""
+
+    lrs: tuple[float, ...] = (3e-4, 1e-3)
+    """Learning-rate grid swept on ``select_fold``."""
+
+    inits: tuple[Literal["residual", "cold"], ...] = ("residual", "cold")
+    """Head initializations swept on ``select_fold`` (step 0 always evaluated)."""
+
+    thresholds: dict[str, float] | None = None
+    """Optional inference probability thresholds for ``noul`` questions."""
+
+    @field_validator("questions")
+    @classmethod
+    def _validate_questions(
+        cls, value: dict[str, dict[str, Any]] | None
+    ) -> dict[str, dict[str, Any]] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("transform.decision.questions must define at least 1 question when set")
+        if len(value) > 64:
+            raise ValueError(
+                f"transform.decision.questions supports at most 64 questions, got {len(value)}"
+            )
+        for q_name, spec in value.items():
+            if not q_name or "." in q_name or len(q_name) > 200:
+                raise ValueError(
+                    f"transform.decision.questions key {q_name!r} must be 1..200 chars without '.'"
+                )
+            if not isinstance(spec, Mapping):
+                raise ValueError(f"transform.decision.questions[{q_name!r}] must be a mapping")
+            q_type = str(spec.get("type") or "").strip().lower()
+            if q_type not in ("noul", "choice", "score", "bool", "boolean", "yes_no"):
+                raise ValueError(
+                    f"transform.decision.questions[{q_name!r}].type must be 'noul', 'choice', or 'score'"
+                )
+        return value
+
+    @field_validator("lrs")
+    @classmethod
+    def _validate_lrs(cls, value: tuple[float, ...]) -> tuple[float, ...]:
+        if not value or any(isinstance(v, bool) or v <= 0 or not math.isfinite(v) for v in value):
+            raise ValueError("transform.decision.lrs must contain positive finite numbers")
+        return value
+
+    @field_validator("thresholds")
+    @classmethod
+    def _validate_thresholds(cls, value: dict[str, float] | None) -> dict[str, float] | None:
+        if value is None:
+            return None
+        for k, v in value.items():
+            if isinstance(v, bool) or not (0.0 <= float(v) <= 1.0):
+                raise ValueError(
+                    f"transform.decision.thresholds[{k!r}] must be in [0, 1], got {v!r}"
+                )
+        return value
+
+
+class RouterSection(_Strict):
+    """Optional ``transform.router`` parameters for ``transform.kind: router``."""
+
+    candidates: tuple[str, ...] | None = None
+    """Candidate model IDs (>= 2 unique); inferred from dataset traces when omitted."""
+
+    fallback: str | None = Field(default=None, min_length=1)
+    """Fallback model ID used when the router declines to offload (defaults to highest-scoring candidate)."""
+
+    rubric: str | None = Field(default=None, min_length=1)
+    """Optional score key read from per-(prompt, model) trace rows."""
+
+    pricing: dict[str, float] | None = None
+    """Per-candidate USD cost map (overrides mean ``metrics.cost_usd``; omit for threshold policy)."""
+
+    max_quality_drop: float = Field(default=0.02, ge=0.0, le=0.5, allow_inf_nan=False)
+    """Maximum allowed quality drop vs fallback model on ``select_fold`` and Ship-Gate."""
+
+    score_range: tuple[float, float] | None = None
+    """Optional ``[min, max]`` range rescaled linearly to ``[0, 1]``."""
+
+    layer: int | Literal["auto"] = "auto"
+    """Intermediate decoder layer after which the frozen backbone is truncated (``auto`` -> ``min(12, L // 2)``)."""
+
+    max_seq_len: int = Field(default=4096, ge=16, le=32768)
+    """Maximum prompt token length (left-truncated to preserve the assistant generation header)."""
+
+    hidden_dim: int = Field(default=256, ge=16, le=4096)
+    """Hidden width of ``RouterMLPHead``."""
+
+    dropout: float = Field(default=0.15, ge=0.0, lt=1.0, allow_inf_nan=False)
+    """Dropout probability inside ``RouterMLPHead`` during training."""
+
+    select_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Grouped selection fold fraction (complete counterfactual groups only)."""
+
+    report_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Untouched grouped report fold fraction (complete counterfactual groups only)."""
+
+    batch_size: int = Field(default=64, ge=1, le=2048)
+    """Mini-batch size for cached-feature ``RouterMLPHead`` training."""
+
+    lrs: tuple[float, ...] = (3e-4, 1e-3)
+    """Learning-rate grid swept on ``select_fold``."""
+
+    @field_validator("candidates")
+    @classmethod
+    def _validate_candidates(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        cleaned = tuple(str(c).strip() for c in value if str(c).strip())
+        if len(cleaned) < 2 or len(set(cleaned)) != len(cleaned):
+            raise ValueError(
+                "transform.router.candidates must list at least 2 distinct non-empty model IDs"
+            )
+        return cleaned
+
+    @field_validator("pricing")
+    @classmethod
+    def _validate_pricing(cls, value: dict[str, float] | None) -> dict[str, float] | None:
+        if value is None:
+            return None
+        out: dict[str, float] = {}
+        for k, v in value.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                raise ValueError(
+                    f"transform.router.pricing[{k!r}] must be a non-negative finite number, got {v!r}"
+                )
+            out[str(k)] = float(v)
+        return out
+
+    @field_validator("score_range", mode="before")
+    @classmethod
+    def _validate_score_range(cls, value: Any) -> tuple[float, float] | None:
+        if value is None:
+            return None
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 2:
+            raise ValueError("transform.router.score_range must be a 2-item [min, max] pair")
+        lo, hi = value[0], value[1]
+        if isinstance(lo, bool) or isinstance(hi, bool):
+            raise ValueError("transform.router.score_range bounds must be numbers, not booleans")
+        flo, fhi = float(lo), float(hi)
+        if not (math.isfinite(flo) and math.isfinite(fhi) and flo < fhi):
+            raise ValueError("transform.router.score_range requires finite min < max")
+        return (flo, fhi)
+
+    @field_validator("layer", mode="before")
+    @classmethod
+    def _validate_layer(cls, value: Any) -> int | Literal["auto"]:
+        if isinstance(value, str) and value.strip().lower() == "auto":
+            return "auto"
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(
+                f"transform.router.layer must be 'auto' or an integer >= 1, got {value!r}"
+            )
+        return value
+
+    @field_validator("lrs")
+    @classmethod
+    def _validate_router_lrs(cls, value: tuple[float, ...]) -> tuple[float, ...]:
+        if not value or any(isinstance(v, bool) or v <= 0 or not math.isfinite(v) for v in value):
+            raise ValueError("transform.router.lrs must contain positive finite numbers")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_router_consistency(self) -> RouterSection:
+        if self.candidates is not None and self.fallback is not None and self.fallback not in self.candidates:
+            raise ValueError(
+                f"transform.router.fallback {self.fallback!r} must be listed in transform.router.candidates"
+            )
+        return self
+
+
 class PreFlightSection(_Strict):
     """The run's first step, before anything loads to train: the environment check, the choice of
     examples, and the override of the learning-rate safety checks."""
@@ -927,11 +1125,13 @@ class TransformSection(_Strict):
         "es",
         "embed",
         "rerank",
+        "decision",
+        "router",
         "reward",
         "abliterate",
         "circuit_breaker",
     ]
-    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``embed``, ``rerank``, ``reward``, ``distill``, ``self_distill``, ``sdpo``, ``mopd``, ``abliterate``, or ``circuit_breaker``."""
+    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``embed``, ``rerank``, ``decision``, ``router``, ``reward``, ``distill``, ``self_distill``, ``sdpo``, ``mopd``, ``abliterate``, or ``circuit_breaker``."""
 
     dataset: str | None = Field(default=None, min_length=1)
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
@@ -1096,6 +1296,12 @@ class TransformSection(_Strict):
     embed: EmbedSection | None = None
     """Optional embedding / reranker settings for ``transform.kind: embed | rerank``."""
 
+    decision: DecisionSection | None = None
+    """Optional frozen-backbone decision specialist settings for ``transform.kind: decision``."""
+
+    router: RouterSection | None = None
+    """Optional frozen-backbone cost-quality router settings for ``transform.kind: router``."""
+
     backend: Literal["trl"] = "trl"
     """Local training backend."""
 
@@ -1254,6 +1460,10 @@ class TransformSection(_Strict):
             raise ValueError(
                 "transform.embed.matryoshka_dims applies only to transform.kind: embed, not 'rerank'"
             )
+        if self.kind != "decision" and self.decision is not None:
+            raise ValueError(f"transform.decision applies only to decision, not {self.kind!r}")
+        if self.kind != "router" and self.router is not None:
+            raise ValueError(f"transform.router applies only to router, not {self.kind!r}")
         if self.kind != "circuit_breaker":
             for cb_key in ("circuit_breaker_layers", "retain_dataset"):
                 if cb_key in self.model_fields_set and getattr(self, cb_key) is not None:
@@ -1904,6 +2114,11 @@ def training_defaults(
         batch, accum = 16, 1
         max_len = 512
         warmup = 0.1
+    elif kind in ("decision", "router"):
+        lr = (1e-3, f"cached-feature frozen-backbone {kind} head rate (swept on select_fold)")
+        batch, accum = 64, 1
+        max_len = 4096
+        warmup = 0.0
     elif kind == "reward":
         lr = (1e-4, "LoRA reward-model rate") if lora else (1e-5, "full-parameter reward rate")
         batch, accum = 2, 4
@@ -2267,11 +2482,14 @@ class ApplianceRecipe(_Strict):
                 payload["export_mode"] = "merged" if es_param_space == "full" else "adapter"
             if es_param_space == "lora" and payload.get("lora") is None:
                 payload["lora"] = {}
+        if isinstance(raw_transform, Mapping) and raw_transform.get("kind") in ("decision", "router"):
+            if "export_mode" not in payload:
+                payload["export_mode"] = "merged"
         return payload
 
     @model_validator(mode="after")
     def _validate_recipe(self) -> ApplianceRecipe:
-        if self.transform.kind != "abliterate" and self.budget is None:
+        if self.transform.kind not in ("abliterate", "decision", "router") and self.budget is None:
             raise ValueError("budget is required (declare budget.steps or budget.epochs)")
         self._validate_training_settings()
         self._validate_passthroughs()

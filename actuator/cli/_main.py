@@ -33,7 +33,7 @@ from typing import Any, NoReturn
 from actuator.cli import agent_docs as agent_docs_cli
 from actuator.cli import artifact as artifact_cli
 from actuator.cli import chat as chat_cli
-from actuator.cli import company_brain_cli, diff_cli, steer_cli
+from actuator.cli import company_brain_cli, corpus_cli, diff_cli, steer_cli
 from actuator.cli import compress as compress_cli
 from actuator.cli._render import (
     explain_plain,
@@ -205,6 +205,7 @@ MORE_COMMANDS: tuple[tuple[str, str], ...] = (
     (diff_cli.COMMAND, diff_cli.HELP),
     (compress_cli.COMMAND, compress_cli.HELP),
     (company_brain_cli.COMMAND, company_brain_cli.HELP),
+    (corpus_cli.COMMAND, corpus_cli.HELP),
     (data_cli.COMMAND, data_cli.HELP),
     (
         "proxy",
@@ -632,7 +633,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help=(
             "auto (default) detects method from data: preference -> DPO, labels -> KTO, "
-            "prompts -> GRPO, else SFT; es runs backprop-free Evolution Strategies; "
+            "prompts -> GRPO, decision rows -> decision, router traces -> router, else SFT; "
+            "decision (alias: classifier) trains calibrated frozen-backbone decision heads; "
+            "router trains a cost-quality model router; es runs backprop-free Evolution Strategies; "
             "circuit-breaker hardens safety guardrails; self-distill (aliases: sdft, opsd) "
             "learns from a hint or reference answer in each row"
         ),
@@ -1049,6 +1052,8 @@ def build_parser() -> argparse.ArgumentParser:
         company_brain_cli.COMMAND, help=help_of[company_brain_cli.COMMAND]
     )
     company_brain_cli.add_arguments(company_brain)
+    corpus = sub.add_parser(corpus_cli.COMMAND, help=help_of[corpus_cli.COMMAND])
+    corpus_cli.add_arguments(corpus)
     data = sub.add_parser(data_cli.COMMAND, help=help_of[data_cli.COMMAND])
     data_cli.add_arguments(data)
 
@@ -1577,6 +1582,7 @@ def _command(argv: list[str] | None) -> int:
         diff_cli.COMMAND: diff_cli.run,
         compress_cli.COMMAND: compress_cli.run,
         company_brain_cli.COMMAND: company_brain_cli.run,
+        corpus_cli.COMMAND: corpus_cli.run,
         "data": data_cli.run,
         "proxy": lambda a: _proxy_cli().run(a),
         "env": _cmd_env,
@@ -3546,6 +3552,13 @@ def _refuse_unavailable(recipe: Any, *, runs: bool = True, read_hub: bool = True
             from actuator.adapters.embed import refuse_unavailable_embed
 
             refuse_unavailable_embed(recipe)
+            return
+        if kind in ("decision", "router"):
+            if not runs:
+                return
+            from actuator.adapters.specialist import refuse_unavailable_specialist
+
+            refuse_unavailable_specialist(recipe)
             return
         if kind == "es":
             es_cfg = getattr(recipe.transform, "es", None)

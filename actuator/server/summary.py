@@ -16,9 +16,12 @@ when one changed, so a listing stays fast. A record that does not verify yields 
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
+import os
 import re
+import stat
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +49,7 @@ __all__ = [
     "summarize",
     "training_ended",
     "verified",
+    "verify_harness_patch_dir",
 ]
 
 METRICS = "metrics.jsonl"
@@ -798,10 +802,287 @@ def completed_pipeline_steps(report: Path) -> list[dict[str, Any]]:
     return done
 
 
+_LINK_REPARSE_TAGS = (
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+)
+
+
+def _is_symlink_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _sha256_regular_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+_UNSEALED_PATCH_REASON = (
+    "This harness patch was created without per-file SHA-256 digests and cannot "
+    "be downloaded as a verified archive."
+)
+
+
+def _inspect_harness_patch_dir(
+    report: Path, patch_dir: Path
+) -> tuple[bool, bool, list[str], list[dict[str, Any]], set[str]]:
+    """Inspect a standalone ``harness_patch`` directory inside ``report``.
+
+    Returns ``(verified_ok, archive_sealed, problems, sorted_files, sealed_meta)``:
+    - ``verified_ok`` is ``False`` on any structural/tamper failure (symlink, path escape,
+      invalid filename, digest/size mismatch, missing manifested file, unmanifested extra
+      file, or unsealed sibling metadata file).
+    - ``archive_sealed`` is ``True`` only when every file is cryptographically covered by
+      either a receipt-sealed ``manifest.json`` / ``patch_metadata.json`` ``files`` map or
+      direct ``receipt.json`` evidence digests. Older patches created without a per-file
+      ``files`` map (with a valid receipt and zero tamper issues) return
+      ``verified_ok=True, archive_sealed=False`` with empty ``sha256`` strings so valid
+      verdicts and diffs stay visible while `.zip` archive download is refused.
+    """
+    from actuator.eval.harness_verdict import validate_artifact_relpath
+
+    problems: list[str] = []
+    try:
+        patch_st = os.lstat(patch_dir)
+    except OSError:
+        return False, False, [f"Missing harness_patch directory: {patch_dir}."], [], set()
+    if _is_symlink_stat(patch_st):
+        return False, False, [f"harness_patch directory cannot be a symlink: {patch_dir}."], [], set()
+    if not stat.S_ISDIR(patch_st.st_mode):
+        return False, False, [f"harness_patch path is not a directory: {patch_dir}."], [], set()
+    resolved_report = report.resolve()
+    resolved_patch = patch_dir.resolve()
+    if not resolved_patch.is_relative_to(resolved_report):
+        return False, False, [f"harness_patch directory escapes run folder {report}."], [], set()
+
+    files_by_rel: dict[str, dict[str, Any]] = {}
+    pending: list[tuple[Path, str]] = [(patch_dir, "")]
+    while pending:
+        folder, prefix = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                names = sorted(entry.name for entry in entries)
+        except OSError as exc:
+            problems.append(f"Could not scan harness_patch/{prefix}: {exc.strerror or exc}")
+            continue
+        for entry_name in names:
+            entry_path = folder / entry_name
+            rel_posix = f"{prefix}{entry_name}"
+            posix, path_err = validate_artifact_relpath(rel_posix, label="harness_patch")
+            if path_err is not None or posix is None:
+                problems.append(path_err or f"Invalid harness_patch path: {rel_posix!r}")
+                continue
+            try:
+                entry_st = os.lstat(entry_path)
+            except OSError as exc:
+                problems.append(f"Could not stat harness_patch/{rel_posix}: {exc.strerror or exc}")
+                continue
+            if _is_symlink_stat(entry_st):
+                problems.append(f"Symlink not allowed inside harness_patch: {rel_posix}")
+                continue
+            if stat.S_ISDIR(entry_st.st_mode):
+                pending.append((entry_path, f"{rel_posix}/"))
+            elif stat.S_ISREG(entry_st.st_mode):
+                try:
+                    resolved_entry = entry_path.resolve(strict=True)
+                except OSError as exc:
+                    problems.append(
+                        f"Could not resolve harness_patch/{rel_posix}: {exc.strerror or exc}"
+                    )
+                    continue
+                if not resolved_entry.is_relative_to(resolved_patch):
+                    problems.append(f"harness_patch file escapes patch directory: {rel_posix}")
+                    continue
+                try:
+                    sha_hex = _sha256_regular_file(entry_path)
+                except OSError as exc:
+                    problems.append(
+                        f"Could not read harness_patch/{rel_posix}: {exc.strerror or exc}"
+                    )
+                    continue
+                files_by_rel[rel_posix] = {
+                    "path": rel_posix,
+                    "size_bytes": int(entry_st.st_size),
+                    "sha256": sha_hex,
+                }
+            else:
+                problems.append(f"Non-regular file not allowed inside harness_patch: {rel_posix}")
+
+    if not files_by_rel and not problems:
+        problems.append("harness_patch directory holds no files.")
+
+    # Cross-check against receipt.json evidence digests whenever receipt.json exists.
+    receipt_doc = _read_json_file(report / "receipt.json")
+    has_receipt = isinstance(receipt_doc, dict)
+    receipt_covered: set[str] = set()
+    if has_receipt:
+        try:
+            from actuator.audit.receipt import _evidence_bundles
+
+            for bundle in _evidence_bundles(receipt_doc):
+                if isinstance(bundle, str):
+                    problems.append(f"Malformed receipt evidence: {bundle}")
+                    continue
+                for art in (*([bundle.run_record] if bundle.run_record else []), *bundle.artifacts):
+                    art_target = (report / art.path).resolve(strict=False)
+                    if not art_target.is_relative_to(resolved_patch):
+                        continue
+                    rel_in_patch = art_target.relative_to(resolved_patch).as_posix()
+                    expected_sha = str(art.sha256).removeprefix("sha256:")
+                    found_entry = files_by_rel.get(rel_in_patch)
+                    if found_entry is None:
+                        problems.append(f"Missing harness_patch evidence file: {rel_in_patch}")
+                    elif found_entry["sha256"] != expected_sha:
+                        problems.append(
+                            f"SHA256 mismatch for harness_patch/{rel_in_patch}: "
+                            f"expected {expected_sha}, got {found_entry['sha256']}"
+                        )
+                    else:
+                        receipt_covered.add(rel_in_patch)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"Could not verify harness_patch receipt evidence: {exc}")
+
+    # Cross-check explicit file digest maps inside manifest.json / patch_metadata.json.
+    meta_names = ("manifest.json", "patch_metadata.json")
+    has_files_manifest = False
+    manifest_meta_names: list[str] = []
+    meta_files_covered: set[str] = set()
+    for meta_name in meta_names:
+        if meta_name not in files_by_rel:
+            continue
+        meta_doc = _read_json_file(patch_dir / meta_name)
+        if not isinstance(meta_doc, dict) or "files" not in meta_doc:
+            continue
+        raw_files = meta_doc.get("files")
+        if not isinstance(raw_files, dict):
+            problems.append(f"{meta_name} 'files' entry must be a JSON object.")
+            continue
+        has_files_manifest = True
+        manifest_meta_names.append(meta_name)
+        this_meta_keys: set[str] = set()
+        for rel_key, spec in sorted(raw_files.items()):
+            posix, path_err = validate_artifact_relpath(
+                rel_key,
+                forbidden_names=meta_names,
+                label=f"harness_patch {meta_name}",
+            )
+            if path_err is not None or posix is None:
+                problems.append(path_err or f"Invalid harness_patch {meta_name} path: {rel_key!r}")
+                continue
+            expected_sha = (
+                spec.get("sha256")
+                if isinstance(spec, dict)
+                else (spec if isinstance(spec, str) else None)
+            )
+            if not isinstance(expected_sha, str) or not expected_sha.strip():
+                problems.append(f"Missing SHA256 digest in {meta_name} for {rel_key}")
+                continue
+            expected_clean = expected_sha.strip().removeprefix("sha256:")
+            found_entry = files_by_rel.get(rel_key)
+            if found_entry is None:
+                problems.append(f"Missing harness_patch file listed in {meta_name}: {rel_key}")
+                continue
+            if found_entry["sha256"] != expected_clean:
+                problems.append(
+                    f"SHA256 mismatch for harness_patch/{rel_key}: "
+                    f"expected {expected_clean}, got {found_entry['sha256']}"
+                )
+            expected_bytes = spec.get("bytes") if isinstance(spec, dict) else None
+            if (
+                isinstance(expected_bytes, int)
+                and not isinstance(expected_bytes, bool)
+                and found_entry["size_bytes"] != expected_bytes
+            ):
+                problems.append(
+                    f"Size mismatch for harness_patch/{rel_key}: "
+                    f"expected {expected_bytes} bytes, got {found_entry['size_bytes']}"
+                )
+            this_meta_keys.add(rel_key)
+        meta_files_covered |= this_meta_keys
+
+    # Exempt a metadata file from content_files ONLY if it is sealed in receipt_covered
+    # (when receipt.json exists) or is the sole verified manifest carrying `files` (when
+    # inspecting a standalone directory without receipt.json). Any unsealed sibling metadata
+    # file remains in content_files and is rejected as an unmanifested extra file!
+    if has_receipt:
+        sealed_meta = {m for m in meta_names if m in files_by_rel and m in receipt_covered}
+    elif len(manifest_meta_names) == 1:
+        sealed_meta = {manifest_meta_names[0]}
+    else:
+        sealed_meta = set()
+
+    content_files = set(files_by_rel) - sealed_meta
+    archive_sealed = False
+    if has_files_manifest:
+        for extra in sorted(content_files - meta_files_covered):
+            problems.append(f"Unmanifested extra file in harness_patch: {extra}")
+        if (
+            has_receipt
+            and not any(m in receipt_covered for m in manifest_meta_names)
+            and not (content_files <= receipt_covered)
+        ):
+            problems.append(
+                "This harness patch manifest is not sealed in receipt.json evidence and cannot "
+                "be verified."
+            )
+        archive_sealed = not problems
+    elif files_by_rel:
+        # Reject any unsealed sibling metadata file (e.g. dropped patch_metadata.json beside a
+        # receipt-sealed older manifest.json that lacks a per-file digest map).
+        for extra_meta in sorted(
+            m for m in meta_names if m in files_by_rel and m not in sealed_meta
+        ):
+            if has_receipt:
+                problems.append(f"Unmanifested extra file in harness_patch: {extra_meta}")
+        covered_content = content_files & receipt_covered
+        if content_files and not covered_content:
+            # Older patch created without a per-file digest map: not tampered if receipt and
+            # structural checks passed, but archive download stays disabled (archive_sealed=False).
+            archive_sealed = False
+        else:
+            for extra in sorted(set(files_by_rel) - receipt_covered):
+                problems.append(f"Unmanifested extra file in harness_patch: {extra}")
+            archive_sealed = not problems
+
+    verified_ok = not problems
+    if not verified_ok:
+        sorted_files: list[dict[str, Any]] = []
+    elif archive_sealed:
+        sorted_files = [files_by_rel[k] for k in sorted(files_by_rel)]
+    else:
+        # Unsealed archive: expose filenames and sizes cleanly with empty sha256 so no green
+        # "SHA-256 verified" ticks ever render on unverified file bytes.
+        sorted_files = [
+            {
+                "path": k,
+                "size_bytes": files_by_rel[k]["size_bytes"],
+                "sha256": "",
+            }
+            for k in sorted(files_by_rel)
+        ]
+    return verified_ok, archive_sealed, problems, sorted_files, sealed_meta
+
+
+def verify_harness_patch_dir(
+    report: Path, patch_dir: Path
+) -> tuple[bool, list[str], list[dict[str, Any]]]:
+    """Verify a standalone ``harness_patch`` directory for archive download: reject symlinks,
+    non-regular files, invalid paths, path escapes, digest mismatches, unmanifested extra files,
+    unsealed sibling metadata files, and patches lacking per-file SHA-256 digests."""
+    verified_ok, archive_sealed, problems, sorted_files, _ = _inspect_harness_patch_dir(
+        report, patch_dir
+    )
+    if not verified_ok:
+        return False, problems, []
+    if not archive_sealed:
+        return False, [_UNSEALED_PATCH_REASON], []
+    return True, [], sorted_files
+
+
 def _dir_size_bytes(folder: Path) -> int:
     total = 0
     for path in folder.rglob("*"):
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             try:
                 total += path.stat().st_size
             except OSError:
@@ -872,10 +1153,13 @@ def harness_artifact_info(
     bundle_manifest: dict[str, Any] | None = None
     bundle_verified = True
     integrity_problems: list[str] = []
-    if manifest_path.is_file():
-        raw_manifest = _read_json_file(manifest_path)
-        if isinstance(raw_manifest, dict):
-            bundle_manifest = raw_manifest
+    has_bundle_dir = bundle_dir.is_symlink() or bundle_dir.exists()
+    has_direct_patch = direct_patch_dir.is_symlink() or direct_patch_dir.exists()
+    if has_bundle_dir:
+        if not bundle_dir.is_symlink() and manifest_path.is_file() and not manifest_path.is_symlink():
+            raw_manifest = _read_json_file(manifest_path)
+            if isinstance(raw_manifest, dict):
+                bundle_manifest = raw_manifest
         try:
             from actuator.eval.harness_verdict import verify_harness_bundle
 
@@ -885,23 +1169,32 @@ def harness_artifact_info(
             integrity_problems = [f"bundle verification failed: {exc}"]
 
     patch_dir: Path | None = None
-    if (bundle_dir / "harness_patch").is_dir():
+    if not bundle_dir.is_symlink() and (bundle_dir / "harness_patch").is_dir():
         patch_dir = bundle_dir / "harness_patch"
-    elif direct_patch_dir.is_dir():
+    elif has_direct_patch:
         patch_dir = direct_patch_dir
 
-    has_patch = patch_dir is not None and (
-        (patch_dir / "patch.diff").is_file()
-        or (patch_dir / "patch_metadata.json").is_file()
-        or (patch_dir / "manifest.json").is_file()
+    has_patch = (
+        patch_dir is not None
+        and not patch_dir.is_symlink()
+        and (
+            (patch_dir / "patch.diff").is_file()
+            or (patch_dir / "patch_metadata.json").is_file()
+            or (patch_dir / "manifest.json").is_file()
+        )
     )
     has_adapter = bool(
         has_model
         or (bundle_manifest is not None and bundle_manifest.get("has_adapter"))
-        or (bundle_dir / "adapter" / "adapter_config.json").is_file()
+        or (not bundle_dir.is_symlink() and (bundle_dir / "adapter" / "adapter_config.json").is_file())
     )
 
-    if bundle_manifest is None and not has_patch and receipt_artifact_kind not in ("harness_patch", "bundle"):
+    if (
+        not has_bundle_dir
+        and not has_patch
+        and not has_direct_patch
+        and receipt_artifact_kind not in ("harness_patch", "bundle")
+    ):
         return None
 
     if bundle_manifest is not None and bundle_manifest.get("artifact_kind") in ("harness_patch", "bundle"):
@@ -910,21 +1203,72 @@ def harness_artifact_info(
         kind = receipt_artifact_kind
     elif has_adapter and has_patch:
         kind = "bundle"
-    elif has_patch:
+    elif has_patch or (has_direct_patch and not has_bundle_dir):
         kind = "harness_patch"
     else:
         kind = "bundle"
 
+    archive_sealed = bundle_verified
+    sealed_meta: set[str] = set()
+    artifact_files: list[dict[str, Any]] = []
+    if has_bundle_dir:
+        if bundle_verified and isinstance(bundle_manifest, dict):
+            raw_files = bundle_manifest.get("files")
+            if isinstance(raw_files, dict):
+                for rel_path, meta in sorted(raw_files.items()):
+                    if not isinstance(rel_path, str):
+                        continue
+                    sha_val = meta.get("sha256") if isinstance(meta, dict) else None
+                    bytes_val = meta.get("bytes") if isinstance(meta, dict) else None
+                    if not isinstance(bytes_val, int) or isinstance(bytes_val, bool):
+                        target = bundle_dir / rel_path
+                        try:
+                            bytes_val = target.stat().st_size if target.is_file() else 0
+                        except OSError:
+                            bytes_val = 0
+                    artifact_files.append(
+                        {
+                            "path": rel_path,
+                            "size_bytes": int(bytes_val),
+                            "sha256": str(sha_val) if isinstance(sha_val, str) else "",
+                        }
+                    )
+    elif patch_dir is not None:
+        (
+            patch_verified,
+            patch_sealed,
+            patch_problems,
+            patch_files,
+            sealed_meta,
+        ) = _inspect_harness_patch_dir(report, patch_dir)
+        archive_sealed = patch_sealed
+        if not patch_verified:
+            bundle_verified = False
+            integrity_problems.extend(patch_problems)
+            artifact_files = []
+        else:
+            artifact_files = patch_files
+
     patch_meta: dict[str, Any] = {}
-    if patch_dir is not None:
-        for meta_name in ("patch_metadata.json", "manifest.json"):
+    if patch_dir is not None and not patch_dir.is_symlink():
+        # Inside a sealed bundle, write_harness_bundle writes patch_metadata.json; for a
+        # standalone harness_patch, prefer manifest.json (and only read verified/sealed metadata
+        # when sealed_meta is known so an unsealed sibling cannot hijack scores or changed_files).
+        meta_order = (
+            ("patch_metadata.json", "manifest.json")
+            if has_bundle_dir
+            else ("manifest.json", "patch_metadata.json")
+        )
+        for meta_name in meta_order:
+            if not has_bundle_dir and sealed_meta and meta_name not in sealed_meta:
+                continue
             candidate = _read_json_file(patch_dir / meta_name)
             if isinstance(candidate, dict):
                 patch_meta = candidate
                 break
 
     diff_text = ""
-    if patch_dir is not None and (patch_dir / "patch.diff").is_file():
+    if patch_dir is not None and not patch_dir.is_symlink() and (patch_dir / "patch.diff").is_file():
         diff_text = _read_bounded_text(patch_dir / "patch.diff")
     elif isinstance(patch_meta.get("diff_text"), str):
         diff_text = patch_meta["diff_text"][:_MAX_DIFF_BYTES]
@@ -932,17 +1276,23 @@ def harness_artifact_info(
     raw_changed = patch_meta.get("changed_files")
     if isinstance(raw_changed, list):
         changed_files = [str(item) for item in raw_changed if isinstance(item, str)]
-    elif patch_dir is not None:
+    elif patch_dir is not None and not patch_dir.is_symlink():
         changed_files = sorted(
             p.relative_to(patch_dir).as_posix()
             for p in patch_dir.rglob("*")
-            if p.is_file() and p.name not in ("patch.diff", "patch_metadata.json", "manifest.json")
+            if not p.is_symlink()
+            and p.is_file()
+            and p.name not in ("patch.diff", "patch_metadata.json", "manifest.json")
         )
     else:
         changed_files = []
 
-    artifact_dir = bundle_dir if bundle_dir.is_dir() else (patch_dir if patch_dir is not None else report)
-    size_bytes = _dir_size_bytes(artifact_dir) if artifact_dir.is_dir() else None
+    artifact_dir = bundle_dir if has_bundle_dir else (patch_dir if patch_dir is not None else report)
+    size_bytes = (
+        _dir_size_bytes(artifact_dir)
+        if not artifact_dir.is_symlink() and artifact_dir.is_dir()
+        else None
+    )
 
     return {
         "kind": kind,
@@ -957,6 +1307,7 @@ def harness_artifact_info(
         "acl_scope": bundle_manifest.get("acl_scope") if bundle_manifest is not None else None,
         "bundle_sha256": bundle_manifest.get("bundle_sha256") if bundle_manifest is not None else None,
         "changed_files": changed_files,
+        "files": artifact_files,
         "diff_text": diff_text,
         "engine": patch_meta.get("engine") if isinstance(patch_meta.get("engine"), str) else None,
         "dev_score_before": patch_meta.get("dev_score_before")
@@ -968,6 +1319,7 @@ def harness_artifact_info(
         "trained_reasoning": _trained_reasoning(bundle_manifest),
         "reasoning_warning": _reasoning_warning(bundle_manifest),
         "verified": bundle_verified,
+        "archive_sealed": archive_sealed,
         "integrity_problems": integrity_problems,
     }
 
@@ -1654,12 +2006,13 @@ def summarize(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
                 receipt_artifact_kind=artifact_kind,
             )
             if h_info is not None and h_info.get("verified") is False:
-                # A tampered bundle manifest invalidates unverified bundle claims.
+                # A tampered bundle or patch invalidates unverified verdict claims, while
+                # keeping artifact_kind set so Export stays reachable to show the integrity alert.
                 outcome = "unverified"
                 hv = None
                 split_digests = None
                 test_reads = None
-                artifact_kind = None
+                artifact_kind = artifact_kind or h_info.get("kind")
             else:
                 if hv is None and (report / "bundle" / "verdict.json").is_file():
                     raw_v = _read_json_file(report / "bundle" / "verdict.json")

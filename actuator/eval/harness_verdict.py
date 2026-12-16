@@ -32,11 +32,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import stat
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from pathlib import Path
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from statistics import median
 from typing import Any, Literal
 
@@ -1145,12 +1147,197 @@ def read_trained_reasoning(path: Path | str) -> dict[str, Any] | None:
     return None
 
 
+_LINK_REPARSE_TAGS = (
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+)
+
+
+def _is_symlink_stat(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def validate_artifact_relpath(
+    rel: Any,
+    *,
+    forbidden_names: Collection[str] = (),
+    label: str = "bundle manifest",
+) -> tuple[PurePosixPath | None, str | None]:
+    """Validate that a manifest key is a canonical relative POSIX file path inside an artifact."""
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
+        return None, f"Invalid {label} path: {rel!r}"
+    if (
+        Path(rel).is_absolute()
+        or PurePosixPath(rel).is_absolute()
+        or PureWindowsPath(rel).is_absolute()
+    ):
+        return None, f"Absolute path not allowed in {label}: {rel!r}"
+    posix = PurePosixPath(rel)
+    if not posix.parts or any(part in ("", ".", "..") for part in posix.parts):
+        return None, f"Path traversal not allowed in {label}: {rel!r}"
+    if posix.as_posix() != rel:
+        return None, f"Non-canonical path not allowed in {label}: {rel!r}"
+    if rel in forbidden_names:
+        return None, f"{rel} must not list itself in files."
+    return posix, None
+
+
+def _validate_bundle_relpath(rel: Any) -> tuple[PurePosixPath | None, str | None]:
+    """Validate that a manifest key is a canonical relative POSIX file path inside the bundle."""
+    return validate_artifact_relpath(
+        rel,
+        forbidden_names=("bundle_manifest.json",),
+        label="bundle manifest",
+    )
+
+
+def copy_tree_resolved_safe(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    ignore_names: Collection[str] = (".git",),
+) -> None:
+    """Copy directory ``src`` into ``dst`` as plain regular files with zero symlinks left behind.
+
+    Safe symlinks whose resolved targets remain strictly inside ``src`` are dereferenced into
+    regular files/directories (with symlink-loop detection). Escaping, dangling, or non-regular
+    symlinks raise :class:`ValueError`.
+    """
+    src_root = Path(src).expanduser()
+    dst_root = Path(dst).expanduser()
+    resolved_src = src_root.resolve(strict=True)
+    if not resolved_src.is_dir():
+        raise ValueError(f"Source path is not a directory: {src_root}")
+    dst_root.mkdir(parents=True, exist_ok=True)
+    ignored = set(ignore_names)
+
+    def _copy_dir(cur_src: Path, cur_dst: Path, rel_prefix: str, active_dirs: frozenset[tuple[int, int]]) -> None:
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        with os.scandir(cur_src) as entries:
+            ordered = sorted(entries, key=lambda e: e.name)
+        for entry in ordered:
+            name = entry.name
+            if name in ignored:
+                continue
+            rel_posix = f"{rel_prefix}{name}"
+            posix, err = validate_artifact_relpath(rel_posix, label="harness_patch")
+            if err is not None or posix is None:
+                raise ValueError(err or f"Invalid relative path: {rel_posix!r}")
+            src_path = cur_src / name
+            dst_path = cur_dst / name
+            try:
+                lst = os.lstat(src_path)
+            except OSError as exc:
+                raise ValueError(f"Could not stat {rel_posix!r}: {exc.strerror or exc}") from exc
+            if _is_symlink_stat(lst):
+                try:
+                    resolved_target = src_path.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError(
+                        f"Dangling or unreadable symlink not allowed in harness_patch: {rel_posix}"
+                    ) from exc
+                if not resolved_target.is_relative_to(resolved_src):
+                    raise ValueError(
+                        f"Symlink escapes editable root and cannot be promoted: {rel_posix}"
+                    )
+                target_st = os.stat(resolved_target)
+                if stat.S_ISDIR(target_st.st_mode):
+                    dir_key = (target_st.st_dev, target_st.st_ino)
+                    if dir_key in active_dirs:
+                        raise ValueError(f"Symlink directory cycle detected: {rel_posix}")
+                    _copy_dir(resolved_target, dst_path, f"{rel_posix}/", active_dirs | {dir_key})
+                elif stat.S_ISREG(target_st.st_mode):
+                    shutil.copy2(resolved_target, dst_path)
+                else:
+                    raise ValueError(
+                        f"Symlink target is not a regular file or directory: {rel_posix}"
+                    )
+            elif stat.S_ISDIR(lst.st_mode):
+                dir_key = (lst.st_dev, lst.st_ino)
+                _copy_dir(src_path, dst_path, f"{rel_posix}/", active_dirs | {dir_key})
+            elif stat.S_ISREG(lst.st_mode):
+                shutil.copy2(src_path, dst_path)
+            else:
+                raise ValueError(f"Non-regular file not allowed in harness_patch: {rel_posix}")
+
+    root_st = os.stat(resolved_src)
+    _copy_dir(resolved_src, dst_root, "", frozenset({(root_st.st_dev, root_st.st_ino)}))
+
+
+def compute_harness_patch_files_manifest(
+    patch_dir: Path | str,
+    *,
+    exclude: Collection[str] = ("manifest.json", "patch_metadata.json"),
+) -> dict[str, dict[str, Any]]:
+    """Compute a canonical sorted ``{rel_posix: {"sha256": hex, "bytes": int}}`` digest map for
+    every regular file in ``patch_dir`` (outside ``exclude``), rejecting symlinks, non-regular
+    entries, invalid paths, and escapes outside ``patch_dir``."""
+    root = Path(patch_dir).expanduser()
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        raise ValueError(f"Missing harness_patch directory: {root}") from exc
+    if _is_symlink_stat(root_st) or not stat.S_ISDIR(root_st.st_mode):
+        raise ValueError(f"harness_patch must be a regular directory: {root}")
+    resolved_root = root.resolve(strict=True)
+    excluded = set(exclude)
+
+    digests: dict[str, dict[str, Any]] = {}
+    pending: list[tuple[Path, str]] = [(root, "")]
+    while pending:
+        folder, prefix = pending.pop()
+        with os.scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            rel_posix = f"{prefix}{name}"
+            posix, err = validate_artifact_relpath(rel_posix, label="harness_patch")
+            if err is not None or posix is None:
+                raise ValueError(err or f"Invalid harness_patch path: {rel_posix!r}")
+            entry_path = folder / name
+            entry_st = os.lstat(entry_path)
+            if _is_symlink_stat(entry_st):
+                raise ValueError(f"Symlink not allowed inside harness_patch: {rel_posix}")
+            if stat.S_ISDIR(entry_st.st_mode):
+                pending.append((entry_path, f"{rel_posix}/"))
+            elif stat.S_ISREG(entry_st.st_mode):
+                resolved_entry = entry_path.resolve(strict=True)
+                if not resolved_entry.is_relative_to(resolved_root):
+                    raise ValueError(f"harness_patch file escapes patch directory: {rel_posix}")
+                if rel_posix not in excluded:
+                    digests[rel_posix] = {
+                        "sha256": _sha256_file(entry_path),
+                        "bytes": int(entry_st.st_size),
+                    }
+            else:
+                raise ValueError(f"Non-regular file not allowed inside harness_patch: {rel_posix}")
+
+    return {k: digests[k] for k in sorted(digests)}
+
+
 def verify_harness_bundle(bundle_dir: Path | str) -> tuple[bool, list[str]]:
-    """Verify every file SHA256 digest recorded in ``bundle_manifest.json``."""
+    """Verify every file SHA256 digest, path confinement, and exact regular-file parity in
+    ``bundle_manifest.json`` (rejecting symlinks, path traversal, and extra unmanifested files)."""
     root = Path(bundle_dir).expanduser()
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return False, [f"Missing bundle directory: {root}."]
+    if _is_symlink_stat(root_st):
+        return False, [f"Bundle directory cannot be a symlink: {root}."]
+    if not stat.S_ISDIR(root_st.st_mode):
+        return False, [f"Bundle path is not a directory: {root}."]
+
+    resolved_root = root.resolve()
     manifest_path = root / "bundle_manifest.json"
-    if not manifest_path.is_file():
+    try:
+        manifest_st = os.lstat(manifest_path)
+    except OSError:
         return False, [f"Missing bundle_manifest.json in {root}."]
+    if _is_symlink_stat(manifest_st) or not stat.S_ISREG(manifest_st.st_mode):
+        return False, [f"bundle_manifest.json must be a regular file inside {root}."]
+    if not manifest_path.resolve().is_relative_to(resolved_root):
+        return False, [f"bundle_manifest.json escapes bundle directory {root}."]
+
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1163,15 +1350,103 @@ def verify_harness_bundle(bundle_dir: Path | str) -> tuple[bool, list[str]]:
         return False, ["bundle_manifest.json is missing a 'files' map."]
 
     problems: list[str] = []
+    valid_manifest_keys: set[str] = set()
     for rel, info in sorted(files.items()):
-        target = root / rel
-        if not target.is_file():
-            problems.append(f"Missing bundle file: {rel}")
+        posix, path_err = _validate_bundle_relpath(rel)
+        if path_err is not None or posix is None:
+            problems.append(path_err or f"Invalid bundle manifest path: {rel!r}")
             continue
+        cur = root
+        component_err: str | None = None
+        last_st: os.stat_result | None = None
+        for part in posix.parts:
+            cur = cur / part
+            try:
+                last_st = os.lstat(cur)
+            except FileNotFoundError:
+                component_err = f"Missing bundle file: {rel}"
+                break
+            except OSError as exc:
+                component_err = f"Could not inspect bundle file {rel}: {exc.strerror or exc}"
+                break
+            if _is_symlink_stat(last_st):
+                component_err = f"Symlink not allowed in bundle path: {rel}"
+                break
+        if component_err is not None or last_st is None:
+            problems.append(component_err or f"Missing bundle file: {rel}")
+            continue
+        if not stat.S_ISREG(last_st.st_mode):
+            problems.append(f"Bundle entry is not a regular file: {rel}")
+            continue
+        target = root / posix
+        try:
+            resolved_target = target.resolve(strict=True)
+        except OSError as exc:
+            problems.append(f"Could not resolve bundle file {rel}: {exc.strerror or exc}")
+            continue
+        if not resolved_target.is_relative_to(resolved_root):
+            problems.append(f"Bundle file escapes bundle directory: {rel}")
+            continue
+
+        valid_manifest_keys.add(rel)
         expected = info.get("sha256") if isinstance(info, dict) else None
+        if not isinstance(expected, str) or not expected:
+            problems.append(f"Missing SHA256 digest in manifest for {rel}")
+            continue
         actual = _sha256_file(target)
         if actual != expected:
             problems.append(f"SHA256 mismatch for {rel}: expected {expected}, got {actual}")
+        expected_bytes = info.get("bytes") if isinstance(info, dict) else None
+        if (
+            isinstance(expected_bytes, int)
+            and not isinstance(expected_bytes, bool)
+            and last_st.st_size != expected_bytes
+        ):
+            problems.append(
+                f"Size mismatch for {rel}: expected {expected_bytes} bytes, got {last_st.st_size}"
+            )
+
+    # Walk bundle directory without following symlinks to reject any symlink, non-regular entry,
+    # or extra unmanifested file inside the bundle root.
+    disk_files: set[str] = set()
+    pending: list[tuple[Path, str]] = [(root, "")]
+    while pending:
+        folder, prefix = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                names = sorted(entry.name for entry in entries)
+        except OSError as exc:
+            problems.append(f"Could not scan bundle folder {prefix or '.'}: {exc.strerror or exc}")
+            continue
+        for entry_name in names:
+            entry_path = folder / entry_name
+            rel_posix = f"{prefix}{entry_name}"
+            try:
+                entry_st = os.lstat(entry_path)
+            except OSError as exc:
+                problems.append(f"Could not stat {rel_posix}: {exc.strerror or exc}")
+                continue
+            if _is_symlink_stat(entry_st):
+                problems.append(f"Symlink not allowed inside bundle: {rel_posix}")
+                continue
+            if stat.S_ISDIR(entry_st.st_mode):
+                pending.append((entry_path, f"{rel_posix}/"))
+            elif stat.S_ISREG(entry_st.st_mode):
+                try:
+                    resolved_entry = entry_path.resolve(strict=True)
+                except OSError as exc:
+                    problems.append(f"Could not resolve {rel_posix}: {exc.strerror or exc}")
+                    continue
+                if not resolved_entry.is_relative_to(resolved_root):
+                    problems.append(f"Bundle file escapes bundle directory: {rel_posix}")
+                    continue
+                if rel_posix != "bundle_manifest.json":
+                    disk_files.add(rel_posix)
+            else:
+                problems.append(f"Non-regular file not allowed inside bundle: {rel_posix}")
+
+    for extra in sorted(disk_files - valid_manifest_keys):
+        problems.append(f"Unmanifested extra file in bundle: {extra}")
 
     expected_bundle_sha = manifest.get("bundle_sha256")
     actual_bundle_sha = hashlib.sha256(

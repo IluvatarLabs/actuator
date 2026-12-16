@@ -266,9 +266,34 @@ function useJobRefusal(job: JobSummary): RefusalRecord | null {
   return record;
 }
 
-/** Phase names an agent-harness run's steps write (`recipes.pipeline`), as against the phases a
- * run that trains one model goes through. */
-const STEP_PHASES = new Set(["verifier_hygiene", "qualify", "qualify_tasks", "optimize_harness", "harness_refine", "harness_adapter", "coopt", "lora_soup", "super_adapter", "eval_harness", "evaluate", "bundle", "export_bundle"]);
+/** Phase names a multi-step pipeline's steps write (`recipes.pipeline`), as against the phases a
+ * single-stage run goes through. */
+const STEP_PHASES = new Set([
+  "verifier_hygiene",
+  "qualify",
+  "qualify_tasks",
+  "company_brain",
+  "acl_filter",
+  "task_synth",
+  "trace_repair",
+  "trace_sft",
+  "skillopt_sleep",
+  "sdft",
+  "sdpo",
+  "mopd",
+  "reward",
+  "abliterate",
+  "optimize_harness",
+  "harness_refine",
+  "harness_adapter",
+  "coopt",
+  "lora_soup",
+  "super_adapter",
+  "eval_harness",
+  "evaluate",
+  "bundle",
+  "export_bundle",
+]);
 
 function stepShare(value: unknown): string | null {
   if (typeof value !== "number") return null;

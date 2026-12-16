@@ -2,6 +2,7 @@
 // Copyright 2026 Iluvatar Labs
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { CorpusModal } from "../components/CorpusModal";
 import { KindOptionRows, useKindOptions } from "../components/KindOptions";
 import { Failure } from "../components/Refusal";
 import { Sheet } from "../components/Sheet";
@@ -51,6 +52,7 @@ export function ExamplesView({ project }: { project: string }) {
   const [rowsError, setRowsError] = useState<unknown>(null);
   const [split, setSplit] = useState<TrainPreviewResponse["split"]>(null);
   const [sheet, setSheet] = useState<DataJob | null>(null);
+  const [corpusOpen, setCorpusOpen] = useState(false);
   const docRef = useRef<HTMLInputElement | null>(null);
   const reviewUploadRef = useRef<HTMLInputElement | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -137,9 +139,18 @@ export function ExamplesView({ project }: { project: string }) {
   };
 
   const dataJobs = useMemo(
-    () => jobs.filter((j) => j.project === project && (j.kind === "generate" || j.kind.startsWith("data-"))).sort((a, b) => b.created_at.localeCompare(a.created_at)),
+    () =>
+      jobs
+        .filter((j) => j.project === project && (j.kind === "generate" || j.kind.startsWith("data-") || j.kind.startsWith("corpus-")))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at)),
     [jobs, project],
   );
+
+  const dataJobLabel = (kind: string) => {
+    if (kind === "corpus-build") return "Build Corpus";
+    if (kind === "corpus-pull") return "Pull Trace Corpus";
+    return KIND_WORDS[kind] ?? kind;
+  };
 
   return (
     <div className="view">
@@ -149,6 +160,9 @@ export function ExamplesView({ project }: { project: string }) {
           <p className="subline">{project}</p>
         </div>
         <div className="head-actions">
+          <button type="button" className="btn btn-primary" onClick={() => setCorpusOpen(true)}>
+            Build Corpus…
+          </button>
           <button type="button" className="btn" onClick={() => reviewUploadRef.current?.click()}>
             Review Dataset…
           </button>
@@ -276,7 +290,7 @@ export function ExamplesView({ project }: { project: string }) {
               return (
                 <div key={j.id} className="list-row">
                   <button type="button" className="list-main link-row" onClick={() => openRun(j)}>
-                    {KIND_WORDS[j.kind] ?? j.kind}
+                    {dataJobLabel(j.kind)}
                   </button>
                   <span className={`tone-${r.tone}`}>{r.word}</span>
                   <span className="muted">{formatWhen(j.created_at)}</span>
@@ -285,6 +299,22 @@ export function ExamplesView({ project }: { project: string }) {
             })}
           </div>
         </section>
+      )}
+
+      {corpusOpen && (
+        <CorpusModal
+          project={project}
+          onClose={() => setCorpusOpen(false)}
+          onOpenDocuments={() => {
+            setCorpusOpen(false);
+            docRef.current?.click();
+          }}
+          onJobCreated={(created) => {
+            upsertJob(created);
+            setCorpusOpen(false);
+            openRun(created);
+          }}
+        />
       )}
 
       {sheet && file && (

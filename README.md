@@ -126,7 +126,7 @@ actuator run harness/harness-only-gepa --dry-run        # improve the harness (L
 actuator proxy start --upstream http://127.0.0.1:8000   # record local agent sessions into 0600 SQLite WAL
 ```
 
-In the app, choose **New Training Run → Agent Tasks** (on macOS or Windows, connect to a Linux host via **Train on Another Computer**). Everything else is in the [Agent Harnesses guide](docs/harness.md).
+In the app, choose **New Training Run → Agent Tasks** for a guided form, or **Build a Pipeline** to snap modular blocks together visually with live compatibility/order checks, one-click **Fix Order Automatically**, native SVG Verdict charts (Arm Progression, Token-Budget Efficiency Curve, and Effort Frontier), and verified **Download Bundle (.zip)** export (on macOS or Windows, connect to a Linux host via **Train on Another Computer** for container tasks). Everything else is in the [Agent Harnesses guide](docs/harness.md).
 
 ---
 

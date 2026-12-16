@@ -286,3 +286,15 @@ export function IconArrowDown({ size = 15, ...rest }: IconProps) {
     </svg>
   );
 }
+
+/** Build a Pipeline: modular blocks connected together. */
+export function IconBlocks({ size = 16, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <rect x="3" y="3" width="6" height="6" rx="1.4" />
+      <rect x="11" y="3" width="6" height="6" rx="1.4" />
+      <rect x="3" y="11" width="6" height="6" rx="1.4" />
+      <path d="M 14 11 v 6 M 11 14 h 6" />
+    </svg>
+  );
+}

@@ -7,6 +7,8 @@ import type {
   ChatThreadRecord,
   ChatThreadSummary,
   ConvertPlanResponse,
+  CorpusPreviewResponse,
+  CorpusVibeDraftResponse,
   DataPreviewResponse,
   DatasetReviewResponse,
   DatasetRowsResponse,
@@ -20,6 +22,7 @@ import type {
   LocalModelsResponse,
   ModelDiffReport,
   ModelsResponse,
+  PipelineBlocksResponse,
   ProjectSummary,
   ProvidersClisResponse,
   BuiltinEnvironment,
@@ -272,6 +275,9 @@ export class ActuatorClient {
   recipes() {
     return this.request<RecipeListing>("/v0/recipes");
   }
+  fetchPipelineBlocks() {
+    return this.request<PipelineBlocksResponse>("/v0/pipeline/blocks");
+  }
   trainOptions() {
     return this.request<{ options: TrainOption[]; environments?: BuiltinEnvironment[] }>("/v0/train/options");
   }
@@ -285,23 +291,43 @@ export class ActuatorClient {
   trainPreview(body: Record<string, unknown>) {
     return this.post<TrainPreviewResponse>("/v0/train/preview", body);
   }
-  validateRecipe(sourceText: string) {
-    return this.post<ValidateResponse>("/v0/validate", { source_text: sourceText });
+  validateRecipe(sourceText: string, signal?: AbortSignal) {
+    return this.request<ValidateResponse>("/v0/validate", {
+      method: "POST",
+      body: JSON.stringify({ source_text: sourceText }),
+      signal,
+    });
   }
   /** A recipe file on the server (a catalog recipe), checked as `actuator run` checks it. */
-  validateRecipePath(path: string) {
-    return this.post<ValidateResponse>("/v0/validate", { source_path: path });
+  validateRecipePath(path: string, signal?: AbortSignal) {
+    return this.request<ValidateResponse>("/v0/validate", {
+      method: "POST",
+      body: JSON.stringify({ source_path: path }),
+      signal,
+    });
   }
   /** A pipeline checked as `actuator run` checks it before it starts, with the run's own
    * overrides (`model`, `data`, `eval_data`); a catalog recipe is named by `recipe`. */
-  validatePipeline(body: Record<string, unknown>) {
-    return this.post<ValidateResponse>("/v0/validate", body);
+  validatePipeline(body: Record<string, unknown>, signal?: AbortSignal) {
+    return this.request<ValidateResponse>("/v0/validate", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    });
   }
   /** A recipe file on the server (a catalog recipe's `path`), checked as `validateRecipe` checks
    * text, with the reflection model a recipe job would run it with (`reflection_model`,
    * `reflection_api_base`), where one is given. */
-  validateRecipeFile(sourcePath: string, reflection: { reflection_model?: string; reflection_api_base?: string } = {}) {
-    return this.post<ValidateResponse>("/v0/validate", { source_path: sourcePath, ...reflection });
+  validateRecipeFile(
+    sourcePath: string,
+    reflection: { reflection_model?: string; reflection_api_base?: string } = {},
+    signal?: AbortSignal,
+  ) {
+    return this.request<ValidateResponse>("/v0/validate", {
+      method: "POST",
+      body: JSON.stringify({ source_path: sourcePath, ...reflection }),
+      signal,
+    });
   }
   hubModels(search: string) {
     return this.request<{
@@ -412,6 +438,18 @@ export class ActuatorClient {
       name,
       recipe_yaml: recipeYaml,
     });
+  }
+  corpusVibeDraft(body: Record<string, unknown>) {
+    return this.post<CorpusVibeDraftResponse>("/v0/corpus/vibe-draft", body);
+  }
+  corpusPreview(body: Record<string, unknown>) {
+    return this.post<CorpusPreviewResponse>("/v0/corpus/preview", body);
+  }
+  corpusBuild(body: Record<string, unknown>) {
+    return this.post<JobSummary>("/v0/corpus/build", body);
+  }
+  corpusPull(body: Record<string, unknown>) {
+    return this.post<JobSummary>("/v0/corpus/pull", body);
   }
 
   uploadFile(file: File, onProgress?: (fraction: number) => void): Promise<UploadRecord> {

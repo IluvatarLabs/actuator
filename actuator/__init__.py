@@ -33,10 +33,12 @@ from typing import Any
 
 __all__ = [
     "CompressedKVCache",
+    "ContractMismatch",
     "ControlConfig",
     "EpisodicChatSession",
     "EpisodicMemory",
     "ExportResult",
+    "IntegrityError",
     "LongContextClient",
     "LongContextConfig",
     "MemoryRecord",
@@ -58,6 +60,7 @@ __all__ = [
     "compress_rotate",
     "compress_search",
     "convert",
+    "decision",
     "detect_local_clis",
     "diff",
     "eval",
@@ -69,6 +72,7 @@ __all__ = [
     "parse_pipeline_recipe",
     "patch_chunked_moe_mlp",
     "repair_traces",
+    "router",
     "run",
     "run_pipeline",
     "run_skillopt_sleep",
@@ -393,6 +397,8 @@ def _find_artifact(out_dir: Path, receipt: Mapping[str, Any] | None = None) -> P
             if exported.exists():
                 return exported
     for candidate in (
+        out_dir / "decision_bundle",
+        out_dir / "router_bundle",
         out_dir / "bundle",
         out_dir / "harness_patch",
         out_dir / "export-adapter",
@@ -2416,6 +2422,14 @@ def __getattr__(name: str) -> Any:
         from actuator import company_brain
 
         return getattr(company_brain, name)
+    if name in ("decision", "router", "ContractMismatch", "IntegrityError"):
+        from actuator.adapters.specialist import runtime as specialist_runtime
+
+        if name == "decision":
+            return specialist_runtime.open_decision
+        if name == "router":
+            return specialist_runtime.open_router
+        return getattr(specialist_runtime, name)
     if name == "eval":
         return evaluate
     if name == "__version__":

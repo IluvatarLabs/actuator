@@ -36,7 +36,7 @@ const NEW_RUN_KINDS: [RunKind, string][] = [
   ["steer", "Concept Steering"],
   ["abliterate", "Remove Refusals"],
   ["convert", CONVERT_TITLE],
-  ["recipe", "Run a Recipe File"],
+  ["recipe", "Build a Pipeline"],
   ["compress", "Shrink a Model"],
 ];
 

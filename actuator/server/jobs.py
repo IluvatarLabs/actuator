@@ -94,6 +94,8 @@ COMMANDS: dict[str, list[str]] = {
     "data-validate": ["data", "validate"],
     "data-split": ["data", "split"],
     "data-filter": ["data", "filter"],
+    "corpus-build": ["data", "build"],
+    "corpus-pull": ["data", "pull"],
 }
 
 #: Flag that receives the server-chosen report directory (None when the command writes none).
@@ -153,7 +155,18 @@ RUNS = (
 NUMBERED = tuple(
     kind
     for kind in COMMANDS
-    if kind not in ("export", "push", "diff", "generate", "data-validate", "data-split", "data-filter")
+    if kind
+    not in (
+        "export",
+        "push",
+        "diff",
+        "generate",
+        "data-validate",
+        "data-split",
+        "data-filter",
+        "corpus-build",
+        "corpus-pull",
+    )
 )
 """The kinds a project lists as its runs (the app's ``isRun``: every attempt at a model, a judging
 on another test among them), each given a ``run_number`` when it is created; the others are jobs
@@ -206,6 +219,8 @@ RESERVED = frozenset(
 RESERVED_BY_KIND: dict[str, frozenset[str]] = {
     "train": frozenset({"mode", "overrides", "more_sources"}),
     "export": frozenset({"format"}),
+    "corpus-build": frozenset({"spec_yaml", "name"}),
+    "corpus-pull": frozenset({"source", "source_path", "provider_project", "name", "tag", "feedback", "since", "until"}),
 }
 """Per-kind request fields handled directly by the server (e.g. train's ``mode``/``overrides``/
 ``more_sources`` and export's ``format``), keeping colliding CLI flags such as ``abliterate``'s
@@ -489,6 +504,61 @@ def _ensure_passthrough_options(parser: argparse.ArgumentParser) -> None:
                     default=None,
                     help="adapter soup composition method (cat or svd)",
                 )
+
+    data_p = subparsers.choices.get("data")
+    if data_p is not None:
+        data_sub = next(
+            (a for a in data_p._actions if isinstance(a, argparse._SubParsersAction)), None
+        )
+        if data_sub is not None and "pull" not in data_sub.choices:
+            pull_p = data_sub.add_parser(
+                "pull",
+                help="pull traces from SITREP or observability providers into a shaped corpus",
+            )
+            pull_p.add_argument(
+                "--source",
+                required=True,
+                help="trace source (sitrep, langfuse, langsmith, braintrust, posthog, or local JSONL path)",
+            )
+            pull_p.add_argument(
+                "--shape",
+                choices=("sft", "decision", "router", "tasks"),
+                default="sft",
+                help="target corpus row shape (sft, decision, router, or tasks)",
+            )
+            pull_p.add_argument(
+                "--out",
+                required=True,
+                metavar="DIR",
+                help="output directory for pulled corpus splits and manifest",
+            )
+            pull_p.add_argument("--host", default=None, help="provider base URL")
+            pull_p.add_argument("--project", default=None, help="provider project filter")
+            pull_p.add_argument("--model", default=None, help="model name filter")
+            pull_p.add_argument("--tag", action="append", default=None, help="tag filter (repeatable)")
+            pull_p.add_argument("--feedback", default=None, help="feedback tag filter")
+            pull_p.add_argument("--since", default=None, help="ISO-8601 start timestamp")
+            pull_p.add_argument("--until", default=None, help="ISO-8601 end timestamp")
+            pull_p.add_argument("--limit", type=int, default=None, help="maximum traces to pull")
+            pull_p.add_argument(
+                "--allow-insecure-http",
+                action="store_true",
+                default=False,
+                help="allow plain HTTP for self-hosted non-loopback trace servers",
+            )
+            pull_p.add_argument(
+                "--allow-private-lan",
+                action="store_true",
+                default=False,
+                help="allow RFC1918/ULA private LAN addresses for trusted self-hosted trace servers",
+            )
+            pull_p.add_argument(
+                "--json",
+                dest="as_json",
+                action="store_true",
+                default=False,
+                help="emit pull summary as JSON",
+            )
 
 
 @functools.cache
@@ -1455,6 +1525,45 @@ def job_request(
             raise ActuatorRefusal(f"documents {body['documents']!r} is not a path this server can read")
         text = _generation_spec(body)
         source = str(folder / "source.yaml")
+    elif kind == "corpus-build":
+        from actuator.server.corpus import validate_concept_spec_yaml
+
+        raw_spec = body.get("spec_yaml")
+        raw_text = body.get("source_text")
+        raw_path = body.get("source_path")
+        if raw_spec is not None and raw_text is not None:
+            raise ActuatorRefusal("give spec_yaml or source_text, not both")
+        yaml_text = raw_spec if raw_spec is not None else raw_text
+        if yaml_text is not None and raw_path is not None:
+            raise ActuatorRefusal("give either spec_yaml/source_text or source_path, not both")
+        if yaml_text is not None:
+            _spec, canonical = validate_concept_spec_yaml(str(yaml_text))
+            source = str(folder / "concept.yaml")
+            text = canonical
+        elif raw_path is not None:
+            candidate = Path(str(raw_path)).expanduser()
+            if not candidate.is_file():
+                raise ActuatorRefusal(f"source_path {raw_path!r} is not a file this server can read")
+            _spec, canonical = validate_concept_spec_yaml(candidate.read_text(encoding="utf-8"))
+            source = str(folder / "concept.yaml")
+            text = canonical
+        else:
+            raise ActuatorRefusal("corpus-build requires spec_yaml (or source_path)")
+    elif kind == "corpus-pull":
+        raw_src = str(body.get("source") or "").strip()
+        if not raw_src:
+            raise ActuatorRefusal("corpus-pull requires source")
+        if raw_src.lower() == "jsonl":
+            raw_path = body.get("source_path")
+            if not raw_path:
+                raise ActuatorRefusal("corpus-pull with source='jsonl' requires source_path")
+            candidate = Path(str(raw_path)).expanduser()
+            if not candidate.exists():
+                raise ActuatorRefusal(f"source_path {raw_path!r} is not a path this server can read")
+            source = str(candidate.resolve())
+        else:
+            source = raw_src
+        text = None
     elif kind == "merge" and (
         body.get("lora_soup") is not None
         or body.get("super_adapter") is not None
@@ -1573,7 +1682,28 @@ def job_request(
         resolved_base = _validate_local_gguf_file(body["base_gguf"], field="base_gguf")
         if resolved_base != body["base_gguf"]:
             effective_body = {**effective_body, "base_gguf": resolved_base}
+    elif kind == "corpus-pull":
+        provider_project = effective_body.get("provider_project")
+        if isinstance(provider_project, str) and provider_project.strip():
+            options.append(f"--project={provider_project.strip()}")
+        raw_tags = effective_body.get("tag")
+        if isinstance(raw_tags, list):
+            for t in raw_tags:
+                if isinstance(t, str) and t.strip():
+                    options.append(f"--tag={t.strip()}")
+        elif isinstance(raw_tags, str) and raw_tags.strip():
+            options.append(f"--tag={raw_tags.strip()}")
+        for body_key, cli_flag in (
+            ("feedback", "--fb"),
+            ("since", "--from"),
+            ("until", "--to"),
+        ):
+            val = effective_body.get(body_key)
+            if isinstance(val, str) and val.strip():
+                options.append(f"{cli_flag}={val.strip()}")
     options += option_argv(kind, effective_body)
+    if kind in ("corpus-build", "corpus-pull") and "--json" not in options:
+        options.append("--json")
     return source, text, options
 
 
@@ -1583,24 +1713,86 @@ def is_frozen_harness_opt(body: dict[str, Any]) -> bool:
     return body.get("harness_opt") in ("gepa", "skillopt") and body.get("coopt") in (None, "off")
 
 
-def _frozen_recipe(body: dict[str, Any], text: str | None) -> bool:
-    """Whether a recipe file's run is a ``steps:`` pipeline that changes no model weights
-    (``readiness.frozen_pipeline``: harness refinement with weights frozen, its checks and its
-    bundle), which runs without the training engine."""
-    if text is None and body.get("source_path"):
+def _steps_recipe_engine(body: dict[str, Any], text: str | None) -> tuple[bool, str | None] | None:
+    """For a ``steps:`` pipeline recipe, inspect per-step engines and frozen CPU-only blocks.
+
+    Returns ``None`` for single-stage / non-``steps:`` documents so the caller falls back to its
+    default engine rule; ``(False, None)`` when all enabled steps are frozen CPU-only blocks
+    (``readiness.frozen_pipeline``); ``(True, "mlx")`` when every active step targets MLX (including
+    local Apple Silicon MLX ``harness_adapter`` steps); ``(True, "unsloth")`` or ``(True, "trl")``
+    when an active step explicitly requests those engines; else ``(True, None)``."""
+    raw_text = text
+    if raw_text is None and body.get("source_path"):
         with suppress(OSError, UnicodeDecodeError):
-            text = Path(str(body["source_path"])).expanduser().read_text(encoding="utf-8")
-    if not text:
-        return False
+            raw_text = Path(str(body["source_path"])).expanduser().read_text(encoding="utf-8")
+    if not raw_text:
+        return None
     import yaml
 
-    from actuator.server.readiness import frozen_pipeline
+    from actuator.recipes.stages import is_local_mlx_harness_step
+    from actuator.server.readiness import _FROZEN_STEPS, frozen_pipeline
 
     try:
-        doc = yaml.safe_load(text)
+        doc = yaml.safe_load(raw_text)
     except yaml.YAMLError:
-        return False
-    return isinstance(doc, dict) and isinstance(doc.get("steps"), list) and frozen_pipeline(doc)
+        return None
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("steps"), list):
+        return None
+    if frozen_pipeline(doc):
+        return False, None
+
+    top_harness = doc.get("harness")
+    engines: list[str | None] = []
+    for step in doc["steps"]:
+        if not isinstance(step, Mapping) or step.get("enabled") is False:
+            continue
+        step_kind = str(step.get("kind") or "").strip().lower()
+        cfg = step.get("config") if isinstance(step.get("config"), Mapping) else {}
+        inputs = step.get("inputs") if isinstance(step.get("inputs"), Mapping) else {}
+        is_frozen_step = (
+            step_kind in _FROZEN_STEPS
+            and not (step_kind == "harness_refine" and cfg.get("weights_frozen") is False)
+            and "adapter" not in inputs
+        )
+        if is_frozen_step:
+            continue
+        if is_local_mlx_harness_step(step, top_harness=top_harness):
+            engines.append("mlx")
+            continue
+        step_recipe = step.get("recipe") if isinstance(step.get("recipe"), Mapping) else {}
+        training = (
+            step_recipe.get("training")
+            if isinstance(step_recipe.get("training"), Mapping)
+            else {}
+        )
+        export_sec = (
+            step_recipe.get("export")
+            if isinstance(step_recipe.get("export"), Mapping)
+            else {}
+        )
+        raw_eng = str(training.get("engine") or cfg.get("engine") or "").strip().lower()
+        if not raw_eng and step_kind == "export":
+            fmt = str(cfg.get("format") or export_sec.get("format") or "").strip().lower()
+            if fmt == "mlx":
+                raw_eng = "mlx"
+        if raw_eng == "mlx":
+            engines.append("mlx")
+        elif raw_eng == "unsloth":
+            engines.append("unsloth")
+        elif raw_eng in ("trl", "actuator"):
+            engines.append("trl")
+        else:
+            engines.append(None)
+
+    if not engines:
+        return False, None
+    if all(e == "mlx" for e in engines):
+        return True, "mlx"
+    if "unsloth" in engines:
+        return True, "unsloth"
+    if "trl" in engines:
+        return True, "trl"
+    return True, None
 
 
 def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bool, str | None]:
@@ -1622,8 +1814,10 @@ def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bo
             return False, None
         typed = (body.get("overrides") or {}).get("training.engine")
         return True, body.get("engine") or (typed if isinstance(typed, str) else None)
-    if kind == "recipe" and _frozen_recipe(body, text):
-        return False, None
+    if kind == "recipe":
+        steps_engine = _steps_recipe_engine(body, text)
+        if steps_engine is not None:
+            return steps_engine
     if kind in ("recipe", "pipeline", "resume", "search", "compress-search"):
         return True, None
     if kind == "eval" and str(body.get("harness") or "").strip():
@@ -1948,6 +2142,8 @@ class Job:
     """A process of the job still ran after this server ended its process group."""
     late_stop_noted: bool = field(default=False, repr=False)
     """Stop and Keep after training ended was already recorded in this job's log."""
+    ephemeral_credentials: dict[str, Any] | None = field(default=None, repr=False)
+    """In-memory one-shot credentials for ``corpus-pull``; never persisted to ``job.json`` or SSE."""
 
     def summary(self) -> dict[str, Any]:
         summary = {key: getattr(self, key) for key in SUMMARY_KEYS}
@@ -2314,9 +2510,11 @@ def _signal_name(number: int) -> str:
         return f"signal {number}"
 
 
-_YAML_SPEC_KINDS = ("merge", "recipe", "pipeline", "generate", "search")
+_YAML_SPEC_KINDS = ("merge", "recipe", "pipeline", "generate", "search", "corpus-build")
 _YAML_SCAN_MAX_BYTES = 10 * 1024 * 1024
-_NON_PATH_REQUEST_KEYS = frozenset({"again_from", "project", "kind", "source_name", "source_text"})
+_NON_PATH_REQUEST_KEYS = frozenset(
+    {"again_from", "project", "provider_project", "kind", "source_name", "source_text", "spec_yaml"}
+)
 
 
 def _collect_strings(value: Any, out: list[str]) -> None:
@@ -2394,6 +2592,7 @@ def _is_trim_vocab_enabled(value: Any) -> bool:
 def _parse_recipe_doc(raw: str, *, suffix: str = "") -> Any:
     """Parse a YAML or TOML recipe/search document without raising on syntax errors."""
     import tomllib
+
     import yaml
 
     if suffix.lower() == ".toml":
@@ -2408,7 +2607,8 @@ def _parse_recipe_doc(raw: str, *, suffix: str = "") -> Any:
 
 
 def _doc_requests_vocab_trim(doc: Any) -> bool:
-    """Whether a parsed recipe, pipeline, or receipt mapping sets ``trim_vocab``."""
+    """Whether a parsed recipe, pipeline (``stages:`` or ``steps:``), or receipt mapping sets
+    ``trim_vocab``."""
     if not isinstance(doc, Mapping):
         return False
     export_section = doc.get("export")
@@ -2427,6 +2627,20 @@ def _doc_requests_vocab_trim(doc: Any) -> bool:
                 nested = stage.get(nested_key)
                 if isinstance(nested, Mapping) and _is_trim_vocab_enabled(nested.get("trim_vocab")):
                     return True
+    steps = doc.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, Mapping) or step.get("enabled") is False:
+                continue
+            if _is_trim_vocab_enabled(step.get("trim_vocab")):
+                return True
+            for nested_key in ("config", "params"):
+                nested = step.get(nested_key)
+                if isinstance(nested, Mapping) and _is_trim_vocab_enabled(nested.get("trim_vocab")):
+                    return True
+            step_recipe = step.get("recipe")
+            if isinstance(step_recipe, Mapping) and _doc_requests_vocab_trim(step_recipe):
+                return True
     return False
 
 
@@ -2705,7 +2919,8 @@ def _abliterate_requires_expert_unlock(body: dict[str, Any]) -> bool:
 
 
 def _pipeline_uses_abliteration(source: str | None, text: str | None) -> bool:
-    """Return True if a pipeline or recipe declares locked refusal/topic surgery or ``abliterate``.
+    """Return True if a pipeline (``stages:`` or ``steps:``) or recipe declares locked refusal/topic
+    surgery or ``abliterate``.
 
     Over-refusal calibration (``surgery(method=actuator, mode=overrefusal)``) is allowed by default
     without requiring Settings -> For Experts.
@@ -2727,10 +2942,33 @@ def _pipeline_uses_abliteration(source: str | None, text: str | None) -> bool:
                     return True
             if stage_kind == "train" and str(stage.get("method") or "").strip().lower() == "abliterate":
                 return True
+    steps = doc.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, Mapping) or step.get("enabled") is False:
+                continue
+            step_kind = str(step.get("kind") or "").strip().lower()
+            if step_kind == "abliterate":
+                return True
+            step_cfg = step.get("config") if isinstance(step.get("config"), Mapping) else {}
+            if str(step_cfg.get("method") or "").strip().lower() == "abliterate":
+                return True
+            step_recipe = step.get("recipe") if isinstance(step.get("recipe"), Mapping) else {}
+            step_transform = (
+                step_recipe.get("transform")
+                if isinstance(step_recipe.get("transform"), Mapping)
+                else {}
+            )
+            if (
+                str(step_transform.get("kind") or "").strip().lower() == "abliterate"
+                or str(step_transform.get("method") or "").strip().lower() == "abliterate"
+            ):
+                return True
     transform = doc.get("transform")
-    if isinstance(transform, dict) and str(transform.get("method") or "").strip().lower() == "abliterate":
-        return True
-    return False
+    return isinstance(transform, dict) and (
+        str(transform.get("method") or "").strip().lower() == "abliterate"
+        or str(transform.get("kind") or "").strip().lower() == "abliterate"
+    )
 
 
 def _pipeline_kept_model(report: Path) -> tuple[Path, bool] | None:
@@ -3419,6 +3657,33 @@ class JobStore:
                                 "kind": j.kind,
                             }
                         )
+                    elif j.kind in ("corpus-build", "corpus-pull") and j.status == "finished" and j.exit_code == 0:
+                        report_dir = Path(j.report)
+                        req_meta = j.request or {}
+                        base_label = str(
+                            req_meta.get("name") or req_meta.get("source") or j.kind
+                        ).strip()
+                        if "/" in base_label or "\\" in base_label:
+                            base_label = Path(base_label).stem
+                        for split_file, split_tag in (
+                            ("train.jsonl", "train"),
+                            ("heldout.jsonl", "heldout"),
+                            ("corpus.jsonl", "corpus"),
+                        ):
+                            cand = report_dir / split_file
+                            if cand.is_file() and not cand.is_symlink():
+                                cand_str = str(cand.resolve())
+                                if cand_str not in seen_sources:
+                                    seen_sources.add(cand_str)
+                                    examples.append(
+                                        {
+                                            "path": cand_str,
+                                            "name": f"{base_label}-{split_file}" if base_label else split_file,
+                                            "job_id": j.id,
+                                            "kind": j.kind,
+                                            "split": split_tag,
+                                        }
+                                    )
                 result.append(
                     {
                         "name": name,
@@ -3573,7 +3838,55 @@ class JobStore:
         if outcome != "passed":
             raise _convert_export_refusal(kind, outcome, blocked_by, job_id=matched_id)
 
-    def create(self, body: dict[str, Any]) -> dict[str, Any]:
+    def create(
+        self,
+        body: dict[str, Any],
+        *,
+        credentials: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from actuator.server.corpus import (
+            collect_secret_values,
+            sanitize_secret_text,
+            strip_pull_credentials,
+        )
+
+        # Strip credential keys strictly for corpus-pull BEFORE validation, Job construction,
+        # CLI argv assembly, or job.json persistence so other job kinds keep all their fields.
+        if isinstance(body, Mapping) and body.get("kind") == "corpus-pull":
+            sanitized_body, inline_creds = strip_pull_credentials(body)
+            merged_creds: dict[str, Any] = dict(inline_creds)
+            if isinstance(credentials, Mapping):
+                for ckey, cval in credentials.items():
+                    if cval is not None and cval != "":
+                        merged_creds[str(ckey)] = cval
+            secret_values = collect_secret_values(merged_creds)
+            ephemeral_creds: dict[str, Any] | None = merged_creds or None
+        else:
+            sanitized_body = body
+            secret_values = []
+            ephemeral_creds = None
+
+        try:
+            return self._create_sanitized(
+                sanitized_body,
+                ephemeral_credentials=ephemeral_creds,
+            )
+        except ActuatorRefusal as exc:
+            if secret_values:
+                raise ActuatorRefusal(
+                    sanitize_secret_text(str(exc), secret_values),
+                    code=exc.code,
+                    facts=exc.facts,
+                    remedies=exc.remedies,
+                ) from None
+            raise
+
+    def _create_sanitized(
+        self,
+        body: dict[str, Any],
+        *,
+        ephemeral_credentials: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         kind = body.get("kind")
         if kind not in COMMANDS:
             raise ActuatorRefusal(f"unknown kind {kind!r}; a job is one of {sorted(COMMANDS)}")
@@ -3716,7 +4029,7 @@ class JobStore:
                 )
             report = folder / job_id
         else:
-            report = directory / "report"
+            report = directory / ("corpus" if kind in ("corpus-build", "corpus-pull") else "report")
 
         # Record local paths that exist now (from the request and any YAML spec) so they are
         # re-verified under admission_lock against a concurrent DELETE before the job is admitted.
@@ -3757,7 +4070,11 @@ class JobStore:
                 if yaml_strings_file:
                     _remember_existing(yaml_strings_file, base=src_path.parent)
 
-        request = {key: value for key, value in resolved_body.items() if key != "source_text"}
+        request = {
+            key: value
+            for key, value in resolved_body.items()
+            if key not in ("source_text", "spec_yaml")
+        }
         made = False
         try:
             directory.mkdir()
@@ -3831,12 +4148,18 @@ class JobStore:
                         job_id,
                         kind,
                         str(report),
-                        source or str(resolved_body.get("documents") or ""),
+                        source
+                        or str(
+                            resolved_body.get("documents")
+                            or resolved_body.get("source")
+                            or ""
+                        ),
                         command,
                         _now(),
                         project=proj,
                         again_from=again_from,
                         request=request,
+                        ephemeral_credentials=ephemeral_credentials,
                     )
                     job.exit_file = str(directory / EXIT_NAME)
                     if kind in NUMBERED:
@@ -3909,7 +4232,7 @@ class JobStore:
             if job is None:
                 return False
             report_dir = Path(job.report)
-            for name in ("recipe.yaml", "pipeline.yaml"):
+            for name in ("recipe.yaml", "recipe.toml", "pipeline.yaml"):
                 cand_file = report_dir / name
                 if cand_file.is_file() and _yaml_file_requests_vocab_trim(cand_file):
                     return True
@@ -4011,6 +4334,20 @@ class JobStore:
         else:
             # The resume command's own rule and sentence, before any process starts.
             resume_point(report)
+            ablit_candidates: list[Path] = [report / "recipe.yaml", report / "recipe.toml"]
+            if job.source:
+                ablit_candidates.append(Path(job.source).expanduser())
+            if any(
+                cand.is_file() and _pipeline_uses_abliteration(str(cand), None)
+                for cand in ablit_candidates
+            ):
+                from actuator.server import settings
+
+                if not settings.abliteration_allowed():
+                    raise ActuatorRefusal(
+                        settings.ABLITERATION_LOCKED_REASON,
+                        code="abliteration_locked",
+                    )
         return job.report
 
     def stop(self, job_id: str) -> dict[str, Any] | None:
@@ -4207,6 +4544,7 @@ class JobStore:
             if job.status == "queued":
                 if job.future is not None:
                     job.future.cancel()
+                job.ephemeral_credentials = None
                 job.cancelled = True
                 self._not_started(job, "it was cancelled while queued")
             elif job.status == "running" and not job.stopping:
@@ -4473,72 +4811,99 @@ class JobStore:
         self._root_lock.close()
 
     def _run(self, job: Job) -> None:
+        from actuator.server.corpus import (
+            cleanup_ephemeral_credentials,
+            collect_secret_values,
+            sanitize_secret_text,
+            write_ephemeral_credentials_file,
+        )
+
         try:
             from actuator.cli.launch import TASKS_PARENT_ENV
         except Exception:  # noqa: BLE001
             TASKS_PARENT_ENV = "ACTUATOR_TASKS_PARENT"
 
         note = self.before_start() if self.before_start is not None else None
-        with self._lock:
-            if job.status != "queued":
-                return
-            job.status, job.started_at = "running", _now()
-            self._mirror(job)
-            shown_started = self._shown(job)
-            tasks: Path | None = None
-            try:
-                tasks = Path(tempfile.mkdtemp(prefix=f"{TASKS_PREFIX}{job.id}-"))
-                # Appended to by every writer (O_APPEND), so a line the server adds while the job
-                # runs (_note) is never written over by the job's own output.
-                with open(self.log_path(job.id), "ab") as log:
-                    if note:
-                        log.write(f"{note}\n".encode())
-                        log.flush()
-                    # The runner runs the command and writes down how it ended, so a server
-                    # started after this one can finish the job's record (server/runner.py).
-                    job.exit_file = str(self.root / job.id / EXIT_NAME)
-                    job.process = subprocess.Popen(
-                        [sys.executable, "-m", RUNNER, job.exit_file, *job.command],
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=(os.name == "posix"),
-                        env={
-                            **os.environ,
-                            "PYTHONUNBUFFERED": "1",
-                            "ACTUATOR_REFUSAL_FILE": str(self.refusal_path(job.id)),
-                            TASKS_PARENT_ENV: str(tasks),
-                        },
+        cred_dir: Path | None = None
+        cred_file: Path | None = None
+        secret_values: list[str] = []
+        tasks: Path | None = None
+        try:
+            with self._lock:
+                if job.status != "queued":
+                    job.ephemeral_credentials = None
+                    return
+                job.status, job.started_at = "running", _now()
+                self._mirror(job)
+                shown_started = self._shown(job)
+                extra_env: dict[str, str] = {}
+                try:
+                    if job.ephemeral_credentials:
+                        secret_values = collect_secret_values(job.ephemeral_credentials)
+                        cred_dir, cred_file = write_ephemeral_credentials_file(
+                            job.ephemeral_credentials
+                        )
+                        job.ephemeral_credentials = None
+                        extra_env["ACTUATOR_CREDENTIAL_FILE"] = str(cred_file)
+                        extra_env["ACTUATOR_CREDENTIAL_EPHEMERAL"] = "1"
+                    tasks = Path(tempfile.mkdtemp(prefix=f"{TASKS_PREFIX}{job.id}-"))
+                    # Appended to by every writer (O_APPEND), so a line the server adds while the job
+                    # runs (_note) is never written over by the job's own output.
+                    with open(self.log_path(job.id), "ab") as log:
+                        if note:
+                            log.write(f"{note}\n".encode())
+                            log.flush()
+                        # The runner runs the command and writes down how it ended, so a server
+                        # started after this one can finish the job's record (server/runner.py).
+                        job.exit_file = str(self.root / job.id / EXIT_NAME)
+                        job.process = subprocess.Popen(
+                            [sys.executable, "-m", RUNNER, job.exit_file, *job.command],
+                            stdin=subprocess.DEVNULL,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=(os.name == "posix"),
+                            env={
+                                **os.environ,
+                                "PYTHONUNBUFFERED": "1",
+                                "ACTUATOR_REFUSAL_FILE": str(self.refusal_path(job.id)),
+                                TASKS_PARENT_ENV: str(tasks),
+                                **extra_env,
+                            },
+                        )
+                    job.pid, job.tasks = job.process.pid, str(tasks)
+                    job.started, job.boot = _started(job.pid), _boot_id() or None
+                    self._record_process(job)
+                except OSError as exc:
+                    job.ephemeral_credentials = None
+                    if tasks is not None:
+                        _remove_tasks(str(tasks), job.id)
+                    job.started_at = None
+                    safe_err = sanitize_secret_text(
+                        f"its process could not be started: {type(exc).__name__}: {exc}",
+                        secret_values,
                     )
-                job.pid, job.tasks = job.process.pid, str(tasks)
-                job.started, job.boot = _started(job.pid), _boot_id() or None
-                self._record_process(job)
-            except OSError as exc:
-                if tasks is not None:
-                    _remove_tasks(str(tasks), job.id)
-                job.started_at = None
-                self._not_started(
-                    job, f"its process could not be started: {type(exc).__name__}: {exc}"
-                )
-                self.events.publish("job.updated", {"job": self._shown(job)})
-                return
-        self.events.publish("job.updated", {"job": shown_started})
-        code = job.process.wait()
-        self._runner_gone(job, recorded=self._exit_code(job), waited=code)
-        if job.unended:
-            self._note(job, _UNENDED)
-        with self._lock:
-            job.status, job.exit_code, job.finished_at = "finished", code, _now()
-            # Cancelled because this server cancelled it, however the process then ended: a
-            # signal's death on POSIX, taskkill's code 1 on Windows; a command that had already
-            # finished (0) is not.
-            job.cancelled = job.stopping and code != 0 and not job.unended
-            job.lost = job.unended
-            self._mirror(job)
-            shown_finished = self._shown(job)
-        self.events.publish("job.updated", {"job": shown_finished})
-        if tasks is not None:
-            _remove_tasks(str(tasks), job.id)
+                    self._not_started(job, safe_err)
+                    self.events.publish("job.updated", {"job": self._shown(job)})
+                    return
+            self.events.publish("job.updated", {"job": shown_started})
+            code = job.process.wait()
+            self._runner_gone(job, recorded=self._exit_code(job), waited=code)
+            if job.unended:
+                self._note(job, _UNENDED)
+            with self._lock:
+                job.status, job.exit_code, job.finished_at = "finished", code, _now()
+                # Cancelled because this server cancelled it, however the process then ended: a
+                # signal's death on POSIX, taskkill's code 1 on Windows; a command that had already
+                # finished (0) is not.
+                job.cancelled = job.stopping and code != 0 and not job.unended
+                job.lost = job.unended
+                self._mirror(job)
+                shown_finished = self._shown(job)
+            self.events.publish("job.updated", {"job": shown_finished})
+            if tasks is not None:
+                _remove_tasks(str(tasks), job.id)
+        finally:
+            cleanup_ephemeral_credentials(cred_dir, cred_file)
 
     def _record_process(self, job: Job) -> None:
         target = self.root / job.id / PROCESS_NAME

@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { failedSentence, originalSaid, PROBLEM_WORDS, PROBLEMS, problemsSaid, readAnswerCheck, whyNotCounted, type AnswerCheck, type Problem } from "../answers";
 import { CopyButton } from "../chat/Markdown";
+import { AttributionCharts } from "../components/AttributionCharts";
 import { Capped, ExampleList, type ExampleItem } from "../components/Examples";
 import { IconAlert, IconCheck, IconChevronRight, IconX } from "../components/Icons";
 import { ModelDiffPanel } from "../components/ModelDiffPanel";
@@ -554,6 +555,7 @@ function HarnessVerdictCard({ verdict, steps, outcome, trainedFallback }: { verd
       </div>
 
       {verdict.attribution && <AttributionGrid attr={verdict.attribution} />}
+      <AttributionCharts verdict={verdict} />
 
       {reasoning.length > 0 && (
         <p className="verdict-prose muted">
@@ -694,13 +696,22 @@ function AttributionGrid({ attr }: { attr: HarnessAttributionSummary }) {
       <p className="verdict-prose">
         {noHarness
           ? "No harness change passed the check on the tuning tasks, so the harness stayed as it was and only the model changed. "
-          : `The improved harness with the original model (the first harness change it kept): ${points(attr.harness_path_delta)}. `}
+          : `The improved harness with the original model (the first harness change it kept): ${points(
+              typeof attr.harness_path_delta === "number" && Number.isFinite(attr.harness_path_delta)
+                ? attr.harness_path_delta
+                : attr.harness_refined_score - attr.baseline_score,
+            )}. `}
         {matched !== null
           ? `A model trained on its own, with the same training budget, in the original harness: ${points(matched - attr.baseline_score)}. `
           : modelOnly !== null
             ? `The trained model in the original harness: ${points(modelOnly - attr.baseline_score)}. `
             : "The trained model in the original harness was not measured in this run. "}
-        Both together, as the last round left them: {points(attr.total_coopt_delta)}
+        Both together, as the last round left them:{" "}
+        {points(
+          typeof attr.total_coopt_delta === "number" && Number.isFinite(attr.total_coopt_delta)
+            ? attr.total_coopt_delta
+            : attr.co_optimized_score - attr.baseline_score,
+        )}
         {synergy !== null && !noHarness ? `, ${Math.abs(Math.round(synergy * 1000) / 10)} points ${synergy >= 0 ? "more" : "less"} than the better of those two` : ""}. Each is the success rate on the same held-back tasks, against where it started
         {left > 0 ? `; ${plural(left, "task")} where some version had no try that could be scored on this computer ${left === 1 ? "is" : "are"} left out of all of them` : ""}.
       </p>
@@ -742,6 +753,79 @@ function harnessFacts(verdict: HarnessVerdictSummary): [string, string][] {
   }
   return rows;
 }
+/** Non-causal transforms that do not support causal Chat or GGUF text-generation export. */
+const NON_CAUSAL_TRANSFORMS = new Set(["embed", "rerank", "reward", "decision", "router"]);
+
+interface SpecialistMetricTile {
+  key: string;
+  label: string;
+  value: string;
+  note?: string;
+}
+
+/** Extract calibrated decision/router specialist summary metrics from job summary or verified receipt. */
+function readSpecialistMetrics(
+  job: JobSummary,
+  receipt: Record<string, unknown> | null,
+  held: Record<string, unknown> | null,
+): SpecialistMetricTile[] {
+  const recJob = job as unknown as Record<string, unknown>;
+  const sources: Record<string, unknown>[] = [];
+  const pushObj = (candidate: unknown) => {
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      sources.push(candidate as Record<string, unknown>);
+    }
+  };
+  pushObj(recJob.specialist);
+  pushObj(recJob.specialist_summary);
+  pushObj(recJob.training_summary);
+  pushObj(recJob);
+  if (receipt) {
+    pushObj(receipt.specialist);
+    pushObj(receipt.decision);
+    pushObj(receipt.router);
+    pushObj(receipt.eval_report);
+    pushObj(receipt.training);
+  }
+  if (held) {
+    pushObj(held.specialist_metrics);
+    pushObj(held.decision_metrics);
+    pushObj(held.router_metrics);
+    pushObj(held.calibrated);
+    pushObj(held.router);
+    pushObj(held);
+  }
+
+  const pickNum = (key: string): number | null => {
+    for (const src of sources) {
+      const v = finite(src[key]);
+      if (v !== null) return v;
+    }
+    return null;
+  };
+
+  const pct = (v: number): string => (v >= 0 && v <= 1 ? share(v) : `${formatNumber(v)}%`);
+
+  const specs: { key: string; label: string; fmt: (v: number) => string; note?: string }[] = [
+    { key: "cost_savings_pct", label: "Cost savings", fmt: (v) => `${formatNumber(v)}%`, note: "vs. fallback model" },
+    { key: "quality_drop", label: "Quality drop", fmt: (v) => formatNumber(v), note: "vs. fallback (lower is better)" },
+    { key: "offload_rate", label: "Offload rate", fmt: pct, note: "routed to cheaper models" },
+    { key: "accuracy", label: "Accuracy", fmt: pct },
+    { key: "macro_f1", label: "Macro F1", fmt: (v) => formatNumber(v) },
+    { key: "brier", label: "Brier score", fmt: (v) => formatNumber(v), note: "lower is better" },
+    { key: "ece", label: "ECE", fmt: (v) => formatNumber(v), note: "calibration error (lower is better)" },
+  ];
+
+  const tiles: SpecialistMetricTile[] = [];
+  for (const spec of specs) {
+    const num = pickNum(spec.key);
+    if (num !== null) {
+      tiles.push({ key: spec.key, label: spec.label, value: spec.fmt(num), note: spec.note });
+    }
+  }
+  return tiles;
+}
+
 export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const { client, jobs, go, trainAgain, everySetting } = useApp();
   const reading = readRun(job);
@@ -778,7 +862,8 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
       ? String((receipt!.run as Record<string, unknown>).transform)
       : null) ??
     (typeof req.goal === "string" ? req.goal : null);
-  const canChat = reading.hasModel && !["embed", "rerank", "reward"].includes(runTransform ?? "");
+  const isNonCausal = NON_CAUSAL_TRANSFORMS.has(runTransform ?? "");
+  const canChat = reading.hasModel && !isNonCausal;
 
   usePrimary(canChat ? "Open in Chat" : null, () => go({ to: "run", jobId: job.id, stage: "chat" }));
 
@@ -790,6 +875,9 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const found = Array.isArray(search?.plain) ? (search!.plain as string[]) : null;
   const problems = ((receipt ?? search)?.integrity_problems as string[] | undefined) ?? [];
   const unverified = reading.unverified || problems.length > 0;
+  const canCausalExport =
+    !unverified &&
+    (reading.hasHarnessArtifact || (reading.hasModel && !isNonCausal));
   const held = (!unverified && receipt?.heldout ? receipt.heldout : null) as Record<string, unknown> | null;
   const counts = unverified ? null : reading.counts;
   const harnessVerdict = !unverified ? (job.harness_verdict ?? null) : null;
@@ -816,6 +904,10 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const integrityAudit = useMemo(() => (unverified ? null : readIntegrityAudit(receipt)), [unverified, receipt]);
   const compression = useMemo(() => (unverified ? null : readBitsPerByte(receipt)), [unverified, receipt]);
   const subgroups = useMemo(() => (unverified ? [] : readSubgroups(receipt, held)), [unverified, receipt, held]);
+  const specialistMetrics = useMemo(
+    () => (unverified ? [] : readSpecialistMetrics(job, receipt, held)),
+    [unverified, job, receipt, held],
+  );
   /** The run's answers failed their check: its counts are never called better here. */
   const answersBad = reading.outcome === "generation_warning";
 
@@ -999,13 +1091,15 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
               Train Again
             </button>
           )}
-          {(reading.hasModel || reading.hasHarnessArtifact) && !unverified && (
+          {(canCausalExport || reading.hasHarnessArtifact) && (
             <button type="button" className="btn" onClick={() => go({ to: "run", jobId: job.id, stage: "export" })}>
-              {reading.artifactKind === "harness_patch"
-                ? "Export Harness Patch"
-                : reading.artifactKind === "bundle"
-                  ? "Export Bundle"
-                  : "Export Model"}
+              {unverified
+                ? "Inspect Integrity"
+                : reading.artifactKind === "harness_patch"
+                  ? "Export Harness Patch"
+                  : reading.artifactKind === "bundle"
+                    ? "Export Bundle"
+                    : "Export Model"}
             </button>
           )}
         </div>
@@ -1121,6 +1215,17 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         )}
 
         {!unverified && check && <AnswerTiles check={check} />}
+        {!unverified && specialistMetrics.length > 0 && (
+          <div className="stats" aria-label="Specialist metrics">
+            {specialistMetrics.map((m) => (
+              <div key={m.key} className="stat">
+                <div className="stat-label">{m.label}</div>
+                <div className="stat-value">{m.value}</div>
+                {m.note && <div className="stat-note">{m.note}</div>}
+              </div>
+            ))}
+          </div>
+        )}
         {!unverified && precision.note && <p className="verdict-prose muted">{precision.note}</p>}
         {!unverified && canary && (
           <div
@@ -1187,7 +1292,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
 
       {!unverified && reading.phase === "ended" && (
         <div className="folds">
-          {(held || gate || harnessVerdict || integrityAudit || compression || subgroups.length > 0 || (everySetting && splitDigests) || testReads !== null) && (
+          {(held || gate || harnessVerdict || integrityAudit || compression || subgroups.length > 0 || specialistMetrics.length > 0 || (everySetting && splitDigests) || testReads !== null) && (
             <details className="fold">
               <summary>
                 <IconChevronRight size={13} className="fold-caret" />
@@ -1298,6 +1403,16 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                     </dd>
                   </div>
                 )}
+                {specialistMetrics.length > 0 &&
+                  specialistMetrics.map((m) => (
+                    <div key={`fact-${m.key}`} className="facts-row">
+                      <dt>{m.label}</dt>
+                      <dd>
+                        {m.value}
+                        {m.note ? ` (${m.note})` : ""}
+                      </dd>
+                    </div>
+                  ))}
                 {tails && tails.worse !== null && (
                   <div className="facts-row">
                     <dt>Worse by chance</dt>

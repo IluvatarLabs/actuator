@@ -20,6 +20,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import hashlib
+import heapq
 import hmac
 import importlib.util
 import ipaddress
@@ -39,7 +40,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from contextlib import suppress
 from http import cookies
 from importlib import resources
@@ -68,6 +69,14 @@ from actuator.server.chat import (
     validate_chat_steering,
     validate_thread_id,
 )
+from actuator.server.corpus import (
+    collect_secret_values,
+    draft_vibe_corpus,
+    normalize_corpus_pull_request,
+    preview_vibe_corpus,
+    sanitize_secret_text,
+    validate_concept_spec_yaml,
+)
 from actuator.server.describe import draft_vibe_recipe, save_template_yaml
 from actuator.server.exports import RUN_GGUF, export_options, export_quality
 from actuator.server.jobs import (
@@ -92,7 +101,7 @@ from actuator.server.jobs import (
 )
 from actuator.server.learned import WAIT as LEARN_WAIT
 from actuator.server.learned import Learned
-from actuator.server.summary import gate_words, summarize, verified
+from actuator.server.summary import gate_words, summarize, verified, verify_harness_patch_dir
 
 try:
     from fastapi import Request, UploadFile
@@ -767,6 +776,16 @@ def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
     written = report / "recipe.yaml"
     if not written.is_file():
         written = report / "pipeline.yaml"
+    if not written.is_file() and job.get("kind") in ("recipe", "pipeline"):
+        job_dir = refusal_file.parent
+        pasted = job_dir / "source.yaml"
+        if (
+            not pasted.is_symlink()
+            and pasted.is_file()
+            and pasted.resolve().parent == job_dir.resolve()
+            and pasted.stat().st_size <= _MAX_VALIDATE_SOURCE_YAML_BYTES
+        ):
+            written = pasted
     recipe = written.read_text(encoding="utf-8") if written.is_file() else None
     from actuator.server.summary import pipeline_plan, quantized
 
@@ -1159,7 +1178,7 @@ def _catalog_hardware_info(yaml_path: str | None) -> tuple[bool, str | None]:
                 {
                     "cuda_harness_grpo_requires_cuda",
                     "hardware_kernel_unsupported",
-                    "multi_gpu_distill_requires_cuda",
+                    "multi_gpu_distill_requires_two_gpus",
                 }
             )
             if machine.kind != "cuda" and any(f.code in cuda_codes for f in report.incompatible):
@@ -1177,6 +1196,456 @@ def _catalog_hardware_info(yaml_path: str | None) -> tuple[bool, str | None]:
         return True, None
     note = recipe_hardware_requirement(raw)
     return (note is None), note
+
+
+def _extract_pipeline_doc(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the structured ``steps:`` pipeline payload returned by ``GET /v0/recipes`` and
+    ``POST /v0/validate`` (preserving ``step.recipe`` and ``step.inputs`` cleanly)."""
+    raw_steps = raw.get("steps")
+    steps_out: list[dict[str, Any]] = []
+    if isinstance(raw_steps, list):
+        for item in raw_steps:
+            if not isinstance(item, Mapping):
+                continue
+            step_dict: dict[str, Any] = {
+                "id": str(item.get("id") or ""),
+                "kind": str(item.get("kind") or ""),
+                "enabled": item.get("enabled") is not False,
+                "inputs": dict(item["inputs"]) if isinstance(item.get("inputs"), Mapping) else {},
+                "config": dict(item["config"]) if isinstance(item.get("config"), Mapping) else {},
+            }
+            if isinstance(item.get("recipe"), Mapping):
+                step_dict["recipe"] = dict(item["recipe"])
+            if item.get("allow_degraded") is True:
+                step_dict["allow_degraded"] = True
+            if isinstance(item.get("acl_scope"), str) and item["acl_scope"].strip():
+                step_dict["acl_scope"] = item["acl_scope"].strip()
+            steps_out.append(step_dict)
+    raw_hv = raw.get("harness_versions")
+    harness_versions = (
+        {str(k): str(v) for k, v in raw_hv.items()}
+        if isinstance(raw_hv, Mapping) and raw_hv
+        else {}
+    )
+    out: dict[str, Any] = {
+        "model": raw.get("model") if isinstance(raw.get("model"), str) else None,
+        "harness": raw.get("harness") if isinstance(raw.get("harness"), str) else None,
+        "harness_versions": harness_versions,
+        "acl_scope": str(raw.get("acl_scope") or "org"),
+        "deliver": raw.get("deliver") if isinstance(raw.get("deliver"), str) else None,
+        "steps": steps_out,
+    }
+    raw_run = raw.get("run")
+    if isinstance(raw_run, Mapping) and raw_run:
+        out["run"] = dict(raw_run)
+    raw_report = raw.get("report")
+    if isinstance(raw_report, str) and raw_report.strip():
+        out["report"] = raw_report.strip()
+    return out
+
+
+def _catalog_steps(yaml_path: str | None) -> dict[str, Any] | None:
+    """Hydrated modular ``steps:`` pipeline payload for a catalog recipe YAML, or ``None`` for
+    single-stage training recipes and linear ``stages:`` recipes."""
+    if not yaml_path:
+        return None
+    import yaml
+
+    from actuator.recipes import sequence
+
+    try:
+        raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    if (
+        not isinstance(raw, Mapping)
+        or sequence.is_pipeline_document(raw)
+        or not isinstance(raw.get("steps"), list)
+    ):
+        return None
+    return _extract_pipeline_doc(raw)
+
+
+_STANDALONE_ONLY_PIPELINE_KINDS: frozenset[str] = frozenset(
+    {"eval_heldout", "merge_base", "mergekit"}
+)
+
+_PIPELINE_STAGE_META: dict[int, tuple[str, str]] = {
+    0: (
+        "Prep & Data",
+        "Task synthesis, verifier hygiene, ACL filtering, company knowledge, and split qualification.",
+    ),
+    1: (
+        "Train & Refine",
+        "Model training, self-distillation, trace repair, and harness optimization.",
+    ),
+    2: (
+        "Behavioral Surgery",
+        "Directional refusal or topic surgery (locked behind Settings -> For Experts).",
+    ),
+    3: (
+        "Compose",
+        "Combine multiple trained LoRA adapters into one adapter.",
+    ),
+    7: (
+        "Verify & Deliver",
+        "Paired held-back evaluation, artifact export, and coupled delivery bundling.",
+    ),
+}
+
+_PIPELINE_BLOCK_ORDER: dict[str, int] = {
+    "task_synth": 0,
+    "verifier_hygiene": 1,
+    "qualify": 2,
+    "acl_filter": 3,
+    "company_brain": 4,
+    "sft": 10,
+    "dpo": 11,
+    "kto": 12,
+    "orpo": 13,
+    "grpo": 14,
+    "reward": 15,
+    "distill": 16,
+    "sdft": 17,
+    "sdpo": 18,
+    "mopd": 19,
+    "harness_adapter": 20,
+    "harness_refine": 21,
+    "coopt": 22,
+    "trace_repair": 23,
+    "trace_sft": 24,
+    "skillopt_sleep": 25,
+    "abliterate": 30,
+    "lora_soup": 40,
+    "super_adapter": 41,
+    "eval_harness": 70,
+    "export": 71,
+    "bundle": 72,
+}
+
+_PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
+    "task_synth": {
+        "label": "Task Synthesis",
+        "description": "Turn operational agent traces into self-contained Harbor tasks with anti-cheat verification.",
+        "default_config": {
+            "verify_mode": "static",
+            "families": ["repair", "build", "extend"],
+            "max_mutants": 12,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["traces"],
+        "outputs_hint": ["synthesized_tasks ($task_synth)"],
+    },
+    "verifier_hygiene": {
+        "label": "Verifier Hygiene",
+        "description": "Screen task verifiers with reference and negative controls, quarantining broken checks.",
+        "default_config": {"sandbox": "docker", "timeout_sec": 120},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["harbor dataset or $task_synth"],
+        "outputs_hint": ["quarantine_report"],
+    },
+    "qualify": {
+        "label": "Qualify Split",
+        "description": "Probe the starting model and build family-stratified train, tuning, and untouched test splits.",
+        "default_config": {
+            "k_attempts": 3,
+            "train_fraction": 0.6,
+            "dev_fraction": 0.2,
+            "test_fraction": 0.2,
+            "sandbox": "docker",
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["quarantine_report"],
+        "outputs_hint": ["qualified_split"],
+    },
+    "acl_filter": {
+        "label": "ACL Filter",
+        "description": "Enforce access-control scopes and weight-eligibility rules before training data enters weights.",
+        "default_config": {"target_acl_scope": "org", "mode": "brightendata"},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["acl_filtered_dataset ($acl_filter)"],
+    },
+    "company_brain": {
+        "label": "Company Brain",
+        "description": "Keep volatile or restricted facts in retrieval while exporting cleared workflows and skill cards.",
+        "default_config": {
+            "mode": "brightendata",
+            "target_acl_scope": "org:public",
+            "scrub_secrets": True,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["source"],
+        "outputs_hint": ["company_brain_dataset ($company_brain)", "skill_cards ($company_brain_skills)"],
+    },
+    "sft": {
+        "label": "Supervised Fine-Tuning (SFT)",
+        "description": "Train a LoRA or full model on prompt-response examples.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset ($company_brain or $acl_filter)"],
+        "outputs_hint": ["adapter"],
+    },
+    "dpo": {
+        "label": "Preference Tuning (DPO)",
+        "description": "Optimize model preferences from chosen and rejected answer pairs.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "kto": {
+        "label": "Binary Preference (KTO)",
+        "description": "Train from thumbs-up and thumbs-down binary feedback examples.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "orpo": {
+        "label": "Odds-Ratio Tuning (ORPO)",
+        "description": "Single-pass preference alignment without a separate reference model.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "grpo": {
+        "label": "Reinforcement Learning (GRPO)",
+        "description": "Train with group-relative rewards against verifiable environments or rubrics.",
+        "default_config": {},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["dataset or qualified_split"],
+        "outputs_hint": ["adapter"],
+    },
+    "reward": {
+        "label": "Reward Model",
+        "description": "Train a scalar reward model from preference pairs.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "distill": {
+        "label": "Teacher Distillation",
+        "description": "Transfer knowledge from a larger teacher model into a smaller student.",
+        "default_config": {"temperature": 1.0},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "sdft": {
+        "label": "Self-Distillation (SDFT)",
+        "description": "On-policy self-distillation using the frozen base model and optional SKALD skill cards.",
+        "default_config": {"teacher_model_kind": "base", "skald_enabled": False},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["dataset ($company_brain)", "skill_cards ($company_brain_skills)"],
+        "outputs_hint": ["adapter"],
+    },
+    "sdpo": {
+        "label": "Self-Distilled RL (SDPO)",
+        "description": "Combine verified rollouts with on-policy self-distillation from environment feedback.",
+        "default_config": {"teacher_model_kind": "base", "include_environment_feedback": True},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["qualified_split or dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "mopd": {
+        "label": "Multi-Teacher Distillation (MOPD)",
+        "description": "On-policy distillation across multiple specialist teacher models.",
+        "default_config": {"teacher_temperature": 1.0, "async_distill": True},
+        "requires_cuda_gpus": 2,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["adapter"],
+    },
+    "decision": {
+        "label": "Decision Classifier",
+        "description": "Train a calibrated binary or multi-class decision head over a frozen model.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["decision_model"],
+    },
+    "router": {
+        "label": "Model Router",
+        "description": "Train a cost-quality router head that picks the best candidate model per prompt.",
+        "default_config": {},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["router_model"],
+    },
+    "harness_adapter": {
+        "label": "Harness Adapter RL",
+        "description": "Train a LoRA adapter inside a pinned agent harness (or locally on Apple Silicon MLX).",
+        "default_config": {"harness": "pi", "sandbox": "docker", "token_weight_mode": "uniform"},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["qualified_split", "harness_patch (optional)"],
+        "outputs_hint": ["adapter"],
+    },
+    "harness_refine": {
+        "label": "Harness Refinement",
+        "description": "Improve agent prompts, skills, and tool rules with GEPA or SkillOpt while weights stay frozen.",
+        "default_config": {
+            "engine": "gepa",
+            "harness": "pi",
+            "weights_frozen": True,
+            "sandbox": "docker",
+            "semantic_floor": True,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["qualified_split"],
+        "outputs_hint": ["harness_patch"],
+    },
+    "coopt": {
+        "label": "Alternating Co-Optimization",
+        "description": "Alternate between training model weights and improving the agent harness with matched-budget attribution.",
+        "default_config": {
+            "schedule": "alternating",
+            "harness_engine": "gepa",
+            "harness": "pi",
+            "cycles": 2,
+            "sandbox": "docker",
+            "run_matched_budget_arm": True,
+            "semantic_floor": True,
+        },
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["qualified_split"],
+        "outputs_hint": ["adapter", "harness_patch"],
+    },
+    "trace_repair": {
+        "label": "Trace Repair",
+        "description": "Rewrite failed operational agent traces into clean, weight-eligible training trajectories.",
+        "default_config": {
+            "trace_format": "auto",
+            "verification_mode": "unverified_offline",
+            "require_weight_eligible": True,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["traces"],
+        "outputs_hint": ["traces"],
+    },
+    "trace_sft": {
+        "label": "Trace SFT",
+        "description": "Fine-tune a LoRA adapter directly on cleaned operational or repaired agent traces.",
+        "default_config": {"require_weight_eligible": True},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["traces"],
+        "outputs_hint": ["adapter"],
+    },
+    "skillopt_sleep": {
+        "label": "Offline SkillOpt-Sleep",
+        "description": "Cluster offline agent failure traces into bounded reusable markdown skills without Docker.",
+        "default_config": {
+            "trace_format": "auto",
+            "proposal_only": True,
+            "semantic_floor": True,
+            "editable_paths": ["skills"],
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["traces", "qualified_split (optional)"],
+        "outputs_hint": ["harness_patch"],
+    },
+    "abliterate": {
+        "label": "Refusal / Topic Surgery",
+        "description": "Apply directional refusal or topic surgery to model weights (requires Settings -> For Experts unlock).",
+        "default_config": {},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["model or adapter"],
+        "outputs_hint": ["merged"],
+    },
+    "lora_soup": {
+        "label": "LoRA Soup",
+        "description": "Combine multiple compatible LoRA adapters via exact concatenation (cat) or SVD projection (svd).",
+        "default_config": {"method": "cat"},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["adapter_a", "adapter_b"],
+        "outputs_hint": ["adapter"],
+    },
+    "super_adapter": {
+        "label": "Super-Adapter",
+        "description": "Compose per-harness LoRA adapters into one shared multi-harness adapter.",
+        "default_config": {"method": "cat", "tune_weights_on_dev": False},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["adapter_a", "adapter_b", "qualified_split (optional)"],
+        "outputs_hint": ["adapter"],
+    },
+    "eval_harness": {
+        "label": "Paired Harness Evaluation",
+        "description": "Score the base and candidate model/harness side by side on untouched held-back tasks.",
+        "default_config": {"k_attempts": 3, "sandbox": "docker", "effort_frontier": "off"},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["qualified_split", "adapter (optional)", "harness_patch (optional)"],
+        "outputs_hint": ["verdict"],
+    },
+    "export": {
+        "label": "Export Artifact",
+        "description": "Package the trained adapter or merged model for local runtimes or sharing.",
+        "default_config": {"format": "adapter"},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["adapter"],
+        "outputs_hint": ["adapter", "merged"],
+    },
+    "bundle": {
+        "label": "Delivery Bundle",
+        "description": "Seal the adapter, harness changes, verifier manifest, verdict, and receipt with SHA-256 digests.",
+        "default_config": {"format": "bundle", "include_verifiers_manifest": True},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["adapter (optional)", "harness_patch (optional)", "verdict (optional)"],
+        "outputs_hint": ["bundle"],
+    },
+}
+
+
+def _pipeline_blocks_payload() -> dict[str, Any]:
+    """Compute the authoritative executable ``steps:`` block palette dynamically from
+    ``actuator.recipes.stages.EXECUTABLE_BLOCK_KINDS`` excluding standalone-only CLI blocks."""
+    from actuator.recipes.stages import (
+        AGENT_TASK_STEP_KINDS,
+        ALLOWED_STEP_CONFIG_KEYS,
+        CANONICAL_STAGE_INDEX,
+        EXECUTABLE_BLOCK_KINDS,
+        TRAINING_RECIPE_KINDS,
+    )
+
+    available_kinds = sorted(
+        EXECUTABLE_BLOCK_KINDS - _STANDALONE_ONLY_PIPELINE_KINDS,
+        key=lambda k: (CANONICAL_STAGE_INDEX.get(k, 99), _PIPELINE_BLOCK_ORDER.get(k, 999), k),
+    )
+    blocks: list[dict[str, Any]] = []
+    seen_stages: set[int] = set()
+    for kind in available_kinds:
+        stage_index = int(CANONICAL_STAGE_INDEX[kind])
+        seen_stages.add(stage_index)
+        stage_label, _ = _PIPELINE_STAGE_META.get(
+            stage_index, (f"Stage {stage_index}", "")
+        )
+        meta = _PIPELINE_BLOCK_META.get(kind, {})
+        blocks.append(
+            {
+                "kind": kind,
+                "label": str(meta.get("label") or kind.replace("_", " ").title()),
+                "description": str(meta.get("description") or f"Execute the {kind} pipeline step."),
+                "stage_index": stage_index,
+                "stage_label": stage_label,
+                "allowed_config_keys": sorted(ALLOWED_STEP_CONFIG_KEYS.get(kind, ())),
+                "default_config": dict(meta.get("default_config") or {}),
+                "requires_recipe": kind in TRAINING_RECIPE_KINDS,
+                "requires_expert_abliteration": kind == "abliterate",
+                "requires_linux_docker": kind in AGENT_TASK_STEP_KINDS,
+                "requires_cuda_gpus": int(meta.get("requires_cuda_gpus", 0)),
+                "inputs_hint": list(meta.get("inputs_hint") or ()),
+                "outputs_hint": list(meta.get("outputs_hint") or ()),
+            }
+        )
+    stages = [
+        {
+            "index": idx,
+            "label": _PIPELINE_STAGE_META.get(idx, (f"Stage {idx}", ""))[0],
+            "description": _PIPELINE_STAGE_META.get(idx, (f"Stage {idx}", ""))[1],
+        }
+        for idx in sorted(seen_stages)
+    ]
+    return {"blocks": blocks, "stages": stages}
 
 
 def _catalog_stages(yaml_path: str | None) -> list[dict[str, Any]] | None:
@@ -1337,8 +1806,18 @@ def _resolve_review_dataset(
         if not job_dir.is_symlink() and job_dir.is_dir():
             resolved_job_dir = job_dir.resolve()
             if resolved_job_dir.is_relative_to(root_resolved) and resolved_job_dir.parent == root_resolved:
-                for rel_name in ("report/generated.jsonl", "report/kept.jsonl", "generated.jsonl", "source.jsonl"):
+                for rel_name in (
+                    "corpus/train.jsonl",
+                    "corpus/corpus.jsonl",
+                    "corpus/heldout.jsonl",
+                    "report/generated.jsonl",
+                    "report/kept.jsonl",
+                    "generated.jsonl",
+                    "source.jsonl",
+                ):
                     cand = resolved_job_dir / rel_name
+                    if cand.parent != resolved_job_dir and cand.parent.is_symlink():
+                        continue
                     if cand.is_file() and not cand.is_symlink():
                         resolved_cand = cand.resolve()
                         if resolved_cand.is_relative_to(resolved_job_dir):
@@ -1621,16 +2100,21 @@ def _harness_preset(yaml_path: str | None) -> dict[str, Any] | None:
 
 def _with_reflection(doc: dict[str, Any], model: Any, base: Any) -> dict[str, Any]:
     """``doc`` with a recipe job's ``reflection_model`` / ``reflection_api_base`` applied to its
-    ``harness_refine`` and ``coopt`` steps, as ``actuator run`` applies the flags
-    (``cli._main._apply_pipeline_reflection_overrides``): a model named alone drops the step's own
-    server address."""
+    ``harness_refine``, ``coopt``, ``trace_repair``, and ``skillopt_sleep`` steps, as
+    ``actuator run`` applies the flags (``cli._main._apply_pipeline_reflection_overrides``): a
+    model named alone drops the step's own server address."""
     refl_m = model.strip() if isinstance(model, str) and model.strip() else None
     refl_b = base.strip() if isinstance(base, str) and base.strip() else None
     if not (refl_m or refl_b) or not isinstance(doc.get("steps"), list):
         return doc
     steps: list[Any] = []
     for step in doc["steps"]:
-        if isinstance(step, dict) and step.get("kind") in ("harness_refine", "coopt"):
+        if isinstance(step, dict) and step.get("kind") in (
+            "harness_refine",
+            "coopt",
+            "trace_repair",
+            "skillopt_sleep",
+        ):
             cfg = dict(step.get("config") or {}) if isinstance(step.get("config") or {}, dict) else {}
             if refl_m:
                 cfg["reflection_model"] = refl_m
@@ -1709,13 +2193,542 @@ def _merge_compat_reports(
     return merged
 
 
+_INTRA_STAGE_ORDER_RANK: dict[str, int] = {
+    "task_synth": 0,
+    "acl_filter": 1,
+    "company_brain": 1,
+    "verifier_hygiene": 2,
+    "qualify": 3,
+    "trace_repair": 10,
+    "trace_sft": 20,
+    "eval_harness": 10,
+    "export": 20,
+    "bundle": 90,
+}
+
+_FIXABLE_ORDER_CODES: frozenset[str] = frozenset(
+    {
+        "stage_order_violation",
+        "surgery_after_quantize",
+        "rotate_after_quantize",
+        "draft_head_not_last",
+    }
+)
+
+
+def _step_uses_raw_placeholder(step: Mapping[str, Any], placeholder: str) -> bool:
+    cfg = step.get("config") if isinstance(step.get("config"), Mapping) else {}
+    body = step.get("recipe") if isinstance(step.get("recipe"), Mapping) else {}
+    transform = body.get("transform") if isinstance(body.get("transform"), Mapping) else {}
+    for src in (cfg, transform, body):
+        for key in ("environment", "dataset", "source", "tasks"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip() == placeholder:
+                return True
+    return False
+
+
+def _step_uses_raw_company_brain_skills(step: Mapping[str, Any]) -> bool:
+    cfg = step.get("config") if isinstance(step.get("config"), Mapping) else {}
+    body = step.get("recipe") if isinstance(step.get("recipe"), Mapping) else {}
+    transform = body.get("transform") if isinstance(body.get("transform"), Mapping) else {}
+    for src in (cfg, transform, body):
+        for key in ("skald_skill_cards_dir", "skill_cards_dir"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip() == "$company_brain_skills":
+                return True
+    skald_enabled = bool(cfg.get("skald_enabled") or transform.get("skald_enabled"))
+    explicit_dir = (
+        cfg.get("skald_skill_cards_dir")
+        or cfg.get("skill_cards_dir")
+        or transform.get("skald_skill_cards_dir")
+    )
+    return skald_enabled and not explicit_dir and _step_uses_raw_placeholder(step, "$company_brain")
+
+
+def _analyze_pipeline_order(parsed_yaml: Mapping[str, Any]) -> dict[str, Any]:
+    """Analyze ``steps:`` ordering before ``PipelineRecipe._validate_graph`` throws.
+
+    Detects forward ``from_step`` references, unknown/disabled ``from_step`` targets, placeholder
+    order inversions (``$task_synth``, ``$acl_filter``, ``$company_brain``,
+    ``$company_brain_skills``), and dependency cycles; computes ``suggested_order`` via Kahn's
+    topological sort breaking ties by ``(CANONICAL_STAGE_INDEX[kind], intra_stage_rank,
+    original_index)``.
+    """
+    from actuator.recipes.stages import CANONICAL_STAGE_INDEX, CompatFinding
+
+    raw_steps = parsed_yaml.get("steps")
+    if not isinstance(raw_steps, list):
+        return {
+            "findings": [],
+            "has_forward_ref": False,
+            "has_placeholder_inversion": False,
+            "has_cycle": False,
+            "has_unknown_ref": False,
+            "suggested_order": None,
+            "candidate_order": None,
+            "forward_pairs": set(),
+            "replaced_placeholder_keys": set(),
+        }
+
+    step_dicts = [s for s in raw_steps if isinstance(s, Mapping)]
+    all_ids = [str(s.get("id") or "").strip() for s in step_dicts]
+    if not all_ids or any(not sid for sid in all_ids) or len(set(all_ids)) != len(all_ids):
+        return {
+            "findings": [],
+            "has_forward_ref": False,
+            "has_placeholder_inversion": False,
+            "has_cycle": False,
+            "has_unknown_ref": False,
+            "suggested_order": None,
+            "candidate_order": None,
+            "forward_pairs": set(),
+            "replaced_placeholder_keys": set(),
+        }
+
+    all_id_set = set(all_ids)
+    enabled_steps = [s for s in step_dicts if s.get("enabled") is not False]
+    enabled_ids = [str(s.get("id") or "").strip() for s in enabled_steps]
+    pos_by_id = {sid: idx for idx, sid in enumerate(enabled_ids)}
+    kind_by_id = {str(s.get("id") or "").strip(): str(s.get("kind") or "").strip() for s in enabled_steps}
+
+    adj: dict[str, set[str]] = {sid: set() for sid in enabled_ids}
+    indeg: dict[str, int] = dict.fromkeys(enabled_ids, 0)
+
+    def _add_edge(u: str, v: str) -> None:
+        if u in adj and v in adj and v not in adj[u]:
+            adj[u].add(v)
+            indeg[v] += 1
+
+    findings: list[CompatFinding] = []
+    has_forward_ref = False
+    has_placeholder_inversion = False
+    has_unknown_ref = False
+    forward_pairs: set[tuple[str, str]] = set()
+    replaced_placeholder_keys: set[tuple[str, str]] = set()
+
+    # 1. Explicit `from_step` dependency edges & forward/unknown/disabled checks.
+    for step in enabled_steps:
+        sid = str(step.get("id") or "").strip()
+        skind = kind_by_id[sid] or "step"
+        inputs = step.get("inputs")
+        if not isinstance(inputs, Mapping):
+            continue
+        for ref in inputs.values():
+            if not isinstance(ref, Mapping) or "from_step" not in ref:
+                continue
+            dep_id = str(ref.get("from_step") or "").strip()
+            if not dep_id:
+                continue
+            if dep_id not in all_id_set:
+                has_unknown_ref = True
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="unknown_step_reference",
+                        block_a=skind,
+                        block_b="pipeline",
+                        stage_ids=(sid,),
+                        message=f"Step {sid!r} ({skind}) references unknown step {dep_id!r}.",
+                        remedy="Point from_step at an existing step ID in this pipeline.",
+                    )
+                )
+                continue
+            if dep_id not in pos_by_id:
+                has_unknown_ref = True
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="disabled_step_reference",
+                        block_a=skind,
+                        block_b="pipeline",
+                        stage_ids=(sid, dep_id),
+                        message=f"Step {sid!r} ({skind}) references disabled step {dep_id!r}.",
+                        remedy=f"Enable step {dep_id!r} or remove the reference from {sid!r}.",
+                    )
+                )
+                continue
+            _add_edge(dep_id, sid)
+            if pos_by_id[dep_id] > pos_by_id[sid]:
+                has_forward_ref = True
+                forward_pairs.add((sid, dep_id))
+                dkind = kind_by_id[dep_id] or "step"
+                findings.append(
+                    CompatFinding(
+                        level="ordered",
+                        code="forward_step_reference",
+                        block_a=skind,
+                        block_b=dkind,
+                        stage_ids=(sid, dep_id),
+                        message=(
+                            f"Step {sid!r} ({skind}) references {dep_id!r} ({dkind}), "
+                            "which is placed below it."
+                        ),
+                        remedy=f"Move {dep_id!r} ahead of {sid!r}, or click Fix Order Automatically.",
+                        spec_label="Ordered",
+                    )
+                )
+
+    # 2. Placeholder dependency edges & order-inversion checks.
+    producers_by_kind: dict[str, list[str]] = {}
+    for sid in enabled_ids:
+        producers_by_kind.setdefault(kind_by_id[sid], []).append(sid)
+
+    placeholder_rules = (
+        ("$task_synth", "task_synth", "task_synth_order", lambda s: _step_uses_raw_placeholder(s, "$task_synth")),
+        ("$acl_filter", "acl_filter", "acl_filter_order", lambda s: _step_uses_raw_placeholder(s, "$acl_filter")),
+        ("$company_brain", "company_brain", "company_brain_order", lambda s: _step_uses_raw_placeholder(s, "$company_brain")),
+        ("$company_brain_skills", "company_brain", "company_brain_skills_order", _step_uses_raw_company_brain_skills),
+    )
+    for step in enabled_steps:
+        sid = str(step.get("id") or "").strip()
+        skind = kind_by_id[sid] or "step"
+        for token, prod_kind, code, predicate in placeholder_rules:
+            if not predicate(step):
+                continue
+            prod_ids = [pid for pid in producers_by_kind.get(prod_kind, ()) if pid != sid]
+            if not prod_ids:
+                continue
+            for pid in prod_ids:
+                _add_edge(pid, sid)
+            if not any(pos_by_id[pid] < pos_by_id[sid] for pid in prod_ids):
+                has_placeholder_inversion = True
+                replaced_placeholder_keys.add((sid, code))
+                first_prod = prod_ids[0]
+                findings.append(
+                    CompatFinding(
+                        level="ordered",
+                        code=code,
+                        block_a=skind,
+                        block_b=prod_kind,
+                        stage_ids=(sid, first_prod),
+                        message=(
+                            f"Step {sid!r} ({skind}) consumes {token!r}, which is produced by "
+                            f"{first_prod!r} ({prod_kind}) placed below it."
+                        ),
+                        remedy=f"Move {first_prod!r} ahead of {sid!r}, or click Fix Order Automatically.",
+                        spec_label="Ordered",
+                    )
+                )
+
+    # 3. Canonical intra-stage sub-order edges:
+    #    Stage 0: task_synth -> verifier_hygiene -> qualify
+    #    Stage 1: trace_repair -> trace_sft
+    #    Stage 7: eval_harness / export -> bundle
+    suborder_pairs: tuple[tuple[str, str], ...] = (
+        ("task_synth", "verifier_hygiene"),
+        ("task_synth", "qualify"),
+        ("verifier_hygiene", "qualify"),
+        ("trace_repair", "trace_sft"),
+        ("eval_harness", "bundle"),
+        ("export", "bundle"),
+    )
+    for earlier_kind, later_kind in suborder_pairs:
+        for u in producers_by_kind.get(earlier_kind, ()):
+            for v in producers_by_kind.get(later_kind, ()):
+                if u != v:
+                    _add_edge(u, v)
+
+    # 4. Kahn's topological sort breaking ties by (CANONICAL_STAGE_INDEX[kind], intra_stage_rank, original_index).
+    def _heap_key(sid: str) -> tuple[int, int, int, str]:
+        kind = kind_by_id[sid]
+        return (
+            int(CANONICAL_STAGE_INDEX.get(kind, 99)),
+            int(_INTRA_STAGE_ORDER_RANK.get(kind, 50)),
+            pos_by_id[sid],
+            sid,
+        )
+
+    heap: list[tuple[int, int, int, str]] = [
+        _heap_key(sid) for sid in enabled_ids if indeg[sid] == 0
+    ]
+    heapq.heapify(heap)
+    sorted_enabled: list[str] = []
+    while heap:
+        _, _, _, cur = heapq.heappop(heap)
+        sorted_enabled.append(cur)
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                heapq.heappush(heap, _heap_key(nxt))
+
+    has_cycle = len(sorted_enabled) < len(enabled_ids)
+    candidate_order: list[str] | None = None
+    suggested_order: list[str] | None = None
+    if has_cycle:
+        remaining = tuple(sid for sid in enabled_ids if sid not in set(sorted_enabled))
+        findings = [f for f in findings if f.code != "forward_step_reference"]
+        findings.append(
+            CompatFinding(
+                level="incompatible",
+                code="step_dependency_cycle",
+                block_a=kind_by_id[remaining[0]] or "step",
+                block_b=kind_by_id[remaining[-1]] or "step",
+                stage_ids=remaining,
+                message=(
+                    f"Circular step dependency detected among: {', '.join(remaining)}."
+                ),
+                remedy="Remove one of the circular from_step references so steps form an acyclic order.",
+            )
+        )
+    else:
+        # Detect genuine intra-stage sub-order inversions (e.g. qualify before verifier_hygiene,
+        # trace_sft before trace_repair, bundle before eval_harness/export) when not already covered.
+        covered_pairs = set(forward_pairs) | {
+            (f.stage_ids[0], f.stage_ids[1]) for f in findings if len(f.stage_ids) >= 2
+        }
+        for earlier_kind, later_kind in suborder_pairs:
+            for u in producers_by_kind.get(earlier_kind, ()):
+                for v in producers_by_kind.get(later_kind, ()):
+                    if pos_by_id[u] > pos_by_id[v] and (v, u) not in covered_pairs:
+                        findings.append(
+                            CompatFinding(
+                                level="ordered",
+                                code="stage_suborder",
+                                block_a=later_kind,
+                                block_b=earlier_kind,
+                                stage_ids=(v, u),
+                                message=(
+                                    f"Step {v!r} ({later_kind}) is placed before "
+                                    f"{u!r} ({earlier_kind}); {earlier_kind} should run first."
+                                ),
+                                remedy=f"Move {u!r} ahead of {v!r}, or click Fix Order Automatically.",
+                                spec_label="Ordered",
+                            )
+                        )
+        if sorted_enabled != enabled_ids:
+            enabled_iter = iter(sorted_enabled)
+            candidate_order = [
+                next(enabled_iter)
+                if step.get("enabled") is not False
+                else str(step.get("id") or "").strip()
+                for step in step_dicts
+            ]
+            # Only surface `suggested_order` when an actual ordering violation exists.
+            if any(f.level == "ordered" for f in findings):
+                suggested_order = candidate_order
+
+    return {
+        "findings": findings,
+        "has_forward_ref": has_forward_ref,
+        "has_placeholder_inversion": has_placeholder_inversion,
+        "has_cycle": has_cycle,
+        "has_unknown_ref": has_unknown_ref,
+        "suggested_order": suggested_order,
+        "candidate_order": candidate_order,
+        "forward_pairs": forward_pairs,
+        "replaced_placeholder_keys": replaced_placeholder_keys,
+    }
+
+
+_MAX_VALIDATE_SOURCE_YAML_BYTES = 131_072
+
+
+def _clean_pydantic_message(raw_msg: str) -> str:
+    msg = raw_msg.strip()
+    if msg.startswith("Value error, "):
+        msg = msg[len("Value error, ") :].strip()
+    return msg
+
+
+def _pydantic_error_findings(exc: Exception, raw_steps: Any) -> list[Any]:
+    """Convert a Pydantic ``ValidationError`` on a ``steps:`` pipeline into structured
+    per-step ``CompatFinding`` items keyed by ``stage_ids``."""
+    from actuator.recipes.stages import CompatFinding
+
+    errors_fn = getattr(exc, "errors", None)
+    if not callable(errors_fn):
+        return []
+    steps_list = raw_steps if isinstance(raw_steps, list) else []
+    out: list[CompatFinding] = []
+    for err in errors_fn():
+        if not isinstance(err, Mapping):
+            continue
+        loc = tuple(err.get("loc") or ())
+        msg = _clean_pydantic_message(str(err.get("msg") or "Invalid step configuration."))
+        if len(loc) >= 2 and loc[0] == "steps" and isinstance(loc[1], int) and 0 <= loc[1] < len(steps_list):
+            raw_step = steps_list[loc[1]]
+            sid = (
+                str(raw_step.get("id") or f"step_{loc[1] + 1}")
+                if isinstance(raw_step, Mapping)
+                else f"step_{loc[1] + 1}"
+            )
+            skind = (
+                str(raw_step.get("kind") or "step")
+                if isinstance(raw_step, Mapping)
+                else "step"
+            )
+            sub_loc = ".".join(str(p) for p in loc[2:])
+            detail = f"{sub_loc}: {msg}" if sub_loc and sub_loc not in msg else msg
+            out.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="invalid_step_spec",
+                    block_a=skind,
+                    block_b="schema",
+                    stage_ids=(sid,),
+                    message=detail,
+                    remedy="Fix the invalid field or config key on this step.",
+                )
+            )
+        else:
+            field_path = ".".join(str(p) for p in loc)
+            detail = f"{field_path}: {msg}" if field_path and field_path not in msg else msg
+            out.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="invalid_pipeline_spec",
+                    block_a="pipeline",
+                    block_b="schema",
+                    stage_ids=(),
+                    message=detail,
+                    remedy="Fix the invalid pipeline setting.",
+                )
+            )
+    return out
+
+
+def _dry_compile_training_step_findings(pipe: Any) -> list[Any]:
+    """Dry-compile enabled training steps in ``pipe`` using pure Pydantic validation (zero torch)
+    so missing required fields (``dataset``, ``reward``, ``budget``, ``model``, invalid literals)
+    surface per-step BEFORE ``Start Pipeline`` turns green."""
+    from actuator.recipes.pipeline import (
+        _compile_pipeline_step_recipe,
+        _step_uses_acl_filter_placeholder,
+        _step_uses_company_brain_placeholder,
+        _step_uses_company_brain_skills_placeholder,
+        _step_uses_task_synth_placeholder,
+    )
+    from actuator.recipes.stages import TRAINING_RECIPE_KINDS, CompatFinding, StageArtifactRef
+
+    findings: list[CompatFinding] = []
+    parent_out = Path(pipe.report)
+    seen_task_synth = False
+    seen_acl_filter = False
+    seen_company_brain = False
+
+    for step in pipe.enabled_steps():
+        if step.kind == "task_synth":
+            seen_task_synth = True
+            continue
+        if step.kind == "acl_filter":
+            seen_acl_filter = True
+            continue
+        if step.kind == "company_brain":
+            seen_company_brain = True
+            continue
+
+        should_compile = step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt"
+        is_trace_sft = step.kind == "trace_sft" and bool(step.recipe)
+        if not should_compile and not is_trace_sft:
+            continue
+
+        placeholder_synth = (
+            Path("__task_synth__")
+            if (seen_task_synth and _step_uses_task_synth_placeholder(step))
+            else None
+        )
+        placeholder_acl = (
+            Path("__acl_filter__")
+            if (seen_acl_filter and _step_uses_acl_filter_placeholder(step))
+            else None
+        )
+        placeholder_cb = (
+            Path("__company_brain__")
+            if (seen_company_brain and _step_uses_company_brain_placeholder(step))
+            else None
+        )
+        placeholder_cb_skills = (
+            Path("__company_brain_skills__")
+            if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
+            else None
+        )
+
+        target_step = step
+        if is_trace_sft:
+            has_upstream_traces = any(
+                isinstance(ref, StageArtifactRef) and ref.artifact == "traces"
+                for ref in step.inputs.values()
+            )
+            has_cfg_traces = bool(step.config.get("traces") or step.config.get("source"))
+            body_copy = dict(step.recipe or {})
+            tr_copy = dict(body_copy.get("transform") or {})
+            tr_copy.setdefault("kind", "sft")
+            if (has_upstream_traces or has_cfg_traces) and not tr_copy.get("dataset"):
+                tr_copy["dataset"] = "upstream-traces"
+            body_copy["transform"] = tr_copy
+            target_step = step.model_copy(update={"recipe": body_copy})
+
+        try:
+            _compile_pipeline_step_recipe(
+                pipe,
+                target_step,
+                parent_out=parent_out,
+                synthesized_tasks_dir=placeholder_synth,
+                acl_filtered_path=placeholder_acl,
+                company_brain_dataset_path=placeholder_cb,
+                company_brain_skill_cards_dir=placeholder_cb_skills,
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors_fn = getattr(exc, "errors", None)
+            if callable(errors_fn):
+                for err in errors_fn():
+                    if not isinstance(err, Mapping):
+                        continue
+                    loc_str = ".".join(str(p) for p in (err.get("loc") or ()))
+                    msg = _clean_pydantic_message(str(err.get("msg") or "Invalid step recipe."))
+                    detail = f"{loc_str}: {msg}" if loc_str and loc_str not in msg else msg
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="invalid_step_recipe",
+                            block_a=step.kind,
+                            block_b="recipe",
+                            stage_ids=(step.id,),
+                            message=f"Step {step.id!r} ({step.kind}): {detail}",
+                            remedy="Fill in the required dataset, environment, reward, model, or budget settings for this block.",
+                        )
+                    )
+            else:
+                refused_exc = as_refusal(exc)
+                msg = str(refused_exc or exc)
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="invalid_step_recipe",
+                        block_a=step.kind,
+                        block_b="recipe",
+                        stage_ids=(step.id,),
+                        message=f"Step {step.id!r} ({step.kind}): {msg}",
+                        remedy="Fill in the required dataset, environment, reward, model, or budget settings for this block.",
+                    )
+                )
+    return findings
+
+
 def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
     """Validate a YAML recipe (single-stage, linear ``stages:`` pipeline, or multi-step
-    ``steps:`` pipeline) in-process; ``readiness`` is ``null`` except for a compatible
-    ``steps:`` pipeline that runs agent tasks (:mod:`actuator.server.readiness`)."""
+    ``steps:`` pipeline) in-process; ``readiness`` is ``null`` except for a ``steps:`` pipeline
+    that runs agent-task containers or offline reflection steps (:mod:`actuator.server.readiness`)."""
     result = _validate_document(body)
     result.setdefault("readiness", None)
+    result.setdefault("pipeline", None)
+    result.setdefault("suggested_order", None)
+    result.setdefault("stage_indices", None)
+    result.setdefault("source_yaml", None)
     return result
+
+
+def _is_catalog_recipe_path(path: Path) -> bool:
+    """Return True ONLY when ``path`` resolves strictly inside the built-in recipe catalog."""
+    from actuator.recipes.catalog import catalog_root
+
+    try:
+        resolved = path.resolve(strict=True)
+        root = catalog_root().resolve(strict=True)
+    except (ActuatorRefusal, OSError):
+        return False
+    return resolved.is_relative_to(root)
 
 
 def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
@@ -1733,11 +2746,13 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
 
         source_path = _validate_pipeline_recipe_source(catalog_id)
 
+    resolved_source_path: Path | None = None
     if source_path is not None:
         path = Path(str(source_path)).expanduser()
         if not path.is_file():
             raise ActuatorRefusal(f"source_path {source_path!r} is not a file this server can read")
         raw_text = path.read_text(encoding="utf-8")
+        resolved_source_path = path
         source_label = str(path.resolve())
     else:
         if not isinstance(source_text, str):
@@ -1748,10 +2763,16 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
     try:
         parsed_yaml = yaml.safe_load(raw_text)
     except yaml.YAMLError as exc:
+        if resolved_source_path is not None and not _is_catalog_recipe_path(resolved_source_path):
+            mark = getattr(exc, "problem_mark", None)
+            loc = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+            err_msg = f"Invalid YAML syntax{loc}."
+        else:
+            err_msg = f"Invalid YAML syntax: {exc}"
         raise ActuatorRefusal(
-            f"Invalid YAML syntax: {exc}",
+            err_msg,
             code="refused",
-            facts={"valid": False, "error": str(exc)},
+            facts={"valid": False, "error": err_msg},
         ) from None
 
     if not isinstance(parsed_yaml, dict):
@@ -1764,7 +2785,18 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
             "summary": None,
             "refused": refusal_record(ActuatorRefusal(msg)),
             "compatibility": None,
+            "source_yaml": None,
         }
+
+    # Confine `source_yaml` strictly to valid YAML mappings inside the built-in recipe catalog so
+    # arbitrary host files (e.g. ~/.ssh/id_rsa, ~/.actuator/hub_token, .env) are never echoed back.
+    bounded_source_yaml: str | None = (
+        raw_text
+        if resolved_source_path is not None
+        and _is_catalog_recipe_path(resolved_source_path)
+        and len(raw_text.encode("utf-8")) <= _MAX_VALIDATE_SOURCE_YAML_BYTES
+        else None
+    )
 
     from actuator.recipes import compat, hardware, sequence
 
@@ -1837,6 +2869,11 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
                         "compat_state": report.state,
                         "stages": stages,
                         "issues": issues,
+                        **(
+                            {"source_yaml": bounded_source_yaml}
+                            if bounded_source_yaml is not None
+                            else {}
+                        ),
                     },
                     remedies=exc.remedies,
                 ) from None
@@ -1862,6 +2899,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
                 "keys": sorted(parsed_yaml.keys()),
             },
             "refused": None,
+            "source_yaml": bounded_source_yaml,
         }
 
     warnings: list[str] = []
@@ -1871,54 +2909,258 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
         from actuator.recipes.stages import is_pipeline_document, parse_pipeline_recipe
 
         if is_pipeline_document(parsed_yaml):
-            from actuator.recipes.stages import agent_tasks_refusal
-            from actuator.server.readiness import pipeline_needs, platform_item, readiness
+            from actuator.recipes.stages import (
+                AGENT_TASKS_PLATFORM_CODE,
+                CANONICAL_STAGE_INDEX,
+                CompatFinding,
+                CompatReport,
+                StepSpec,
+                agent_tasks_refusal,
+            )
+            from actuator.server.readiness import (
+                _is_container_task_step,
+                pipeline_needs,
+                readiness,
+            )
 
+            parsed_yaml = _with_reflection(
+                parsed_yaml, body.get("reflection_model"), body.get("reflection_api_base")
+            )
+            pipeline_struct = _extract_pipeline_doc(parsed_yaml)
+            stage_indices = {
+                s["id"]: int(CANONICAL_STAGE_INDEX[s["kind"]])
+                for s in pipeline_struct["steps"]
+                if s.get("id") and s.get("kind") in CANONICAL_STAGE_INDEX
+            }
+            order_info = _analyze_pipeline_order(parsed_yaml)
+            has_forward_ref: bool = order_info["has_forward_ref"]
+            has_placeholder_inv: bool = order_info["has_placeholder_inversion"]
+            has_cycle: bool = order_info["has_cycle"]
+            has_unknown_ref: bool = order_info["has_unknown_ref"]
+            suggested_order: list[str] | None = order_info["suggested_order"]
+            candidate_order: list[str] | None = order_info["candidate_order"]
+            order_findings: list[CompatFinding] = list(order_info["findings"])
+            forward_pairs: set[tuple[str, str]] = order_info["forward_pairs"]
+            replaced_placeholders: set[tuple[str, str]] = order_info["replaced_placeholder_keys"]
+
+            ready = readiness(pipeline_needs(parsed_yaml))
             platform_refusal = agent_tasks_refusal(parsed_yaml)
-            platform = platform_item()
-            if platform_refusal is not None and platform is not None:
-                # Agent tasks do not run on this computer at all: that reason alone, as the run
-                # itself refuses, and as the readiness list Setup and the recipe screen show.
-                return {
-                    "ok": False,
-                    "valid": False,
-                    "errors": [str(platform_refusal)],
-                    "warnings": warnings,
-                    "summary": None,
-                    "refused": refusal_record(platform_refusal),
-                    "compatibility": None,
-                    "readiness": [platform],
-                }
-            parsed_yaml = _with_reflection(parsed_yaml, body.get("reflection_model"), body.get("reflection_api_base"))
-            pipe = parse_pipeline_recipe(parsed_yaml, source=source_label)
-            report = compat.check_compatibility(pipe, hardware=detect(), check_task_sets=True)
-            compat_dict = report.to_dict()
-            if not report.ok:
-                errs = [f.message for f in report.incompatible] or ["Compatibility check failed."]
+
+            # Parse via PipelineRecipe when the graph has no forward/cycle/unknown-step issues;
+            # otherwise validate individual StepSpecs so unknown config keys and schema errors
+            # still surface alongside structured ordering and hardware findings.
+            pipe: Any = None
+            schema_findings: list[CompatFinding] = []
+            if not (has_forward_ref or has_cycle or has_unknown_ref):
+                try:
+                    pipe = parse_pipeline_recipe(parsed_yaml, source=source_label)
+                except Exception as exc:  # noqa: BLE001
+                    refused_exc = as_refusal(exc) or ActuatorRefusal(str(exc))
+                    err_findings = _pydantic_error_findings(exc, parsed_yaml.get("steps"))
+                    compat_err = (
+                        {**CompatReport(findings=tuple(err_findings)).to_dict(), "ok": False}
+                        if err_findings
+                        else None
+                    )
+                    err_msgs = (
+                        [f.message for f in err_findings] if err_findings else [str(refused_exc)]
+                    )
+                    return {
+                        "ok": False,
+                        "valid": False,
+                        "errors": err_msgs,
+                        "warnings": warnings,
+                        "summary": None,
+                        "refused": refusal_record(refused_exc),
+                        "compatibility": compat_err,
+                        "readiness": ready,
+                        "pipeline": pipeline_struct,
+                        "suggested_order": suggested_order,
+                        "stage_indices": stage_indices,
+                        "source_yaml": bounded_source_yaml,
+                    }
+                schema_findings.extend(_dry_compile_training_step_findings(pipe))
+            else:
+                for raw_step in parsed_yaml.get("steps") or ():
+                    if not isinstance(raw_step, Mapping):
+                        continue
+                    try:
+                        StepSpec.model_validate(raw_step)
+                    except Exception as exc:  # noqa: BLE001
+                        sid = str(raw_step.get("id") or "<step>")
+                        skind = str(raw_step.get("kind") or "step")
+                        schema_findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="invalid_step_spec",
+                                block_a=skind,
+                                block_b="schema",
+                                stage_ids=(sid,),
+                                message=str(exc),
+                                remedy="Fix the invalid field or config key on this step.",
+                            )
+                        )
+
+            compat_target: Any = pipe if pipe is not None else parsed_yaml
+            report = compat.check_compatibility(
+                compat_target,
+                hardware=detect(),
+                check_task_sets=(platform_refusal is None),
+            )
+
+            merged_findings: list[CompatFinding] = list(schema_findings)
+            merged_findings.extend(order_findings)
+            has_stage_order_block = False
+            for finding in report.findings:
+                # Avoid duplicate or misclassified findings when _analyze_pipeline_order already
+                # emitted a structured `ordered` finding with both stage_ids.
+                if (
+                    len(finding.stage_ids) >= 1
+                    and (finding.stage_ids[0], finding.code) in replaced_placeholders
+                ):
+                    continue
+                if (
+                    finding.code == "stage_order_violation"
+                    and len(finding.stage_ids) >= 2
+                    and (finding.stage_ids[0], finding.stage_ids[1]) in forward_pairs
+                ):
+                    continue
+                if finding.code in _FIXABLE_ORDER_CODES and candidate_order is not None:
+                    has_stage_order_block = True
+                    suggested_order = candidate_order
+                    merged_findings.append(
+                        CompatFinding(
+                            level="ordered",
+                            code=finding.code,
+                            block_a=finding.block_a,
+                            block_b=finding.block_b,
+                            stage_ids=finding.stage_ids,
+                            message=finding.message,
+                            remedy=finding.remedy or "Click Fix Order Automatically.",
+                            overridable=finding.overridable,
+                            spec_label=finding.spec_label or "Ordered",
+                        )
+                    )
+                    continue
+                merged_findings.append(finding)
+
+            if not any(f.level == "ordered" for f in merged_findings):
+                suggested_order = None
+
+            if platform_refusal is not None:
+                top_harness = parsed_yaml.get("harness")
+                container_step_ids = tuple(
+                    str(s.get("id") or "")
+                    for s in (parsed_yaml.get("steps") or ())
+                    if isinstance(s, Mapping)
+                    and s.get("enabled") is not False
+                    and _is_container_task_step(s, top_harness=top_harness)
+                    and str(s.get("id") or "")
+                )
+                first_kind = next(
+                    (
+                        str(s.get("kind") or "agent_tasks")
+                        for s in (parsed_yaml.get("steps") or ())
+                        if isinstance(s, Mapping)
+                        and s.get("enabled") is not False
+                        and _is_container_task_step(s, top_harness=top_harness)
+                    ),
+                    "agent_tasks",
+                )
+                merged_findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code=AGENT_TASKS_PLATFORM_CODE,
+                        block_a=first_kind,
+                        block_b="platform",
+                        stage_ids=container_step_ids,
+                        message=str(platform_refusal),
+                        remedy="Run agent-task container steps on Linux with Docker Engine 28.0 or newer.",
+                    )
+                )
+
+            final_report = CompatReport(findings=tuple(merged_findings))
+            compat_dict = final_report.to_dict()
+            blocking_order = (
+                has_forward_ref or has_placeholder_inv or has_stage_order_block
+            )
+            is_valid = (
+                final_report.ok
+                and platform_refusal is None
+                and not blocking_order
+                and not has_cycle
+                and not has_unknown_ref
+            )
+            compat_dict["ok"] = is_valid
+
+            if not is_valid:
+                errs = [f.message for f in final_report.incompatible]
+                if blocking_order:
+                    for f in final_report.ordered:
+                        if f.code in (
+                            "forward_step_reference",
+                            "task_synth_order",
+                            "acl_filter_order",
+                            "company_brain_order",
+                            "company_brain_skills_order",
+                            *_FIXABLE_ORDER_CODES,
+                        ):
+                            errs.append(f.message)
+                if not errs:
+                    errs = [str(platform_refusal)] if platform_refusal is not None else [
+                        "Compatibility check failed."
+                    ]
+                primary_refusal = (
+                    platform_refusal
+                    if platform_refusal is not None and not final_report.incompatible[:-1]
+                    else ActuatorRefusal(
+                        errs[0],
+                        code=(
+                            AGENT_TASKS_PLATFORM_CODE
+                            if platform_refusal is not None
+                            and any(f.code == AGENT_TASKS_PLATFORM_CODE for f in final_report.incompatible)
+                            and errs[0] == str(platform_refusal)
+                            else "refused"
+                        ),
+                    )
+                )
                 return {
                     "ok": False,
                     "valid": False,
                     "errors": errs,
                     "warnings": warnings,
                     "summary": None,
-                    "refused": refusal_record(ActuatorRefusal(errs[0])),
+                    "refused": refusal_record(primary_refusal),
                     "compatibility": compat_dict,
-                    "readiness": None,
+                    "readiness": ready,
+                    "pipeline": pipeline_struct,
+                    "suggested_order": suggested_order,
+                    "stage_indices": stage_indices,
+                    "source_yaml": bounded_source_yaml,
                 }
+
             return {
                 "ok": True,
                 "valid": True,
                 "errors": [],
                 "warnings": warnings,
                 "summary": {
-                    "model": pipe.model,
+                    "model": pipe.model if pipe is not None else pipeline_struct["model"],
                     "method": "pipeline",
-                    "steps": [step.kind for step in pipe.enabled_steps()],
+                    "steps": (
+                        [step.kind for step in pipe.enabled_steps()]
+                        if pipe is not None
+                        else [s["kind"] for s in pipeline_struct["steps"] if s.get("enabled")]
+                    ),
                     "keys": sorted(parsed_yaml.keys()),
                 },
                 "refused": None,
                 "compatibility": compat_dict,
-                "readiness": readiness(pipeline_needs(parsed_yaml)),
+                "readiness": ready,
+                "pipeline": pipeline_struct,
+                "suggested_order": suggested_order,
+                "stage_indices": stage_indices,
+                "source_yaml": bounded_source_yaml,
             }
 
         from actuator.recipes.schema import parse_recipe
@@ -1952,6 +3194,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
                 "summary": None,
                 "refused": refusal_record(ActuatorRefusal(errs[0])),
                 "compatibility": compat_dict,
+                "source_yaml": bounded_source_yaml,
             }
         from actuator.recipes.hardware import hardware_recipe_refusal
 
@@ -1965,6 +3208,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
                 "summary": None,
                 "refused": refusal_record(hw_refusal),
                 "compatibility": compat_dict,
+                "source_yaml": bounded_source_yaml,
             }
         if not compat_report.ok:
             errs = [f.message for f in compat_report.incompatible]
@@ -1976,6 +3220,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
                 "summary": None,
                 "refused": refusal_record(ActuatorRefusal(errs[0])),
                 "compatibility": compat_dict,
+                "source_yaml": bounded_source_yaml,
             }
         raw_transform = parsed_yaml.get("transform")
         raw_kind = raw_transform.get("kind") if isinstance(raw_transform, dict) else None
@@ -2038,6 +3283,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
             },
             "refused": None,
             "compatibility": merged_compat,
+            "source_yaml": bounded_source_yaml,
         }
         return result
     except ActuatorRefusal as exc:
@@ -2049,6 +3295,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
             "summary": None,
             "refused": refusal_record(exc),
             "compatibility": None,
+            "source_yaml": bounded_source_yaml,
         }
     except Exception as exc:  # noqa: BLE001
         refused = as_refusal(exc) or ActuatorRefusal(f"{type(exc).__name__}: {exc}")
@@ -2060,6 +3307,7 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
             "summary": None,
             "refused": refusal_record(refused),
             "compatibility": None,
+            "source_yaml": bounded_source_yaml,
         }
 
 
@@ -2509,6 +3757,75 @@ def _shown_preview_compatibility(
     return _shown_compatibility(recipe, processes=processes)
 
 
+def _synthesize_agent_tasks_preview_recipe(
+    body: Mapping[str, Any], display_source: str
+) -> str | None:
+    """Synthesize the canonical ``steps:`` YAML for an Agent Tasks ``POST /v0/train/preview``
+    request (zero torch, zero network) so Studio's ``Customize blocks`` action works even on
+    non-Linux, CPU-only, or pre-engine hosts where training itself is refused."""
+    from actuator.server.readiness import request_needs
+
+    if request_needs(body) is None:
+        return None
+    from actuator.recipes.train import _synthesize_harness_pipeline, render_recipe
+
+    harness = str(body.get("harness") or "pi").strip() or "pi"
+    raw_coopt = body.get("coopt")
+    coopt = str(raw_coopt).strip().lower() if isinstance(raw_coopt, str) and raw_coopt.strip() else "off"
+    if coopt not in ("off", "alternating"):
+        coopt = "off"
+    raw_hopt = body.get("harness_opt")
+    harness_opt = raw_hopt if raw_hopt in ("gepa", "skillopt") else None
+    overrides = body.get("overrides") if isinstance(body.get("overrides"), Mapping) else {}
+    model = str(body.get("model") or overrides.get("model") or "Qwen/Qwen3-4B").strip() or "Qwen/Qwen3-4B"
+    dataset_spec = str(body.get("source_hub") or display_source or "").strip()
+    if not dataset_spec:
+        return None
+    raw_steps = body.get("steps") or overrides.get("budget.steps")
+    steps_budget = int(raw_steps) if isinstance(raw_steps, int) and not isinstance(raw_steps, bool) and raw_steps > 0 else 100
+    raw_seed = body.get("seed")
+    seed_val = int(raw_seed) if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) else 42
+    raw_lora_r = body.get("lora_r")
+    lora_r = int(raw_lora_r) if isinstance(raw_lora_r, int) and not isinstance(raw_lora_r, bool) and raw_lora_r > 0 else 16
+    raw_lora_alpha = body.get("lora_alpha")
+    lora_alpha = int(raw_lora_alpha) if isinstance(raw_lora_alpha, int) and not isinstance(raw_lora_alpha, bool) and raw_lora_alpha > 0 else lora_r
+    quant = str(body.get("quant") or body.get("quantization") or overrides.get("quantization") or "nf4").strip()
+    engine_name = str(body.get("engine") or overrides.get("training.engine") or "actuator").strip()
+    base_doc: dict[str, Any] = {
+        "run": {"id": "preview", "seed": seed_val},
+        "model": model,
+        "quantization": quant,
+        "lora": {"r": lora_r, "alpha": lora_alpha, "dropout": 0.0, "targets": "all-linear"},
+        "transform": {"kind": "grpo", "environment": dataset_spec, "harness": harness},
+        "budget": {"steps": steps_budget},
+        "training": {"engine": engine_name},
+    }
+    try:
+        pipe_doc, pipe_comments = _synthesize_harness_pipeline(
+            base_doc,
+            dataset_spec=dataset_spec,
+            harness=harness,
+            coopt=coopt,
+            harness_opt=harness_opt,
+            guard=bool(body.get("guard")),
+            efficiency_shaping=bool(body.get("efficiency_shaping")),
+            reflection_model=(
+                str(body["reflection_model"]).strip()
+                if isinstance(body.get("reflection_model"), str) and body["reflection_model"].strip()
+                else None
+            ),
+            reflection_api_base=(
+                str(body["reflection_api_base"]).strip()
+                if isinstance(body.get("reflection_api_base"), str) and body["reflection_api_base"].strip()
+                else None
+            ),
+            out=Path("runs") / f"{coopt if coopt == 'alternating' else (harness_opt or 'harness')}-{harness}",
+        )
+        return render_recipe(pipe_doc, pipe_comments, path=Path("recipe.yaml"), written=False, split=False)
+    except Exception:  # noqa: BLE001 - preview synthesis is best-effort fallback
+        return None
+
+
 def _preview_prepare(body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     """Fast local validation and engine check for ``POST /v0/train/preview`` (zero network).
     Returns ``(command, early_preview)`` where ``early_preview`` is non-None if the engine is
@@ -2529,16 +3846,19 @@ def _preview_prepare(body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE
         from actuator.server.readiness import request_needs
 
+        is_agent_tasks = request_needs(body) is not None
         platform_reason = container_runs_refusal()
-        if platform_reason is not None and request_needs(body) is not None:
+        if platform_reason is not None and is_agent_tasks:
             platform_refusal = ActuatorRefusal(
                 f"{platform_reason} Nothing was written.", code=AGENT_TASKS_PLATFORM_CODE
             )
-            return command, _empty_preview(
+            early = _empty_preview(
                 command,
                 refused=refusal_record(platform_refusal),
                 compatibility=None,
             )
+            early["recipe"] = _synthesize_agent_tasks_preview_recipe(body, display_source)
+            return command, early
         if not is_frozen_harness_opt(body):
             typed = (body.get("overrides") or {}).get("training.engine")
             named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
@@ -2550,10 +3870,14 @@ def _preview_prepare(body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
                     compatibility=_preview_compatibility(body),
                 )
                 early["plan"] = _no_engine_plan(named_engine)
+                if is_agent_tasks:
+                    early["recipe"] = _synthesize_agent_tasks_preview_recipe(body, display_source)
                 return command, early
         compat_probe = _empty_preview(command, compatibility=_preview_compatibility(body))
         _apply_train_preview_compat(body, compat_probe)
         if compat_probe.get("refused") is not None:
+            if is_agent_tasks and compat_probe.get("recipe") is None:
+                compat_probe["recipe"] = _synthesize_agent_tasks_preview_recipe(body, display_source)
             return command, compat_probe
         return command, None
 
@@ -2922,14 +4246,31 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
         shown_compat = _shown_preview_compatibility(
             preview.get("recipe"), processes=gpus if isinstance(gpus, int) else None
         )
+        from actuator.server.readiness import request_needs
+
+        is_agent_tasks = request_needs(body) is not None
+        if isinstance(preview.get("recipe"), str):
+            recipe_yaml = preview["recipe"]
+            resolved_folder = folder.resolve()
+            for root_dir in dict.fromkeys((resolved_folder, folder)):
+                recipe_yaml = recipe_yaml.replace(
+                    str(root_dir / "out" / "data" / "train.jsonl"), display_source
+                )
+            for root_dir in dict.fromkeys((resolved_folder, folder)):
+                recipe_yaml = recipe_yaml.replace(str(root_dir) + os.sep, "")
+            preview["recipe"] = recipe_yaml
+        if is_agent_tasks and preview.get("recipe") is None:
+            preview["recipe"] = _synthesize_agent_tasks_preview_recipe(body, display_source)
+
         if missing is not None:
             refused = preview["refused"]
             if refused is None or refused.get("code") == "engine_missing":
                 refused = refusal_record(missing)
             check_compat_dict = _preview_compatibility(body)
             compat_merged = _merge_compat_reports(check_compat_dict, shown_compat)
+            kept_agent_recipe = preview.get("recipe") if is_agent_tasks else None
             preview.update(
-                recipe=None,
+                recipe=kept_agent_recipe,
                 settings=None,
                 estimate=None,
                 refused=refused,
@@ -3337,9 +4678,16 @@ def _sanitize_filename(filename: str | None) -> str:
 
 
 def _download_name(job: dict[str, Any], run: dict[str, Any] | None) -> str:
-    """The name an export's download is saved under: its project, the run it was made from, and
-    its form (a GGUF file's type), ``Support-Bot-run-3-adapter``; every character but letters,
-    digits, ``.``, ``_`` and ``-`` replaced (:func:`_sanitize_filename`)."""
+    """The name a download is saved under: for a verified harness ``bundle`` or ``harness_patch``,
+    deterministic ``<job_id>-bundle`` or ``<job_id>-harness-patch``; for an export, its project,
+    the run it was made from, and its form (a GGUF file's type), ``Support-Bot-run-3-adapter``;
+    every character but letters, digits, ``.``, ``_`` and ``-`` replaced
+    (:func:`_sanitize_filename`)."""
+    if job.get("kind") != "export":
+        art_kind = str(job.get("artifact_kind") or "bundle").strip().lower()
+        suffix = "harness-patch" if art_kind == "harness_patch" else "bundle"
+        raw_id = str(job.get("id") or "actuator").replace("/", "_").replace("\\", "_")
+        return _sanitize_filename(f"{raw_id}-{suffix}")
     request = job.get("request") or {}
     try:
         form = export_form(request)
@@ -3355,6 +4703,13 @@ def _download_name(job: dict[str, Any], run: dict[str, Any] | None) -> str:
     parts = [str(job.get("project") or "actuator"), f"run-{number}" if number else "", form]
     joined = "-".join(part for part in parts if part).replace("/", "_").replace("\\", "_")
     return _sanitize_filename(joined)
+
+
+def _ship_gate_blocks_export(report: Path) -> bool:
+    """Return True when ``<report>/receipt.json`` records a blocking ship-gate or blocked export."""
+    from actuator.server.exports import ship_gate_blocks_export
+
+    return ship_gate_blocks_export(report)
 
 
 def _upload_kind(suffix: str) -> str:
@@ -3605,7 +4960,10 @@ def create_app(
                     "properties": {
                         "step_id": {"type": "string"},
                         "kind": {"type": "string"},
-                        "status": {"type": "string", "enum": ["ok", "running", "skipped", "failed", "stopped"]},
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "ok", "running", "skipped", "failed", "stopped"],
+                        },
                         "artifact_kind": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "artifact_path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "receipt_path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -3629,7 +4987,9 @@ def create_app(
                         "ci_95_high": {"type": "number"},
                         "p_value": {"anyOf": [{"type": "number"}, {"type": "null"}]},
                         "verdict": {"type": "string", "enum": ["improved", "regressed", "indeterminate", "tied"]},
+                        "descriptive_metrics": {"anyOf": [{"type": "object"}, {"type": "null"}]},
                         "efficiency": {"type": "object"},
+                        "effort_frontier": {"anyOf": [{"type": "object"}, {"type": "null"}]},
                         "sanity": {"type": "object"},
                         "split_digests": {"type": "object", "additionalProperties": {"type": "string"}},
                         "test_reads": {"type": "integer"},
@@ -3691,6 +5051,18 @@ def create_app(
                         "acl_scope": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "bundle_sha256": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "changed_files": {"type": "array", "items": {"type": "string"}},
+                        "files": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["path", "size_bytes", "sha256"],
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "size_bytes": {"type": "integer"},
+                                    "sha256": {"type": "string"},
+                                },
+                            },
+                        },
                         "diff_text": {"type": "string"},
                         "engine": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "dev_score_before": {"anyOf": [{"type": "number"}, {"type": "null"}]},
@@ -3699,6 +5071,44 @@ def create_app(
                             "anyOf": [{"$ref": "#/components/schemas/TrainedReasoning"}, {"type": "null"}]
                         },
                         "reasoning_warning": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "verified": {"type": "boolean"},
+                        "archive_sealed": {"type": "boolean"},
+                        "integrity_problems": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "ValidateResponse": {
+                    "type": "object",
+                    "required": ["ok", "errors", "warnings"],
+                    "properties": {
+                        "ok": {"type": "boolean"},
+                        "valid": {"type": "boolean"},
+                        "errors": {"type": "array", "items": {"type": "string"}},
+                        "warnings": {"type": "array", "items": {"type": "string"}},
+                        "summary": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                        "refused": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                        "compatibility": {
+                            "anyOf": [{"$ref": "#/components/schemas/CompatReport"}, {"type": "null"}]
+                        },
+                        "readiness": {
+                            "anyOf": [
+                                {"type": "array", "items": {"$ref": "#/components/schemas/ReadinessItem"}},
+                                {"type": "null"},
+                            ]
+                        },
+                        "pipeline": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                        "suggested_order": {
+                            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]
+                        },
+                        "stage_indices": {
+                            "anyOf": [
+                                {"type": "object", "additionalProperties": {"type": "integer"}},
+                                {"type": "null"},
+                            ]
+                        },
+                        "source_yaml": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "compat_state": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "issues": {"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}]},
+                        "stages": {"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}]},
                     },
                 },
                 "ArtifactKind": {
@@ -4190,7 +5600,7 @@ def create_app(
                 raw_clis = detect_local_clis()
             except (ImportError, ModuleNotFoundError):
                 raw_clis = []
-            except Exception:
+            except Exception:  # noqa: BLE001
                 raw_clis = []
 
             if isinstance(raw_clis, dict):
@@ -4365,6 +5775,17 @@ def create_app(
 
         return _finite_response(await asyncio.to_thread(_check))
 
+    @app.get("/v0/pipeline/blocks", tags=["Recipes"], response_model=None)
+    def get_pipeline_blocks():
+        """Executable modular ``steps:`` pipeline blocks and stage groups, computed dynamically
+        from ``actuator.recipes.stages.EXECUTABLE_BLOCK_KINDS`` (excluding standalone-only CLI
+        blocks ``eval_heldout``, ``merge_base``, and ``mergekit``). Returns ``{"blocks": [...],
+        "stages": [...]}`` where each block describes its ``kind``, plain ``label`` and
+        ``description``, ``stage_index`` and ``stage_label``, ``allowed_config_keys``,
+        ``default_config``, ``requires_recipe``, ``requires_expert_abliteration``,
+        ``requires_linux_docker``, ``requires_cuda_gpus``, ``inputs_hint``, and ``outputs_hint``."""
+        return _finite_response(_pipeline_blocks_payload())
+
     @app.post("/v0/validate", tags=["Recipes"], response_model=None)
     async def post_validate(request: Request):
         """Validate a single-stage training recipe, a linear ``stages:`` ``PipelineRecipe``, or a
@@ -4380,15 +5801,20 @@ def create_app(
         ``export_anyway`` (``true``) to validate a pipeline whose input is a held-back training
         run (matching ``--export-anyway``). For single-stage and ``steps:`` pipelines, returns
         ``{"ok", "valid", "errors", "warnings", "summary", "refused", "compatibility",
-        "readiness"}``: ``compatibility`` reports block and hardware compatibility (omitting
-        duplicate CLI-worded findings from ``warnings``); ``readiness`` is what this computer
-        still needs before a ``steps:`` pipeline that runs agent tasks can start (each
-        ``{"code", "plain", "detail", "addon", "field"}``: an add-on to install, Docker, the
-        reflection model and its key, a model server serving the run's model, an agent harness at
-        a version this release runs; or ``agent_tasks_need_linux`` alone where agent-task
-        containers cannot run here), ``[]`` when it has everything, ``null`` for any other recipe.
-        Optional ``reflection_model`` and ``reflection_api_base`` are checked as a ``recipe`` job
-        would run them (``actuator run --reflection-model``)."""
+        "readiness", "pipeline", "suggested_order", "stage_indices", "source_yaml"}``:
+        ``compatibility`` reports
+        block, ordering, and hardware compatibility (including structured ``ordered`` findings for
+        forward ``from_step`` references and placeholder inversions, plus platform findings on
+        non-Linux hosts); ``readiness`` is populated even when compatibility or platform checks
+        refuse, checking agent-task containers or offline reflection credentials; ``pipeline`` is
+        the parsed structured ``steps:`` object (preserving ``step.recipe``, ``step.inputs``,
+        ``run``, and ``report``); ``suggested_order`` is a topological step-id ordering when
+        reordering fixes an order issue (``null`` when already ordered or cyclic);
+        ``stage_indices`` maps each step id to its canonical stage number; and ``source_yaml``
+        returns the bounded raw YAML text (<= 128 KiB) strictly when validating a built-in catalog
+        recipe mapping (``null`` for any path outside the recipe catalog or non-mapping file).
+        Optional ``reflection_model`` and ``reflection_api_base`` are
+        checked as a ``recipe`` job would run them (``actuator run --reflection-model``)."""
         body = await _json_object(request)
         result = await asyncio.to_thread(_validate_in_process, body)
         return _finite_response(result)
@@ -4403,9 +5829,10 @@ def create_app(
         agent-harness pipeline Setup's Agent Tasks form can express, the train request fields that
         choose what the recipe chooses — ``harness``, ``source_hub``, ``harness_opt``, ``coopt``,
         ``guard``, ``reflection_model``, ``model`` — and ``exact``, whether those fields run the
-        same pipeline as the recipe, else ``null``), and, for a linear pipeline recipe (top-level
-        ``stages``), ``stages``: ``[{"kind", "config"}]`` as its file writes them; ``catalog`` is
-        ``null`` when this install's catalog cannot be read."""
+        same pipeline as the recipe, else ``null``), ``stages`` for linear ``stages:`` recipes
+        (``[{"kind", "config"}]``), and ``steps`` for modular ``steps:`` recipes
+        (``{"model", "harness", "harness_versions", "acl_scope", "deliver", "steps"}``);
+        ``catalog`` is ``null`` when this install's catalog cannot be read."""
         from actuator.recipes.catalog import fetch_catalog, list_catalog
         from actuator.recipes.named import flag, listing
 
@@ -4435,6 +5862,9 @@ def create_app(
             stages = _catalog_stages(path)
             if stages is not None:
                 shown["stages"] = stages
+            steps_doc = _catalog_steps(path)
+            if steps_doc is not None:
+                shown["steps"] = steps_doc
             catalog.append(shown)
         listed["catalog"] = catalog
         return _finite_response(listed)
@@ -4456,6 +5886,72 @@ def create_app(
         recipe_yaml = body.get("recipe_yaml")
         saved = await asyncio.to_thread(save_template_yaml, store.root, str(name or ""), str(recipe_yaml or ""))
         return _finite_response(saved, status_code=201)
+
+    # ------------------------------------------------------------------ corpus builder & trace pull
+    @app.post("/v0/corpus/vibe-draft", tags=["Data"], response_model=None)
+    async def post_corpus_vibe_draft(request: Request):
+        """Draft a validated ``ConceptDataSpec`` YAML and zero-token deterministic plan from a
+        topic, optional multi-turn refinement chat, and seed examples."""
+        body = await _json_object(request)
+        drafted = await asyncio.to_thread(draft_vibe_corpus, body)
+        return _finite_response(drafted)
+
+    @app.post("/v0/corpus/preview", tags=["Data"], response_model=None)
+    async def post_corpus_preview(request: Request):
+        """Validate ``spec_yaml`` and generate 1..10 preview rows via ``preview_concept_dataset``
+        without writing any files to disk."""
+        body = await _json_object(request)
+        previewed = await asyncio.to_thread(preview_vibe_corpus, body)
+        return _finite_response(previewed)
+
+    @app.post("/v0/corpus/build", tags=["Data"], status_code=201, response_model=None)
+    async def post_corpus_build(request: Request):
+        """Validate ``spec_yaml`` and start an isolated ``corpus-build`` job writing
+        ``corpus/train.jsonl`` and ``corpus/heldout.jsonl`` into the job directory."""
+        body = await _json_object(request)
+        spec_yaml = body.get("spec_yaml")
+        spec, canonical = await asyncio.to_thread(validate_concept_spec_yaml, str(spec_yaml or ""))
+        job_body: dict[str, Any] = {
+            "kind": "corpus-build",
+            "spec_yaml": canonical,
+            "name": str(body.get("name") or spec.name),
+        }
+        if body.get("project") is not None:
+            job_body["project"] = body.get("project")
+        if body.get("out") is not None:
+            job_body["out"] = body.get("out")
+        created = await asyncio.to_thread(store.create, job_body)
+        return _finite_response(_shown_job(created), status_code=201)
+
+    @app.post("/v0/corpus/pull", tags=["Data"], status_code=201, response_model=None)
+    async def post_corpus_pull(request: Request):
+        """Strip all credentials BEFORE job creation, hand them to the worker exclusively via an
+        ephemeral ``0600`` temp file (``ACTUATOR_CREDENTIAL_FILE``), and start an isolated
+        ``corpus-pull`` job."""
+        body = await _json_object(request)
+        header_creds = {
+            key: val
+            for key in ("x-sitrep-token", "x-provider-token")
+            if (val := request.headers.get(key))
+        }
+        sanitized, creds = await asyncio.to_thread(
+            normalize_corpus_pull_request,
+            body,
+            header_credentials=header_creds,
+        )
+        secret_values = collect_secret_values(creds)
+        try:
+            created = await asyncio.to_thread(store.create, sanitized, credentials=creds)
+        except ActuatorRefusal as exc:
+            if secret_values:
+                raise ActuatorRefusal(
+                    sanitize_secret_text(str(exc), secret_values),
+                    code=exc.code,
+                    facts=exc.facts,
+                    remedies=exc.remedies,
+                ) from None
+            raise
+        return _finite_response(_shown_job(created), status_code=201)
 
     @app.get("/v0/train/options", tags=["Recipes"], response_model=None)
     async def get_train_options():
@@ -4740,7 +6236,31 @@ def create_app(
         process starts (code ``agent_tasks_need_linux`` on non-Linux computers, or
         ``docker_unavailable`` on Linux when Docker 28 or newer is missing or unreachable)."""
         body = await _json_object(request)
-        created = await asyncio.to_thread(store.create, body)
+        if body.get("kind") == "corpus-pull":
+            header_creds = {
+                key: val
+                for key in ("x-sitrep-token", "x-provider-token")
+                if (val := request.headers.get(key))
+            }
+            sanitized, creds = await asyncio.to_thread(
+                normalize_corpus_pull_request,
+                body,
+                header_credentials=header_creds,
+            )
+            secret_values = collect_secret_values(creds)
+            try:
+                created = await asyncio.to_thread(store.create, sanitized, credentials=creds)
+            except ActuatorRefusal as exc:
+                if secret_values:
+                    raise ActuatorRefusal(
+                        sanitize_secret_text(str(exc), secret_values),
+                        code=exc.code,
+                        facts=exc.facts,
+                        remedies=exc.remedies,
+                    ) from None
+                raise
+        else:
+            created = await asyncio.to_thread(store.create, body)
         return _finite_response(_shown_job(created), status_code=201)
 
     @app.get("/v0/jobs/{job_id}", tags=["Jobs"], response_model=None)
@@ -5079,36 +6599,132 @@ def create_app(
         return _finite_response(report)
 
     def _download_of(job_id: str) -> download.Download:
-        """What the download of export ``job_id`` sends: its ``artifact`` as the listing names it
-        (its one GGUF file, else its folder), found from the job's record alone."""
+        """What the download of ``job_id`` sends: for an ``export`` job, its ``artifact`` as the
+        listing names it (its one GGUF file, else its folder); for a finished run with a verified
+        ``bundle`` or ``harness_patch``, its verified folder as a deterministic ``.zip`` after
+        checking receipt verification, ship-gate status, and bundle/patch digest integrity."""
         job = _shown_job(store.get(job_id), job_id)
-        if job.get("kind") != "export":
+        if job.get("kind") == "export":
+            if job.get("status") != "finished":
+                raise NotFinished("This export has not finished: its files can be downloaded once it has.")
+            if job.get("ended") != "completed":
+                how = {"failed": "failed", "cancelled": "was cancelled", "lost": "was interrupted"}
+                raise ActuatorRefusal(
+                    f"This export {how.get(job.get('ended') or '', 'did not finish')}, so it has no "
+                    "files to download. Nothing was sent."
+                )
+            found = job.get("artifact")
+            if not found:
+                raise _NotFound(_GONE)
+            try:
+                return download.plan(
+                    Path(found["path"]),
+                    Path(job["report"]),
+                    _download_name(job, store.origin(job_id)),
+                )
+            except FileNotFoundError:
+                raise _NotFound(_GONE) from None
+            except OSError as exc:
+                raise ActuatorRefusal(
+                    f"This export's files in {job['report']} could not be read "
+                    f"({exc.strerror or exc}). Nothing was sent."
+                ) from None
+
+        report = Path(job["report"])
+        bundle_dir = report / "bundle"
+        patch_dir = report / "harness_patch"
+        has_bundle_marker = bundle_dir.exists() or bundle_dir.is_symlink()
+        has_patch_marker = patch_dir.exists() or patch_dir.is_symlink()
+        art_kind = job.get("artifact_kind")
+        is_harness_delivery = (
+            art_kind in ("bundle", "harness_patch") or has_bundle_marker or has_patch_marker
+        )
+        if not is_harness_delivery:
             raise ActuatorRefusal(
-                "This job is not an export, and only an export's files are downloaded. "
-                "Nothing was sent."
-            )
-        if job.get("status") != "finished":
-            raise NotFinished("This export has not finished: its files can be downloaded once it has.")
-        if job.get("ended") != "completed":
-            how = {"failed": "failed", "cancelled": "was cancelled", "lost": "was interrupted"}
-            raise ActuatorRefusal(
-                f"This export {how.get(job.get('ended') or '', 'did not finish')}, so it has no "
+                "This job is not an export, verified bundle, or harness patch, so it has no "
                 "files to download. Nothing was sent."
             )
-        found = job.get("artifact")
-        if not found:
-            raise _NotFound(_GONE)
+        if job.get("status") != "finished":
+            raise NotFinished(
+                "This run has not finished: its delivery archive can be downloaded once it has."
+            )
+        if job.get("ended") not in ("completed", "stopped"):
+            how = {"failed": "failed", "cancelled": "was cancelled", "lost": "was interrupted"}
+            raise ActuatorRefusal(
+                f"This run {how.get(job.get('ended') or '', 'did not finish')}, so it has no "
+                "delivery archive to download. Nothing was sent."
+            )
+
+        # Gate 1: receipt verification must pass.
+        facts = verified(report)
+        if facts is None or facts.get("ok") is not True:
+            raise ActuatorRefusal(
+                "This run's receipt does not verify: files it rests on changed or are missing, "
+                "so the delivery archive is not sent. Nothing was sent.",
+                code="unverified",
+            )
+
+        # Gate 2: ship-gate must not block export.
+        if _ship_gate_blocks_export(report):
+            raise ActuatorRefusal(
+                "This run's ship-gate held its delivery artifact back, so the archive is not "
+                "sent. Nothing was sent.",
+                code="ship_gate_blocked",
+            )
+
+        # Gate 3: bundle or harness_patch integrity, symlink confinement, and digest parity.
+        use_bundle = has_bundle_marker and (
+            art_kind == "bundle"
+            or (bundle_dir / "bundle_manifest.json").exists()
+            or not has_patch_marker
+        )
+        if use_bundle:
+            from actuator.eval.harness_verdict import verify_harness_bundle
+
+            bundle_ok, problems = verify_harness_bundle(bundle_dir)
+            if not bundle_ok:
+                detail = "; ".join(problems[:3])
+                raise ActuatorRefusal(
+                    f"This delivery bundle failed integrity verification ({detail}), so it is not "
+                    "sent. Nothing was sent.",
+                    code="bundle_unverified",
+                )
+            target_dir = bundle_dir
+            effective_kind = art_kind if art_kind in ("bundle", "harness_patch") else "bundle"
+            if effective_kind == "bundle":
+                with suppress(OSError, ValueError):
+                    manifest_doc = json.loads(
+                        (bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8")
+                    )
+                    if (
+                        isinstance(manifest_doc, dict)
+                        and manifest_doc.get("artifact_kind") == "harness_patch"
+                    ):
+                        effective_kind = "harness_patch"
+        else:
+            patch_ok, problems, _ = verify_harness_patch_dir(report, patch_dir)
+            if not patch_ok:
+                detail = "; ".join(problems[:3])
+                raise ActuatorRefusal(
+                    f"This harness patch failed integrity verification ({detail}), so it is not "
+                    "sent. Nothing was sent.",
+                    code="bundle_unverified",
+                )
+            target_dir = patch_dir
+            effective_kind = "harness_patch"
+
+        dl_job = {**job, "artifact_kind": effective_kind}
         try:
             return download.plan(
-                Path(found["path"]),
-                Path(job["report"]),
-                _download_name(job, store.origin(job_id)),
+                target_dir,
+                report,
+                _download_name(dl_job, store.origin(job_id)),
             )
         except FileNotFoundError:
             raise _NotFound(_GONE) from None
         except OSError as exc:
             raise ActuatorRefusal(
-                f"This export's files in {job['report']} could not be read "
+                f"This delivery archive in {job['report']} could not be read "
                 f"({exc.strerror or exc}). Nothing was sent."
             ) from None
 
@@ -5119,25 +6735,27 @@ def create_app(
         response_class=Response,
         responses={
             200: {
-                "description": "The export's one GGUF file, or its folder as one .zip",
+                "description": "The export's one GGUF file, or its export/bundle/harness-patch folder as one .zip",
                 "content": {"application/octet-stream": {}, "application/zip": {}},
             },
         },
     )
     async def get_job_artifact(job_id: str):
-        """A completed export's files, to save: its one GGUF file as it is, else its folder as
-        one `.zip` made as it is sent (each file stored as it is). Either way `Content-Length` is
-        known before the first byte, so a download cut short (the export removed meanwhile, a
-        file changed) ends short of it and the browser says it failed. Sent whole, never in
-        part: there is no `Range` (`Accept-Ranges: none`), so a download that stopped starts
-        again from the app's Download. `Content-Disposition: attachment` names it after its
-        project, run and form. Nothing but the export's own files is ever sent: refused where
-        its folder, or anything in it, is a link or not a regular file, and each file is opened
-        once without following a link and must be the very file listed, which is then read from
-        that open file alone. Besides the key's header or cookie, a ticket (`?ticket=`,
-        `POST /v0/jobs/{job_id}/artifact/ticket`) lets a browser that cannot send the key fetch
-        it, once. Refused (400) for a job that is not an export, or that ended without its
-        files; 409 while it runs; 404 where its files are gone."""
+        """A completed export's files, or a verified delivery ``bundle`` / ``harness_patch``
+        archive, to save: an export's one GGUF file as it is, else its folder (or verified bundle /
+        harness-patch folder) as one `.zip` made as it is sent (each file stored as it is). Either
+        way `Content-Length` is known before the first byte, so a download cut short (files removed
+        or changed meanwhile) ends short of it and the browser says it failed. Sent whole, never in
+        part: there is no `Range` (`Accept-Ranges: none`), so a download that stopped starts again
+        from the app's Download. `Content-Disposition: attachment` names an export after its
+        project, run and form, and a delivery archive as `<job_id>-bundle.zip` or
+        `<job_id>-harness-patch.zip`. Before streaming a bundle or harness patch, the server
+        enforces verified receipt status, non-blocking ship-gate, zero symlinks or path traversal,
+        and exact digest/file parity. Besides the key's header or cookie, a ticket (`?ticket=`,
+        `POST /v0/jobs/{job_id}/artifact/ticket`) lets a browser that cannot send the key fetch it,
+        once. Refused (400) for a job that has no downloadable artifact, failed verification, was
+        tampered, or was held back by the ship-gate; 409 while it runs; 404 where its files are
+        gone."""
         sent = await asyncio.to_thread(_download_of, job_id)
         headers = {
             "Cache-Control": "no-store",
@@ -5259,7 +6877,10 @@ def create_app(
                         "quarantined": list(store.quarantined),
                     },
                 )
-                sent = {job["id"]: job["progress"] for job in jobs if job["status"] == "running"}
+                def _running_sig(item: Mapping[str, Any]) -> tuple[Any, Any]:
+                    return (item.get("progress"), item.get("pipeline_steps"))
+
+                sent = {job["id"]: _running_sig(job) for job in jobs if job["status"] == "running"}
                 while True:
                     if await request.is_disconnected():
                         break
@@ -5268,13 +6889,14 @@ def create_app(
                     except Stopping:
                         break
                     except TimeoutError:
-                        # A running job's progress, sent as job.updated whenever it moved.
+                        # A running job's progress or pipeline_steps, sent as job.updated whenever it moved.
                         running = [j for j in await asyncio.to_thread(store.jobs) if j["status"] == "running"]
                         moved = False
                         for job in running:
                             shown = await asyncio.to_thread(_shown_job, job)
-                            if sent.get(job["id"]) != shown["progress"]:
-                                sent[job["id"]] = shown["progress"]
+                            cur_sig = _running_sig(shown)
+                            if sent.get(job["id"]) != cur_sig:
+                                sent[job["id"]] = cur_sig
                                 moved = True
                                 yield _sse_frame(
                                     "job.updated",
@@ -5287,8 +6909,11 @@ def create_app(
                         continue
                     shown_msg = await asyncio.to_thread(_shown_message, msg)
                     job = shown_msg.get("job")
-                    if isinstance(job, dict) and job.get("status") == "running":
-                        sent[job["id"]] = job.get("progress")
+                    if isinstance(job, dict):
+                        if job.get("status") == "running":
+                            sent[job["id"]] = _running_sig(job)
+                        else:
+                            sent.pop(job["id"], None)
                     yield _sse_frame(msg["type"], shown_msg)
             finally:
                 store.events.unsubscribe(sub)
@@ -5387,6 +7012,7 @@ def create_app(
                     shown.get("outcome"),
                     shown.get("ended"),
                     json.dumps(shown.get("progress"), sort_keys=True),
+                    json.dumps(shown.get("pipeline_steps"), sort_keys=True),
                 )
                 if sig != last_status:
                     last_status = sig

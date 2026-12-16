@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 86,
+  "count": 89,
   "categories": [
     "sft",
     "vision",
@@ -1090,6 +1090,39 @@
       "hardware": "1x 6 GB+ CUDA GPU, Apple Silicon, or CPU",
       "path": "recipes/catalog/embed/bge-reranker-cross-encoder.yaml",
       "description": "Fine-tunes a cross-encoder search reranker on (query, document, label) relevance pairs with BinaryCrossEntropyLoss and an honest query-grouped before/after NDCG@10, MRR@10, and AUROC Verdict."
+    },
+    {
+      "id": "safety/prompt-injection-decision",
+      "category": "safety",
+      "title": "Prompt-Injection & Jailbreak Decision Classifier (Frozen Backbone)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "decision",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/safety/prompt-injection-decision.yaml",
+      "description": "Trains calibrated per-question ResidualHead MLPs on cached frozen Qwen3-0.6B features to detect prompt injection and classify attack categories with paired Before/After NLL, AUROC, ECE, and SHA-256 verified local bundle inference."
+    },
+    {
+      "id": "sft/support-ticket-triage-decision",
+      "category": "sft",
+      "title": "Support Ticket Triage Specialist (Choice + Escalate + Ordinal Urgency)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "decision",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/sft/support-ticket-triage-decision.yaml",
+      "description": "Multi-question frozen-backbone decision specialist combining categorical queue routing (choice), binary escalation (noul), and 1-5 ordinal urgency scoring (CE + squared EMD) with 121-point temperature calibration and untouched report-fold Verdict."
+    },
+    {
+      "id": "sft/cost-quality-model-router",
+      "category": "sft",
+      "title": "Cost-Quality LLM Model Router (Upper-Envelope Pareto Sweep)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "router",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/sft/cost-quality-model-router.yaml",
+      "description": "Trains a masked multi-label BCE MLP router on an intermediate-layer truncated frozen backbone, calibrates per-candidate temperatures, solves the exact piecewise-linear upper-envelope lambda within max_quality_drop, and enforces counterfactual Ship-Gate certification."
     }
   ]
 }

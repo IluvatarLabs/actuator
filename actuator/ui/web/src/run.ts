@@ -195,6 +195,17 @@ export const PHASE_WORDS: Record<string, string> = {
   verifier_hygiene: "Checking each task's checker",
   qualify: "Choosing practice and held-back tasks",
   qualify_tasks: "Choosing practice and held-back tasks",
+  company_brain: "Splitting company documents",
+  acl_filter: "Filtering by access scope",
+  task_synth: "Synthesizing tasks from traces",
+  trace_repair: "Repairing failed traces",
+  trace_sft: "Training on repaired traces",
+  skillopt_sleep: "Consolidating offline skills",
+  sdft: "On-policy self-distillation",
+  sdpo: "Self-distillation preference tuning",
+  mopd: "Multi-teacher distillation",
+  reward: "Training reward model",
+  abliterate: "Removing refusals",
   optimize_harness: "Improving the harness",
   harness_refine: "Improving the harness",
   harness_adapter: "Training the model in the harness",
@@ -401,8 +412,15 @@ export function readRun(job: JobSummary): RunReading {
   const kept = ended === "completed" || ended === "stopped";
   const hasModel = kept && job.model === true && !unverified;
   if (job.kind === "convert") return convertEnded(job, base, ended, hasModel);
-  const artifactKind: ArtifactKind | null = kept && !unverified ? (job.artifact_kind ?? (hasModel ? "model" : null)) : null;
-  const hasHarnessArtifact = kept && !unverified && (artifactKind === "harness_patch" || artifactKind === "bundle");
+  const isHarnessKind = job.artifact_kind === "harness_patch" || job.artifact_kind === "bundle";
+  const artifactKind: ArtifactKind | null = kept
+    ? isHarnessKind
+      ? (job.artifact_kind as ArtifactKind)
+      : !unverified
+        ? (job.artifact_kind ?? (hasModel ? "model" : null))
+        : null
+    : null;
+  const hasHarnessArtifact = kept && isHarnessKind;
   const steps = pipelineSteps(job);
   const stop = ended === "stopped" ? (steps.length > 0 ? stoppedAfterSteps(steps) : stoppedEarly(job.stopped_at)) : null;
   // A verdict speaks for a run that kept a model; an ending that kept nothing speaks for itself;

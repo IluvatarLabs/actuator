@@ -3,7 +3,8 @@
 
 import { CopyButton } from "../chat/Markdown";
 import { useKindOptions } from "../components/KindOptions";
-import { IconChevronRight } from "../components/Icons";
+import { IconCheck, IconChevronRight } from "../components/Icons";
+import { canInvoke, openExternal } from "../desktop";
 import { listedValues, optionMap } from "../settings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, usePrimary } from "../context";
@@ -194,30 +195,77 @@ function sharePct(value: number): string {
  * bundle of the trained adapter, those changes and the verdict; what the verdict said of it, its
  * reasoning setting, and how to use it. */
 function HarnessArtifactPanel({
+  jobId,
   artifact,
   verdict,
   outcome,
+  shipGateBlocksExport,
+  optsState,
   onPathError,
 }: {
+  jobId: string;
   artifact: HarnessArtifactInfo;
   verdict: HarnessVerdictSummary | null;
   outcome: string | null;
+  shipGateBlocksExport: boolean;
+  optsState: ExportOptions["state"];
   onPathError: (msg: string) => void;
 }) {
+  const { client, say, fail } = useApp();
+  const [downloading, setDownloading] = useState(false);
   const adapter = artifact.kind === "bundle" && artifact.has_adapter;
   const patch = artifact.kind === "harness_patch" || artifact.has_harness_patch;
   const title = adapter && patch ? "Trained Model + Improved Harness" : adapter ? "Trained Model for the Harness" : "Improved Agent Harness";
+  const isTampered =
+    artifact.verified === false ||
+    optsState === "unverified" ||
+    (Array.isArray(artifact.integrity_problems) && artifact.integrity_problems.length > 0);
+  const isArchiveUnsealed = !isTampered && artifact.archive_sealed === false;
+  const isVerified =
+    !isTampered &&
+    (artifact.verified === true || (artifact.verified === undefined && optsState === "ready"));
   const what =
     artifact.kind === "bundle"
       ? `${[adapter ? "the trained adapter" : null, patch ? "the harness changes" : null, artifact.has_verdict ? "the verdict" : null].filter(Boolean).join(", ").replace(/, ([^,]*)$/, " and $1")} in one folder, checked against its record`
       : artifact.engine === "skillopt"
-        ? "The agent's new skills, checked against its record"
-        : "The agent's new instructions, checked against its record";
+        ? isArchiveUnsealed
+          ? "The agent's new skills"
+          : "The agent's new skills, checked against its record"
+        : isArchiveUnsealed
+          ? "The agent's new instructions"
+          : "The agent's new instructions, checked against its record";
   const diffLines = artifact.diff_text ? artifact.diff_text.split("\n") : [];
   const warning = artifact.reasoning_warning ?? verdict?.reasoning_warning ?? null;
   const trained = artifact.trained_reasoning ?? verdict?.trained_reasoning ?? null;
   const trainedWords = reasoningWords(trained);
   const files = artifact.changed_files;
+  const manifestFiles = Array.isArray(artifact.files) ? artifact.files : [];
+  const downloadLabel = artifact.kind === "harness_patch" ? "Download Patch (.zip)" : "Download Bundle (.zip)";
+
+  const startDownload = async () => {
+    if (isTampered || isArchiveUnsealed || shipGateBlocksExport) return;
+    setDownloading(true);
+    try {
+      const url = await client.artifactUrl(jobId);
+      if (canInvoke()) {
+        await openExternal(url);
+        say("The download opens in your web browser.", "neutral");
+      } else {
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", "");
+        link.rel = "noopener";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+    } catch (err) {
+      fail(err, { failed: "Can't download bundle" });
+    } finally {
+      setDownloading(false);
+    }
+  };
+
   const use = [
     patch && files.length > 0
       ? `Replace your agent's ${files.join(", ")} with the ${files.length === 1 ? "copy" : "copies"} in ${/[\\/]harness_patch$/.test(artifact.path) ? "this folder" : "its harness_patch folder"}; the changes are shown below.`
@@ -233,10 +281,59 @@ function HarnessArtifactPanel({
           <p className="muted">{[what[0].toUpperCase() + what.slice(1), artifact.size_bytes != null ? formatBytes(artifact.size_bytes) : null].filter(Boolean).join(" · ")}</p>
         </div>
         <div className="head-actions">
+          {isTampered ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled
+              title="Download disabled: integrity verification failed"
+            >
+              {downloadLabel}
+            </button>
+          ) : isArchiveUnsealed ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled
+              title="Created without per-file SHA-256 digests — inspect files on disk"
+            >
+              {downloadLabel}
+            </button>
+          ) : isVerified && !shipGateBlocksExport ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={downloading}
+              title="Download a verified .zip archive"
+              onClick={() => void startDownload()}
+            >
+              {downloading ? "Preparing…" : downloadLabel}
+            </button>
+          ) : null}
           <PathAction path={artifact.path} onError={onPathError} />
           {artifact.diff_text && <CopyButton text={artifact.diff_text} label="Copy Changes" className="btn btn-sm" />}
         </div>
       </div>
+
+      {isTampered && (
+        <div className="banner banner-bad" role="alert">
+          <strong>Integrity check failed — download disabled.</strong>{" "}
+          Files in this {artifact.kind === "harness_patch" ? "patch" : "bundle"} no longer match their recorded SHA-256 digests.
+          {Array.isArray(artifact.integrity_problems) && artifact.integrity_problems.length > 0 && (
+            <ul className="refusal-list">
+              {artifact.integrity_problems.map((p, i) => (
+                <li key={i}>{stripPaths(p)}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {isArchiveUnsealed && (
+        <div className="banner banner-note" role="note">
+          Created without per-file SHA-256 digests — inspect files on disk.
+        </div>
+      )}
 
       <ReasoningWarning warning={warning} trained={trained} />
       {verdict && outcome !== "better" && (
@@ -302,6 +399,43 @@ function HarnessArtifactPanel({
           </div>
         )}
       </dl>
+
+      {manifestFiles.length > 0 && (
+        <details className="fold pb-manifest-fold">
+          <summary>
+            <IconChevronRight size={13} className="fold-caret" />
+            {artifact.kind === "harness_patch" ? "Patch Contents" : "Bundle Contents"} ({manifestFiles.length}{" "}
+            {manifestFiles.length === 1 ? "file" : "files"})
+          </summary>
+          <div className="table-wrap">
+            <table className="table table-compact">
+              <thead>
+                <tr>
+                  <th>Path</th>
+                  <th className="num">Size</th>
+                  <th>SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                {manifestFiles.map((entry) => (
+                  <tr key={entry.path}>
+                    <td className="mono">{entry.path}</td>
+                    <td className="num muted">{formatBytes(entry.size_bytes)}</td>
+                    <td className="mono pb-sha-cell" title={entry.sha256}>
+                      {!isTampered && !isArchiveUnsealed && artifact.verified !== false && Boolean(entry.sha256) && (
+                        <span className="tone-good pb-sha-tick" aria-label="SHA-256 verified">
+                          <IconCheck size={13} />
+                        </span>
+                      )}
+                      <span>{entry.sha256 ? `${entry.sha256.slice(0, 12)}…` : "—"}</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
 
       {diffLines.length > 0 && (
         <div className="diff-wrap">
@@ -525,11 +659,14 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
       )}
       {error !== null && <Failure error={error.error} where={error.where} />}
 
-      {opts && canExport && harnessArt && (
+      {opts && harnessArt && (canExport || harnessArt.verified === false) && (
         <HarnessArtifactPanel
+          jobId={job.id}
           artifact={harnessArt}
           verdict={reading.unverified ? null : job.harness_verdict ?? null}
           outcome={reading.outcome}
+          shipGateBlocksExport={opts.state === "held" || opts.state === "blocked" || opts.state === "unverified"}
+          optsState={opts.state}
           onPathError={(text) => setError({ error: new Error(text), where: { failed: "Can't open the folder" } })}
         />
       )}

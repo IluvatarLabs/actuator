@@ -51,7 +51,20 @@ __all__ = [
 # The harnesses' names as Setup lists them (`HarnessSetup.tsx`'s HARNESS_CHOICES).
 _HARNESS_WORDS = {"pi": "Pi", "opencode": "OpenCode", "hermes": "Hermes", "codex": "Codex"}
 # Steps that change no model weights: a pipeline made only of these needs no training engine.
-_FROZEN_STEPS = frozenset({"verifier_hygiene", "qualify", "harness_refine", "eval_harness", "bundle"})
+_FROZEN_STEPS = frozenset(
+    {
+        "verifier_hygiene",
+        "qualify",
+        "harness_refine",
+        "eval_harness",
+        "bundle",
+        "skillopt_sleep",
+        "task_synth",
+        "acl_filter",
+        "company_brain",
+        "trace_repair",
+    }
+)
 _OPTIMIZER_MODULES = {"gepa": "gepa", "skillopt": "skillopt"}
 _DEFAULT_LLM_URL = "http://127.0.0.1:8000"
 _DOCKER_KEEP_S = 15.0
@@ -77,6 +90,8 @@ class Needs:
     ``ACTUATOR_LLM_URL``; empty when none does."""
     harnesses: list[tuple[str, str | None]] = field(default_factory=list)
     """``(harness, pinned release or None)`` for each harness the run's agent tasks use."""
+    needs_model_server: bool = True
+    """Whether the run's agent tasks query a live model server (False for pure hygiene/task_synth)."""
 
 
 def _enabled_steps(doc: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -132,16 +147,102 @@ def request_needs(body: Mapping[str, Any]) -> Needs | None:
     return needs
 
 
-def pipeline_needs(doc: Mapping[str, Any]) -> Needs | None:
-    """What a ``steps:`` pipeline recipe asks; ``None`` where none of its steps runs agent tasks
-    (``stages.AGENT_TASK_STEP_KINDS``)."""
-    from actuator.recipes.stages import AGENT_TASK_STEP_KINDS as _TASK_STEPS
+def _is_container_task_step(step: Mapping[str, Any], *, top_harness: Any) -> bool:
+    """Whether one enabled pipeline step starts agent-task containers (aligned with
+    :func:`actuator.recipes.stages.runs_agent_tasks`), excluding non-container Apple Silicon MLX
+    ``harness_adapter`` steps (:func:`actuator.recipes.stages.is_local_mlx_harness_step`)."""
+    from actuator.recipes.stages import (
+        AGENT_TASK_STEP_KINDS,
+        _harness_named,
+        is_local_mlx_harness_step,
+    )
 
+    kind = str(step.get("kind") or "")
+    if kind == "harness_adapter" and is_local_mlx_harness_step(step, top_harness=top_harness):
+        return False
+    if kind in AGENT_TASK_STEP_KINDS:
+        return True
+    cfg = _config(step)
+    if kind == "task_synth" and str(cfg.get("verify_mode", "")).strip().lower() == "docker":
+        return True
+    if kind in ("lora_soup", "super_adapter") and cfg.get("tune_weights_on_dev") is True:
+        return True
+    body = step.get("recipe")
+    transform = body.get("transform") if isinstance(body, Mapping) else None
+    transform = transform if isinstance(transform, Mapping) else {}
+    return bool(
+        (kind == "grpo" or transform.get("kind") == "grpo")
+        and any(
+            _harness_named(v)
+            for v in (
+                cfg.get("harness"),
+                cfg.get("harnesses"),
+                transform.get("harness"),
+                transform.get("harnesses"),
+                top_harness,
+            )
+        )
+    )
+
+
+def _reflection_spec(step: Mapping[str, Any], doc: Mapping[str, Any]) -> tuple[str, str]:
+    cfg = _config(step)
+    model = str(
+        cfg.get("reflection_model")
+        or doc.get("reflection_model")
+        or os.environ.get("ACTUATOR_REFLECTION_MODEL")
+        or ""
+    ).strip()
+    base = str(
+        cfg.get("reflection_api_base")
+        or cfg.get("reflection_base_url")
+        or os.environ.get("ACTUATOR_REFLECTION_BASE_URL")
+        or ""
+    ).strip()
+    return model, base
+
+
+def pipeline_needs(doc: Mapping[str, Any]) -> Needs | None:
+    """What a ``steps:`` pipeline recipe asks; ``None`` where none of its enabled steps starts
+    agent-task containers (aligned with ``stages.runs_agent_tasks``, skipping local Apple Silicon
+    MLX ``harness_adapter`` steps) or requires offline reflection credentials
+    (``skillopt_sleep`` / ``trace_repair``)."""
     steps = _enabled_steps(doc)
-    if not any(str(s.get("kind") or "") in _TASK_STEPS for s in steps):
-        return None
-    needs = Needs(frozen=frozen_pipeline(doc), model=str(doc.get("model") or "").strip())
-    sandboxes = {str(_config(s).get("sandbox") or "docker") for s in steps if s.get("kind") in _TASK_STEPS}
+    top_harness = doc.get("harness")
+    task_steps = [s for s in steps if _is_container_task_step(s, top_harness=top_harness)]
+
+    if not task_steps:
+        offline_reflection = [
+            _reflection_spec(step, doc)
+            for step in steps
+            if str(step.get("kind") or "") in ("skillopt_sleep", "trace_repair")
+        ]
+        if not offline_reflection:
+            return None
+        return Needs(
+            tasks=False,
+            docker=False,
+            guard=any(_config(s).get("guard") is True for s in steps),
+            reflection=offline_reflection,
+            frozen=frozen_pipeline(doc),
+            model=str(doc.get("model") or "").strip(),
+            needs_model_server=False,
+        )
+
+    needs = Needs(
+        tasks=True,
+        frozen=frozen_pipeline(doc),
+        model=str(doc.get("model") or "").strip(),
+        needs_model_server=any(
+            str(s.get("kind") or "") not in ("verifier_hygiene", "task_synth") for s in task_steps
+        ),
+    )
+    sandboxes = {
+        "docker"
+        if str(s.get("kind") or "") == "task_synth"
+        else str(_config(s).get("sandbox") or "docker")
+        for s in task_steps
+    }
     needs.docker = "docker" in sandboxes
     needs.llm_url = next(
         (str(_config(s)["llm_url"]).strip() for s in steps if str(_config(s).get("llm_url") or "").strip()),
@@ -149,36 +250,33 @@ def pipeline_needs(doc: Mapping[str, Any]) -> Needs | None:
     )
     pins = doc.get("harness_versions") if isinstance(doc.get("harness_versions"), Mapping) else {}
     names: list[str] = []
-    for step in steps:
-        if step.get("kind") not in _TASK_STEPS or step.get("kind") == "verifier_hygiene":
+    for step in task_steps:
+        if step.get("kind") in ("verifier_hygiene", "task_synth"):
             continue
         cfg = _config(step)
-        listed = cfg.get("harnesses")
+        body = step.get("recipe")
+        transform = body.get("transform") if isinstance(body, Mapping) else None
+        transform = transform if isinstance(transform, Mapping) else {}
+        listed = cfg.get("harnesses") or transform.get("harnesses")
         if isinstance(listed, list) and listed:
             names.extend(str(h).strip() for h in listed if str(h).strip())
         else:
-            names.append(str(cfg.get("harness") or doc.get("harness") or "pi").strip())
+            names.append(
+                str(cfg.get("harness") or transform.get("harness") or top_harness or "pi").strip()
+            )
     needs.harnesses = [(n, str(pins[n]) if n in pins else None) for n in dict.fromkeys(names)]
     for step in steps:
         cfg = _config(step)
-        kind = step.get("kind")
+        kind = str(step.get("kind") or "")
         if cfg.get("guard") is True:
             needs.guard = True
         if kind in ("harness_refine", "coopt"):
             engine = str((cfg.get("engine") if kind == "harness_refine" else cfg.get("harness_engine")) or "gepa")
             if engine in _OPTIMIZER_MODULES:
                 needs.optimizers.add(engine)
-            needs.reflection.append(
-                (
-                    str(
-                        cfg.get("reflection_model")
-                        or doc.get("reflection_model")
-                        or os.environ.get("ACTUATOR_REFLECTION_MODEL")
-                        or ""
-                    ).strip(),
-                    str(cfg.get("reflection_api_base") or cfg.get("reflection_base_url") or "").strip(),
-                )
-            )
+            needs.reflection.append(_reflection_spec(step, doc))
+        elif kind in ("skillopt_sleep", "trace_repair"):
+            needs.reflection.append(_reflection_spec(step, doc))
     return needs
 
 
@@ -381,19 +479,20 @@ def platform_item() -> dict[str, Any] | None:
 
 def readiness(needs: Needs | None) -> list[dict[str, Any]] | None:
     """Every piece this computer still needs for ``needs``, in the order they are fixed; ``[]``
-    when it has them all; ``None`` for a run that is not an agent-harness run."""
+    when it has them all; ``None`` for a run that needs no readiness checks."""
     if needs is None:
         return None
-    platform = platform_item()
-    if platform is not None:
-        # Nothing else here can make agent tasks run on this computer: the one reason, alone.
-        return [platform]
+    if needs.tasks or needs.docker:
+        platform = platform_item()
+        if platform is not None:
+            # Nothing else here can make agent tasks run on this computer: the one reason, alone.
+            return [platform]
     from actuator.recipes.hardware import detect
 
     machine_kind = detect().kind
-    if not needs.frozen and machine_kind != "cuda":
-        # Weight training here is refused by the compatibility report (it needs an NVIDIA
-        # graphics card); a list of what else is missing would only distract from that.
+    if needs.tasks and not needs.frozen and machine_kind != "cuda":
+        # Weight training in containers here is refused by the compatibility report (it needs an
+        # NVIDIA graphics card); a list of what else is missing would only distract from that.
         return []
     items: list[dict[str, Any]] = []
     if needs.tasks and _missing("harbor", "openenv"):
@@ -456,6 +555,6 @@ def readiness(needs: Needs | None) -> list[dict[str, Any]] | None:
             continue
         said.add((model, base_url))
         items.extend(_reflection_items(model, base_url))
-    if needs.tasks:
+    if needs.tasks and needs.needs_model_server:
         items.extend(_model_server_items(needs, machine_kind))
     return items

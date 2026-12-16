@@ -5436,6 +5436,24 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Cross-encoder search/retrieval reranker fine-tuning (BCE, CachedMNRL, LambdaLoss).",
     ),
+    "decision": _spec(
+        "decision",
+        "train",
+        "1",
+        "hf_16bit",
+        "specialist_bundle",
+        True,
+        "Frozen-backbone calibrated decision/classifier ResidualHead specialist (noul, choice, score).",
+    ),
+    "router": _spec(
+        "router",
+        "train",
+        "1",
+        "hf_16bit",
+        "specialist_bundle",
+        True,
+        "Frozen-backbone cost-quality model router MLP specialist with exact upper-envelope lambda sweep.",
+    ),
     "distill": _spec(
         "distill",
         "train",
@@ -7474,6 +7492,105 @@ def validate_recipe_compatibility(
                     remedy="Remove the control: block (or set control.enabled: false).",
                 )
             )
+    if kind in ("decision", "router"):
+        if engine in ("mlx", "unsloth"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(kind, engine),
+                    code="specialist_unsupported_engine",
+                    message=(
+                        f"`transform.kind: {kind}` runs frozen-backbone feature extraction and head "
+                        f"training on PyTorch and does not support `training.engine: {engine}`."
+                    ),
+                    remedy="Use training.engine: actuator or trl (or leave it unset).",
+                )
+            )
+        if lora:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(kind, "lora"),
+                    code="specialist_lora_unsupported",
+                    message=(
+                        f"`transform.kind: {kind}` trains a lightweight head on frozen backbone "
+                        "features and does not attach a LoRA adapter."
+                    ),
+                    remedy="Remove the `lora:` block.",
+                )
+            )
+        if quantization in ("nf4", "affine4"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(kind, quantization),
+                    code="specialist_quantization_unsupported",
+                    message=(
+                        f"`transform.kind: {kind}` extracts frozen hidden states in native precision "
+                        f"and does not support `quantization: {quantization}`."
+                    ),
+                    remedy="Remove `quantization:` to extract frozen backbone features cleanly.",
+                )
+            )
+        if control_enabled and (
+            control.get("enabled") is True
+            or preserve
+            or adaptive_kl is not None
+            or project_conflicts
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("control", kind),
+                    code="specialist_control_unsupported",
+                    message=(
+                        f"Generative KL/A-GEM control hooks are not supported on `transform.kind: {kind}`."
+                    ),
+                    remedy="Remove the control: block (or set control.enabled: false).",
+                )
+            )
+        eval_block = _as_mapping(_get_attr_or_key(recipe, "eval"))
+        eff_eval_mode = str(
+            _get_attr_or_key(recipe, "eval_mode") or eval_block.get("mode") or ""
+        ).strip().lower()
+        if eff_eval_mode == "strict":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(kind, "eval_strict"),
+                    code="specialist_strict_eval_unsupported",
+                    message=(
+                        f"`transform.kind: {kind}` does not support `eval.mode: strict` (--verify-export); "
+                        "fast Verdict already scores the specialist bundle on untouched report_fold."
+                    ),
+                    remedy="Use eval.mode: fast (the default) or eval.mode: none.",
+                )
+            )
+        if kind == "router":
+            router_block = _as_mapping(transform.get("router"))
+            cands = router_block.get("candidates")
+            fb = router_block.get("fallback")
+            if isinstance(cands, Sequence) and not isinstance(cands, (str, bytes)):
+                if len(set(cands)) < 2:
+                    findings.append(
+                        CompatibilityFinding(
+                            state="incompatible",
+                            blocks=("router", "candidates"),
+                            code="router_too_few_candidates",
+                            message="Router requires at least 2 distinct candidate models.",
+                            remedy="List >= 2 models in transform.router.candidates.",
+                        )
+                    )
+                if fb is not None and fb not in cands:
+                    findings.append(
+                        CompatibilityFinding(
+                            state="incompatible",
+                            blocks=("router", "fallback"),
+                            code="router_fallback_not_in_candidates",
+                            message=f"transform.router.fallback {fb!r} must be listed in transform.router.candidates.",
+                            remedy="Set transform.router.fallback to one of transform.router.candidates.",
+                        )
+                    )
 
     # 3. Vision model (VLM w/ processor) + text-only quantized export -> incompatible
     if _is_vlm(traits) and export_format in _TEXT_ONLY_EXPORT_FORMATS:
@@ -9587,6 +9704,119 @@ def check_recipe_compatibility(
                     blocks_run=True,
                     plain="Embedding and reranker training runs on one graphics card for now. Train on one.",
                     remedies=({"set": {"gpus": 1}, "label": "Train on one graphics card"},),
+                )
+            )
+
+    # Rule 21b-specialist: frozen-backbone specialist blocks (transform.kind in ("decision", "router")).
+    if kind in ("decision", "router"):
+        if engine in ("mlx", "unsloth"):
+            findings.append(
+                CompatFinding(
+                    rule_id="specialist_engine_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b=f"engine:{engine}",
+                    state="incompatible",
+                    message=(
+                        f"transform.kind: {kind} runs frozen-backbone feature extraction on PyTorch "
+                        f"and does not support training.engine: {engine}."
+                    ),
+                    remedy="Set training.engine: actuator or trl (or leave it unset).",
+                    blocks_run=True,
+                    plain=(
+                        f"{'Decision' if kind == 'decision' else 'Router'} specialist training does "
+                        f"not run on {_ENGINE_WORDS[engine]}. Switch to Actuator's own engine."
+                    ),
+                    remedies=({"set": {"engine": "actuator"}, "label": "Use Actuator's engine"},),
+                )
+            )
+        if lora is not None:
+            findings.append(
+                CompatFinding(
+                    rule_id="specialist_lora_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b="lora",
+                    state="incompatible",
+                    message=(
+                        f"transform.kind: {kind} trains a frozen-backbone head without LoRA weights."
+                    ),
+                    remedy="Remove the lora section from the recipe.",
+                    blocks_run=True,
+                    plain=(
+                        f"{'Decision' if kind == 'decision' else 'Router'} specialists train a "
+                        "lightweight head on a frozen model and do not use LoRA."
+                    ),
+                    remedies=({"set": {"lora_r": None}, "label": "Remove LoRA"},),
+                )
+            )
+        if quantization in ("nf4", "affine4"):
+            findings.append(
+                CompatFinding(
+                    rule_id="specialist_quantization_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b=f"quantization:{quantization}",
+                    state="incompatible",
+                    message=(
+                        f"transform.kind: {kind} extracts frozen hidden states in native precision "
+                        f"and does not support quantization: {quantization}."
+                    ),
+                    remedy="Remove quantization from the recipe.",
+                    blocks_run=True,
+                    plain="Specialist head training extracts full-precision frozen features. Turn off 4-bit quantization.",
+                    remedies=({"set": {"quant": None}, "label": "Use full-precision frozen backbone"},),
+                )
+            )
+        ctrl = _attr(recipe, "control")
+        ctrl_active = ctrl is not None and _attr(ctrl, "enabled", True) is not False
+        if ctrl_active:
+            findings.append(
+                CompatFinding(
+                    rule_id="specialist_control_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b="control",
+                    state="incompatible",
+                    message=(
+                        f"Generative KL/A-GEM control hooks are not supported with transform.kind: {kind}."
+                    ),
+                    remedy="Remove the control section when training decision or router specialists.",
+                    blocks_run=True,
+                    plain="Generative forgetting-control hooks do not apply to specialist head training. Turn them off to continue.",
+                    remedies=(
+                        {
+                            "set": {"preserve_kl": None, "adaptive_kl": None, "agem": False},
+                            "label": "Turn off KL / A-GEM hooks",
+                        },
+                    ),
+                )
+            )
+        if _attr(recipe, "eval_mode") == "strict":
+            findings.append(
+                CompatFinding(
+                    rule_id="specialist_strict_eval_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b="eval_mode:strict",
+                    state="incompatible",
+                    message=(
+                        f"transform.kind: {kind} does not support eval_mode: strict (--verify-export); "
+                        "fast Verdict already scores the trained specialist bundle on untouched report_fold."
+                    ),
+                    remedy="Use --eval fast (the default) or --no-eval.",
+                    blocks_run=True,
+                    plain="Specialist runs already judge the trained head on an untouched report fold in fast mode.",
+                    remedies=({"set": {"verify_export": False}, "label": "Use fast Verdict"},),
+                )
+            )
+        if ctx.fsdp_enabled or ctx.num_processes > 1:
+            findings.append(
+                CompatFinding(
+                    rule_id="specialist_multi_gpu_unsupported",
+                    block_a=f"transform:{kind}",
+                    block_b=f"distributed:gpus={ctx.num_processes}",
+                    state="incompatible",
+                    message=f"transform.kind: {kind} trains on a single GPU or CPU.",
+                    remedy="Train with --gpus 1.",
+                    blocks_run=True,
+                    plain="Specialist head training runs on one graphics card or CPU. Train with 1 GPU.",
+                    remedies=({"set": {"gpus": 1}, "label": "Train on one GPU"},),
                 )
             )
 

@@ -202,7 +202,7 @@ Requires Linux with Docker 28+. The candidate can be a run folder, its exported 
 In the desktop app or `actuator ui`, choose **New Training Run**, then the **Agent Tasks** tab beside **Examples & Files**.
 
 - **Platform check:** On macOS and Windows, **Agent Tasks** and **Judge on Another Test** (when a harness is named) display a plain notice that agent tasks run only on Linux with Docker 28 or newer and disable **Start**. Connect to a Linux host via **Library → This Computer → Train on Another Computer** to run them from a Mac or Windows desktop.
-- **Start from a recipe** lists the five recipes, with whether each runs on this computer. **Use** fills the form from it; the ones the form cannot express exactly open on the recipe screen (**Open Recipe…**).
+- **Start from a recipe** lists the agent recipes, with whether each runs on this computer. **Use** fills the form from it; click **Customize blocks →** at any time to hand the synthesized multi-step pipeline straight to **Build a Pipeline**, or open **Build a Pipeline** directly from the sidebar.
 - **Tasks:** a Harbor task set by its owner/name, or **Choose Folder…** for your own.
 - **Agent harness:** Pi, OpenCode, Hermes or Codex.
 - **What to improve:** **The Model**, **The Harness**, or **Both** (which also trains the model alone on the same rollout budget for an honest synergy Verdict). On a Linux computer without an NVIDIA card the app starts on **The Harness**, the way that runs there.
@@ -212,7 +212,15 @@ In the desktop app or `actuator ui`, choose **New Training Run**, then the **Age
 
 **Before This Can Run Here** lists anything still missing, each with its fix: an add-on to install (**Install All Agent Add-ons…** installs the **Agent Harness Suite** in one go), Docker not installed or not running (**Check Again** once it is), the reflection model or its key, a model server that is missing or serves another model, or a harness with no pinned release. **Start Training** stays off until the list is empty.
 
-While it runs, the **Training** stage lists each step, with how many tasks were set aside or could not be checked, and whether a harness change was kept. The **Verdict** stage shows the success rate before and after, the task tally, cost per task, the behavior check, the grid of what each change did, and the reasoning setting it was trained and judged at, with the warning when they differ. **Export** shows the improved harness as a diff (**Copy Changes**), the trained adapter, and the bundle. **Judge on Another Test** judges an agent run on another task set, with its own **Reasoning setting**.
+While it runs, the **Training** stage lists each step, with how many tasks were set aside or could not be checked, and whether a harness change was kept. The **Verdict** stage shows the success rate before and after, the task tally, cost per task, the behavior check, the grid of what each change did, native SVG charts (**Arm Progression**, **Solve Rate by Output Token Budget**, and **Effort Frontier** whenever measured), and the reasoning setting it was trained and judged at, with the warning when they differ. **Export** shows the improved harness as a diff (**Copy Changes**), the trained adapter, a collapsible **Bundle Contents** SHA-256 table, and one-click **Download Bundle (.zip)** (refusing download with a clear integrity alert if any file changed after sealing). **Judge on Another Test** judges an agent run on another task set, with its own **Reasoning setting**.
+
+### Build a Pipeline (Visual Block Canvas)
+
+Choose **Build a Pipeline** in the sidebar to snap modular transformation blocks together visually or start from any preconfigured recipe:
+
+- **Visual Blocks | YAML:** Load any multi-step `steps:` recipe directly into editable cards grouped by canonical stage (`0 Prep & Data`, `1 Train & Refine`, `2 Behavioral Surgery`, `3 Compose`, `7 Verify & Deliver`), switch freely to raw YAML, or pick any linear `stages:` or single-stage catalog recipe in YAML mode.
+- **Live compatibility, order, and readiness checks:** Every edit validates in real time without loading weights, showing per-card **Ready**, **Order**, **Note**, or **Blocked** badges and a one-click **Fix Order Automatically** action whenever a step references an upstream block placed below it. Refusal removal (`abliterate`) stays locked unless enabled in **Settings → For Experts**.
+- **Train Again:** Rerunning a finished pipeline preserves its recipe blocks, comments, and reflection-model overrides automatically.
 
 ---
 

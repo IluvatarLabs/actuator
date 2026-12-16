@@ -9,7 +9,7 @@ export type RunKind = "train" | "search" | "eval" | "merge" | "abliterate" | "st
 
 /** Where the window is. One value drives the sidebar's selection, the toolbar and the canvas. */
 export type Place =
-  | { to: "setup"; project: string | null; kind: RunKind; from?: string; recipe?: string }
+  | { to: "setup"; project: string | null; kind: RunKind; from?: string; recipe?: string; sourceText?: string }
   | { to: "run"; jobId: string; stage: Stage }
   | { to: "chat" }
   | { to: "project"; project: string }
@@ -204,6 +204,39 @@ export interface HarnessSanityArm {
   details?: Record<string, unknown>[];
 }
 
+export interface TokenBudgetPoint {
+  max_output_tokens: number;
+  base_avg_solved_rate: number;
+  candidate_avg_solved_rate: number;
+  delta_avg_solved_rate?: number;
+  base_any_solved_rate?: number;
+  candidate_any_solved_rate?: number;
+}
+
+export interface EffortFrontierArm {
+  avg_at_k: number;
+  pass_at_k?: number;
+  mean_output_tokens: number;
+  median_output_tokens?: number;
+  mean_reasoning_tokens?: number;
+  mean_tool_calls?: number;
+  mean_wall_s?: number;
+  n_tasks?: number;
+  n_scored?: number;
+  n_unscored?: number;
+  infra_errors?: number;
+}
+
+export interface EffortFrontierSummary {
+  status: string;
+  reason?: string | null;
+  arms?: Record<string, EffortFrontierArm>;
+  pareto_frontier?: string[];
+  coverage_note?: string | null;
+  n_tasks_compared?: number;
+  excluded_task_ids?: string[];
+}
+
 export interface HarnessVerdictSummary {
   primary_metric: string;
   k_attempts: number;
@@ -222,6 +255,7 @@ export interface HarnessVerdictSummary {
     n_joint?: number;
     n_joint_share?: number;
     efficiency_claim_suppressed?: boolean;
+    token_budget_curve?: TokenBudgetPoint[];
     unconditional?: {
       base?: Record<string, unknown>;
       candidate?: Record<string, unknown>;
@@ -236,6 +270,7 @@ export interface HarnessVerdictSummary {
       delta_claim?: HarnessEfficiencyJointClaim | null;
     };
   };
+  effort_frontier?: EffortFrontierSummary | null;
   sanity?: {
     passed?: boolean;
     base?: HarnessSanityArm;
@@ -289,6 +324,12 @@ export interface HarnessPreset {
   exact?: boolean;
 }
 
+export interface HarnessArtifactFile {
+  path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
 export interface HarnessArtifactInfo {
   kind: "harness_patch" | "bundle";
   path: string;
@@ -307,6 +348,14 @@ export interface HarnessArtifactInfo {
   trained_reasoning?: TrainedReasoning | null;
   /** The bundle verdict's warning about that setting, or null. */
   reasoning_warning?: string | null;
+  /** Integrity verification state when reported by the server. */
+  verified?: boolean;
+  /** Whether every file inside the bundle or patch is cryptographically sealed for .zip download. */
+  archive_sealed?: boolean;
+  /** Any integrity check failures when verification did not pass. */
+  integrity_problems?: string[];
+  /** Verified manifest entries inside the bundle or patch folder. */
+  files?: HarnessArtifactFile[] | null;
 }
 
 export interface JobSummary {
@@ -375,6 +424,7 @@ export interface ProjectExample {
   name: string;
   job_id: string;
   kind: string;
+  split?: string;
 }
 
 export interface ProjectSummary {
@@ -620,8 +670,57 @@ export interface BuiltinEnvironment {
   num_tasks: number;
 }
 
+export interface PipelineStageGroup {
+  index: number;
+  label: string;
+}
+
+export interface PipelineBlockMeta {
+  kind: string;
+  label: string;
+  description: string;
+  stage_index: number;
+  stage_label: string;
+  allowed_config_keys: string[];
+  default_config: Record<string, unknown>;
+  requires_recipe: boolean;
+  requires_expert_abliteration: boolean;
+  requires_linux_docker: boolean;
+  requires_cuda_gpus: number;
+  inputs_hint: string[];
+  outputs_hint: string[];
+}
+
+export interface PipelineBlocksResponse {
+  blocks: PipelineBlockMeta[];
+  stages: PipelineStageGroup[];
+}
+
+export interface PipelineStepDraft {
+  id: string;
+  kind: string;
+  enabled?: boolean;
+  inputs?: Record<string, unknown>;
+  config?: Record<string, unknown>;
+  recipe?: Record<string, unknown> | null;
+  acl_scope?: string | null;
+  allow_degraded?: boolean;
+}
+
+export interface PipelineDocument {
+  run?: Record<string, unknown> | null;
+  model?: string | null;
+  harness?: string | null;
+  harness_versions?: Record<string, string> | null;
+  acl_scope?: string | null;
+  deliver?: string | null;
+  report?: string | Record<string, unknown> | null;
+  steps: PipelineStepDraft[];
+}
+
 export interface ValidateResponse {
   ok: boolean;
+  valid?: boolean;
   errors: string[];
   warnings: string[];
   /** Why it is not valid, as a refusal; null when it is. */
@@ -633,6 +732,14 @@ export interface ValidateResponse {
   /** On a valid single-stage recipe or pipeline, how the blocks it composes fit together. */
   compatibility?: CompatReport | ShownCompatibility | null;
   readiness?: ReadinessItem[] | null;
+  /** Structured `steps:` pipeline parsed by the server (preserves `step.recipe` and `step.inputs`). */
+  pipeline?: PipelineDocument | null;
+  /** Topologically valid step ID order for one-click order repair. */
+  suggested_order?: string[] | null;
+  /** Canonical stage index keyed by step ID or kind. */
+  stage_indices?: Record<string, number> | null;
+  /** Bounded raw YAML text returned when validating a `source_path` or catalog `recipe` file. */
+  source_yaml?: string | null;
 }
 
 /** One finding of the server's compatibility check of a pipeline, made before anything loads. */
@@ -682,6 +789,8 @@ export interface CatalogRecipe {
   hardware_note?: string | null;
   /** A pipeline recipe's stages as its file writes them. */
   stages?: { kind: string; config: Record<string, unknown> }[];
+  /** A multi-step `steps:` pipeline recipe as hydrated by the server. */
+  steps?: PipelineDocument | null;
   /** For an agent-harness recipe Setup's Agent Tasks form can express: what it chooses. */
   preset?: HarnessPreset | null;
 }
@@ -1770,4 +1879,72 @@ export interface DescribeDraftResponse {
     lora_r?: number | null;
     examples?: DescribeExample[];
   };
+}
+
+export type CorpusMethod = "sft" | "dpo" | "grpo" | "kto" | "decision" | "router";
+export type CorpusPullSource = "sitrep" | "langfuse" | "langsmith" | "braintrust" | "posthog" | "jsonl";
+export type CorpusPullShape = "sft" | "decision" | "router";
+
+export interface CorpusChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface CorpusPrefill {
+  topic?: string;
+  goodCriteria?: string;
+  examples?: DescribeExample[];
+  method?: CorpusMethod;
+  assistantProvider?: string;
+  targetRows?: number;
+  heldoutRows?: number;
+}
+
+export interface CorpusPlan {
+  schema: string;
+  name: string;
+  concept: string;
+  method: string;
+  provider: string;
+  provider_egress_notice?: string | null;
+  mask_pii: boolean;
+  seed: number;
+  counts: {
+    heldout: number;
+    train: number;
+    total: number;
+  };
+  calls_per_row: number;
+  estimated_calls: number;
+  estimated_preview_calls: number;
+  axes: { name: string; values: string[] }[];
+  columns: { name: string; kind: string }[];
+}
+
+export interface CorpusVibeDraftResponse {
+  spec_yaml: string;
+  spec: Record<string, unknown>;
+  target_method: CorpusMethod;
+  plan: CorpusPlan;
+  warnings: string[];
+  assistant_reply: string;
+  draft_source: "assistant" | "deterministic";
+}
+
+export interface CorpusPreviewResponse {
+  schema: string;
+  name: string;
+  concept: string;
+  method: string;
+  provider: string;
+  provider_egress_notice?: string | null;
+  mask_pii: boolean;
+  pii_redactions: Record<string, number>;
+  requested_preview: number;
+  generated: number;
+  rejected: number;
+  rows: Record<string, unknown>[];
+  rejected_rows: { slot_id: string; reason: string }[];
+  plan_counts: { heldout: number; train: number; total: number };
+  estimated_full_calls: number;
 }

@@ -4,19 +4,22 @@
 import { useEffect, useState } from "react";
 import { useApp } from "../context";
 import { errorText } from "../strings";
-import type { DescribeDraftResponse, DescribeExample, LocalModelItem, ProviderCliItem } from "../types";
+import type { CorpusMethod, CorpusPrefill, DescribeDraftResponse, DescribeExample, LocalModelItem, ProviderCliItem } from "../types";
 import { Sheet } from "./Sheet";
 
 interface DescribeModalProps {
   onClose: () => void;
   onOpenInSetup: (draft: DescribeDraftResponse) => void;
+  onBuildCorpus?: (prefill: CorpusPrefill) => void;
 }
+
+const VALID_CORPUS_METHODS = new Set<CorpusMethod>(["sft", "dpo", "grpo", "kto", "decision", "router"]);
 
 function emptyExample(): DescribeExample {
   return { input: "", output: "" };
 }
 
-export function DescribeModal({ onClose, onOpenInSetup }: DescribeModalProps) {
+export function DescribeModal({ onClose, onOpenInSetup, onBuildCorpus }: DescribeModalProps) {
   const { client, catalog } = useApp();
   const [goalText, setGoalText] = useState("");
   const [goodCriteria, setGoodCriteria] = useState("");
@@ -308,7 +311,31 @@ export function DescribeModal({ onClose, onOpenInSetup }: DescribeModalProps) {
 
           {result.data_plan && (
             <div className="describe-plan">
-              <div className="field-label">Data Plan (requires your approval before running)</div>
+              <div className="row-actions">
+                <span className="field-label">Data Plan (requires your approval before running)</span>
+                <span className="spacer" />
+                {onBuildCorpus && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const rawMethod = (result.data_plan?.method || "sft").toLowerCase() as CorpusMethod;
+                      const filledExamples = examples.filter((ex) => ex.input.trim() || ex.output.trim());
+                      onBuildCorpus({
+                        topic: goalText.trim(),
+                        goodCriteria: goodCriteria.trim() || result.data_plan?.good_criteria || undefined,
+                        examples: filledExamples,
+                        method: VALID_CORPUS_METHODS.has(rawMethod) ? rawMethod : "sft",
+                        assistantProvider: assistantProvider.trim() || undefined,
+                        targetRows: result.data_plan?.target_training_rows,
+                        heldoutRows: result.data_plan?.heldout_golden_rows,
+                      });
+                    }}
+                  >
+                    Build This Corpus →
+                  </button>
+                )}
+              </div>
               <p className="muted">
                 Target {result.data_plan.target_training_rows} training rows + {result.data_plan.heldout_golden_rows}{" "}
                 held-out golden rows ({result.data_plan.seed_examples_count} seed examples).

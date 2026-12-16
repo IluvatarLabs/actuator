@@ -1,0 +1,59 @@
+# Multi-question support ticket triage specialist (choice + boolean + ordinal score) on a frozen backbone.
+# Demonstrates all three decision question types (noul, choice, score) with 121-point temperature
+# calibration and SHA-256 verified bundle_manifest.json for local runtime inference via actuator.decision(...).
+run:
+  id: support-ticket-triage-decision
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+
+transform:
+  kind: decision
+  dataset: support-tickets-decision.jsonl
+  decision:
+    max_seq_len: 4096
+    read_twice_max_tokens: 3000
+    hidden_dim: 256
+    dropout: 0.15
+    select_fraction: 0.15
+    report_fraction: 0.15
+    batch_size: 64
+    questions:
+      category:
+        type: choice
+        instructions: "Route the support ticket to the primary owning queue."
+        options:
+          - billing
+          - technical
+          - account_access
+          - general
+        criteria:
+          billing: "Invoices, refunds, subscription changes, or payment failures."
+          technical: "Product bugs, API errors, crashes, or integration troubleshooting."
+          account_access: "Login issues, SSO/SAML, MFA resets, or permission errors."
+          general: "Product questions, feature requests, or general inquiries."
+      escalate:
+        type: noul
+        instructions: "Determine whether the ticket requires immediate human Tier-2 escalation."
+        criteria:
+          "true": "Production outage, security incident, legal/compliance risk, or enterprise blocker."
+          "false": "Standard support request resolvable through normal queue handling."
+      urgency:
+        type: score
+        instructions: "Rate ticket urgency on a 1 (low) to 5 (critical outage) ordinal scale."
+        levels: [1, 2, 3, 4, 5]
+        criteria:
+          - "1 - Informational or non-urgent question"
+          - "2 - Minor inconvenience with workaround"
+          - "3 - Normal operational impact"
+          - "4 - Major degraded workflow for team"
+          - "5 - Critical production outage or security impact"
+
+eval:
+  mode: fast
+  strict_gate: false
+
+export:
+  format: bundle
+
+report: runs/support-ticket-triage-decision/

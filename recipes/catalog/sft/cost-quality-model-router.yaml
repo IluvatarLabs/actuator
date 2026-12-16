@@ -1,0 +1,40 @@
+# Cost-quality LLM model router on a truncated frozen causal LM backbone.
+# Trains a masked multi-label BCE MLP head on per-(prompt, model) traces or score matrices,
+# calibrates per-candidate temperatures, solves the exact piecewise-linear upper-envelope lambda
+# within max_quality_drop, and enforces counterfactual Ship-Gate certification on untouched report_fold.
+run:
+  id: cost-quality-model-router
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+
+transform:
+  kind: router
+  dataset: router-traces.jsonl
+  router:
+    candidates:
+      - small-fast
+      - medium-balanced
+      - frontier-fallback
+    fallback: frontier-fallback
+    pricing:
+      small-fast: 0.0005
+      medium-balanced: 0.0030
+      frontier-fallback: 0.0150
+    max_quality_drop: 0.02
+    layer: auto
+    max_seq_len: 4096
+    hidden_dim: 256
+    dropout: 0.15
+    select_fraction: 0.15
+    report_fraction: 0.15
+    batch_size: 64
+
+eval:
+  mode: fast
+  strict_gate: false
+
+export:
+  format: bundle
+
+report: runs/cost-quality-model-router/

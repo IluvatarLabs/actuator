@@ -66,6 +66,8 @@ BlockKind = Literal[
     "sdft",
     "sdpo",
     "mopd",
+    "decision",
+    "router",
     # Stage 2: behavioral surgery & steering
     "abliterate",
     "steer",
@@ -110,6 +112,8 @@ EXECUTABLE_BLOCK_KINDS: frozenset[str] = frozenset(
         "sdft",
         "sdpo",
         "mopd",
+        "decision",
+        "router",
         "abliterate",
         "harness_adapter",
         "harness_refine",
@@ -141,6 +145,8 @@ TRAINING_RECIPE_KINDS: frozenset[str] = frozenset(
         "sdft",
         "sdpo",
         "mopd",
+        "decision",
+        "router",
         "abliterate",
         "harness_adapter",
     }
@@ -415,6 +421,8 @@ CANONICAL_STAGE_INDEX: dict[str, int] = {
     "sdft": 1,
     "sdpo": 1,
     "mopd": 1,
+    "decision": 1,
+    "router": 1,
     # Stage 2: Behavioral surgery / steering / heal
     "abliterate": 2,
     "steer": 2,
@@ -1099,6 +1107,41 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
             "teacher_temperature",
             "max_staleness",
             "token_budget",
+        }
+    ),
+    "decision": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "questions",
+            "max_seq_len",
+            "read_twice_max_tokens",
+            "hidden_dim",
+            "dropout",
+            "select_fraction",
+            "report_fraction",
+            "batch_size",
+            "lrs",
+            "inits",
+            "thresholds",
+        }
+    ),
+    "router": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "candidates",
+            "fallback",
+            "rubric",
+            "pricing",
+            "max_quality_drop",
+            "score_range",
+            "layer",
+            "max_seq_len",
+            "hidden_dim",
+            "dropout",
+            "select_fraction",
+            "report_fraction",
+            "batch_size",
+            "lrs",
         }
     ),
     "abliterate": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"tool"}),

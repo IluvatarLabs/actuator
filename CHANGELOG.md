@@ -4,6 +4,26 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.7
+
+Actuator `0.3.7` expands the catalog to **89 production recipes across 10 categories**, adding **Unified Corpus Building & Studio Vibe-Corpus**, **Model-Agnostic Decision & Model-Router Specialist Workflows**, **5 Production Trace Connectors (SITREP, Langfuse, LangSmith, Braintrust, PostHog)**, and the **Studio Visual Lego Pipeline Builder, Native SVG Attribution Charts & Verified Coupled Bundle Download**.
+
+### Unified Corpus Builder, Studio Vibe-Corpus & Production Trace Connectors
+- **Unified Corpus CLI (`actuator corpus {vibe|pull|inspect}`, `actuator data pull`):** Pure-stdlib `actuator.corpus/v1` manifests with SHA-256 integrity verification (`inspect` checks both `corpus.json` and concept dataset `manifest.json` hash-before-decode), deterministic topic-to-corpus drafting (`vibe`), and canonical shaping into `sft`, `decision`, `router`, and `tasks` splits.
+- **5 DNS-pinned, SSRF-hardened trace connectors:** Pull production traces and feedback directly from **SITREP** (native streaming export or raw NDJSON reconstruction), **Langfuse** (v2 observations + v3 scores), **LangSmith** (v2 runs query + v1 feedback), **Braintrust** (BTQL), and **PostHog** (HogQL `ai_events` + survey thumbs), with default PII/secret redaction, encrypted reasoning-block stripping, and explicit `--allow-private-lan` / `--allow-env-credentials` opt-ins.
+- **Studio Build Corpus & Vibe-Corpus UI (`POST /v0/corpus/{vibe-draft,preview,build,pull}`):** Adds the 3-tab **Build Corpus** modal (**Topic / Vibe Chat**, **Production Traces**, **Documents**), live **"Build This Corpus →"** handoff from "Describe What You Want", and an ephemeral `0600` credential handoff that never writes tokens or API keys to `job.json`, SSE streams, or CLI arguments.
+
+### Model-Agnostic Decision & Model-Router Specialist Workflows
+- **Decision / Classifier workflow (`transform.kind: decision`, `--goal decision`):** Works across any Hugging Face causal LM backbone via single-pass frozen feature extraction (preserving native `lm_head` bias, scaling, and softcapping, context-validated single-token option labels, and read-twice prompts), per-question `ResidualHead` training (`noul` BCE, `choice` CE, `score` `CE + 0.5 * squared_EMD`) anchored at zero-shot step 0, 121-point temperature calibration, and row-clustered paired NLL Ship-Gate certification.
+- **Cost-Quality Model Router workflow (`transform.kind: router`, `--goal router`):** Structurally truncates any Hugging Face causal LM at an intermediate layer (`layer: auto`), strips assistant completions to prevent train/serve skew, trains a masked multi-label BCE head with per-candidate temperature calibration, solves the exact piecewise-linear upper-envelope `lambda` Pareto trade-off within `max_quality_drop`, and enforces counterfactual Ship-Gate certification on untouched report folds.
+- **SHA-256 signed bundles, local runtime handles & 3 starter recipes:** Binds `bundle_manifest.json` into `receipt.json`; exposes `actuator.decision(...)` and fail-open `actuator.router(...)` (accepting OpenAI Chat, OpenAI Responses, Anthropic, and Gemini payloads) with strict pre-inference integrity and contract checks; ships `safety/prompt-injection-decision.yaml`, `sft/support-ticket-triage-decision.yaml`, and `sft/cost-quality-model-router.yaml`.
+
+### Studio Visual Lego Pipeline Builder, Attribution Charts & Verified Coupled Bundle Download
+- **Build a Pipeline (`GET /v0/pipeline/blocks`, `POST /v0/validate`):** Visual drag-and-drop Lego pipeline builder backed by 29 dynamically discovered executable blocks, topological ordering validation with 1-click **Fix Order Automatically**, 3-group recipe picker, **Customize blocks →** handoff from Agent Tasks, live SSE step streaming, and `Train Again` source preservation.
+- **Native SVG Attribution Charts & Verified Coupled Bundle Downloads:** Zero-dependency SVG charts (Arm Progression, Token-Budget Curve, Effort Frontier) and ticket-authenticated SHA-256 verified `.zip` bundle and patch downloads.
+
+---
+
 ## v0.3.6
 
 Actuator `0.3.6` expands the catalog to **86 production recipes across 10 categories**, adding **Direct Packed-GGUF LoRA Fine-Tuning, 3-Tier Layer Streaming, SSD Engram Offload & Direct GGUF LoRA Export** plus **Compressed KV Cache `transformers 5.25+/6.0` compatibility**.

@@ -106,6 +106,9 @@ _GOAL_MAP = {
     "es": "es",
     "embed": "embed",
     "rerank": "rerank",
+    "decision": "decision",
+    "classifier": "decision",
+    "router": "router",
 }
 GOALS = tuple(
     dict.fromkeys(
@@ -119,12 +122,15 @@ GOALS = tuple(
             "es",
             "embed",
             "rerank",
+            "decision",
+            "classifier",
+            "router",
             "self-distill",
             "sdft",
             "opsd",
         )
     )
-)  # --goal: auto, data step goals, self-distillation, sdpo, mopd, simpo, es, embed, rerank, circuit-breaker
+)  # --goal: auto, data step goals, self-distillation, sdpo, mopd, simpo, es, embed, rerank, decision, classifier, router, circuit-breaker
 _CIRCUIT_BREAKER_STEPS = 80
 _CIRCUIT_BREAKER_STEPS_WHY = "80 optimizer steps for LoRA Circuit Breaker representation rerouting"
 _ES_STEPS = 100
@@ -136,6 +142,8 @@ _AUTO = {
     "tasks": "grpo",
     "retrieval-pairs": "embed",
     "scored-pairs": "rerank",
+    "decision": "decision",
+    "router-traces": "router",
 }
 """--goal auto: the data step's shape -> the method; every other shape trains SFT."""
 _RULE = (
@@ -227,6 +235,8 @@ _PLAIN_SHAPE = {
     "tasks": "tasks played in containers (a container task set)",
     "retrieval-pairs": "search queries with matching passages",
     "scored-pairs": "query-document pairs with relevance scores",
+    "decision": "structured decision examples (state + expected_output)",
+    "router-traces": "multi-model routing traces or score matrices",
 }
 _PLAIN_GOAL = {
     "sft": "learning from examples",
@@ -240,6 +250,9 @@ _PLAIN_GOAL = {
     "es": "Evolution Strategies (ES)",
     "embed": "learning text embeddings (search & retrieval)",
     "rerank": "learning to rerank search results",
+    "decision": "calibrated decision / classification heads on a frozen model",
+    "classifier": "calibrated decision / classification heads on a frozen model",
+    "router": "cost-quality model router on a frozen model",
     "circuit-breaker": "hardening safety guardrails (circuit breaker)",
 }
 GOAL_WORDS = {"auto": "chosen from your examples", **_PLAIN_GOAL}
@@ -848,6 +861,8 @@ def compile_train(
             if (kind == "es" and not images)
             else "embedding and reranker fine-tuning runs on PyTorch/SentenceTransformers rather than mlx-lm"
             if kind in ("embed", "rerank")
+            else "frozen-backbone specialist workflows run on PyTorch rather than mlx-lm"
+            if kind in ("decision", "router")
             else "interactive RL environments run on TRL rather than mlx-lm"
             if (tasks or managed_env is not None)
             else "multimodal image rows train through TRL's vision path rather than mlx-lm"
@@ -1189,6 +1204,10 @@ def compile_train(
         )
         use_lora = (not full) and (embed_lora_typed or bool(chosen("quantization")))
         export_mode = explicit_export_mode or ("adapter" if use_lora else "merged")
+    elif kind in ("decision", "router"):
+        es_use_lora = False
+        use_lora = False
+        export_mode = explicit_export_mode or "merged"
     else:
         es_use_lora = False
         use_lora = not full
@@ -1352,12 +1371,17 @@ def compile_train(
         )
     skip_split = (
         eval_mode == "none"
+        or kind in ("decision", "router")
         or (managed_env is not None and not sources)
         or (kind == "circuit_breaker" and not sources)
         or (split_rec is not None and not split_rec.should_split)
         or unjudged
     )
-    split_advisory = split_rec.advisory if (split_rec is not None and not split_rec.should_split) else None
+    split_advisory = (
+        None
+        if kind in ("decision", "router")
+        else (split_rec.advisory if (split_rec is not None and not split_rec.should_split) else None)
+    )
     copies = f" ({total_distinct} distinct)" if total_distinct < total_rows else ""
     plain_advisory = (
         None
@@ -1648,7 +1672,7 @@ def compile_train(
             )
 
         for key, (value, why) in _ALWAYS.items():
-            if key == "control" and (engine == "mlx" or kind in ("es", "embed", "rerank")):
+            if key == "control" and (engine == "mlx" or kind in ("es", "embed", "rerank", "decision", "router")):
                 comments.append(
                     "control: omitted on MLX engine"
                     if engine == "mlx"
@@ -1781,6 +1805,21 @@ def compile_train(
                 "training.gradient_checkpointing",
             ):
                 mine.pop(skip_key, None)
+        if kind in ("decision", "router"):
+            for skip_key in list(mine):
+                if (
+                    skip_key.startswith("lora.")
+                    or skip_key
+                    in (
+                        "quantization",
+                        "training.optim",
+                        "training.use_liger_kernel",
+                        "training.padding_free",
+                        "training.expandable_segments",
+                        "training.gradient_checkpointing",
+                    )
+                ):
+                    mine.pop(skip_key, None)
         _put_named(
             document, comments, mine, names, typed, kind, engine, available, warned, images=images
         )
@@ -1981,14 +2020,19 @@ def compile_train(
                 f"written."
             )
     else:
-        entry, why = hardware.default_model(
-            machine, None, processes=gpus, strict_eval=strict_eval
-        )
-        if entry is None:
-            raise ActuatorRefusal(f"No --model given, and {why}. Nothing was written.")
-        model = _spec(entry)
+        if kind in ("decision", "router"):
+            model = "Qwen/Qwen3-0.6B"
+            why = f"lightweight model-agnostic default backbone for {kind} specialist heads"
+            entry = None
+        else:
+            entry, why = hardware.default_model(
+                machine, None, processes=gpus, strict_eval=strict_eval
+            )
+            if entry is None:
+                raise ActuatorRefusal(f"No --model given, and {why}. Nothing was written.")
+            model = _spec(entry)
     document, comments, split_, warned = assemble(model, None, fit=bool(args.model))
-    if not args.model:
+    if not args.model and kind not in ("decision", "router"):
         training = document.get("training", {})
         keep = (
             kind == "grpo"

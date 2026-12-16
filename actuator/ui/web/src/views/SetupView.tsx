@@ -3,6 +3,7 @@
 
 import { CompatWarning, compatQuiet, compatSentence, Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
 import { compatNotes } from "../compat";
+import { CorpusModal } from "../components/CorpusModal";
 import { DescribeModal } from "../components/DescribeModal";
 import { TemplateGallery } from "../components/TemplateGallery";
 import { Fragment, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
@@ -52,6 +53,7 @@ import { ApiError } from "../api";
 import { machineName, processorNote } from "../components/Sidebar";
 import type {
   CatalogRecipe,
+  CorpusPrefill,
   DataPreviewResponse,
   DataSource,
   DescribeDraftResponse,
@@ -84,6 +86,8 @@ const GOAL_NOTES: Record<string, string> = {
   "self-distill": "Learns from a hint or reference answer in each example; trains on one graphics card.",
   embed: "Trains a semantic search embedding model on query/positive pairs (with optional Matryoshka truncation); requires the Embeddings & Rerankers add-on.",
   rerank: "Trains a cross-encoder reranker on query/document relevance scores; requires the Embeddings & Rerankers add-on.",
+  decision: "Trains a calibrated frozen-backbone classifier or guardrail head that never regresses below zero-shot on validation.",
+  router: "Trains a calibrated cost-quality model router on multi-model traces to maximize cost savings within a quality-drop budget.",
 };
 
 function unquoteYamlScalar(raw: string): string {
@@ -167,6 +171,8 @@ const METHOD_WORDS: Record<string, string> = {
   es: "Evolution Strategies (ES)",
   circuit_breaker: "Circuit breaker",
   "circuit-breaker": "Circuit breaker",
+  decision: "Decision / Classifier",
+  router: "Model Router",
 };
 
 interface SetupViewProps {
@@ -189,10 +195,12 @@ interface SetupViewProps {
 export function SetupView(props: SetupViewProps) {
   const { draft, setDraft, preview } = props;
   const app = useApp();
-  const { client, options, addons, jobs, doctor, usable, installEngine, everySetting, upsertJob, go } = app;
+  const { client, options, addons, jobs, doctor, usable, installEngine, everySetting, upsertJob, openRun, go } = app;
   const listed = useMemo(() => optionMap(options), [options]);
   const [mode, setMode] = useState<"basic" | "advanced">("basic");
   const [describeOpen, setDescribeOpen] = useState(false);
+  const [corpusPrefill, setCorpusPrefill] = useState<CorpusPrefill | null>(null);
+  const [corpusOpen, setCorpusOpen] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<unknown>(null);
@@ -460,6 +468,15 @@ export function SetupView(props: SetupViewProps) {
       }
       return;
     }
+    const hasSteps = Array.isArray(recipe.steps?.steps) && recipe.steps.steps.length > 0;
+    if (hasSteps) {
+      if (recipe.path) {
+        go({ to: "setup", project: draft.project || null, kind: "recipe", recipe: recipe.path });
+      } else {
+        go({ to: "setup", project: draft.project || null, kind: "recipe", from: recipe.id });
+      }
+      return;
+    }
     const isPipeline = Array.isArray(recipe.stages) && recipe.stages.length > 0;
     if (isPipeline) {
       if ((recipe.category || "").toLowerCase() === "compress") {
@@ -563,6 +580,28 @@ export function SetupView(props: SetupViewProps) {
         <DescribeModal
           onClose={() => setDescribeOpen(false)}
           onOpenInSetup={applyDescribeDraft}
+          onBuildCorpus={(prefill) => {
+            setDescribeOpen(false);
+            setCorpusPrefill(prefill);
+            setCorpusOpen(true);
+          }}
+        />
+      )}
+
+      {corpusOpen && (
+        <CorpusModal
+          project={draft.project.trim() || null}
+          prefill={corpusPrefill ?? undefined}
+          onClose={() => {
+            setCorpusOpen(false);
+            setCorpusPrefill(null);
+          }}
+          onJobCreated={(created) => {
+            upsertJob(created);
+            setCorpusOpen(false);
+            setCorpusPrefill(null);
+            openRun(created);
+          }}
         />
       )}
 
@@ -620,7 +659,7 @@ export function SetupView(props: SetupViewProps) {
       {rows.refusal && !(engineCard && needsEngine(rows.refusal)) && (
         <Refusal record={rows.refusal} where={{ failed: "Can't read these examples" }} act={applyRemedy} />
       )}
-      <SourceEditor draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineCard} />
+      <SourceEditor draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineCard} previewRecipe={preview?.recipe ?? null} />
       {/* Where agent tasks do not run at all, the Agent Tasks panel says why. */}
       {isHarnessSource && readiness && !(platformRefused(readiness) && agentTasksRefusal(doctor)) && (
         <ReadinessList
@@ -1045,12 +1084,15 @@ function SourceEditor({
   setDraft,
   rows,
   engineSaid,
+  previewRecipe,
 }: {
   draft: SetupDraft;
   setDraft: Dispatch<SetStateAction<SetupDraft>>;
   rows: Rows;
   /** The page already says the training engine is missing. */
   engineSaid: boolean;
+  /** Synthesized recipe YAML from `POST /v0/train/preview` for handoff to PipelineBuilderView. */
+  previewRecipe: string | null;
 }) {
   const src = draft.source;
   const [showRows, setShowRows] = useState(false);
@@ -1132,7 +1174,7 @@ function SourceEditor({
 
   if (src.type === "hub") return <HubPicker draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineSaid} />;
   if (src.type === "environment") return <EnvironmentPicker draft={draft} setDraft={setDraft} />;
-  if (src.type === "harness") return <HarnessSourcePanel draft={draft} setDraft={setDraft} />;
+  if (src.type === "harness") return <HarnessSourcePanel draft={draft} setDraft={setDraft} previewRecipe={previewRecipe} />;
   if (src.type === "documents") return <DocumentsPanel draft={draft} setDraft={setDraft} />;
 
   // A file or the sample: its rows and columns, one click away.

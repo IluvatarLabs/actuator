@@ -423,9 +423,48 @@ def _base_folder(adapter: Path) -> Path | None:
     return Path(cached).parent if isinstance(cached, str) else None
 
 
+def ship_gate_blocks_export(report: Path) -> bool:
+    """Return True when ``<report>/receipt.json`` records a blocking ship-gate or blocked export.
+
+    Advisory regressions (``status == "regressed"`` with ``blocks_export == False``) allow
+    export and archive download; strict or explicitly blocked gates refuse.
+    """
+    receipt_path = report / "receipt.json"
+    if not receipt_path.is_file():
+        return False
+    try:
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(doc, dict):
+        return True
+    export_sec = doc.get("export")
+    if isinstance(export_sec, dict) and export_sec.get("blocked") is True:
+        return True
+    gate = doc.get("ship_gate")
+    if isinstance(gate, dict):
+        blocks = gate.get("blocks_export")
+        if blocks is True:
+            return True
+        status = str(gate.get("status") or "").strip().lower()
+        if status in ("blocked", "failed"):
+            return True
+        if blocks is None and status == "regressed":
+            return True
+    return False
+
+
 def _public_harness_artifact(info: dict[str, Any]) -> dict[str, Any]:
-    """Strip internal verification flags before sending harness/bundle metadata to clients."""
-    return {k: v for k, v in info.items() if k not in ("verified", "integrity_problems")}
+    """Return client-facing harness/bundle metadata including verification and archive-seal state."""
+    verified_flag = bool(info.get("verified", True))
+    return {
+        **info,
+        "verified": verified_flag,
+        "archive_sealed": bool(info.get("archive_sealed", verified_flag)),
+        "integrity_problems": [
+            str(p) for p in (info.get("integrity_problems") or ()) if isinstance(p, str)
+        ],
+    }
 
 
 def export_options(
@@ -514,22 +553,19 @@ def export_options(
             )
         elif h_info is not None and h_info.get("verified") is False:
             state, model = "unverified", None
+            artifact_kind = h_info["kind"]
+            harness_artifact = _public_harness_artifact(h_info)
             reason = (
-                "This run's bundle manifest does not verify: files it rests on changed after "
+                "This run's harness patch does not verify: files it rests on changed or lack "
+                "recorded SHA-256 digests, so it is not exported."
+                if artifact_kind == "harness_patch"
+                else "This run's bundle manifest does not verify: files it rests on changed after "
                 "the run wrote them, so it is not exported."
             )
         elif kept is None and h_info is not None:
             harness_artifact = _public_harness_artifact(h_info)
             artifact_kind = h_info["kind"]
-            held_patch = False
-            if receipt_path.is_file():
-                with contextlib.suppress(OSError, ValueError):
-                    rec_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    if isinstance(rec_doc, dict) and (
-                        (rec_doc.get("ship_gate") or {}).get("blocks_export")
-                        or (rec_doc.get("export") or {}).get("blocked")
-                    ):
-                        held_patch = True
+            held_patch = ship_gate_blocks_export(report)
             if held_patch:
                 from actuator.audit.narrate import plain_gate_reason
 

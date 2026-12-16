@@ -112,11 +112,14 @@ export function TemplateGallery({ onUseTemplate }: TemplateGalleryProps) {
           <div className="template-grid">
             {visible.map((recipe) => {
               const cat = (recipe.category || "other").toLowerCase();
-              const isPipeline = Array.isArray(recipe.stages) && recipe.stages.length > 0;
+              const isStagePipeline = Array.isArray(recipe.stages) && recipe.stages.length > 0;
+              const stepCount = Array.isArray(recipe.steps?.steps) ? recipe.steps.steps.length : 0;
               return (
                 <article key={recipe.id} className="template-card">
                   <div className="template-card-head">
                     <span className="template-badge">{CATEGORY_LABELS[cat] ?? words(cat)}</span>
+                    {stepCount > 0 && <span className="template-badge">{stepCount} steps</span>}
+                    {isStagePipeline && <span className="template-badge">{recipe.stages!.length} stages</span>}
                     {typeof recipe.min_vram_gb === "number" && (
                       <span className="muted template-vram">{recipe.min_vram_gb} GB</span>
                     )}
@@ -130,7 +133,13 @@ export function TemplateGallery({ onUseTemplate }: TemplateGalleryProps) {
                   {recipe.description && <p className="template-desc">{recipe.description}</p>}
                   <div className="template-foot">
                     <span className="mono muted truncate" title={recipe.model || recipe.id}>
-                      {recipe.model ? modelShort(recipe.model) : isPipeline ? `${recipe.stages!.length} stages` : recipe.method || "recipe"}
+                      {recipe.model
+                        ? modelShort(recipe.model)
+                        : stepCount > 0
+                          ? `${stepCount} steps`
+                          : isStagePipeline
+                            ? `${recipe.stages!.length} stages`
+                            : recipe.method || "recipe"}
                     </span>
                     <button
                       type="button"

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,9 @@ __all__ = [
     "TRACE_SCHEMA",
     "convert_traces",
     "import_traces",
+    "is_sitrep_stream",
     "load_trace_records",
+    "reconstruct_sitrep_sessions",
 ]
 
 TRACE_SCHEMA = "actuator.agent-traces/v1"
@@ -69,14 +72,16 @@ def load_trace_records(input_path: str | Path) -> list[dict[str, Any]]:
     files: list[Path]
     if path.is_dir():
         files = sorted(
-            p for p in path.iterdir() if p.is_file() and p.suffix.lower() in (".jsonl", ".json")
+            p
+            for p in path.iterdir()
+            if p.is_file() and p.suffix.lower() in (".jsonl", ".ndjson", ".json")
         )
         if not files:
-            raise DataRefusal(f"{path}: contains no .jsonl or .json trace files")
+            raise DataRefusal(f"{path}: contains no .jsonl, .ndjson, or .json trace files")
     elif path.is_file():
-        if path.suffix.lower() not in (".jsonl", ".json"):
+        if path.suffix.lower() not in (".jsonl", ".ndjson", ".json"):
             raise DataRefusal(
-                f"{path}: expected a .jsonl or .json agent trace file, not {path.suffix or 'no extension'}"
+                f"{path}: expected a .jsonl, .ndjson, or .json agent trace file, not {path.suffix or 'no extension'}"
             )
         files = [path]
     else:
@@ -491,6 +496,263 @@ def _redact_structure(value: Any, counts: dict[str, int]) -> Any:
     return value
 
 
+_SITREP_STREAM_TYPES = frozenset({"session", "row", "feedback", "issue"})
+_SITREP_PASS_ENDS = frozenset({"answer", "completed", "done", "ok", "success"})
+_SITREP_FAIL_ENDS = frozenset({"error", "aborted", "refusal", "failed", "timeout"})
+
+
+def _ms_or_iso_to_utc_iso(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        if not math.isfinite(f):
+            return None
+        try:
+            dt = datetime.fromtimestamp(f / 1000.0 if abs(f) > 1e11 else f, UTC)
+            return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip())
+        dt = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return None
+
+
+def is_sitrep_stream(records: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True if ``records`` looks like a raw SITREP NDJSON export stream
+    (``{type: "session"|"row"|"feedback"|"issue"}``)."""
+    if not records:
+        return False
+    saw_sitrep_core = False
+    for rec in records:
+        rtype = rec.get("type")
+        if rtype is None:
+            return False
+        if rtype not in _SITREP_STREAM_TYPES:
+            return False
+        if rtype == "session" or (rtype == "row" and ("sessionId" in rec or "session_id" in rec)):
+            saw_sitrep_core = True
+    return saw_sitrep_core
+
+
+def reconstruct_sitrep_sessions(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Reconstruct per-session conversation records from a raw SITREP NDJSON stream."""
+    sessions: dict[str, dict[str, Any]] = {}
+    session_order: list[str] = []
+    rows_by_session: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+    feedback_by_session: dict[str, list[Mapping[str, Any]]] = {}
+
+    def _ensure_session(sid: str) -> dict[str, Any]:
+        if sid not in sessions:
+            sessions[sid] = {"id": sid}
+            session_order.append(sid)
+        return sessions[sid]
+
+    for idx, rec in enumerate(records):
+        rtype = rec.get("type")
+        if rtype == "session":
+            sid = str(rec.get("id") or rec.get("sessionId") or f"sitrep-{idx}")
+            entry = _ensure_session(sid)
+            entry.update(rec)
+            entry["id"] = sid
+        elif rtype == "row":
+            sid_raw = rec.get("sessionId") or rec.get("session_id")
+            if not sid_raw:
+                continue
+            sid = str(sid_raw)
+            _ensure_session(sid)
+            rows_by_session.setdefault(sid, []).append((idx, rec))
+        elif rtype == "feedback":
+            sid_raw = rec.get("sessionId") or rec.get("session_id")
+            if not sid_raw:
+                continue
+            sid = str(sid_raw)
+            _ensure_session(sid)
+            feedback_by_session.setdefault(sid, []).append(rec)
+        # type == "issue" is fleet-level metadata; ignore when building session rows.
+
+    reconstructed: list[dict[str, Any]] = []
+    for sid in session_order:
+        sess = sessions[sid]
+        raw_rows = rows_by_session.get(sid, [])
+        raw_rows.sort(
+            key=lambda pair: (
+                pair[1].get("seq") if isinstance(pair[1].get("seq"), (int, float)) else float("inf"),
+                pair[1].get("t0") if isinstance(pair[1].get("t0"), (int, float)) else float("inf"),
+                pair[0],
+            )
+        )
+
+        messages: list[dict[str, Any]] = []
+        last_turn_end: str | None = None
+        last_model: str | None = None
+        input_tokens = 0
+        output_tokens = 0
+        saw_tokens = False
+
+        for r_idx, row in raw_rows:
+            kind = str(row.get("kind") or "").strip().lower()
+            text_map = row.get("text") if isinstance(row.get("text"), Mapping) else {}
+            if kind == "turn":
+                prompt = text_map.get("prompt")
+                if isinstance(prompt, str) and prompt.strip():
+                    messages.append({"role": "user", "content": prompt})
+                end_val = row.get("end")
+                if isinstance(end_val, str) and end_val.strip():
+                    last_turn_end = end_val.strip().lower()
+            elif kind == "request":
+                req_model = row.get("model")
+                if isinstance(req_model, str) and req_model.strip():
+                    last_model = req_model.strip()
+                tokens = row.get("tokens")
+                if isinstance(tokens, Mapping):
+                    tin = tokens.get("input")
+                    tout = tokens.get("output")
+                    if isinstance(tin, (int, float)) and not isinstance(tin, bool):
+                        input_tokens += int(tin)
+                        saw_tokens = True
+                    if isinstance(tout, (int, float)) and not isinstance(tout, bool):
+                        output_tokens += int(tout)
+                        saw_tokens = True
+                reply = text_map.get("message") or text_map.get("response") or text_map.get("output")
+                if isinstance(reply, str) and reply.strip():
+                    messages.append({"role": "assistant", "content": reply})
+            elif kind == "tool":
+                tool_name = str(row.get("tool") or "tool")
+                call_id = str(row.get("id") or f"call_{r_idx}")
+                tool_in = text_map.get("input")
+                tool_out = text_map.get("output")
+                if tool_in is not None and str(tool_in).strip():
+                    args_str = (
+                        tool_in
+                        if isinstance(tool_in, str)
+                        else json.dumps(tool_in, ensure_ascii=False, sort_keys=True)
+                    )
+                    call_obj = {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": tool_name, "arguments": args_str},
+                    }
+                    if messages and messages[-1].get("role") == "assistant":
+                        messages[-1].setdefault("tool_calls", []).append(call_obj)
+                    else:
+                        messages.append({"role": "assistant", "content": "", "tool_calls": [call_obj]})
+                if tool_out is not None and str(tool_out).strip():
+                    out_str = (
+                        tool_out
+                        if isinstance(tool_out, str)
+                        else json.dumps(tool_out, ensure_ascii=False)
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "name": tool_name,
+                            "tool_call_id": call_id,
+                            "content": out_str,
+                        }
+                    )
+
+        # Merge session-header feedback and standalone feedback lines.
+        fb_entries: list[Mapping[str, Any]] = list(feedback_by_session.get(sid, ()))
+        if not fb_entries and isinstance(sess.get("feedback"), list):
+            fb_entries = [f for f in sess["feedback"] if isinstance(f, Mapping)]
+
+        scores: dict[str, float] = {}
+        expected_output: dict[str, Any] = {}
+        fb_tags: list[str] = []
+        for fb in fb_entries:
+            key = fb.get("key")
+            if not isinstance(key, str) or not key.strip():
+                continue
+            key_s = key.strip()
+            if key_s not in fb_tags:
+                fb_tags.append(key_s)
+            score_val = fb.get("score")
+            if isinstance(score_val, (int, float)) and not isinstance(score_val, bool):
+                fscore = float(score_val)
+                if math.isfinite(fscore):
+                    scores[key_s] = fscore
+                    expected_output[key_s] = fscore
+            val = fb.get("value")
+            if val is not None and isinstance(val, (bool, str, int, float)):
+                if isinstance(val, str):
+                    stripped_val = val.strip()
+                    if not stripped_val:
+                        continue
+                    low_val = stripped_val.lower()
+                    if low_val == "true":
+                        val = True
+                    elif low_val == "false":
+                        val = False
+                elif isinstance(val, float) and not math.isfinite(val):
+                    continue
+                expected_output[key_s] = val
+
+        model = sess.get("model") or last_model
+        end_reason_raw = sess.get("endReason") or last_turn_end
+        end_reason = str(end_reason_raw).strip().lower() if isinstance(end_reason_raw, str) and end_reason_raw.strip() else None
+        cost_raw = sess.get("costUsd")
+        cost_usd = (
+            float(cost_raw)
+            if isinstance(cost_raw, (int, float))
+            and not isinstance(cost_raw, bool)
+            and math.isfinite(float(cost_raw))
+            else None
+        )
+        timestamp = _ms_or_iso_to_utc_iso(sess.get("startedAt") or sess.get("endedAt"))
+
+        meta: dict[str, Any] = {
+            "session_id": sid,
+            "model": str(model).strip() if isinstance(model, str) and model.strip() else None,
+            "provider": str(sess.get("provider") or "sitrep"),
+            "project": str(sess["project"]).strip() if isinstance(sess.get("project"), str) and sess["project"].strip() else None,
+        }
+        if sess.get("name"):
+            meta["name"] = str(sess["name"])
+        if sess.get("machineName"):
+            meta["machine_name"] = str(sess["machineName"])
+        if end_reason:
+            meta["end_reason"] = end_reason
+        if fb_tags:
+            meta["tags"] = fb_tags
+
+        metrics: dict[str, Any] = {
+            "cost_usd": cost_usd,
+            "input_tokens": input_tokens if saw_tokens else None,
+            "output_tokens": output_tokens if saw_tokens else None,
+        }
+
+        out_rec: dict[str, Any] = {
+            "id": sid,
+            "session_id": sid,
+            "messages": messages,
+            "metadata": meta,
+            "scores": scores,
+            "metrics": metrics,
+        }
+        if timestamp:
+            out_rec["timestamp"] = timestamp
+        if expected_output:
+            out_rec["expected_output"] = expected_output
+        if scores:
+            out_rec["reward"] = min(scores.values())
+        if sess.get("_source_file"):
+            out_rec["_source_file"] = sess["_source_file"]
+        if end_reason in _SITREP_PASS_ENDS:
+            out_rec["status"] = "passed"
+            out_rec["passed"] = True
+        elif end_reason in _SITREP_FAIL_ENDS:
+            out_rec["status"] = "failed"
+            out_rec["passed"] = False
+
+        reconstructed.append(out_rec)
+
+    return reconstructed
+
+
 def convert_traces(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -504,8 +766,12 @@ def convert_traces(
     """Filter passing agent traces, strip opaque encrypted reasoning blocks by default,
     scrub/drop secret leakage, and return ``(rows, summary)``.
 
-    Emitted rows use TRL's conversational format ``{"messages": [...], "provenance": {...}}``.
+    Automatically recognizes and reconstructs raw SITREP NDJSON streams
+    (``{type: "session"|"row"|"feedback"|"issue"}``). Emitted rows use TRL's conversational
+    format ``{"messages": [...], "provenance": {...}}``.
     """
+    if is_sitrep_stream(records):
+        records = reconstruct_sitrep_sessions(records)
     kept_rows: list[dict[str, Any]] = []
     rejected_failed = 0
     rejected_invalid = 0

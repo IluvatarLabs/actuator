@@ -723,7 +723,7 @@ else:
             "text backbone, and score ranking agreement on strictly held-out variants."
         ),
         extras=("cuda", "science"),
-        gpu_note="Runs on an 8–16 GB GPU. Note: native DNA foundation backbones are UNVERIFIED on `kind: reward`.",
+        gpu_note="Runs on an 8–16 GB GPU. Note: native DNA foundation backbones are not yet verified on `kind: reward`.",
         doc_path="docs/university/life-sciences/l7-assay-variant-ranking.md",
         blob_subpath="notebooks/university",
         steps=(

@@ -1134,6 +1134,8 @@ def _compile_pipeline_step_recipe(
         cfg_steps = step.config.get("steps")
         if cfg_steps is None:
             cfg_steps = step.config.get("max_steps")
+        if cfg_steps is None and step.kind == "coopt":
+            cfg_steps = step.config.get("weight_steps_per_cycle")
         if cfg_steps is not None:
             body["budget"] = {"steps": int(cfg_steps)}
     if "lora" not in body and (
@@ -1216,7 +1218,11 @@ def _compile_pipeline_step_recipe(
     if step.kind == "sdft":
         if not transform.get("kind") or transform.get("kind") == "sdft":
             transform["kind"] = "self_distill"
-    elif step.kind in ("sdpo", "mopd", "distill"):
+    elif step.kind in ("harness_adapter", "coopt"):
+        transform.setdefault("kind", "grpo")
+    elif step.kind == "trace_sft":
+        transform.setdefault("kind", "sft")
+    elif step.kind in TRAINING_RECIPE_KINDS:
         transform.setdefault("kind", step.kind)
     for tf_key in (
         "teacher_model",
@@ -2574,7 +2580,7 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
     from actuator.data.rows import DataRefusal, distinct_examples, prompted, with_system_prompt
     from actuator.data.rows import split as split_rows
 
-    if recipe.transform.kind == "mopd":
+    if recipe.transform.kind in ("mopd", "decision", "router"):
         return None
     dataset = recipe.transform.dataset
     if dataset is None:
@@ -2788,6 +2794,8 @@ def _unjudged(recipe: ApplianceRecipe, shape: str, asked: str | None) -> str | N
     """Why the held-out check has nothing it may score on rows of ``shape``, or ``None``: prompts
     without answers judged by a reward the recipe does not name, and a reward that calls a judge
     outside this computer where nothing asked for a judged check (it is paid for by the call)."""
+    if shape in ("decision", "router-traces") or recipe.transform.kind in ("decision", "router"):
+        return None
     metric = heldout_check.PAIRWISE if recipe.transform.kind == "reward" else heldout_check.METRICS[shape]
     if metric != "reward" or recipe.transform.environment:
         return None
@@ -4617,6 +4625,10 @@ def run_pipeline(
         from actuator.adapters.embed import refuse_unavailable_embed
 
         refuse_unavailable_embed(active)
+    elif active.transform.kind in ("decision", "router"):
+        from actuator.adapters.specialist import refuse_unavailable_specialist
+
+        refuse_unavailable_specialist(active)
     elif active.transform.backend == "trl" and _engine(active) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
@@ -4637,6 +4649,12 @@ def run_pipeline(
                 "(--verify-export); its fast Verdict already evaluates the full model before and "
                 "after training on query-grouped held-out splits. Use --eval fast or --no-eval. "
                 "Nothing was run."
+            )
+        if active.transform.kind in ("decision", "router"):
+            raise ActuatorRefusal(
+                f"transform.kind: {active.transform.kind} does not support eval_mode: strict "
+                "(--verify-export); its fast Verdict already evaluates the trained specialist bundle "
+                "on an untouched grouped report_fold. Use --eval fast or --no-eval. Nothing was run."
             )
         from actuator.recipes.schema import is_gguf_source
 
@@ -5906,6 +5924,398 @@ def _run_fast_embed(
     )
 
 
+def _load_specialist_rows(recipe: ApplianceRecipe) -> list[dict[str, Any]]:
+    """Load dataset rows for ``decision`` or ``router`` specialist runs."""
+    from actuator.data.rows import hub_validated, rows_as_trained
+
+    dataset = recipe.transform.dataset
+    kind = recipe.transform.kind
+    if dataset is None:
+        return []
+    parts = split_parts(dataset)
+    if parts is not None:
+        combined: list[dict[str, Any]] = []
+        for part_name in ("train", "dev", "unseen"):
+            part_file = parts.get(part_name)
+            if part_file is not None and part_file.is_file() and part_file.read_text(encoding="utf-8").strip():
+                combined.extend(
+                    dict(r) for r in rows_as_trained(part_file, kind)[0] if isinstance(r, Mapping)
+                )
+        return combined
+    local = local_dataset_path(dataset)
+    if local is not None and local.is_file():
+        return [dict(r) for r in rows_as_trained(local, kind)[0] if isinstance(r, Mapping)]
+    return [dict(r) for r in hub_validated(dataset, prefer=kind).rows if isinstance(r, Mapping)]
+
+
+def _export_specialist_artifact(
+    recipe: ApplianceRecipe,
+    gate: GateVerdict,
+    run_dir: Path,
+    res: Any,
+) -> dict[str, Any]:
+    """Record or hold back a trained ``decision_bundle`` or ``router_bundle``."""
+    from actuator.actuators.export import inspect_artifact
+    from actuator.adapters.specialist.policy import IntegrityError, verify_bundle_manifest
+
+    _ = recipe, run_dir
+    out_path = Path(res.bundle_dir)
+    verified = verify_bundle_manifest(out_path, expected_kind=res.kind)
+    verified_sha = str(verified["manifest_sha256"])
+    expected_sha = str(res.bundle_manifest_sha256 or "")
+    if not expected_sha or verified_sha != expected_sha:
+        raise IntegrityError(
+            f"Specialist bundle manifest SHA-256 mismatch at export for {out_path}: "
+            f"expected {expected_sha!r}, verified {verified_sha!r}.",
+            facts={"expected": expected_sha, "actual": verified_sha, "bundle_dir": str(out_path)},
+        )
+    if gate.blocks_export:
+        return {
+            "performed": False,
+            "formats": [],
+            "artifact_kind": res.artifact_kind,
+            "bundle_manifest_sha256": verified_sha,
+            "certified": gate.certified,
+            "blocked": True,
+            "note": (
+                f"EXPORT BLOCKED (--strict-gate): the untouched report_fold check for {res.kind} "
+                f"was {gate.verdict}. Kept bundle in {out_path.name}/."
+            ),
+        }
+    report = inspect_artifact(out_path, format_name=res.artifact_kind)
+    return {
+        "performed": True,
+        "formats": [res.artifact_kind],
+        "artifact_kind": res.artifact_kind,
+        "bundle_manifest_sha256": verified_sha,
+        "certified": gate.certified,
+        "blocked": False,
+        **report.as_dict(),
+        "note": (
+            f"saved {res.artifact_kind} ({len(report.files)} file(s)) at {report.path}; "
+            f"bundle_manifest_sha256 {verified_sha}."
+        ),
+    }
+
+
+def _specialist_bundle_evidence(run_dir: Path, res: Any) -> list[EvidenceBundle]:
+    manifest_file = Path(res.bundle_dir) / "bundle_manifest.json"
+    eval_file = Path(res.bundle_dir) / "eval_report.json"
+    artifacts = [p for p in (manifest_file, eval_file) if p.is_file()]
+    if not artifacts:
+        return []
+    return [
+        bundle_for(
+            f"the {res.kind} specialist bundle manifest",
+            root=run_dir,
+            artifacts=artifacts,
+            comparison={
+                "artifact_kind": res.artifact_kind,
+                "bundle_manifest_sha256": res.bundle_manifest_sha256,
+            },
+        )
+    ]
+
+
+def _run_specialist_no_eval(
+    recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
+) -> PipelineResult:
+    """``eval_mode == 'none'`` for ``transform.kind: decision | router``."""
+    from actuator.adapters.specialist import run_specialist_recipe
+
+    stages: list[StageRecord] = []
+    download_phase(recipe, run_dir)
+    kind = str(recipe.transform.kind)
+    output_dir = run_dir / f"{kind}_bundle"
+    rows = _load_specialist_rows(recipe)
+    started = time.perf_counter()
+    _phase(run_dir, "train", "started")
+    res = run_specialist_recipe(
+        recipe,
+        rows=rows,
+        run_dir=run_dir,
+        output_dir=output_dir,
+        eval_mode="none",
+        verbose=verbose,
+    )
+    _phase(run_dir, "train", "done")
+    stages.append(
+        StageRecord(
+            f"train ({res.kind})",
+            "completed",
+            time.perf_counter() - started,
+            f"{res.steps_completed} steps, eval skipped",
+        )
+    )
+    gate = GateVerdict(
+        status="not_applicable",
+        certified=False,
+        blocks_export=False,
+        reason="Evaluation skipped (eval_mode=none).",
+        checks=(),
+        tolerance=0.0,
+        strict_gate=recipe.strict_gate,
+        verdict="not_evaluated",
+    )
+    export = _export_specialist_artifact(recipe, gate, run_dir, res)
+    evidence = _specialist_bundle_evidence(run_dir, res)
+    document = build_receipt(
+        recipe=recipe,
+        config=recipe_config_dict(recipe),
+        outcomes=(),
+        gate=gate,
+        stages=[s.as_dict() for s in stages],
+        evidence=evidence,
+        export=export,
+        training=res.training_summary,
+        data=_data_block(recipe),
+        pre_flight=_pre_flight_record(recipe, run_dir),
+    )
+    document["eval_mode"] = "none"
+    document["bundle_manifest_sha256"] = res.bundle_manifest_sha256
+    receipt_path = write_receipt(run_dir, document)
+    artifact_path = Path(export["path"]) if export.get("performed") and export.get("path") else None
+    if verbose:
+        for line in render_receipt(document, verbose=True):
+            print(line)
+    return PipelineResult(
+        run_dir=run_dir,
+        verdict=gate.verdict,
+        receipt_path=receipt_path,
+        artifact_path=artifact_path,
+        exit_code=EXIT_BLOCKED if gate.blocks_export else EXIT_OK,
+        receipt=document,
+    )
+
+
+def _run_fast_specialist(
+    recipe: ApplianceRecipe,
+    *,
+    run_dir: Path,
+    split_advisory: str | None,
+    verbose: bool,
+) -> PipelineResult:
+    """``eval_mode == 'fast'`` for ``transform.kind: decision | router`` with specialist Ship-Gate."""
+    from actuator.adapters.specialist import run_specialist_recipe
+
+    stages: list[StageRecord] = []
+    kind = str(recipe.transform.kind)
+    output_dir = run_dir / f"{kind}_bundle"
+    rows = _load_specialist_rows(recipe)
+
+    started = time.perf_counter()
+    _phase(run_dir, "measure_original", "started")
+    _phase(run_dir, "train", "started")
+    res = run_specialist_recipe(
+        recipe,
+        rows=rows,
+        run_dir=run_dir,
+        output_dir=output_dir,
+        eval_mode="fast",
+        verbose=verbose,
+    )
+    _phase(run_dir, "measure_original", "done")
+    _phase(run_dir, "train", "done")
+    _phase(run_dir, "measure_trained", "done")
+
+    loss_note = f", loss {res.train_loss:.4g}" if res.train_loss is not None else ""
+    stages.append(
+        StageRecord(
+            f"train ({res.kind})",
+            "completed",
+            time.perf_counter() - started,
+            f"{res.steps_completed} steps{loss_note}",
+        )
+    )
+
+    heldout_block: dict[str, Any] | None = None
+    outcomes: list[Any] = []
+    if kind == "decision":
+        gate_pairs: dict[str, tuple[Any, Any]] = {}
+        if (
+            res.baseline_heldout is not None
+            and res.trained_heldout is not None
+            and res.baseline_heldout.n > 0
+        ):
+            gate_pairs[HELDOUT] = (res.baseline_heldout, res.trained_heldout)
+        gate = ship_gate(gate_pairs, strict_gate=recipe.strict_gate)
+        if recipe.strict_gate and (
+            gate.status in ("indeterminate", "not_applicable")
+            or gate.verdict in ("inconclusive", "indeterminate")
+        ):
+            gate = replace(gate, status="blocked", blocks_export=True)
+        checks = {check.probe: check for check in gate.checks}
+        if (
+            res.baseline_heldout is not None
+            and res.trained_heldout is not None
+            and HELDOUT in checks
+        ):
+            heldout_block = heldout_check.block(
+                res.baseline_heldout,
+                res.trained_heldout,
+                verdict=checks[HELDOUT].verdict,
+                shown=(),
+                rows=[],
+            )
+            heldout_block["decision_metrics"] = res.eval_report
+            declared = next(
+                (e.setpoint.text for e in recipe.preserve if e.probe == HELDOUT),
+                "no-regression",
+            )
+            outcomes.append(
+                heldout_outcome(declared=declared, kind="no_regression", check=checks[HELDOUT])
+            )
+    else:
+        # Router specialist Ship-Gate enforced from untouched report_fold complete groups
+        if (
+            not isinstance(res.ship_gate_summary, Mapping)
+            or not res.ship_gate_summary
+            or not res.ship_gate_summary.get("verdict")
+        ):
+            raise RuntimeError(
+                "Router specialist run returned no ship_gate_summary; refusing to proceed with an unverified gate."
+            )
+        sg = dict(res.ship_gate_summary)
+        rep_fold = dict(res.eval_report.get("report_fold") or {})
+        fb_q = float((rep_fold.get("fallback") or {}).get("quality") or 0.0)
+        rt_q = float((rep_fold.get("router") or {}).get("quality") or 0.0)
+        q_drop = rep_fold.get("quality_drop")
+        sg_verdict = str(sg["verdict"])
+        sg_status = str(sg.get("status") or "indeterminate")
+        blocks_export = bool(sg.get("blocks_export", False))
+        if recipe.strict_gate and (
+            sg_verdict in ("inconclusive", "indeterminate", "regressed")
+            or sg_status in ("indeterminate", "blocked", "regressed")
+        ):
+            blocks_export = True
+            if sg_status == "indeterminate":
+                sg_status = "blocked"
+        check_verdict = (
+            "regressed"
+            if sg_verdict == "regressed"
+            else ("held" if sg_verdict == "improved" else "indeterminate")
+        )
+        router_check = GateCheck(
+            probe="router_report_fold",
+            reference=fb_q,
+            final=rt_q,
+            delta=(rt_q - fb_q),
+            verdict=check_verdict,
+            reason=str(sg.get("reason") or ""),
+            improved=(sg_verdict == "improved"),
+            statistics={
+                "complete_groups_count": rep_fold.get("complete_groups_count", 0),
+                "quality_drop": q_drop,
+                "quality_drop_ci": rep_fold.get("quality_drop_ci"),
+                "cost_savings_pct": rep_fold.get("cost_savings_pct"),
+                "offload_rate": rep_fold.get("offload_rate"),
+                "ece": rep_fold.get("ece"),
+                "max_quality_drop": res.eval_report.get("max_quality_drop"),
+                "candidate_coverage": res.eval_report.get("candidate_coverage"),
+            },
+        )
+        gate = GateVerdict(
+            status=sg_status,
+            certified=bool(sg.get("certified", False)),
+            blocks_export=blocks_export,
+            reason=str(sg.get("reason") or ""),
+            checks=(router_check,),
+            tolerance=float(res.eval_report.get("max_quality_drop") or 0.02),
+            strict_gate=recipe.strict_gate,
+            verdict=sg_verdict,
+        )
+        heldout_block = {
+            "metric": "router_quality_cost",
+            "verdict": sg_verdict,
+            "router_metrics": res.eval_report,
+        }
+
+    baseline_payload: dict[str, Any] = {
+        "eval_mode": "fast",
+        "kind": kind,
+        "bundle_manifest_sha256": res.bundle_manifest_sha256,
+        "heldout": None
+        if res.baseline_heldout is None
+        else {
+            "metric": res.baseline_heldout.metric,
+            "values": list(res.baseline_heldout.values),
+        },
+        "report_fold": res.eval_report.get("report_fold") if kind == "router" else None,
+    }
+    final_payload: dict[str, Any] = {
+        "eval_mode": "fast",
+        "kind": kind,
+        "bundle_manifest_sha256": res.bundle_manifest_sha256,
+        "eval_report": res.eval_report,
+        "heldout": None
+        if res.trained_heldout is None
+        else {
+            "metric": res.trained_heldout.metric,
+            "values": list(res.trained_heldout.values),
+        },
+    }
+    (run_dir / BASELINE_MEASUREMENTS).write_text(
+        json.dumps(baseline_payload, indent=1), encoding="utf-8"
+    )
+    (run_dir / FINAL_MEASUREMENTS).write_text(
+        json.dumps(final_payload, indent=1), encoding="utf-8"
+    )
+
+    export = _export_specialist_artifact(recipe, gate, run_dir, res)
+    stages.append(
+        StageRecord(
+            "export + ship-gate",
+            gate.status,
+            0.0,
+            gate.reason,
+        )
+    )
+
+    evidence = _fast_evidence(
+        run_dir,
+        gate=gate,
+        numerics={
+            "method": res.kind,
+            "bundle_manifest_sha256": res.bundle_manifest_sha256,
+        },
+        heldout=heldout_block,
+        final_scores={},
+        dataset=recipe.transform.dataset,
+    )
+    evidence.extend(_specialist_bundle_evidence(run_dir, res))
+
+    document = build_receipt(
+        recipe=recipe,
+        config=recipe_config_dict(recipe),
+        outcomes=outcomes,
+        gate=gate,
+        stages=[s.as_dict() for s in stages],
+        evidence=evidence,
+        export=export,
+        training=res.training_summary,
+        heldout=heldout_block,
+        data=_data_block(recipe, advisory=split_advisory),
+        pre_flight=_pre_flight_record(recipe, run_dir),
+    )
+    document["eval_mode"] = "fast"
+    document["bundle_manifest_sha256"] = res.bundle_manifest_sha256
+    if split_advisory is not None:
+        document["split_advisory"] = split_advisory
+    receipt_path = write_receipt(run_dir, document)
+    artifact_path = Path(export["path"]) if export.get("performed") and export.get("path") else None
+    if verbose:
+        for line in render_receipt(document, verbose=True):
+            print(line)
+    return PipelineResult(
+        run_dir=run_dir,
+        verdict=gate.verdict,
+        receipt_path=receipt_path,
+        artifact_path=artifact_path,
+        exit_code=EXIT_BLOCKED if gate.blocks_export else EXIT_OK,
+        receipt=document,
+    )
+
+
 def _run_no_eval_pipeline(
     recipe: ApplianceRecipe,
     *,
@@ -5917,6 +6327,8 @@ def _run_no_eval_pipeline(
         return _run_es_no_eval(recipe, run_dir=run_dir, verbose=verbose)
     if recipe.transform.kind in ("embed", "rerank"):
         return _run_embed_no_eval(recipe, run_dir=run_dir, verbose=verbose)
+    if recipe.transform.kind in ("decision", "router"):
+        return _run_specialist_no_eval(recipe, run_dir=run_dir, verbose=verbose)
     stages: list[StageRecord] = []
     download_phase(recipe, run_dir)
     started = time.perf_counter()
@@ -6234,6 +6646,14 @@ def _run_fast_pipeline(
             recipe,
             run_dir=run_dir,
             heldout_plan=heldout_plan,
+            split_advisory=split_advisory,
+            verbose=verbose,
+        )
+
+    if recipe.transform.kind in ("decision", "router"):
+        return _run_fast_specialist(
+            recipe,
+            run_dir=run_dir,
             split_advisory=split_advisory,
             verbose=verbose,
         )
@@ -6827,6 +7247,10 @@ def _begin_stage(recipe: ApplianceRecipe, args: Any) -> Path | None:
         from actuator.adapters.embed import refuse_unavailable_embed
 
         refuse_unavailable_embed(recipe)
+    elif recipe.transform.kind in ("decision", "router"):
+        from actuator.adapters.specialist import refuse_unavailable_specialist
+
+        refuse_unavailable_specialist(recipe)
     elif recipe.transform.backend == "trl" and _engine(recipe) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
@@ -8444,9 +8868,11 @@ def _promote_pipeline_delivery(
             return None, "harness_patch"
         dst = run_dir / "harness_patch"
         if src.resolve() != dst.resolve():
+            from actuator.eval.harness_verdict import copy_tree_resolved_safe
+
             if dst.exists():
                 shutil.rmtree(dst)
-            shutil.copytree(src, dst)
+            copy_tree_resolved_safe(src, dst)
         return dst, "harness_patch"
 
     if kind == "adapter" and src.is_dir():
@@ -8553,6 +8979,7 @@ def _build_pipeline_receipt(
                 promoted_artifact / "harness_patch" / "patch_metadata.json",
                 promoted_artifact / "adapter" / "adapter_config.json",
                 promoted_artifact / "manifest.json",
+                promoted_artifact / "patch_metadata.json",
                 promoted_artifact / "adapter_config.json",
                 promoted_artifact / "adapter_composition.json",
             ):

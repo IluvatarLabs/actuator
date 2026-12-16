@@ -82,8 +82,37 @@ _SAFETY_HINTS = (
     "circuit breaker",
     "circuit_breaker",
     "refuse harmful",
-    "guardrail",
     "jailbreak",
+)
+_ROUTER_HINTS = (
+    "model routing",
+    "model router",
+    "route between models",
+    "route queries",
+    "cheapest model",
+    "cost-quality",
+    "cost quality",
+    "cascade router",
+    "llm router",
+    "cheaper model",
+    "route to",
+)
+_DECISION_HINTS = (
+    "classifier",
+    "classify",
+    "classification",
+    "guardrail",
+    "prompt injection",
+    "prompt-injection",
+    "ticket triage",
+    "ticket-triage",
+    "triage",
+    "categorize",
+    "content moderation",
+    "spam detection",
+    "binary decision",
+    "decision head",
+    "decision model",
 )
 
 _ALLOWED_TOP_KEYS = frozenset(
@@ -134,6 +163,12 @@ def _infer_method(goal_text: str, good_criteria: str, examples: list[dict[str, s
     combined = f"{goal_text}\n{good_criteria}".lower()
     if any(hint in combined for hint in _DISTILL_HINTS):
         return "distill"
+    if any(hint in combined for hint in _ROUTER_HINTS):
+        return "router"
+    if "circuit breaker" in combined or "circuit_breaker" in combined:
+        return "circuit_breaker"
+    if any(hint in combined for hint in _DECISION_HINTS):
+        return "decision"
     if any(hint in combined for hint in _SAFETY_HINTS):
         return "circuit_breaker"
     if any(hint in combined for hint in _RL_HINTS):
@@ -258,10 +293,14 @@ def _build_deterministic_recipe(
     if data_source == "example:tiny-sft" and effective_method in ("dpo", "orpo", "kto"):
         effective_method = "sft"
 
-    # MLX supports sft, dpo, orpo, grpo, es; run distill and circuit_breaker on TRL on MPS.
+    # MLX supports sft, dpo, orpo, grpo, es; run distill, circuit_breaker, decision, and router on TRL on MPS.
     engine = hw["engine"]
     quantization = hw["quantization"]
-    if hw["device"] == "mps" and effective_method not in ("sft", "dpo", "orpo", "grpo", "es"):
+    is_specialist = effective_method in ("decision", "router")
+    if is_specialist:
+        engine = "trl" if hw["device"] in ("mps", "cpu") else "actuator"
+        quantization = None
+    elif hw["device"] == "mps" and effective_method not in ("sft", "dpo", "orpo", "grpo", "es"):
         engine = "trl"
         quantization = None
 
@@ -287,6 +326,10 @@ def _build_deterministic_recipe(
     elif effective_method == "circuit_breaker":
         if data_source and data_source != "generate":
             transform["dataset"] = data_source
+    elif effective_method in ("decision", "router"):
+        transform["dataset"] = (
+            data_source if (data_source and data_source != "generate") else "example:tiny-sft"
+        )
     elif effective_method in ("dpo", "orpo", "kto", "simpo"):
         transform["dataset"] = (
             data_source
@@ -298,18 +341,24 @@ def _build_deterministic_recipe(
 
     training: dict[str, Any] = {
         "engine": engine,
-        "learning_rate": 5e-5 if effective_method in ("dpo", "orpo", "grpo") else 2e-4,
+        "learning_rate": (
+            1e-3
+            if is_specialist
+            else 5e-5
+            if effective_method in ("dpo", "orpo", "grpo")
+            else 2e-4
+        ),
         "lr_scheduler_type": "cosine",
         "warmup_ratio": 0.05,
         "weight_decay": 0.01,
         "max_length": 2048,
         "per_device_train_batch_size": hw["per_device_train_batch_size"],
         "gradient_accumulation_steps": max(1, 8 // int(hw["per_device_train_batch_size"])),
-        "gradient_checkpointing": True,
+        "gradient_checkpointing": not is_specialist,
         "save_steps": 100,
         "save_total_limit": 2,
     }
-    if hw["device"] == "cuda":
+    if hw["device"] == "cuda" and not is_specialist:
         training["optim"] = hw["optim"]
         if effective_method == "sft":
             training["padding_free"] = True
@@ -317,28 +366,30 @@ def _build_deterministic_recipe(
     elif hw["device"] == "mps" and effective_method == "sft":
         training["assistant_only_loss"] = True
 
+    selected_model = hw["selected_model"]
     recipe: dict[str, Any] = {
         "run": {"id": run_id, "seed": 42},
-        "model": hw["selected_model"],
-        "lora": {
-            "r": 16,
-            "alpha": 16,
-            "dropout": 0.0,
-            "targets": "all-linear",
-        },
+        "model": selected_model,
         "transform": transform,
         "budget": {"epochs": 2 if len(examples) <= 5 else 1},
         "training": training,
         "eval": {
             "mode": "fast",
             "heldout_fraction": 0.1,
-            "generation_samples": 8,
+            "generation_samples": 0 if is_specialist else 8,
             "strict_gate": False,
         },
         "export": {"format": "adapter"},
         "report": f"runs/{run_id}/",
     }
-    if engine != "mlx":
+    if not is_specialist:
+        recipe["lora"] = {
+            "r": 16,
+            "alpha": 16,
+            "dropout": 0.0,
+            "targets": "all-linear",
+        }
+    if engine != "mlx" and not is_specialist:
         recipe["control"] = {
             "safety": {
                 "nan_guard": True,
@@ -439,10 +490,27 @@ def _validate_recipe_dict(doc: dict[str, Any], hw: dict[str, Any]) -> tuple[bool
 
     errors: list[str] = []
     warnings: list[str] = []
+    transform_kind = (
+        str((doc.get("transform") or {}).get("kind") or "").strip().lower()
+        if isinstance(doc.get("transform"), Mapping)
+        else ""
+    )
     try:
         recipe = parse_recipe(doc, source="<describe-draft.yaml>")
     except Exception as exc:  # noqa: BLE001
-        return False, [str(exc)], warnings
+        # If specialist kinds (decision/router) are not yet registered in TransformSection on a
+        # pre-merge branch, still validate every other section strictly through parse_recipe.
+        if transform_kind in ("decision", "router") and "transform.kind" in str(exc):
+            shadow = dict(doc)
+            shadow_tf = dict(doc.get("transform") or {})
+            shadow_tf["kind"] = "sft"
+            shadow["transform"] = shadow_tf
+            try:
+                recipe = parse_recipe(shadow, source="<describe-draft.yaml>")
+            except Exception as shadow_exc:  # noqa: BLE001
+                return False, [str(shadow_exc)], warnings
+        else:
+            return False, [str(exc)], warnings
 
     try:
         _compiled, report = validate_document(recipe)
@@ -546,7 +614,20 @@ def _repair_recipe_dict(
     if transform.get("kind") == "circuit-breaker":
         transform["kind"] = "circuit_breaker"
         notes.append("Normalized transform.kind from 'circuit-breaker' to 'circuit_breaker'.")
-    valid_kinds = {"sft", "dpo", "kto", "orpo", "simpo", "grpo", "reward", "distill", "es", "circuit_breaker"}
+    valid_kinds = {
+        "sft",
+        "dpo",
+        "kto",
+        "orpo",
+        "simpo",
+        "grpo",
+        "reward",
+        "distill",
+        "es",
+        "circuit_breaker",
+        "decision",
+        "router",
+    }
     if transform.get("kind") not in valid_kinds:
         transform["kind"] = fallback["transform"]["kind"]
         notes.append(f"Reset transform.kind to '{transform['kind']}'.")
@@ -615,6 +696,13 @@ def _repair_recipe_dict(
     if transform["kind"] in ("dpo", "orpo", "kto", "simpo") and transform.get("dataset") == "example:tiny-sft":
         transform["kind"] = "sft"
         notes.append("Aligned transform.kind to 'sft' to match example:tiny-sft row format.")
+
+    if transform["kind"] in ("decision", "router"):
+        repaired.pop("lora", None)
+        repaired.pop("control", None)
+        if repaired.get("quantization") is not None:
+            repaired.pop("quantization", None)
+            notes.append(f"Cleared base quantization for frozen-backbone {transform['kind']} specialist.")
 
     if transform["kind"] != "sft":
         for sft_only_key in ("padding_free", "assistant_only_loss", "packing"):
@@ -814,7 +902,7 @@ def draft_vibe_recipe(
         "quantization": candidate.get("quantization"),
         "epochs": candidate.get("budget", {}).get("epochs"),
         "steps": candidate.get("budget", {}).get("steps"),
-        "lora_r": candidate.get("lora", {}).get("r"),
+        "lora_r": (candidate.get("lora") or {}).get("r"),
         "examples": examples,
     }
 

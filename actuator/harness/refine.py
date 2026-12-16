@@ -1176,17 +1176,24 @@ def _atomic_promote_patch(
     metadata: Mapping[str, Any],
 ) -> Path:
     """Atomically stage and publish an accepted harness patch into ``out_dir/harness_patch``."""
+    from actuator.eval.harness_verdict import (
+        compute_harness_patch_files_manifest,
+        copy_tree_resolved_safe,
+    )
+
     out_dir.mkdir(parents=True, exist_ok=True)
     final_dir = out_dir / "harness_patch"
     staging_dir = Path(tempfile.mkdtemp(prefix=".harness_patch_stage_", dir=str(out_dir)))
     backup_dir = out_dir / f".harness_patch_prev_{os.getpid()}"
     try:
-        shutil.copytree(
-            Path(surface.editable_root).resolve(),
-            staging_dir / "surface",
-            symlinks=True,
-            ignore=shutil.ignore_patterns(".git"),
-        )
+        try:
+            copy_tree_resolved_safe(
+                Path(surface.editable_root).resolve(),
+                staging_dir / "surface",
+                ignore_names=(".git",),
+            )
+        except ValueError as exc:
+            raise SemanticFloorViolation(str(exc)) from exc
         surface_dst = (staging_dir / "surface").resolve()
         for rel, content in candidate_files.items():
             if not is_path_allowlisted(rel, surface.allowlisted_paths):
@@ -1201,26 +1208,32 @@ def _atomic_promote_patch(
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(str(content), encoding="utf-8")
 
-        (staging_dir / "patch.diff").write_text(diff_text, encoding="utf-8")
-        (staging_dir / "manifest.json").write_text(
-            json.dumps(
-                {
-                    **dict(metadata),
-                    "changed_files": list(changed_files),
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-
-        # Promote surface files directly at harness_patch/ root alongside patch.diff & manifest.json.
+        # Promote surface files directly at harness_patch/ root alongside patch.diff & manifest.json,
+        # recording canonical per-file SHA-256 digests so receipt.json seals every promoted file.
         promoted_stage = Path(tempfile.mkdtemp(prefix=".harness_patch_final_", dir=str(out_dir)))
         try:
-            shutil.copytree(surface_dst, promoted_stage, dirs_exist_ok=True, symlinks=True)
-            shutil.copy2(staging_dir / "patch.diff", promoted_stage / "patch.diff")
-            shutil.copy2(staging_dir / "manifest.json", promoted_stage / "manifest.json")
+            try:
+                copy_tree_resolved_safe(surface_dst, promoted_stage, ignore_names=(".git",))
+            except ValueError as exc:
+                raise SemanticFloorViolation(str(exc)) from exc
+            (promoted_stage / "patch.diff").write_text(diff_text, encoding="utf-8")
+            try:
+                files_manifest = compute_harness_patch_files_manifest(promoted_stage)
+            except ValueError as exc:
+                raise SemanticFloorViolation(str(exc)) from exc
+            (promoted_stage / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        **dict(metadata),
+                        "changed_files": list(changed_files),
+                        "files": files_manifest,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
 
             if backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)

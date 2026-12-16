@@ -46,6 +46,7 @@ import { ShrinkResult, ShrinkSetup } from "./components/Shrink";
 import { isShrinkJob, pipelineRoot } from "./compress";
 import { KindSetupView } from "./views/KindSetupView";
 import { ModelsView } from "./views/ModelsView";
+import { PipelineBuilderView } from "./views/PipelineBuilderView";
 import { ProjectView } from "./views/ProjectView";
 import { ResultsView } from "./views/ResultsView";
 import { SettingsView } from "./views/SettingsView";
@@ -823,7 +824,7 @@ export function App() {
       },
       {
         id: "run_recipe",
-        label: "Run a Recipe File…",
+        label: "Build a Pipeline…",
         group: "File",
         enabled: true,
         run: () => go({ to: "setup", project: selectedProject ?? null, kind: "recipe" }),
@@ -1101,7 +1102,14 @@ export function App() {
   const crumb = (() => {
     if (place.to === "setup") {
       const title =
-        place.kind === "train" ? draft.project.trim() || place.project || "New Training Run" : place.project || (place.kind === "compress" ? "Shrink a Model" : "New Run");
+        place.kind === "train"
+          ? draft.project.trim() || place.project || "New Training Run"
+          : place.project ||
+            (place.kind === "compress"
+              ? "Shrink a Model"
+              : place.kind === "recipe"
+                ? "Build a Pipeline"
+                : "New Run");
       return { title, sub: place.kind === "train" ? "Setup" : null, project: place.project };
     }
     if (place.to === "run" && placeJob) return { title: placeJob.project || runName(placeJob), sub: placeJob.project ? runName(placeJob) : null, project: placeJob.project ?? null };
@@ -1134,6 +1142,7 @@ export function App() {
             onNewTraining={() => go({ to: "setup", project: draft.project || null, kind: "train" })}
             onOpenChat={() => go({ to: "chat" })}
             onShrink={() => go({ to: "setup", project: null, kind: "compress" })}
+            onBuildPipeline={() => go({ to: "setup", project: null, kind: "recipe" })}
             onNewRunIn={(p) => startDraft(emptyDraft(p))}
             onRename={async (from, to) => {
               try {
@@ -1307,13 +1316,21 @@ export function App() {
               {place.to === "setup" && place.kind === "compress" && (
                 <CompressView key={`compress-${place.project ?? ""}-${place.from ?? ""}`} project={place.project} from={place.from ?? null} />
               )}
-              {place.to === "setup" && place.kind !== "train" && place.kind !== "convert" && place.kind !== "compress" && (
+              {place.to === "setup" && place.kind === "recipe" && (
+                <PipelineBuilderView
+                  key={`recipe-${place.from ?? ""}-${place.recipe ?? ""}-${place.sourceText ? "custom" : "std"}`}
+                  project={place.project}
+                  from={place.from ?? null}
+                  recipe={place.recipe ?? null}
+                  initialYaml={place.sourceText ?? null}
+                />
+              )}
+              {place.to === "setup" && place.kind !== "train" && place.kind !== "convert" && place.kind !== "compress" && place.kind !== "recipe" && (
                 <KindSetupView
                   key={`${place.kind}-${place.from ?? ""}-${place.recipe ?? ""}`}
                   kind={place.kind}
                   project={place.project}
                   from={place.from ?? null}
-                  recipe={place.recipe ?? null}
                 />
               )}
               {place.to === "run" && placeJob && place.stage === "setup" && (isShrinkJob(placeJob, jobs) ? <ShrinkSetup job={placeJob} /> : <RunPlan job={placeJob} />)}

@@ -9,7 +9,7 @@ import { CONVERT_CHECK_WORDS, countsSentence, gettingModel, listText, phaseWords
 import { formatGib, lastPart, timeLeft, words } from "../strings";
 import { judgesCopy } from "../compress";
 import type { DoctorReport, JobSummary, Place, ServerConnection, ThemePreference } from "../types";
-import { IconChat, IconCpu, IconCube, IconFile, IconGear, IconMoon, IconPlus, IconPuzzle, IconSearch, IconShrink, IconSidebar, IconSun } from "./Icons";
+import { IconBlocks, IconChat, IconCpu, IconCube, IconFile, IconGear, IconMoon, IconPlus, IconPuzzle, IconSearch, IconShrink, IconSidebar, IconSun } from "./Icons";
 import { Menu, useMenu } from "./Menu";
 
 interface SidebarProps {
@@ -26,6 +26,8 @@ interface SidebarProps {
   onOpenChat: () => void;
   /** Shrink a Model, the setup for making a smaller copy of any model. */
   onShrink: () => void;
+  /** Build a Pipeline, the modular visual block builder for multi-step recipes. */
+  onBuildPipeline: () => void;
   onNewRunIn: (project: string) => void;
   onRename: (from: string, to: string) => Promise<void>;
 }
@@ -166,7 +168,7 @@ export function Sidebar(props: SidebarProps) {
         </button>
         <button
           type="button"
-          className={`sb-row ${place.to === "setup" && place.project === null && place.kind !== "compress" ? "is-selected" : ""}`}
+          className={`sb-row ${place.to === "setup" && place.project === null && place.kind === "train" ? "is-selected" : ""}`}
           onClick={props.onNewTraining}
         >
           <IconPlus size={16} />
@@ -180,6 +182,14 @@ export function Sidebar(props: SidebarProps) {
         >
           <IconShrink size={16} />
           <span className="sb-row-label">Shrink a Model</span>
+        </button>
+        <button
+          type="button"
+          className={`sb-row ${place.to === "setup" && place.kind === "recipe" && place.project === null ? "is-selected" : ""}`}
+          onClick={props.onBuildPipeline}
+        >
+          <IconBlocks size={16} />
+          <span className="sb-row-label">Build a Pipeline</span>
         </button>
       </nav>
 

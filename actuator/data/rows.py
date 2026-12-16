@@ -189,6 +189,8 @@ SHAPES: dict[str, tuple[str, ...]] = {
     "tasks": ("grpo", "es", "sdpo"),
     "retrieval-pairs": ("embed", "rerank"),
     "scored-pairs": ("embed", "rerank"),
+    "decision": ("decision",),
+    "router-traces": ("router",),
 }
 """Shape -> the ``transform.kind`` values that train on it."""
 
@@ -200,6 +202,9 @@ GOAL_KINDS = {
     "es": "es",
     "embed": "embed",
     "rerank": "rerank",
+    "decision": "decision",
+    "classifier": "decision",
+    "router": "router",
     "self-distill": "self_distill",
     "sdft": "self_distill",
     "opsd": "self_distill",
@@ -223,6 +228,24 @@ _FORMATS: tuple[tuple[str, str, frozenset[str], frozenset[str]], ...] = (
         "unpaired-preference",
         frozenset({"prompt", "completion", "label"}),
         frozenset({"input", "tools"}),
+    ),
+    (
+        "decision",
+        "decision",
+        frozenset({"state", "expected_output"}),
+        frozenset({"questions", "session_id", "metadata"}),
+    ),
+    (
+        "router-traces",
+        "router-traces",
+        frozenset({"messages", "scores"}),
+        frozenset({"metadata", "metrics", "costs", "group_id", "session_id", "routing"}),
+    ),
+    (
+        "router-traces-prompt",
+        "router-traces",
+        frozenset({"prompt", "scores"}),
+        frozenset({"metadata", "metrics", "costs", "group_id", "session_id", "routing"}),
     ),
     ("chat messages", "messages", frozenset({"messages"}), frozenset({"tools"})),
     ("sharegpt", "messages", frozenset({"conversations"}), frozenset({"system", "tools"})),
@@ -316,6 +339,8 @@ _TRAINED = {
     "tasks": frozenset({"task_index"}),
     "retrieval-pairs": frozenset({"query", "positive", "negative", "negatives"}),
     "scored-pairs": frozenset({"query", "document", "label"}),
+    "decision": frozenset({"state", "expected_output", "questions"}),
+    "router-traces": frozenset({"messages", "prompt", "scores", "metadata"}),
 }
 """The fields each shape trains and is judged on: its own TRL keys, and ``tools`` where its
 trainer renders them (:data:`_FORMATS`); a task by its place in the task set. :func:`split`
@@ -331,6 +356,7 @@ TARGETS = (
     "instruction", "output", "system", "history", "context", "response", "conversations", "tools",
     "answer", "check", "solution", "hint", "reference", "demonstration", "image", "images",
     "query", "positive", "negative", "negatives", "document", "score", "anchor", "sentence1", "sentence2",
+    "state", "expected_output", "questions", "scores", "metadata", "metrics", "group_id", "session_id",
 )
 """The names a ``columns`` mapping may give a column: TRL's (``prompt`` … ``text``); ``input``,
 the context a prompt is about (a passage, a table), joined after the prompt; the recognised
@@ -343,7 +369,10 @@ under another name is read as them (``--columns photo=image``). Any column may a
 itself; a field of another form is still left out (:data:`_TRL_KEYS`)."""
 
 _NOT_JOINED = frozenset(
-    {"messages", "conversations", "tools", "history", "label", "image", "images"}
+    {
+        "messages", "conversations", "tools", "history", "label", "image", "images",
+        "expected_output", "questions", "scores", "metadata", "metrics",
+    }
 )
 """The fields a mapping cannot join several columns into: they hold turns, tools, images or a
 label, not text."""
@@ -1487,6 +1516,11 @@ def conversational(row: dict[str, Any], shape: str) -> dict[str, Any]:
             f"System prompts do not apply to {shape} rows (embedding/reranker datasets use "
             "--query-prefix / --document-prefix instead)."
         )
+    if shape in ("decision", "router-traces"):
+        raise DataRefusal(
+            f"System prompts do not apply to {shape} rows (specialist workflows format their own "
+            "question or routing prompts directly)."
+        )
     if shape not in _ANSWERS:
         raise ValueError(f"{shape!r} is not one of the data step's shapes ({', '.join(SHAPES)})")
     out = dict(row)
@@ -2066,14 +2100,52 @@ def _map(
     (:data:`_TRL_KEYS`) that is not its form's own: one form per row, whatever a mapping
     names."""
     keys = set(row)
-    found = [entry for entry in _FORMATS if entry[2] <= keys]
+    found = [
+        entry
+        for entry in _FORMATS
+        if entry[2] <= keys
+        and (
+            entry[1] != "router-traces"
+            or prefer == "router"
+            or _looks_like_router_trace_row(row)
+        )
+    ]
     trains = [entry for entry in found if prefer in SHAPES[entry[1]]] if prefer else []
     chosen = trains[0] if trains else None
     if not found:
         raise _unknown(row, origin, path, number, source)
     name, shape, needed, also = chosen or found[0]
     read = set(needed | (also & keys))
-    if name == "preference":
+    if name == "decision":
+        exp = row["expected_output"]
+        if not isinstance(exp, Mapping) or not exp:
+            raise DataRefusal(
+                f"{path}: row {number}'s expected_output must be a non-empty object mapping "
+                "question names to labels"
+            )
+        out: dict[str, Any] = {"state": row["state"], "expected_output": dict(exp)}
+        for extra_k in ("questions", "session_id", "metadata"):
+            if extra_k in row and row[extra_k] is not None:
+                out[extra_k] = row[extra_k]
+    elif name in ("router-traces", "router-traces-prompt"):
+        scores = row["scores"]
+        if not isinstance(scores, Mapping):
+            raise DataRefusal(
+                f"{path}: row {number}'s scores must be an object mapping rubric or model names to numeric scores"
+            )
+        if name == "router-traces":
+            turns = row["messages"]
+            if not _role_turns(turns):
+                raise DataRefusal(
+                    f"{path}: row {number}'s messages is not a list of turns with a role and content"
+                )
+            out = {"messages": turns, "scores": dict(scores)}
+        else:
+            out = {"prompt": _prompt(row), "scores": dict(scores)}
+        for extra_k in ("metadata", "metrics", "costs", "group_id", "session_id", "routing"):
+            if extra_k in row and row[extra_k] is not None:
+                out[extra_k] = row[extra_k]
+    elif name == "preference":
         if "prompt" in read and _conversational(row["prompt"]) != _conversational(row["chosen"]):
             read -= {"prompt", "input"}  # TRL's maybe_extract_prompt: the prompt is implicit
         out = (
@@ -2164,6 +2236,38 @@ def _map(
         if key not in read and key not in out and key not in _TRL_KEYS
     }
     return shape, {**out, **rides}, read
+
+
+def _looks_like_router_trace_row(row: Mapping[str, Any]) -> bool:
+    """Distinguish explicit router rows from ordinary SFT traces carrying feedback scores.
+
+    Without ``prefer == "router"``, a row is classified as ``router-traces`` only when it
+    carries explicit router structure: explicit ``costs``/``group_id``/``routing`` keys, or a
+    multi-model score matrix (``len(numeric_scores) >= 2`` without a single row-level ``model``).
+    """
+    scores = row.get("scores")
+    if not isinstance(scores, Mapping) or not scores:
+        return False
+    numeric_scores = [
+        v
+        for v in scores.values()
+        if isinstance(v, (int, float, bool)) and (isinstance(v, bool) or math.isfinite(float(v)))
+    ]
+    if not numeric_scores:
+        return False
+    meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+    raw_gid = row.get("group_id") if row.get("group_id") is not None else meta.get("group_id")
+    has_group_id = raw_gid is not None and (not isinstance(raw_gid, str) or bool(raw_gid.strip()))
+    has_costs = isinstance(row.get("costs"), Mapping) and bool(row.get("costs"))
+    raw_routing = row.get("routing") if row.get("routing") is not None else meta.get("routing")
+    has_routing = raw_routing is not None and (
+        not isinstance(raw_routing, (str, Mapping, Sequence)) or bool(raw_routing)
+    )
+    if has_group_id or has_costs or has_routing:
+        return True
+    row_model = meta.get("model") or row.get("model")
+    has_single_model = isinstance(row_model, str) and bool(row_model.strip())
+    return not has_single_model and len(numeric_scores) >= 2
 
 
 def _role_turns(turns: Any) -> bool:
