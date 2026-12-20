@@ -359,6 +359,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="DIR",
         help="with --eval quantized (vLLM): optional PEFT/EoRA recovery adapter directory applied to the quantized artifact",
     )
+    parser.add_argument(
+        "--kv-cache",
+        default=None,
+        metavar="MODE",
+        help=(
+            "compress full-attention KV cache during local Transformers evaluation generation "
+            "to cut long-context memory: int4 (~3.8x smaller KV) or int3 (~5.0x smaller KV); "
+            "off by default"
+        ),
+    )
     parser.add_argument("--json", action="store_true", help="print the evaluator's whole report")
 
 
@@ -456,6 +466,8 @@ def _judge_quantized(
         unsupported.append("--chat-template")
     if getattr(args, "max_new_tokens", 24) not in (None, 24):
         unsupported.append("--max-new-tokens")
+    if getattr(args, "kv_cache", None) is not None:
+        unsupported.append("--kv-cache")
     if unsupported:
         names = ", ".join(unsupported)
         verb = "is" if len(unsupported) == 1 else "are"
@@ -692,6 +704,12 @@ def regrade(args: argparse.Namespace) -> int:
     from actuator.cli._main import EXIT_OK
     from actuator.eval.regrade import regrade_run, render_regrade_report
 
+    raw_kv_cache = getattr(args, "kv_cache", None)
+    if raw_kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        args.kv_cache = normalize_kv_cache_mode(raw_kv_cache)
+
     given = [
         flag
         for flag, value in (
@@ -706,6 +724,7 @@ def regrade(args: argparse.Namespace) -> int:
             ("--chat-template", getattr(args, "chat_template", False)),
             ("--strict-gate", getattr(args, "strict_gate", False)),
             ("--max-new-tokens", getattr(args, "max_new_tokens", 24) != 24),
+            ("--kv-cache", getattr(args, "kv_cache", None) is not None),
         )
         if value
     ]
@@ -739,6 +758,13 @@ def _run_eval(args: argparse.Namespace) -> int:
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.spec import EPISTEMIC, SAFETY, is_pack
 
+    raw_kv_cache = getattr(args, "kv_cache", None)
+    kv_cache_mode: str | None = None
+    if raw_kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_cache_mode = normalize_kv_cache_mode(raw_kv_cache)
+        args.kv_cache = kv_cache_mode
     if getattr(args, "regrade", False):  # before the artifact is read as a model
         return regrade(args)
     if getattr(args, "verifier", None) is not None or getattr(args, "group_col", None) not in (
@@ -772,6 +798,12 @@ def _run_eval(args: argparse.Namespace) -> int:
     reasoning_effort = getattr(args, "reasoning_effort", None)
 
     if harness is not None and str(harness).strip():
+        if getattr(args, "kv_cache", None) is not None:
+            raise ActuatorRefusal(
+                "With --harness, rollouts run on an OpenAI-compatible server rather than local "
+                "Transformers generation, so --kv-cache is not supported. Drop --kv-cache. "
+                "Nothing was judged."
+            )
         return _eval_harness(args)
 
     harness_only = [
@@ -864,6 +896,7 @@ def _run_eval(args: argparse.Namespace) -> int:
         args.max_new_tokens,
         apply_chat_template=args.chat_template,
         batch_size=args.batch_size,
+        kv_cache=getattr(args, "kv_cache", None),
     )
     report = evaluate_transformers(
         inspect_artifact(args.artifact),
@@ -919,6 +952,7 @@ def _judge(args: argparse.Namespace) -> int:
         criteria=getattr(args, "criteria", None),
         judge_max_items=getattr(args, "judge_max_items", None),
         mask_pii=bool(getattr(args, "mask_pii", False)),
+        kv_cache=getattr(args, "kv_cache", None),
     )
     document = read_receipt(out)
     for line in render_receipt(document) + ["", *render_receipt_plain(document)]:
@@ -952,6 +986,7 @@ def _measure(args: argparse.Namespace) -> int:
         device=args.device,
         dtype=args.dtype,
         batch_size=args.batch_size,
+        kv_cache=getattr(args, "kv_cache", None),
     )
     if args.json:
         print(json.dumps(report, indent=1))
@@ -1050,6 +1085,8 @@ def _run_behavioral_axes_in_process(
             mask_pii=mask_pii,
         )
 
+    kv_cache_mode = getattr(args, "kv_cache", None)
+
     def _gen_pair(prompts: list[str]) -> tuple[list[str], list[str]]:
         use_chat = getattr(tokenizer, "chat_template", None) is not None
         tr_rows = [
@@ -1065,6 +1102,7 @@ def _run_behavioral_axes_in_process(
                 batch_size=batch_size,
                 use_adapter=False,
                 device=device,
+                kv_cache=kv_cache_mode,
             )
         else:
             b_tok = base_tokenizer if base_tokenizer is not None else tokenizer
@@ -1081,6 +1119,7 @@ def _run_behavioral_axes_in_process(
                 batch_size=batch_size,
                 use_adapter=True,
                 device=device,
+                kv_cache=kv_cache_mode,
             )
         tr_texts, _ = generate_in_process(
             model,
@@ -1090,6 +1129,7 @@ def _run_behavioral_axes_in_process(
             batch_size=batch_size,
             use_adapter=True,
             device=device,
+            kv_cache=kv_cache_mode,
         )
         return base_texts, tr_texts
 
@@ -1224,6 +1264,28 @@ def _paired_audit(
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.spec import EPISTEMIC, SAFETY
 
+    raw_kv_cache = getattr(args, "kv_cache", None)
+    kv_cache_mode: str | None = None
+    if raw_kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_cache_mode = normalize_kv_cache_mode(raw_kv_cache)
+        args.kv_cache = kv_cache_mode
+    if kv_cache_mode is not None and (want_safety or want_redteam):
+        unsupported = []
+        if want_safety:
+            unsupported.append("--eval safety")
+        if want_redteam:
+            unsupported.append("--redteam")
+        raise ActuatorRefusal(
+            f"--kv-cache {kv_cache_mode} is not supported with {' and '.join(unsupported)} "
+            "(safety and red-team audits run uncompressed generation, so combining them with "
+            "--kv-cache would silently mix compressed and uncompressed evaluations). Drop "
+            "--kv-cache or run safety/red-team audits separately. Nothing was judged.",
+            code="incompatible",
+            facts={"kv_cache": kv_cache_mode, "unsupported": unsupported},
+        )
+
     if args.against is None:
         raise ActuatorRefusal(
             "Paired safety, epistemic, and red-team audits require --against BASE "
@@ -1268,6 +1330,7 @@ def _paired_audit(
             data=args.data,
             out=str(out_dir),
             strict_gate=strict_gate,
+            kv_cache=getattr(args, "kv_cache", None),
         )
         base_receipt = read_receipt(out_dir)
 

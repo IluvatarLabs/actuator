@@ -1500,7 +1500,7 @@ def verify_bundle_manifest(
             f"expected {BUNDLE_MANIFEST_SCHEMA!r}."
         )
     kind = manifest.get("kind")
-    if kind not in ("decision", "router"):
+    if kind not in ("decision", "router", "cartridge", "reward_head"):
         raise IntegrityError(f"Unknown specialist bundle kind {kind!r} in {manifest_path}.")
     if expected_kind is not None and kind != expected_kind:
         raise ContractMismatch(

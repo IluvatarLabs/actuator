@@ -150,6 +150,8 @@ def _build_actuator_distill_trainer_cls() -> type:
     class ActuatorDistillTrainer(SFTTrainer):
         """TRL ``SFTTrainer`` plus a frozen-teacher masked-KL distillation term."""
 
+        _actuator_handles_shared_vllm_checkpoints = True
+
         def __init__(
             self,
             *args: Any,
@@ -335,6 +337,41 @@ def _build_actuator_distill_trainer_cls() -> type:
             if parallelism is not None:
                 scale //= parallelism.tp_size
             return scale
+
+        def _save(self, output_dir: str | None = None, state_dict: Any = None) -> None:
+            from actuator.adapters.trl.vllm_shared import (
+                get_shared_vllm_handle,
+                save_shared_checkpoint_model,
+            )
+
+            if get_shared_vllm_handle(self.model) is not None:
+                save_shared_checkpoint_model(self, output_dir=output_dir, state_dict=state_dict)
+                return
+            super()._save(output_dir=output_dir, state_dict=state_dict)
+
+        def _load_from_checkpoint(self, resume_from_checkpoint: str, model: Any = None) -> None:
+            from actuator.adapters.trl.vllm_shared import (
+                get_shared_vllm_handle,
+                load_shared_weights_inplace,
+            )
+
+            target = self.model if model is None else model
+            if get_shared_vllm_handle(target) is not None:
+                load_shared_weights_inplace(target, resume_from_checkpoint)
+                return
+            super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+
+        def _load_best_model(self) -> None:
+            from actuator.adapters.trl.vllm_shared import (
+                get_shared_vllm_handle,
+                load_shared_weights_inplace,
+            )
+
+            best_ckpt = getattr(self.state, "best_model_checkpoint", None)
+            if get_shared_vllm_handle(self.model) is not None and best_ckpt:
+                load_shared_weights_inplace(self.model, best_ckpt)
+                return
+            super()._load_best_model()
 
     ActuatorDistillTrainer.__module__ = __name__
     ActuatorDistillTrainer.__qualname__ = "ActuatorDistillTrainer"
@@ -846,11 +883,13 @@ def build_on_policy_distill_trainer(
         **common,
         "max_completion_length": settings.max_length,
         "temperature": float(transform.temperature or 1.0),
-        **_vllm_arguments(recipe),
+        **_vllm_arguments(recipe, model=model),
     }
     if settings.beta is not None:
         arguments["beta"] = float(settings.beta)
-    if settings.use_vllm and settings.vllm_mode not in ("server", "async"):
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+
+    if is_colocated_vllm(settings.use_vllm, settings.vllm_mode):
         _name_by_snapshot(recipe, model)
 
     trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
@@ -894,16 +933,29 @@ def build_on_policy_distill_trainer(
             "divergence": active_div,
         }
 
-    trainer = trainer_cls(
-        model=model,
-        teacher_model=teacher_arg,
-        args=distill_args,
-        train_dataset=dataset,
-        eval_dataset=eval_dataset,
-        processing_class=tokenizer,
-        peft_config=peft_config,
-        **extra_kwargs,
+    from actuator.adapters.trl.vllm_shared import (
+        get_shared_vllm_handle,
+        intercept_shared_vllm_generation,
+        make_shared_vllm_trainer_cls,
     )
+
+    shared_handle = get_shared_vllm_handle(model)
+    if shared_handle is not None and not any(
+        cls.__name__ == "ActuatorDistillTrainer" for cls in trainer_cls.__mro__
+    ):
+        trainer_cls = make_shared_vllm_trainer_cls(trainer_cls)
+
+    with intercept_shared_vllm_generation(shared_handle):
+        trainer = trainer_cls(
+            model=model,
+            teacher_model=teacher_arg,
+            args=distill_args,
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            **extra_kwargs,
+        )
     if uni_mopd_meta is not None:
         trainer.actuator_uni_mopd = uni_mopd_meta
     if trsd_meta is not None:
@@ -1040,7 +1092,19 @@ def build_sdpo_trainer(
                     disable_thinking=(settings.enable_thinking is False),
                 )
             if dataset is None or len(dataset) == 0:
-                dataset = _env_dataset(rollout_env.dataset_rows())
+                env_rows = rollout_env.dataset_rows()
+                raw_task_ids = getattr(transform, "task_ids", None)
+                if raw_task_ids:
+                    allowed_ids = {str(t).strip() for t in raw_task_ids if str(t).strip()}
+                    env_rows = [
+                        row for row in env_rows
+                        if str(row.get("task_id") or "").strip() in allowed_ids
+                    ]
+                    if not env_rows:
+                        raise FlowError(
+                            f"transform.task_ids matched zero tasks in {transform.environment!r}."
+                        )
+                dataset = _env_dataset(env_rows)
             if skald_active:
                 dataset, eval_dataset, skald_summary = _attach_skald_for_sdpo(
                     recipe, dataset, eval_dataset=eval_dataset
@@ -1086,7 +1150,7 @@ def build_sdpo_trainer(
             "teacher_model_kind": teacher_kind,
             "temperature": float(transform.temperature or 1.0),
             "max_completion_length": settings.max_length,
-            **_vllm_arguments(recipe),
+            **_vllm_arguments(recipe, model=model),
         }
         # Never expose dead SDPOConfig.beta as an active KL lever.
         arguments.pop("beta", None)
@@ -1113,7 +1177,9 @@ def build_sdpo_trainer(
         if reward_weights is not None:
             arguments["reward_weights"] = reward_weights
 
-        if settings.use_vllm and settings.vllm_mode not in ("server", "async"):
+        from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+
+        if is_colocated_vllm(settings.use_vllm, settings.vllm_mode):
             _name_by_snapshot(recipe, model)
 
         trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
@@ -1178,16 +1244,27 @@ def build_sdpo_trainer(
                 "skald_advantage_gate": skald_adv_gate,
             }
 
-        trainer = trainer_cls(
-            model=model,
-            reward_funcs=funcs,
-            args=sdpo_args,
-            train_dataset=dataset,
-            eval_dataset=eval_dataset,
-            processing_class=tokenizer,
-            peft_config=peft_config,
-            **extra_kwargs,
+        from actuator.adapters.trl.vllm_shared import (
+            get_shared_vllm_handle,
+            intercept_shared_vllm_generation,
+            make_shared_vllm_trainer_cls,
         )
+
+        shared_handle = get_shared_vllm_handle(model)
+        if shared_handle is not None:
+            trainer_cls = make_shared_vllm_trainer_cls(trainer_cls)
+
+        with intercept_shared_vllm_generation(shared_handle):
+            trainer = trainer_cls(
+                model=model,
+                reward_funcs=funcs,
+                args=sdpo_args,
+                train_dataset=dataset,
+                eval_dataset=eval_dataset,
+                processing_class=tokenizer,
+                peft_config=peft_config,
+                **extra_kwargs,
+            )
     except BaseException:
         if rollout_env is not None and callable(getattr(rollout_env, "close", None)):
             try:

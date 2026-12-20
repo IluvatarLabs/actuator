@@ -1,4 +1,4 @@
-"""``actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab|recover|draft-head|search}``.
+"""``actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab|recover|draft-head|search|compose-prompts}``.
 
 ``COMMAND``/``HELP``/``add_arguments``/``run`` are what ``actuator/cli/_main.py`` registers
 under ``More commands``, keeping the 10 primary verbs unchanged.
@@ -21,6 +21,9 @@ Subcommands:
   with optional ``llama.cpp`` GGUF conversion for supported EAGLE-3 architectures.
 * ``search``: multi-objective Optuna Pareto search over dynamic GGUF + KV + CPU-MoE
   configurations under a target VRAM and context budget.
+* ``compose-prompts``: zero-torch CSPD soft-prompt concatenation ``[P_1; ...; P_N]`` across
+  independently distilled ``cartridge_bundle`` directories with fail-closed fingerprint and
+  context-budget checks.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ from actuator.errors import ActuatorRefusal
 __all__ = ["COMMAND", "HELP", "add_arguments", "execute_compress", "run"]
 
 COMMAND = "compress"
-HELP = "weight rotation, MoE pruning, MLP slicing, vocab trimming, EoRA recovery, draft heads, and quant search"
+HELP = "weight rotation, MoE pruning, MLP slicing, vocab trimming, EoRA recovery, draft heads, quant search, and soft-prompt composition"
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -525,6 +528,60 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     srch.add_argument("--out", required=True, metavar="DIR", help="a new or empty output directory")
 
+    cp = sub.add_parser(
+        "compose-prompts",
+        help="concatenate two or more compatible CSPD soft-prompt cartridge bundles [P_1; ...; P_N]",
+    )
+    cp.add_argument(
+        "bundles",
+        nargs="+",
+        metavar="BUNDLE_DIR",
+        help="two or more cartridge bundle directories to concatenate in exact order",
+    )
+    cp.add_argument(
+        "--out",
+        required=True,
+        metavar="DIR",
+        help="output directory for the composed cartridge_bundle",
+    )
+    cp.add_argument(
+        "--max-model-len",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="override base model context length for the remaining-context budget check",
+    )
+    cp.add_argument(
+        "--min-remaining-context",
+        type=int,
+        default=512,
+        metavar="INT",
+        help="minimum remaining context tokens after prefix concatenation (default: 512)",
+    )
+    cp.add_argument(
+        "--base-model-fingerprint",
+        default=None,
+        metavar="SHA256",
+        help="optional expected base_model_fingerprint SHA-256 to enforce fail-closed",
+    )
+    cp.add_argument(
+        "--model-config",
+        default=None,
+        metavar="PATH",
+        help="optional base model directory or config.json to verify compatibility against",
+    )
+    cp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="verify fingerprints and context budget without writing to disk",
+    )
+    cp.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit structured JSON output",
+    )
+
 
 def _resolve_input_model(
     raw_model: str, *, export_anyway: bool
@@ -982,10 +1039,10 @@ def _read_corpus_texts(data_path: str | Path | None) -> list[str]:
         raise ActuatorRefusal(f"--data file not found: {path}.")
     rows: list[Any] = []
     if path.suffix.lower() == ".jsonl":
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped:
-                rows.append(json.loads(stripped))
+        from actuator.data.jsonl import iter_jsonl_lines
+
+        for line in iter_jsonl_lines(path.read_text(encoding="utf-8")):
+            rows.append(json.loads(line.strip()))
     elif path.suffix.lower() == ".json":
         parsed = json.loads(path.read_text(encoding="utf-8"))
         rows = parsed if isinstance(parsed, list) else [parsed]
@@ -1668,6 +1725,52 @@ def _run_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_compose_prompts(args: argparse.Namespace) -> int:
+    from actuator.compress.soft_prompt import compose_soft_prompts
+
+    summary = compose_soft_prompts(
+        list(args.bundles),
+        out_dir=Path(args.out),
+        max_model_len=getattr(args, "max_model_len", None),
+        min_remaining_context=int(getattr(args, "min_remaining_context", 512)),
+        expected_base_model_fingerprint=getattr(args, "base_model_fingerprint", None),
+        model_config=getattr(args, "model_config", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if summary.get("dry_run"):
+        print(
+            f"  compose-prompts dry-run: {len(summary['components'])} bundles -> "
+            f"{summary['num_prefix_tokens']} prefix tokens (insert_position={summary['insert_position']})"
+        )
+        if summary.get("remaining_context") is not None:
+            print(
+                f"  context budget: {summary['remaining_context']} tokens remaining "
+                f"(max_model_len={summary['max_model_len']})"
+            )
+        print("  nothing was written to disk.")
+        return 0
+    for line in [
+        *labelled(
+            "Saved",
+            [
+                f"{summary['out_dir']} ({summary['num_prefix_tokens']} prefix tokens across "
+                f"{len(summary['components'])} experts, insert_position={summary['insert_position']})"
+            ],
+        ),
+        *labelled(
+            "Serve",
+            [
+                "HF inputs_embeds only: actuator.load_cartridge(out_dir).prepare_inputs_embeds(model, input_ids)"
+            ],
+        ),
+    ]:
+        print(line)
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     from actuator.cli import launch
 
@@ -1684,4 +1787,6 @@ def run(args: argparse.Namespace) -> int:
             return _run_draft_head(args)
         if args.compress_command == "search":
             return _run_search(args)
+        if args.compress_command == "compose-prompts":
+            return _run_compose_prompts(args)
         raise ActuatorRefusal(f"Unknown compress subcommand {args.compress_command!r}.")

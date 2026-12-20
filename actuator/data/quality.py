@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
+import json
 import math
 import random
 import re
 import statistics
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal
 
 from actuator.eval.providers import mask_pii_and_secrets
 
@@ -25,11 +28,14 @@ __all__ = [
     "ENCRYPTED_REASONING_BLOCK_TYPES",
     "ENCRYPTED_REASONING_KEYS",
     "PII_CATEGORIES",
+    "apply_long_trace_policy",
+    "augment_entity_renaming",
     "check_cross_split_overlap",
     "check_structure",
     "curate_dataset",
     "deduplicate_near_duplicates",
     "detect_encrypted_reasoning_blocks",
+    "exclude_datasets_of",
     "quality_report",
     "scan_dataset_pii",
     "scrub_dataset_pii",
@@ -997,3 +1003,737 @@ def quality_report(
         check_near_duplicates=check_near_duplicates,
     )
     return report
+
+
+# ---------------------------------------------------------------------------
+# RSI Trace Decontamination, Long-Trace Policy & Entity-Renaming Augmentation
+# ---------------------------------------------------------------------------
+
+_DEFAULT_ID_KEYS: tuple[str, ...] = (
+    "task_id",
+    "instance_id",
+    "problem_id",
+    "benchmark_id",
+    "sample_id",
+    "case_id",
+    "id",
+)
+_DEFAULT_REPO_KEYS: tuple[str, ...] = (
+    "repo",
+    "repository",
+    "repo_name",
+    "dataset",
+    "source_dataset",
+    "benchmark",
+    "suite",
+    "project",
+)
+_DEFAULT_FILE_KEYS: tuple[str, ...] = (
+    "file",
+    "file_path",
+    "path",
+    "files",
+    "file_paths",
+    "modified_files",
+    "patch_files",
+    "source_file",
+)
+_METADATA_CONTAINERS: tuple[str, ...] = ("metadata", "meta", "provenance", "task")
+_REPO_URL_PREFIX_RE = re.compile(r"^https?://(?:www\.)?(?:github|gitlab)\.com/", re.IGNORECASE)
+_REPO_SLUG_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$", re.IGNORECASE)
+_TRUNCATION_MARKER = "...[truncated]"
+
+_DEFAULT_FQDN_RE = re.compile(
+    r"\b[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+\.(?:svc\.cluster\.local|cluster\.local|internal|local|corp)\b"
+)
+_DEFAULT_SERVICE_ID_RE = re.compile(
+    r"\b(?:"
+    r"(?:svc|pod|ns|dep|node|cluster|app|worker|job|cron)[-_][a-z0-9][a-z0-9_-]{1,48}"
+    r"|[a-z][a-z0-9_-]{1,36}[-_](?:service|svc|api|worker|db|database|cache|queue|broker|gateway|proxy|pod|node|cluster|backend|frontend|ingress)(?:[-_][a-z0-9]{1,12})?"
+    r")\b"
+)
+_ENTITY_ADJECTIVES: tuple[str, ...] = (
+    "amber",
+    "cedar",
+    "cobalt",
+    "coral",
+    "flint",
+    "granite",
+    "hazel",
+    "indigo",
+    "jasper",
+    "linden",
+    "maple",
+    "nickel",
+    "ochre",
+    "quartz",
+    "saffron",
+    "slate",
+    "spruce",
+    "topaz",
+    "umber",
+    "verdigris",
+)
+_ENTITY_NOUNS: tuple[str, ...] = (
+    "atlas",
+    "beacon",
+    "bridge",
+    "conduit",
+    "delta",
+    "engine",
+    "forge",
+    "harbor",
+    "horizon",
+    "lantern",
+    "ledger",
+    "matrix",
+    "nexus",
+    "orbit",
+    "pillar",
+    "prism",
+    "relay",
+    "router",
+    "signal",
+    "vector",
+)
+
+
+def _norm_repo(value: str) -> str:
+    cleaned = _REPO_URL_PREFIX_RE.sub("", value.strip()).strip().strip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.lower()
+
+
+def _norm_file_path(value: str) -> str:
+    cleaned = value.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    return cleaned.lower()
+
+
+def _norm_task_id(value: Any) -> str:
+    return str(value).strip().lower()
+
+
+def _iter_str_values(raw: Any) -> list[str]:
+    if isinstance(raw, bool) or raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    if isinstance(raw, int):
+        return [str(raw)]
+    if isinstance(raw, (list, tuple, set)):
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, bool) or item is None:
+                continue
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+            elif isinstance(item, int):
+                out.append(str(item))
+        return out
+    return []
+
+
+_DECONTAM_FILE_EXTS: tuple[str, ...] = (".jsonl", ".json", ".parquet", ".csv")
+
+
+def _looks_like_missing_path(spec: Any, spec_str: str) -> bool:
+    """Return True when ``spec`` looks like a local dataset file or explicit filesystem path
+    (rather than a repo slug like ``owner/repo``, a git URL, a repo-relative source file path
+    like ``src/foo/bar.py``, or a bare task/dataset ID)."""
+    if isinstance(spec, Path):
+        return True
+    low = spec_str.lower()
+    if low.endswith(_DECONTAM_FILE_EXTS):
+        return True
+    if (
+        spec_str.startswith(("/", "./", "../", "~/"))
+        or spec_str == "~"
+        or "\\" in spec_str
+        or spec_str.endswith("/")
+    ):
+        return True
+    return False
+
+
+def _extract_row_decontam_keys(
+    row: Mapping[str, Any],
+    *,
+    id_keys: Sequence[str],
+    repo_keys: Sequence[str],
+    file_keys: Sequence[str],
+) -> tuple[set[str], set[str], set[str]]:
+    """Extract normalized ``(task_ids, repos, file_paths)`` from ``row`` and its metadata sub-dicts."""
+    containers: list[Mapping[str, Any]] = [row]
+    for container_key in _METADATA_CONTAINERS:
+        sub = row.get(container_key)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+    task_ids: set[str] = set()
+    repos: set[str] = set()
+    file_paths: set[str] = set()
+    for mapping in containers:
+        for k in id_keys:
+            if k in mapping:
+                for val in _iter_str_values(mapping.get(k)):
+                    task_ids.add(_norm_task_id(val))
+        for k in repo_keys:
+            if k in mapping:
+                for val in _iter_str_values(mapping.get(k)):
+                    repos.add(_norm_repo(val))
+        for k in file_keys:
+            if k in mapping:
+                for val in _iter_str_values(mapping.get(k)):
+                    file_paths.add(_norm_file_path(val))
+    return task_ids, repos, file_paths
+
+
+def _row_text_digest(row: Mapping[str, Any]) -> str | None:
+    norm = _normalized_row_text(row)
+    if not norm:
+        return None
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _load_eval_rows_from_file(path: Path) -> list[dict[str, Any]]:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if path.suffix.lower() == ".jsonl":
+        from actuator.data.jsonl import iter_jsonl_lines
+
+        out: list[dict[str, Any]] = []
+        for line in iter_jsonl_lines(text):
+            obj = json.loads(line.strip())
+            if isinstance(obj, Mapping):
+                out.append(dict(obj))
+        return out
+    loaded = json.loads(text)
+    if isinstance(loaded, list):
+        return [dict(item) for item in loaded if isinstance(item, Mapping)]
+    if isinstance(loaded, Mapping):
+        for list_key in ("rows", "data", "tasks", "examples", "instances"):
+            nested = loaded.get(list_key)
+            if isinstance(nested, list):
+                return [dict(item) for item in nested if isinstance(item, Mapping)]
+        return [dict(loaded)]
+    return []
+
+
+def exclude_datasets_of(
+    rows: Sequence[Mapping[str, Any]],
+    eval_paths_or_repos: str | Path | Mapping[str, Any] | Sequence[str | Path | Mapping[str, Any]],
+    *,
+    id_keys: Sequence[str] = _DEFAULT_ID_KEYS,
+    repo_keys: Sequence[str] = _DEFAULT_REPO_KEYS,
+    file_keys: Sequence[str] = _DEFAULT_FILE_KEYS,
+    text_exact_match: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Decontaminate training traces against evaluation datasets, repositories, files, and task IDs.
+
+    Inspired by file/repo/task-ID level trace decontamination (``--exclude-datasets-of``): removes
+    any training row whose task/instance ID, repository/dataset name, touched file path, or exact
+    normalized content matches any item in ``eval_paths_or_repos``.
+
+    ``eval_paths_or_repos`` accepts a single entry or sequence of:
+    - Local ``.jsonl`` / ``.json`` eval dataset files (extracts task IDs, repos, files, and texts)
+    - Local task directories (extracts child task directory names and nested ``.jsonl``/``.json``)
+    - Inline eval row mappings (``dict``)
+    - Raw strings naming a repo slug (``owner/repo``), file path (``src/foo/bar.py``), dataset,
+      or task/instance ID.
+
+    Never mutates ``rows``. Returns ``(kept_rows, report)``.
+    """
+    if isinstance(eval_paths_or_repos, (str, Path, Mapping)):
+        raw_specs: list[Any] = [eval_paths_or_repos]
+    else:
+        raw_specs = list(eval_paths_or_repos)
+
+    banned_ids: set[str] = set()
+    banned_repos: set[str] = set()
+    banned_files: set[str] = set()
+    banned_digests: set[str] = set()
+    eval_sources: list[str] = []
+
+    def _ingest_eval_row(erow: Mapping[str, Any]) -> None:
+        e_ids, e_repos, e_files = _extract_row_decontam_keys(
+            erow, id_keys=id_keys, repo_keys=repo_keys, file_keys=file_keys
+        )
+        banned_ids.update(e_ids)
+        banned_repos.update(e_repos)
+        banned_files.update(e_files)
+        if text_exact_match:
+            dig = _row_text_digest(erow)
+            if dig is not None:
+                banned_digests.add(dig)
+
+    for spec in raw_specs:
+        if isinstance(spec, Mapping):
+            eval_sources.append("<inline_row>")
+            _ingest_eval_row(spec)
+            continue
+        spec_str = str(spec).strip()
+        if not spec_str:
+            continue
+        eval_sources.append(spec_str)
+        candidate = Path(spec_str).expanduser()
+        if candidate.is_file():
+            if candidate.suffix.lower() in (".jsonl", ".json"):
+                for erow in _load_eval_rows_from_file(candidate):
+                    _ingest_eval_row(erow)
+            else:
+                banned_files.add(_norm_file_path(spec_str))
+                banned_files.add(_norm_file_path(candidate.name))
+            continue
+        if candidate.is_dir():
+            for child in sorted(candidate.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    banned_ids.add(_norm_task_id(child.name))
+                elif child.is_file() and child.suffix.lower() in (".jsonl", ".json"):
+                    for erow in _load_eval_rows_from_file(child):
+                        _ingest_eval_row(erow)
+            continue
+
+        if _looks_like_missing_path(spec, spec_str):
+            from actuator.errors import ActuatorRefusal
+
+            raise ActuatorRefusal(
+                f"--exclude-datasets-of path does not exist: {spec_str!r}. Pass an existing "
+                "eval file or directory, a repo slug (owner/repo), or a task ID.",
+                code="refused",
+                facts={"exclude_spec": spec_str},
+            )
+
+        # Raw identifier string: classify as repo slug, repo-relative file path, or task/dataset ID.
+        norm_repo = _norm_repo(spec_str)
+        norm_id = _norm_task_id(spec_str)
+        is_repo_url = bool(_REPO_URL_PREFIX_RE.match(spec_str))
+        is_multi_seg_file = not is_repo_url and spec_str.count("/") >= 2
+        if is_multi_seg_file:
+            banned_files.add(_norm_file_path(spec_str))
+            banned_ids.add(norm_id)
+        elif is_repo_url or _REPO_SLUG_RE.match(norm_repo):
+            banned_repos.add(norm_repo)
+            # A 2-segment identifier with a dot (e.g. "chartjs/Chart.js" or "src/app.py")
+            # can match either a dotted owner/repo slug or a 2-segment relative file path.
+            if not is_repo_url and "/" in spec_str and "." in spec_str.rsplit("/", 1)[-1]:
+                banned_files.add(_norm_file_path(spec_str))
+        else:
+            banned_ids.add(norm_id)
+            banned_repos.add(norm_repo)
+
+    kept: list[dict[str, Any]] = []
+    excluded_by_reason: dict[str, int] = {
+        "task_id": 0,
+        "repo": 0,
+        "file_path": 0,
+        "exact_text": 0,
+    }
+    sample_excluded: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            kept.append({"value": copy.deepcopy(row)})
+            continue
+        r_ids, r_repos, r_files = _extract_row_decontam_keys(
+            row, id_keys=id_keys, repo_keys=repo_keys, file_keys=file_keys
+        )
+        reason: str | None = None
+        matched: str | None = None
+
+        hit_ids = r_ids & banned_ids
+        if hit_ids:
+            reason, matched = "task_id", sorted(hit_ids)[0]
+        else:
+            hit_repos = r_repos & banned_repos
+            if hit_repos:
+                reason, matched = "repo", sorted(hit_repos)[0]
+            else:
+                hit_files = r_files & banned_files
+                if not hit_files and r_files and banned_files:
+                    for rf in sorted(r_files):
+                        for bf in banned_files:
+                            if rf.endswith(f"/{bf}") or bf.endswith(f"/{rf}"):
+                                hit_files.add(rf)
+                                break
+                        if hit_files:
+                            break
+                if hit_files:
+                    reason, matched = "file_path", sorted(hit_files)[0]
+                elif text_exact_match and banned_digests:
+                    dig = _row_text_digest(row)
+                    if dig is not None and dig in banned_digests:
+                        reason, matched = "exact_text", dig[:16]
+
+        if reason is not None:
+            excluded_by_reason[reason] += 1
+            if len(sample_excluded) < 20:
+                sample_excluded.append({"index": idx, "reason": reason, "matched": matched})
+        else:
+            kept.append(copy.deepcopy(dict(row)))
+
+    excluded_total = len(rows) - len(kept)
+    report: dict[str, Any] = {
+        "total_rows": len(rows),
+        "kept_rows": len(kept),
+        "excluded_rows": excluded_total,
+        "excluded_by_reason": excluded_by_reason,
+        "eval_sources": eval_sources,
+        "sample_excluded": sample_excluded,
+    }
+    return kept, report
+
+
+def _measure_text_length(
+    text: str,
+    *,
+    unit: Literal["chars", "tokens"],
+    token_estimator: Callable[[str], int] | None,
+) -> int:
+    if not text:
+        return 0
+    if unit == "chars":
+        return len(text)
+    if token_estimator is not None:
+        return max(0, int(token_estimator(text)))
+    return max(1, math.ceil(len(text) / 4))
+
+
+def _measure_row_length(
+    row: Mapping[str, Any],
+    *,
+    unit: Literal["chars", "tokens"],
+    token_estimator: Callable[[str], int] | None,
+) -> int:
+    return sum(
+        _measure_text_length(s, unit=unit, token_estimator=token_estimator)
+        for s in _extract_strings(row)
+    )
+
+
+def _trim_string_to_budget(
+    text: str,
+    max_units: int,
+    *,
+    unit: Literal["chars", "tokens"],
+    token_estimator: Callable[[str], int] | None,
+) -> str:
+    if max_units <= 0:
+        return ""
+    if _measure_text_length(text, unit=unit, token_estimator=token_estimator) <= max_units:
+        return text
+    if unit == "chars":
+        if max_units <= len(_TRUNCATION_MARKER):
+            return text[:max_units]
+        return text[: max_units - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+    # Token unit: binary search largest prefix whose measured length (with marker) fits max_units.
+    marker_len = _measure_text_length(
+        _TRUNCATION_MARKER, unit=unit, token_estimator=token_estimator
+    )
+    use_marker = max_units > marker_len
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = (text[:mid] + _TRUNCATION_MARKER) if use_marker else text[:mid]
+        if _measure_text_length(candidate, unit=unit, token_estimator=token_estimator) <= max_units:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _truncate_row(
+    row: dict[str, Any],
+    limit: int,
+    *,
+    unit: Literal["chars", "tokens"],
+    token_estimator: Callable[[str], int] | None,
+) -> dict[str, Any]:
+    """Explicit opt-in truncation preserving system/first-user/final-assistant turns when possible."""
+    out = copy.deepcopy(row)
+    if isinstance(out.get("messages"), list) and out["messages"]:
+        msgs = out["messages"]
+        # Drop middle turns first so the final assistant answer stays intact whenever possible.
+        if len(msgs) > 3:
+            head_end = 2 if str(msgs[0].get("role", "")).lower() == "system" else 1
+            head = msgs[:head_end]
+            middle = list(msgs[head_end:-1])
+            tail = [msgs[-1]]
+            while middle:
+                cand_msgs = [*head, *middle, *tail]
+                out["messages"] = cand_msgs
+                if _measure_row_length(out, unit=unit, token_estimator=token_estimator) <= limit:
+                    return out
+                middle.pop(0)
+            out["messages"] = [*head, *tail]
+            if _measure_row_length(out, unit=unit, token_estimator=token_estimator) <= limit:
+                return out
+        # Still over budget: trim longest message text(s) cleanly with marker.
+        for msg in out["messages"]:
+            if _measure_row_length(out, unit=unit, token_estimator=token_estimator) <= limit:
+                break
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                over = _measure_row_length(out, unit=unit, token_estimator=token_estimator) - limit
+                cur_len = _measure_text_length(
+                    msg["content"], unit=unit, token_estimator=token_estimator
+                )
+                target = max(0, cur_len - over)
+                msg["content"] = _trim_string_to_budget(
+                    msg["content"], target, unit=unit, token_estimator=token_estimator
+                )
+        return out
+
+    for key in ("completion", "chosen", "rejected", "text", "prompt"):
+        if _measure_row_length(out, unit=unit, token_estimator=token_estimator) <= limit:
+            break
+        val = out.get(key)
+        if isinstance(val, str):
+            over = _measure_row_length(out, unit=unit, token_estimator=token_estimator) - limit
+            cur_len = _measure_text_length(val, unit=unit, token_estimator=token_estimator)
+            target = max(0, cur_len - over)
+            out[key] = _trim_string_to_budget(
+                val, target, unit=unit, token_estimator=token_estimator
+            )
+    return out
+
+
+def apply_long_trace_policy(
+    rows: Sequence[Mapping[str, Any]],
+    max_chars_or_tokens: int,
+    policy: Literal["drop", "truncate"] = "drop",
+    *,
+    unit: Literal["chars", "tokens"] = "chars",
+    token_estimator: Callable[[str], int] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Enforce a length cap on training traces, defaulting to ``policy="drop"``.
+
+    Never silently truncates final answers: ``policy="drop"`` (default) discards over-length
+    traces cleanly, while explicit ``policy="truncate"`` shortens traces with an explicit
+    ``...[truncated]`` marker and records every affected index in the returned report.
+    Never mutates ``rows``.
+    """
+    if isinstance(max_chars_or_tokens, bool) or not isinstance(max_chars_or_tokens, int) or max_chars_or_tokens <= 0:
+        raise ValueError(
+            f"max_chars_or_tokens must be a positive integer, got {max_chars_or_tokens!r}"
+        )
+    if policy not in ("drop", "truncate"):
+        raise ValueError(f"policy must be 'drop' or 'truncate', got {policy!r}")
+    if unit not in ("chars", "tokens"):
+        raise ValueError(f"unit must be 'chars' or 'tokens', got {unit!r}")
+
+    result: list[dict[str, Any]] = []
+    dropped_rows = 0
+    truncated_rows = 0
+    affected_indices: list[int] = []
+
+    for idx, row in enumerate(rows):
+        row_dict = dict(row) if isinstance(row, Mapping) else {"value": row}
+        measured = _measure_row_length(row_dict, unit=unit, token_estimator=token_estimator)
+        if measured <= max_chars_or_tokens:
+            result.append(copy.deepcopy(row_dict))
+            continue
+        affected_indices.append(idx)
+        if policy == "drop":
+            dropped_rows += 1
+        else:
+            truncated_rows += 1
+            result.append(
+                _truncate_row(
+                    row_dict,
+                    max_chars_or_tokens,
+                    unit=unit,
+                    token_estimator=token_estimator,
+                )
+            )
+
+    report: dict[str, Any] = {
+        "policy": policy,
+        "unit": unit,
+        "limit": int(max_chars_or_tokens),
+        "total_rows": len(rows),
+        "kept_rows": len(result),
+        "dropped_rows": dropped_rows,
+        "truncated_rows": truncated_rows,
+        "affected_indices": affected_indices[:20],
+    }
+    return result, report
+
+
+def _discover_entities(
+    row: Mapping[str, Any],
+    compiled_patterns: Sequence[re.Pattern[str]],
+) -> list[str]:
+    """Deterministically discover unique service/host/identifier entities in ``row``."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ent: str) -> None:
+        cleaned = ent.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            found.append(cleaned)
+
+    for meta_key in ("entities", "services", "service_name"):
+        if meta_key in row:
+            for item in _iter_str_values(row.get(meta_key)):
+                _add(item)
+
+    for text in _extract_strings(row):
+        claimed_spans: list[tuple[int, int]] = []
+        for pat in compiled_patterns:
+            for match in pat.finditer(text):
+                start, end = match.span()
+                if any(s <= start and end <= e for s, e in claimed_spans):
+                    continue
+                claimed_spans.append((start, end))
+                _add(match.group(0))
+    return found
+
+
+def _synthetic_alias_for(entity: str, rng: random.Random, used: set[str]) -> str:
+    """Generate a deterministic, non-colliding synthetic alias matching ``entity``'s shape."""
+    is_fqdn = "." in entity
+    sep = "_" if ("_" in entity and "-" not in entity) else "-"
+    for _ in range(1024):
+        adj = _ENTITY_ADJECTIVES[rng.randrange(len(_ENTITY_ADJECTIVES))]
+        noun = _ENTITY_NOUNS[rng.randrange(len(_ENTITY_NOUNS))]
+        num = rng.randrange(10, 99)
+        if is_fqdn:
+            domain = "svc.cluster.local" if "svc.cluster.local" in entity else "internal"
+            cand = f"{adj}-{noun}-{num}.{domain}"
+        else:
+            cand = f"svc{sep}{adj}{sep}{noun}{sep}{num}"
+        if cand not in used and cand != entity:
+            used.add(cand)
+            return cand
+    # Deterministic fallback if alias space exhausted
+    suffix = len(used) + 1
+    cand = f"svc{sep}entity{sep}{suffix}.internal" if is_fqdn else f"svc{sep}entity{sep}{suffix}"
+    used.add(cand)
+    return cand
+
+
+def _apply_entity_map(obj: Any, pattern: re.Pattern[str], mapping: Mapping[str, str]) -> Any:
+    """Recursively apply single-pass entity replacement across all non-structural text fields."""
+    if isinstance(obj, str):
+        return pattern.sub(lambda m: mapping[m.group(0)], obj)
+    if isinstance(obj, list):
+        return [_apply_entity_map(item, pattern, mapping) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_apply_entity_map(item, pattern, mapping) for item in obj)
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _SKIP_TEXT_KEYS:
+                out[k] = copy.deepcopy(v)
+            else:
+                out[k] = _apply_entity_map(v, pattern, mapping)
+        return out
+    return copy.deepcopy(obj)
+
+
+def _call_verify_fn(
+    verify_fn: Callable[..., Any],
+    renamed_row: dict[str, Any],
+    mapping: dict[str, str],
+) -> bool:
+    sig = inspect.signature(verify_fn)
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    if has_varargs or len(positional) >= 2:
+        return bool(verify_fn(renamed_row, mapping))
+    return bool(verify_fn(renamed_row))
+
+
+def augment_entity_renaming(
+    rows: Sequence[Mapping[str, Any]],
+    seed: int = 0,
+    verify_fn: Callable[..., bool] | None = None,
+    *,
+    entity_patterns: Sequence[str | re.Pattern[str]] | None = None,
+    include_originals: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministically rename services, hostnames, and identifiers across traces.
+
+    Komodor-style trace augmentation: builds a per-row 1-to-1 bijection from discovered service
+    names, pod/namespace identifiers, and internal FQDNs (plus any custom ``entity_patterns``)
+    to synthetic aliases using a seed-deterministic PRNG, applies all substitutions in a single
+    boundary-safe pass, and optionally runs ``verify_fn(renamed_row, mapping)`` (or 1-arg
+    ``verify_fn(renamed_row)``) to gate augmented rows.
+
+    Never mutates ``rows``. Returns ``(augmented_rows, report)``.
+    """
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    if entity_patterns is not None:
+        compiled: list[re.Pattern[str]] = [
+            p if isinstance(p, re.Pattern) else re.compile(p) for p in entity_patterns
+        ]
+    else:
+        compiled = [_DEFAULT_FQDN_RE, _DEFAULT_SERVICE_ID_RE]
+
+    augmented: list[dict[str, Any]] = []
+    renamed_rows = 0
+    unchanged_rows = 0
+    verified_passed = 0
+    verified_rejected = 0
+    total_entities = 0
+    sample_mappings: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(rows):
+        row_copy = copy.deepcopy(dict(row)) if isinstance(row, Mapping) else {"value": copy.deepcopy(row)}
+        if include_originals:
+            augmented.append(copy.deepcopy(row_copy))
+
+        entities = _discover_entities(row_copy, compiled)
+        if not entities:
+            unchanged_rows += 1
+            if not include_originals:
+                augmented.append(row_copy)
+            continue
+
+        digest = hashlib.sha256(f"{seed}:{idx}".encode("utf-8")).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "big"))
+        used: set[str] = set(entities)
+        mapping: dict[str, str] = {
+            ent: _synthetic_alias_for(ent, rng, used) for ent in entities
+        }
+        ordered = sorted(mapping.keys(), key=len, reverse=True)
+        alternation = "|".join(re.escape(k) for k in ordered)
+        replace_re = re.compile(rf"(?<![A-Za-z0-9_-])(?:{alternation})(?![A-Za-z0-9_-])")
+        renamed = _apply_entity_map(row_copy, replace_re, mapping)
+
+        if verify_fn is not None:
+            if not _call_verify_fn(verify_fn, renamed, dict(mapping)):
+                verified_rejected += 1
+                continue
+            verified_passed += 1
+
+        renamed_rows += 1
+        total_entities += len(mapping)
+        if len(sample_mappings) < 10:
+            sample_mappings.append({"index": idx, "mapping": dict(mapping)})
+        augmented.append(renamed)
+
+    report: dict[str, Any] = {
+        "seed": int(seed),
+        "total_rows": len(rows),
+        "augmented_rows": len(augmented),
+        "renamed_rows": renamed_rows,
+        "unchanged_rows": unchanged_rows,
+        "verified_passed": verified_passed,
+        "verified_rejected": verified_rejected,
+        "total_entities_renamed": total_entities,
+        "sample_mappings": sample_mappings,
+    }
+    return augmented, report

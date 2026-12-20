@@ -19,9 +19,13 @@ This block is opt-in and OFF by default (:attr:`GuardChecklistConfig.enabled`).
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorRefusal
@@ -30,10 +34,12 @@ from actuator.harness.refine import estimate_token_count
 __all__ = [
     "DEFAULT_MAX_CHECKLIST_TOKENS",
     "DEFAULT_PIN_EPS",
+    "DISALLOWED_SELF_REVIEW_SOURCES",
     "ChecklistBudgetError",
     "ChecklistItem",
     "CriterionObservation",
     "DirectionalRegret",
+    "ExternalVerdictRequiredError",
     "GuardChecklistConfig",
     "GuardChecklistState",
     "RejectionEntry",
@@ -41,16 +47,63 @@ __all__ = [
     "SoftHurtDecision",
     "compute_directional_regret",
     "evaluate_soft_hurt_gate",
+    "format_scoped_iff_criterion",
+    "is_scoped_iff_rule",
+    "parse_scoped_iff_rule",
     "prioritized_criteria",
     "render_checklist",
 ]
 
 DEFAULT_PIN_EPS = 1e-6
 DEFAULT_MAX_CHECKLIST_TOKENS = 800
+DISALLOWED_SELF_REVIEW_SOURCES: frozenset[str] = frozenset(
+    {
+        "llm_self_review",
+        "self_review",
+        "llm_only",
+        "single_layer_llm",
+        "unverified",
+        "none",
+        "",
+    }
+)
+_SCOPED_IFF_RE = re.compile(r"^\s*\[iff\s+([^\]]+?)\]\s*(.+?)\s*$", re.IGNORECASE | re.DOTALL)
 
 
 class ChecklistBudgetError(ActuatorRefusal):
     """Raised when adding checklist items would exceed the configured token budget."""
+
+
+class ExternalVerdictRequiredError(ActuatorRefusal, ValueError):
+    """Raised fail-closed when GUARD Soft-HURT is called without external/sandboxed verdicts."""
+
+
+def format_scoped_iff_criterion(condition: str, action: str) -> str:
+    """Format a scoped ``[iff <condition>] <action>`` GUARD checklist repair rule."""
+    cond = " ".join(str(condition or "").split()).strip("[] ")
+    act = " ".join(str(action or "").split()).strip()
+    if not cond:
+        raise ValueError("scoped [iff] condition must be non-empty")
+    if not act:
+        raise ValueError("scoped [iff] action must be non-empty")
+    return f"[iff {cond}] {act}"
+
+
+def parse_scoped_iff_rule(text: str) -> tuple[str, str] | None:
+    """Parse ``[iff <condition>] <action>`` into ``(condition, action)`` or ``None``."""
+    match = _SCOPED_IFF_RE.match(str(text or ""))
+    if not match:
+        return None
+    cond = match.group(1).strip()
+    act = match.group(2).strip()
+    if not cond or not act:
+        return None
+    return cond, act
+
+
+def is_scoped_iff_rule(text: str) -> bool:
+    """Return True when ``text`` uses GUARD's scoped ``[iff <condition>] <action>`` syntax."""
+    return parse_scoped_iff_rule(text) is not None
 
 
 def _validate_obedience_rate(value: float, *, label: str = "obedience_rate") -> float:
@@ -71,6 +124,8 @@ class GuardChecklistConfig:
     pin_eps: float = DEFAULT_PIN_EPS
     soft_hurt_tolerance: float = DEFAULT_PIN_EPS
     top_k_focus: int | None = None
+    require_scoped_iff: bool = False
+    rejections_jsonl_name: str = "guard_rejections.jsonl"
 
     def __post_init__(self) -> None:
         if self.max_checklist_tokens < 1:
@@ -81,6 +136,8 @@ class GuardChecklistConfig:
             raise ValueError("soft_hurt_tolerance must be finite and non-negative")
         if self.top_k_focus is not None and self.top_k_focus < 1:
             raise ValueError("top_k_focus must be >= 1 when set")
+        if not str(self.rejections_jsonl_name).strip():
+            raise ValueError("rejections_jsonl_name must be non-empty")
 
 
 @dataclass(frozen=True)
@@ -264,18 +321,29 @@ class RejectionLedger:
             entry for entry in self.entries if criterion_id in entry.regressed_criteria
         )
 
-    def format_for_reflection(self, limit: int = 5) -> str:
+    def format_for_reflection(
+        self,
+        limit: int = 5,
+        *,
+        opaque_labels: bool = False,
+    ) -> str:
         recent_entries = self.recent(limit)
         if not recent_entries:
             return ""
         lines = ["Previously rejected edits (avoid repeating these regressions):"]
         for entry in recent_entries:
-            regressed = ", ".join(entry.regressed_criteria) or "none"
-            pinned_note = (
-                f" [pinned regressed: {', '.join(entry.pinned_regressed)}]"
-                if entry.pinned_regressed
-                else ""
-            )
+            if opaque_labels:
+                n_reg = len(entry.regressed_criteria)
+                regressed = f"{n_reg} regressed check" + ("s" if n_reg != 1 else "")
+                n_pin = len(entry.pinned_regressed)
+                pinned_note = f" [{n_pin} pinned regressed]" if n_pin else ""
+            else:
+                regressed = ", ".join(entry.regressed_criteria) or "none"
+                pinned_note = (
+                    f" [pinned regressed: {', '.join(entry.pinned_regressed)}]"
+                    if entry.pinned_regressed
+                    else ""
+                )
             summary = f" ({entry.candidate_summary})" if entry.candidate_summary else ""
             lines.append(
                 f"- step {entry.step} candidate {entry.candidate_id}{summary}: "
@@ -291,6 +359,54 @@ class RejectionLedger:
             "count": len(self.entries),
             "entries": [entry.to_dict() for entry in self.entries],
         }
+
+    def append_jsonl(self, path: Path, entry: RejectionEntry) -> Path:
+        """Append one rejected candidate entry to ``path`` (JSONL)."""
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry.to_dict(), sort_keys=True, ensure_ascii=False) + "\n"
+        with dest.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+        return dest
+
+    def write_jsonl(self, path: Path) -> Path:
+        """Atomically persist all ledger entries to ``path`` (JSONL)."""
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(f"{dest.suffix}.{os.getpid()}.tmp")
+        lines = [
+            json.dumps(entry.to_dict(), sort_keys=True, ensure_ascii=False) + "\n"
+            for entry in self.entries
+        ]
+        tmp.write_text("".join(lines), encoding="utf-8")
+        os.replace(tmp, dest)
+        return dest
+
+    @classmethod
+    def load_jsonl(cls, path: Path) -> RejectionLedger:
+        """Load persisted GUARD rejection entries from JSONL."""
+        src = Path(path)
+        ledger = cls()
+        if not src.is_file():
+            return ledger
+        from actuator.data.jsonl import iter_jsonl_lines
+
+        for raw_line in iter_jsonl_lines(src.read_text(encoding="utf-8")):
+            row = json.loads(raw_line.strip())
+            if not isinstance(row, Mapping):
+                continue
+            ledger.record(
+                RejectionEntry(
+                    step=int(row.get("step", 0)),
+                    candidate_id=str(row.get("candidate_id", "")),
+                    reason=str(row.get("reason", "")),
+                    regressed_criteria=tuple(str(c) for c in (row.get("regressed_criteria") or ())),
+                    pinned_regressed=tuple(str(c) for c in (row.get("pinned_regressed") or ())),
+                    max_hurt=float(row.get("max_hurt", 0.0)),
+                    candidate_summary=str(row.get("candidate_summary", "")),
+                )
+            )
+        return ledger
 
 
 def compute_directional_regret(
@@ -625,14 +741,32 @@ def evaluate_soft_hurt_gate(
     soft_hurt_tolerance: float | None = None,
     record_rejection: bool = True,
     candidate_summary: str = "",
+    verdict_source: str = "external_sandbox",
+    rejections_jsonl_path: Path | None = None,
+    opaque_labels: bool = False,
 ) -> SoftHurtDecision:
     """Evaluate GUARD's Soft-HURT gate against ``state``'s incumbent obedience rates.
+
+    Strictly paired with external/sandboxed execution verdicts: calling this gate
+    with a single-layer LLM self-review source (e.g. ``"llm_self_review"`` or
+    ``"llm_only"``) raises :class:`ExternalVerdictRequiredError` fail-closed.
 
     Pinned criteria remain strictly active inside this gate: any regression on a
     pinned criterion beyond ``state.pin_eps`` (or any observed criterion beyond
     ``soft_hurt_tolerance``) rejects the candidate and logs the failure in
-    ``state.rejection_ledger`` without mutating ``state``'s accepted trajectory.
+    ``state.rejection_ledger`` (and optionally ``rejections_jsonl_path``) without
+    mutating ``state``'s accepted trajectory.
     """
+    norm_source = str(verdict_source or "").strip().lower()
+    if norm_source in DISALLOWED_SELF_REVIEW_SOURCES or (
+        "self_review" in norm_source or "llm_only" in norm_source
+    ):
+        raise ExternalVerdictRequiredError(
+            f"GUARD Soft-HURT gate requires external/sandboxed execution verdicts, "
+            f"refusing single-layer self-review source {verdict_source!r}.",
+            code="refused",
+            facts={"verdict_source": verdict_source},
+        )
     tol = (
         state.soft_hurt_tolerance
         if soft_hurt_tolerance is None
@@ -677,29 +811,41 @@ def evaluate_soft_hurt_gate(
 
     max_hurt = max(per_hurt.values(), default=0.0)
     if regressed:
-        pinned_detail = (
-            f" (including pinned: {', '.join(pinned_regressed)})"
-            if pinned_regressed
-            else ""
-        )
+        if opaque_labels:
+            n_reg = len(regressed)
+            n_pin = len(pinned_regressed)
+            pinned_detail = f" (including {n_pin} pinned)" if n_pin else ""
+            reason_text = (
+                f"rejected by Soft-HURT gate: {n_reg} regressed check"
+                f"{'s' if n_reg != 1 else ''}{pinned_detail} (max_hurt={max_hurt:.4f})"
+            )
+        else:
+            pinned_detail = (
+                f" (including pinned: {', '.join(pinned_regressed)})"
+                if pinned_regressed
+                else ""
+            )
+            reason_text = (
+                f"rejected by Soft-HURT gate: regressed on {', '.join(regressed)}"
+                f"{pinned_detail} (max_hurt={max_hurt:.4f})"
+            )
         decision = SoftHurtDecision(
             accepted=False,
             regressed_criteria=tuple(regressed),
             pinned_regressed=tuple(pinned_regressed),
             max_hurt=max_hurt,
             per_criterion_hurt=per_hurt,
-            reason=(
-                f"rejected by Soft-HURT gate: regressed on {', '.join(regressed)}"
-                f"{pinned_detail} (max_hurt={max_hurt:.4f})"
-            ),
+            reason=reason_text,
         )
         if record_rejection:
-            state.rejection_ledger.record_rejection(
+            entry = state.rejection_ledger.record_rejection(
                 step=state.step,
                 candidate_id=candidate_id,
                 decision=decision,
                 candidate_summary=candidate_summary,
             )
+            if rejections_jsonl_path is not None:
+                state.rejection_ledger.append_jsonl(rejections_jsonl_path, entry)
         return decision
 
     return SoftHurtDecision(

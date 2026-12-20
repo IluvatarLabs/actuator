@@ -547,10 +547,10 @@ def load_contrast_prompts(path: str | Path) -> list[str]:
             if text:
                 prompts.append(text)
     elif suffix == ".jsonl":
-        for line_no, line in enumerate(raw_text.splitlines(), 1):
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+        for line_no, line in iter_jsonl_lines_numbered(raw_text):
             stripped = line.strip()
-            if not stripped:
-                continue
             try:
                 rec = json.loads(stripped)
             except ValueError as exc:

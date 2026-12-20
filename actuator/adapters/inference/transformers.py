@@ -194,12 +194,74 @@ class NoRoom(ActuatorRefusal):
 
 
 def _new_tokens(
-    model: Any, tokenizer: Any, ids: Sequence[list[int]], asked: int, **options: Any
+    model: Any,
+    tokenizer: Any,
+    ids: Sequence[list[int]],
+    asked: int,
+    *,
+    kv_cache: str | None = None,
+    kv_cache_stats: dict[str, int] | None = None,
+    **options: Any,
 ) -> list[list[int]]:
     """What ``model`` generates after each of the prompts ``ids``, in one left-padded batch, each
     asked for ``asked`` new tokens. Where its :func:`room` is less, the batch's prompts are asked
     one at a time, so each is bound by its own length, as the held-out measurement asks them
-    (``adapters/trl/measure.py`` ``greedy``); a prompt that fills the context gets no token."""
+    (``adapters/trl/measure.py`` ``greedy``); a prompt that fills the context gets no token.
+
+    When ``kv_cache`` (``"int4"`` or ``"int3"``) is enabled, prompts are partitioned into
+    equal-length zero-padding sub-batches with a fresh :class:`CompressedKVCache` per sub-batch
+    so ``attention_mask`` stays all-ones and Triton Split-K stays active without FP32 fallback."""
+    if kv_cache is not None:
+        import torch
+
+        from actuator.adapters.inference.kv_cache import (
+            CompressedKVCache,
+            cache_generate_kwarg,
+            partition_equal_length_groups,
+        )
+
+        groups = partition_equal_length_groups(ids, by_identity=False)
+        out_rows: list[list[int]] = [[] for _ in range(len(ids))]
+        cache_kw = cache_generate_kwarg(model)
+        for idxs in groups:
+            width = len(ids[idxs[0]])
+            left = room(model.config, width, asked)
+            if left < 1:
+                continue
+            group_ids = torch.tensor(
+                [ids[i] for i in idxs], dtype=torch.long, device=model.device
+            )
+            group_mask = torch.ones_like(group_ids)
+            cache = CompressedKVCache(mode=kv_cache, model=model)
+            gen_opts = {
+                **options,
+                cache_kw: cache,
+                "cache_implementation": None,
+                "use_cache": True,
+            }
+            generated = model.generate(
+                input_ids=group_ids,
+                attention_mask=group_mask,
+                max_new_tokens=left,
+                pad_token_id=tokenizer.pad_token_id,
+                **gen_opts,
+            )
+            if kv_cache_stats is not None:
+                kv_cache_stats["sub_batches"] = kv_cache_stats.get("sub_batches", 0) + 1
+                stats = getattr(cache, "stats_counter", None)
+                if isinstance(stats, Mapping):
+                    for k in (
+                        "prefill_sdpa_calls",
+                        "fused_decode_calls",
+                        "deq_sdpa_calls",
+                        "passthrough_calls",
+                    ):
+                        kv_cache_stats[k] = kv_cache_stats.get(k, 0) + int(stats.get(k, 0))
+            tails = generated[:, width:].tolist()
+            for local_i, orig_i in enumerate(idxs):
+                out_rows[orig_i] = tails[local_i]
+        return out_rows
+
     width = max(len(prompt) for prompt in ids)
     left = room(model.config, width, asked)
     if left < asked and len(ids) > 1:
@@ -361,12 +423,34 @@ def generate_rows(
             )
         return list(tokenizer(probe.text, truncation=False)["input_ids"])
 
+    kv_mode: str | None = None
+    kv_stats: dict[str, int] | None = None
+    if profile.kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_mode = normalize_kv_cache_mode(profile.kv_cache)
+        if kv_mode is not None:
+            kv_stats = {
+                "prefill_sdpa_calls": 0,
+                "fused_decode_calls": 0,
+                "deq_sdpa_calls": 0,
+                "passthrough_calls": 0,
+                "sub_batches": 0,
+            }
+
     def generate(name, probes):
         _sync(profile.device)
         tick = time.perf_counter()
         ids = [encode(probe, packs[name].chat) for probe in probes]
         output = _new_tokens(
-            model, tokenizer, ids, profile.max_new_tokens, do_sample=False, **options(name)
+            model,
+            tokenizer,
+            ids,
+            profile.max_new_tokens,
+            do_sample=False,
+            kv_cache=kv_mode,
+            kv_cache_stats=kv_stats,
+            **options(name),
         )
         rows = []
         for probe, prompt, generated in zip(probes, ids, output):
@@ -385,6 +469,16 @@ def generate_rows(
 
     was_training = model.training
     model.eval()
+    prev_attn: str | None = None
+    attn_swapped = False
+    if kv_mode is not None:
+        from actuator.adapters.inference.kv_cache import (
+            enable_compressed_kv_attention,
+            restore_attn_implementation,
+        )
+
+        prev_attn = enable_compressed_kv_attention(model)
+        attn_swapped = True
     try:
         with torch.inference_mode():
             first_name, first_pack = next(iter(packs.items()))
@@ -397,9 +491,18 @@ def generate_rows(
                     for probes in batches(name, pack.prompts) for row in generate(name, probes)]
             served_seconds = time.perf_counter() - served_started
     finally:
+        if attn_swapped:
+            restore_attn_implementation(model, prev_attn)
         model.train(was_training)
-    return rows, {"dependencies": dependencies, "setup_seconds": setup_seconds,
-                  "warmup_seconds": warm_seconds, "serving_seconds": served_seconds}
+    timing_out: dict[str, Any] = {
+        "dependencies": dependencies,
+        "setup_seconds": setup_seconds,
+        "warmup_seconds": warm_seconds,
+        "serving_seconds": served_seconds,
+    }
+    if kv_mode is not None and kv_stats is not None:
+        timing_out["kv_cache"] = {"mode": kv_mode, **kv_stats}
+    return rows, timing_out
 
 
 def chat_completer(

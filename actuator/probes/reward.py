@@ -244,19 +244,32 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
 def _verifier_problem(entry: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
     """Pre-flight validate grading metadata/answer columns required by a built-in verifier."""
     name = entry.removeprefix("verifier:").strip().lower()
-    if name != "multidoc":
+    if name == "multidoc":
+        try:
+            from actuator.probes.verifiers.multidoc import (
+                validate_multidoc_metadata as validate_meta,
+            )
+        except ImportError:
+            return f"transform.reward: built-in verifier {entry!r} is not installed here"
+    elif name in ("long_context_rlvr", "long_context"):
+        try:
+            from actuator.probes.verifiers.long_context_rlvr import (
+                validate_long_context_metadata as validate_meta,
+            )
+        except ImportError:
+            return f"transform.reward: built-in verifier {entry!r} is not installed here"
+    else:
         return None
-    try:
-        from actuator.probes.verifiers.multidoc import validate_multidoc_metadata
-    except ImportError:
-        return f"transform.reward: built-in verifier {entry!r} is not installed here"
 
     for number, row in enumerate(rows, start=1):
         meta = row.get("metadata")
         if meta is None:
             meta = row.get("metadata_json")
         if meta is not None:
-            problem = validate_multidoc_metadata(meta)
+            if name in ("long_context_rlvr", "long_context") and "answerable" in row:
+                problem = validate_meta(meta, answerable=row.get("answerable"))
+            else:
+                problem = validate_meta(meta)
             if problem is not None:
                 return (
                     f"transform.reward: {entry} cannot grade row {number} of transform.dataset: "

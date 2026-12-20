@@ -742,6 +742,32 @@ def plan(recipe: Any) -> dict[str, Any] | None:
             else row
             for row in rows
         ]
+    from actuator.data.rows import (
+        DataRefusal,
+        clean_chat_template_kwargs,
+        supports_per_row_chat_template_kwargs,
+    )
+
+    settings = recipe.trainer_settings
+    if not supports_per_row_chat_template_kwargs(
+        recipe.transform.kind,
+        engine=settings.engine,
+        distill_on_policy=bool(settings.distill_on_policy),
+    ):
+        has_row_ctk = any(
+            clean_chat_template_kwargs(row.get("chat_template_kwargs"))
+            for row in rows
+            if isinstance(row, Mapping) and "chat_template_kwargs" in row
+        )
+        if has_row_ctk:
+            raise DataRefusal(
+                f"Per-row chat_template_kwargs are not consumed during training by "
+                f"{recipe.transform.kind!r} on engine {settings.engine!r}, so training and "
+                f"held-out evaluation would disagree. Remove the chat_template_kwargs column "
+                f"(or set a uniform training.enable_thinking instead).",
+                code="unsupported_chat_template_kwargs",
+            )
+
     thinking = None if kept else thinking_setting(recipe)
     if thinking is not None:
         rows = [
@@ -749,9 +775,22 @@ def plan(recipe: Any) -> dict[str, Any] | None:
                 **row,
                 "chat_template_kwargs": {
                     "enable_thinking": thinking,
-                    **(row.get("chat_template_kwargs") or {}),
+                    **clean_chat_template_kwargs(row.get("chat_template_kwargs")),
                 },
             }
+            for row in rows
+        ]
+    else:
+        rows = [
+            (
+                {**row, "chat_template_kwargs": cleaned}
+                if (cleaned := clean_chat_template_kwargs(row.get("chat_template_kwargs")))
+                else (
+                    {k: v for k, v in row.items() if k != "chat_template_kwargs"}
+                    if "chat_template_kwargs" in row
+                    else row
+                )
+            )
             for row in rows
         ]
     resolved_metric = PAIRWISE if recipe.transform.kind == "reward" else METRICS[shape]

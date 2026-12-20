@@ -44,6 +44,12 @@ from pathlib import Path
 from typing import IO, Any
 
 from actuator.adapters.trl.unsloth import REPAIR as UNSLOTH_REPAIR
+from actuator.audit.spend import (
+    SPEND_LEDGER_PATH_ENV,
+    SpendLedger,
+    active_spend_ledger,
+    use_spend_ledger,
+)
 from actuator.cli._render import labelled, render_refusal
 from actuator.errors import ActuatorRefusal, install_command, stalled_collective, write_refusal
 
@@ -65,6 +71,7 @@ __all__ = [
     "check",
     "check_before_download",
     "check_gpus",
+    "ensure_persistent_compile_caches",
     "first_on_sigterm",
     "inside_launch",
     "managed_vllm_server",
@@ -428,14 +435,25 @@ def task_folder(recipe: Any) -> Iterator[Path | None]:
             remove_openenv_containers(openenv_tag)
 
 
+def ensure_persistent_compile_caches() -> dict[str, str]:
+    """Set persistent ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` via ``setdefault``
+    before ``import torch`` so Inductor and Triton artifacts survive across runs and across
+    Harbor/harness ``TMPDIR`` overrides."""
+    from actuator.adapters.trl.fastpath.compile_cache import ensure_persistent_cache_env
+
+    return ensure_persistent_cache_env(os.environ)
+
+
 def playing() -> dict[str, str]:
     """What a process that plays the run's tasks takes beside this process's environment:
-    ``TMPDIR``, the run's task folder (:func:`task_folder`), and ``ACTUATOR_RUN_ID`` when a
-    Harbor/harness or OpenEnv run is active; nothing where this process launches no run that plays
-    them."""
+    ``TMPDIR``, the run's task folder (:func:`task_folder`), persistent
+    ``TORCHINDUCTOR_CACHE_DIR`` / ``TRITON_CACHE_DIR`` preserved across the ``TMPDIR`` override,
+    and ``ACTUATOR_RUN_ID`` when a Harbor/harness or OpenEnv run is active; nothing where this
+    process launches no run that plays them."""
     extra: dict[str, str] = {}
     if _TASKS:
         extra["TMPDIR"] = str(_TASKS[-1])
+        extra.update(ensure_persistent_compile_caches())
     if _RUN_IDS:
         extra[RUN_ID_ENV] = _RUN_IDS[-1]
     elif _OPENENV_RUNS:
@@ -914,15 +932,44 @@ def check(
     check_gpus(gpus, fsdp_offload=fsdp_offload)
     _validate_vllm_gpu_memory_utilization(recipe)
     count = 1 if gpus is None else gpus
+    from actuator.recipes.optimizers import get_custom_optimizer
     from actuator.recipes.schema import offload_layers_active
 
-    if count > 1 and offload_layers_active(
-        getattr(getattr(recipe, "trainer_settings", None), "offload_layers", None)
-    ):
+    settings_obj = getattr(recipe, "trainer_settings", None)
+    if count > 1 and offload_layers_active(getattr(settings_obj, "offload_layers", None)):
         raise ActuatorRefusal(
             "training.offload_layers is single-GPU 3-tier layer streaming and cannot combine with "
             f"--gpus {count} (FSDP2/DDP). Use --gpus 1 with --offload-layers auto, or use "
             "--fsdp-offload for multi-GPU sharded CPU offload. Nothing was run.",
+            code="compat_conflict",
+        )
+    custom_opt = get_custom_optimizer(getattr(settings_obj, "optim", None))
+    if count > 1 and custom_opt is not None and not custom_opt.fsdp2_safe:
+        raise ActuatorRefusal(
+            f"training.optim: {custom_opt.name} is single-GPU only and cannot combine with "
+            f"--gpus {count} (FSDP2/DDP). Use --gpus 1 with training.optim: {custom_opt.name}, "
+            "or switch to a multi-GPU optimizer such as adamw_torch. Nothing was run.",
+            code="compat_conflict",
+        )
+    vllm_sharing = getattr(settings_obj, "vllm_weight_sharing", None)
+    if count > 1 and vllm_sharing in ("shared", "sleep"):
+        raise ActuatorRefusal(
+            f"training.vllm_weight_sharing: {vllm_sharing} applies to single-GPU colocated vLLM "
+            f"and cannot combine with --gpus {count}. Use --gpus 1 with "
+            f"training.vllm_weight_sharing: {vllm_sharing}, or use training.vllm_mode: async "
+            "across multiple GPUs. Nothing was run.",
+            code="compat_conflict",
+        )
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm
+
+    if count > 1 and is_sequential_vllm(
+        getattr(settings_obj, "vllm_mode", None),
+        use_vllm=getattr(settings_obj, "use_vllm", False),
+    ):
+        raise ActuatorRefusal(
+            f"training.vllm_mode: sequential is single-GPU stop-and-swap GRPO and cannot combine "
+            f"with --gpus {count}. Use --gpus 1 for vllm_mode: sequential, or use "
+            "training.vllm_mode: async across multiple GPUs. Nothing was run.",
             code="compat_conflict",
         )
     if getattr(getattr(recipe, "transform", None), "kind", None) == "es":
@@ -997,6 +1044,16 @@ def _offload_problem(recipe: Any, count: int) -> str | None:
             "the first step would fail. Switch it off, or leave out --fsdp-offload. Nothing was "
             "run."
         )
+    from actuator.recipes.optimizers import get_custom_optimizer
+
+    custom_opt = get_custom_optimizer(recipe.trainer_settings.optim)
+    if custom_opt is not None and not custom_opt.fsdp2_safe:
+        return (
+            f"--fsdp-offload shares the model between the GPUs as PyTorch DTensors (FSDP2), "
+            f"and training.optim: {custom_opt.name} does not support FSDP2. Set "
+            f"training.optim: adamw_torch, or train on 1 GPU without --fsdp-offload. "
+            f"Nothing was run."
+        )
     optim = str(recipe.trainer_settings.optim or "").strip().lower()
     if optim and ("bnb" in optim or "8bit" in optim or optim.startswith("paged_")):
         return (
@@ -1037,6 +1094,8 @@ def needs_subprocess(recipe: Any, args: Any) -> bool:
     """Return True ONLY when subprocess isolation is genuinely required.
 
     Subprocess isolation is kept for:
+    - Explicit subprocess isolation (``args.force_subprocess``, e.g. narrowing
+      ``CUDA_VISIBLE_DEVICES`` beside a shared pipeline vLLM server after CUDA init)
     - Multi-GPU distributed runs (``--gpus >= 2`` via ``accelerate launch``)
     - Dedicated vLLM rollout servers (``vllm_mode`` in ``server`` / ``async``)
     - ``--engine unsloth`` (requires ``import unsloth`` before ``transformers``/``trl``)
@@ -1045,6 +1104,8 @@ def needs_subprocess(recipe: Any, args: Any) -> bool:
     Single-GPU ``--eval fast`` and ``--eval none`` runs execute directly in one Python/CUDA
     process via :func:`actuator.recipes.pipeline.run_pipeline`.
     """
+    if bool(getattr(args, "force_subprocess", False)):
+        return True
     raw_gpus = getattr(args, "gpus", None)
     gpus = 1 if raw_gpus is None else raw_gpus
     kind = getattr(getattr(recipe, "transform", None), "kind", None)
@@ -1195,6 +1256,7 @@ def _plan_run(args: Any) -> None:
 
 def relaunch(args: Any, recipe: Any) -> int:
     """Execute ``args`` via the 1-process fast path or isolated subprocess when needed."""
+    ensure_persistent_compile_caches()
     with task_folder(recipe) as folder:
         if not needs_subprocess(recipe, args):
             extra_env = playing()
@@ -1225,6 +1287,7 @@ def _playing_here(folder: Path | None) -> Iterator[None]:
     if folder is None:
         yield
         return
+    ensure_persistent_compile_caches()
     saved_env, saved_dir = os.environ.get("TMPDIR"), tempfile.tempdir
     os.environ["TMPDIR"] = tempfile.tempdir = str(folder)
     try:
@@ -1238,8 +1301,63 @@ def _playing_here(folder: Path | None) -> Iterator[None]:
         after_playing()
 
 
+@contextlib.contextmanager
+def _launch_spend_scope(recipe: Any, run_dir: Path, *, pipeline_mod: Any = None) -> Any:
+    """Open or reuse a shared file-backed :class:`SpendLedger` spanning reference eval,
+    launched training children, and ``after_training`` via ``ACTUATOR_SPEND_LEDGER_PATH``."""
+    scope_fn = getattr(pipeline_mod, "_pipeline_spend_scope", None) if pipeline_mod is not None else None
+    if callable(scope_fn):
+        with scope_fn(recipe, run_dir) as ledger:
+            yield ledger
+        return
+    existing = active_spend_ledger()
+    if existing is not None:
+        yield existing
+        return
+    budget = getattr(recipe, "budget", None) if recipe is not None else None
+    max_cost = getattr(budget, "max_cost_usd", None) if budget is not None else None
+    gpu_hourly = getattr(budget, "gpu_hourly_usd", None) if budget is not None else None
+    env_path = os.environ.get(SPEND_LEDGER_PATH_ENV, "").strip()
+    if max_cost is None and gpu_hourly is None and not env_path:
+        yield None
+        return
+    target_path = Path(env_path) if env_path else (run_dir / "spend.json")
+    ledger = SpendLedger.from_env_or_create(
+        max_cost_usd=max_cost,
+        gpu_hourly_usd=gpu_hourly,
+        ledger_path=target_path,
+    )
+    prev_env = os.environ.get(SPEND_LEDGER_PATH_ENV)
+    os.environ[SPEND_LEDGER_PATH_ENV] = str(target_path)
+    entry_gpu_s = ledger.gpu_seconds
+    t0 = time.perf_counter()
+    with use_spend_ledger(ledger):
+        try:
+            yield ledger
+        finally:
+            elapsed = max(0.0, time.perf_counter() - t0)
+            eff_rate = gpu_hourly if gpu_hourly is not None else ledger.gpu_hourly_usd
+            if eff_rate is not None and elapsed > 0.0:
+                unmetered = max(0.0, elapsed - max(0.0, ledger.gpu_seconds - entry_gpu_s))
+                if unmetered > 0.0:
+                    ledger.record_gpu_seconds(
+                        unmetered, gpu_hourly_usd=eff_rate, raise_on_exceed=False
+                    )
+            try:
+                if target_path.parent.is_dir():
+                    ledger.write_json(target_path)
+                if run_dir.is_dir() and (run_dir / "spend.json") != target_path:
+                    ledger.write_json(run_dir / "spend.json")
+            finally:
+                if prev_env is None:
+                    os.environ.pop(SPEND_LEDGER_PATH_ENV, None)
+                else:
+                    os.environ[SPEND_LEDGER_PATH_ENV] = prev_env
+
+
 def _relaunch(args: Any, recipe: Any) -> int:
     """Subprocess-isolated execution for multi-GPU, Unsloth, vLLM server, or ``--eval strict``."""
+    ensure_persistent_compile_caches()
     from actuator.audit.receipt import RECEIPT_FILENAME
     from actuator.cli._main import EXIT_OK
     from actuator.cli.live import progress
@@ -1322,187 +1440,195 @@ def _relaunch(args: Any, recipe: Any) -> int:
         target_root, new_run_id=getattr(args, "new_run_id", None)
     )
     args.claimed = run_dir
-    # The split every kind of run trains from and is judged on, written here, by the process
-    # that measures and judges, and handed to the training it launches (SPLIT_ENV).
-    held = args.held_out if hasattr(args, "held_out") else pipeline.plan_held_out(recipe)
-    named = recipe.transform.dataset
-    recipe, advisory = pipeline.write_held_out(recipe, held, run_dir, processes=gpus)
-    pipeline._ADVISED[:] = [advisory]  # for the receipt after_training writes
-    handed = recipe.transform.dataset if recipe.transform.dataset != named else None
-    refused_file = getattr(pipeline, "REFUSED_FILE", "refused.txt")
-    (run_dir / refused_file).unlink(missing_ok=True)
-    log = run_dir / TRAINING_LOG if plain else None
-    config = (
-        _accelerate_config(recipe, train_on, offload=offload, plain=plain)
-        if (gpus > 1 and not is_es)
-        else None
-    )
-
-    if eval_mode != "none" and hasattr(pipeline, "measure_reference"):
-        doing = "getting its scores first, to compare yours against (downloading it if needed) ..."
-        try:
-            with saying(labelled("Original", [doing])[0] if plain else None, log) as ending:
-                recipe = pipeline.measure_reference(
-                    recipe,
-                    target_root,
-                    use_cache=not getattr(args, "no_cache", False),
-                    verbose=bool(getattr(args, "verbose", False)),
-                    log=log,
-                )
-                if pipeline.reference_was_cached():
-                    ending[0] = " already measured"
-        except pipeline.ChildFailed as failed:
-            return _crashed(failed.log, failed.ended)
-    else:
-        # Nothing to measure first, so the model is fetched here alone: once, before the
-        # training processes start, which then read it from the cache.
-        (run_dir / pipeline.PHASES_FILE).write_text("", encoding="utf-8")
-        getting = "the model (downloading it if needed) ..."
-        with saying(labelled("Getting", [getting])[0] if plain else None, log):
-            pipeline.download_phase(recipe, run_dir)
-    argv = _run_argv(args, recipe)
-    unsloth = recipe.trainer_settings.engine == "unsloth"
-    unsloth_py = sys.executable
-    if unsloth:
-        from actuator.adapters.trl.unsloth import interpreter as unsloth_interpreter
-
-        unsloth_py = unsloth_interpreter() or sys.executable
-    if gpus > 1 and not is_es:
-        launcher_py = unsloth_py if unsloth else sys.executable
-        command = [launcher_py, "-m", "accelerate.commands.launch", "--num_processes"]
-        command += [str(gpus), "--config_file", str(config)]
-        if recipe.trainer_settings.dtype is not None:
-            command += ["--mixed_precision", "no"]
-        if offload:
-            command += ["--fsdp_offload_params", "true"]
-        if unsloth:
-            command += ["--no_python", unsloth_py, "-c", UNSLOTH_FIRST, *argv]
-        else:
-            command += ["-m", "actuator.cli", *argv]
-    elif unsloth:
-        command = [unsloth_py, "-c", UNSLOTH_FIRST, *argv]
-    else:
-        command = [sys.executable, "-m", "actuator.cli", *argv]
-    original_sources = getattr(recipe, "original_sources", None)
-    env = {
-        **os.environ,
-        getattr(pipeline, "TRAINING_STAGE_ENV", "ACTUATOR_TRAINING_STAGE"): str(run_dir),
-        **(
-            {
-                getattr(pipeline, "ES_NUM_WORKERS_ENV", "ACTUATOR_ES_NUM_WORKERS"): str(
-                    es_resolved_workers
-                )
-            }
-            if is_es and es_resolved_workers is not None
-            else {}
-        ),
-        **(
-            {
-                getattr(pipeline, "ORIGINAL_SOURCES_ENV", "ACTUATOR_ORIGINAL_SOURCES"): json.dumps(
-                    original_sources, sort_keys=True
-                )
-            }
-            if original_sources
-            else {}
-        ),
-        **playing(),
-        **({pipeline.SPLIT_ENV: str(handed)} if handed else {}),
-    }
-    if log is not None:
-        env.setdefault("PYTHONUNBUFFERED", "1")
-    if gpus > 1 and not is_es and not any(name in env for name in RECORDER_SIZE):
-        env[RECORDER_SIZE[0]] = "0"
-    if unsloth:
-        from actuator.adapters.trl.unsloth import standby
-
-        if standby(recipe):
-            env.setdefault("UNSLOTH_VLLM_STANDBY", "1")
-    if server and not is_mopd:
-        env[SERVER_ENV] = server_url
-        env["VLLM_HOST_IP"] = VLLM_HOST
-        if sleep_mode:
-            env[SLEEP_MODE_ENV] = "1"
-    vllm_card = (cards[0][0] if sleep_mode else cards[-1][0]) if (server and not is_mopd) else ""
-    around = (
-        _vllm_server(
-            recipe,
-            vllm_card,
-            plain=plain,
-            log=log,
-            vllm_port=server_port,
-            enable_lora=use_lora_server,
-            enable_sleep_mode=sleep_mode,
+    with _launch_spend_scope(recipe, run_dir, pipeline_mod=pipeline) as spend_ledger:
+        # The split every kind of run trains from and is judged on, written here, by the process
+        # that measures and judges, and handed to the training it launches (SPLIT_ENV).
+        held = args.held_out if hasattr(args, "held_out") else pipeline.plan_held_out(recipe)
+        named = recipe.transform.dataset
+        recipe, advisory = pipeline.write_held_out(recipe, held, run_dir, processes=gpus)
+        pipeline._ADVISED[:] = [advisory]  # for the receipt after_training writes
+        handed = recipe.transform.dataset if recipe.transform.dataset != named else None
+        refused_file = getattr(pipeline, "REFUSED_FILE", "refused.txt")
+        (run_dir / refused_file).unlink(missing_ok=True)
+        log = run_dir / TRAINING_LOG if plain else None
+        config = (
+            _accelerate_config(recipe, train_on, offload=offload, plain=plain)
+            if (gpus > 1 and not is_es)
+            else None
         )
-        if (server and not is_mopd)
-        else None
-    )
-    progress_file = getattr(pipeline, "PROGRESS_FILE", "metrics.jsonl")
-    shown = progress(
-        run_dir / progress_file, out=sys.stdout, tty=sys.stdout.isatty(), plain=plain
-    )
-    stopping = "the training ..." if gpus == 1 else (
-        f"the training on {gpus} GPUs; this can take up to a minute ..."
-    )
-    scored_export = getattr(pipeline, "SCORED_EXPORT", "export-native.scoring")
-    since = log.stat().st_size if log is not None and log.is_file() else 0
-    # With -v on several GPUs, what the stage writes to stderr passes through here, so an NCCL
-    # watchdog timeout in it is read as it is from the log without -v (_exit_code).
-    said = bytearray() if log is None and gpus > 1 and os.name == "posix" else None
-    try:
-        try:
-            if server and is_mopd:
-                with (
-                    _ensure_sigterm_unwinds(),
-                    _mopd_servers(
-                        recipe,
-                        cards,
-                        gpus,
-                        plain=plain,
-                        log=log,
-                    ) as (mopd_student_url, mopd_teacher_urls),
-                ):
-                    env[SERVER_ENV] = mopd_student_url
-                    env[TEACHER_SERVERS_ENV] = json.dumps(mopd_teacher_urls, sort_keys=True)
-                    env["VLLM_HOST_IP"] = VLLM_HOST
-                    code = _call(
-                        command,
-                        env=env,
-                        log=log,
-                        alone=gpus > 1 and not is_es,
-                        showing=shown,
-                        stopping=labelled("Stopping", [stopping])[0],
-                        said=said,
-                    )
-                    tail = _last_lines(log) if log is not None and code != 0 else None
-            else:
-                with around or contextlib.nullcontext():
-                    code = _call(
-                        command,
-                        env=env,
-                        log=log,
-                        alone=gpus > 1 and not is_es,
-                        showing=shown,
-                        stopping=labelled("Stopping", [stopping])[0],
-                        said=said,
-                    )
-                    tail = _last_lines(log) if log is not None and code != 0 else None
-        finally:
-            after_playing()
-        code = _exit_code(code, run_dir, gpus, log, tail=tail, since=since, said=said)
-        if code != EXIT_OK:
-            return code
-        if hasattr(pipeline, "after_training"):
-            if plain and eval_mode != "none":
-                print("Measuring your model the same way ...", flush=True)
+
+        if eval_mode != "none" and hasattr(pipeline, "measure_reference"):
+            doing = "getting its scores first, to compare yours against (downloading it if needed) ..."
             try:
-                with writes_to(log):
-                    return pipeline.after_training(recipe, run_dir, args, log=log)
+                with saying(labelled("Original", [doing])[0] if plain else None, log) as ending:
+                    recipe = pipeline.measure_reference(
+                        recipe,
+                        target_root,
+                        use_cache=not getattr(args, "no_cache", False),
+                        verbose=bool(getattr(args, "verbose", False)),
+                        log=log,
+                    )
+                    if pipeline.reference_was_cached():
+                        ending[0] = " already measured"
             except pipeline.ChildFailed as failed:
                 return _crashed(failed.log, failed.ended)
-        return code
-    finally:
-        if not (run_dir / RECEIPT_FILENAME).is_file():
-            _discard_scored(run_dir / scored_export)
+        else:
+            # Nothing to measure first, so the model is fetched here alone: once, before the
+            # training processes start, which then read it from the cache.
+            (run_dir / pipeline.PHASES_FILE).write_text("", encoding="utf-8")
+            getting = "the model (downloading it if needed) ..."
+            with saying(labelled("Getting", [getting])[0] if plain else None, log):
+                pipeline.download_phase(recipe, run_dir)
+        argv = _run_argv(args, recipe)
+        unsloth = recipe.trainer_settings.engine == "unsloth"
+        unsloth_py = sys.executable
+        if unsloth:
+            from actuator.adapters.trl.unsloth import interpreter as unsloth_interpreter
+
+            unsloth_py = unsloth_interpreter() or sys.executable
+        if gpus > 1 and not is_es:
+            launcher_py = unsloth_py if unsloth else sys.executable
+            command = [launcher_py, "-m", "accelerate.commands.launch", "--num_processes"]
+            command += [str(gpus), "--config_file", str(config)]
+            if recipe.trainer_settings.dtype is not None:
+                command += ["--mixed_precision", "no"]
+            if offload:
+                command += ["--fsdp_offload_params", "true"]
+            if unsloth:
+                command += ["--no_python", unsloth_py, "-c", UNSLOTH_FIRST, *argv]
+            else:
+                command += ["-m", "actuator.cli", *argv]
+        elif unsloth:
+            command = [unsloth_py, "-c", UNSLOTH_FIRST, *argv]
+        else:
+            command = [sys.executable, "-m", "actuator.cli", *argv]
+        original_sources = getattr(recipe, "original_sources", None)
+        active_ledger = spend_ledger or active_spend_ledger()
+        spend_ledger_env: dict[str, str] = {}
+        if active_ledger is not None and active_ledger.ledger_path is not None:
+            spend_ledger_env[SPEND_LEDGER_PATH_ENV] = str(active_ledger.ledger_path)
+        env = {
+            **os.environ,
+            **spend_ledger_env,
+            getattr(pipeline, "TRAINING_STAGE_ENV", "ACTUATOR_TRAINING_STAGE"): str(run_dir),
+            **(
+                {
+                    getattr(pipeline, "ES_NUM_WORKERS_ENV", "ACTUATOR_ES_NUM_WORKERS"): str(
+                        es_resolved_workers
+                    )
+                }
+                if is_es and es_resolved_workers is not None
+                else {}
+            ),
+            **(
+                {
+                    getattr(pipeline, "ORIGINAL_SOURCES_ENV", "ACTUATOR_ORIGINAL_SOURCES"): json.dumps(
+                        original_sources, sort_keys=True
+                    )
+                }
+                if original_sources
+                else {}
+            ),
+            **playing(),
+            **({pipeline.SPLIT_ENV: str(handed)} if handed else {}),
+        }
+        if log is not None:
+            env.setdefault("PYTHONUNBUFFERED", "1")
+        if gpus > 1 and not is_es and not any(name in env for name in RECORDER_SIZE):
+            env[RECORDER_SIZE[0]] = "0"
+        if unsloth:
+            from actuator.adapters.trl.unsloth import standby
+
+            if standby(recipe):
+                env.setdefault("UNSLOTH_VLLM_STANDBY", "1")
+        if _resolve_launch_vllm_weight_sharing(recipe, gpus=gpus) == "sleep":
+            _disable_expandable_segments_in_env(env)
+        if server and not is_mopd:
+            env[SERVER_ENV] = server_url
+            env["VLLM_HOST_IP"] = VLLM_HOST
+            if sleep_mode:
+                env[SLEEP_MODE_ENV] = "1"
+        vllm_card = (cards[0][0] if sleep_mode else cards[-1][0]) if (server and not is_mopd) else ""
+        around = (
+            _vllm_server(
+                recipe,
+                vllm_card,
+                plain=plain,
+                log=log,
+                vllm_port=server_port,
+                enable_lora=use_lora_server,
+                enable_sleep_mode=sleep_mode,
+            )
+            if (server and not is_mopd)
+            else None
+        )
+        progress_file = getattr(pipeline, "PROGRESS_FILE", "metrics.jsonl")
+        shown = progress(
+            run_dir / progress_file, out=sys.stdout, tty=sys.stdout.isatty(), plain=plain
+        )
+        stopping = "the training ..." if gpus == 1 else (
+            f"the training on {gpus} GPUs; this can take up to a minute ..."
+        )
+        scored_export = getattr(pipeline, "SCORED_EXPORT", "export-native.scoring")
+        since = log.stat().st_size if log is not None and log.is_file() else 0
+        # With -v on several GPUs, what the stage writes to stderr passes through here, so an NCCL
+        # watchdog timeout in it is read as it is from the log without -v (_exit_code).
+        said = bytearray() if log is None and gpus > 1 and os.name == "posix" else None
+        try:
+            try:
+                if server and is_mopd:
+                    with (
+                        _ensure_sigterm_unwinds(),
+                        _mopd_servers(
+                            recipe,
+                            cards,
+                            gpus,
+                            plain=plain,
+                            log=log,
+                        ) as (mopd_student_url, mopd_teacher_urls),
+                    ):
+                        env[SERVER_ENV] = mopd_student_url
+                        env[TEACHER_SERVERS_ENV] = json.dumps(mopd_teacher_urls, sort_keys=True)
+                        env["VLLM_HOST_IP"] = VLLM_HOST
+                        code = _call(
+                            command,
+                            env=env,
+                            log=log,
+                            alone=gpus > 1 and not is_es,
+                            showing=shown,
+                            stopping=labelled("Stopping", [stopping])[0],
+                            said=said,
+                        )
+                        tail = _last_lines(log) if log is not None and code != 0 else None
+                else:
+                    with around or contextlib.nullcontext():
+                        code = _call(
+                            command,
+                            env=env,
+                            log=log,
+                            alone=gpus > 1 and not is_es,
+                            showing=shown,
+                            stopping=labelled("Stopping", [stopping])[0],
+                            said=said,
+                        )
+                        tail = _last_lines(log) if log is not None and code != 0 else None
+            finally:
+                after_playing()
+            code = _exit_code(code, run_dir, gpus, log, tail=tail, since=since, said=said)
+            if code != EXIT_OK:
+                return code
+            if hasattr(pipeline, "after_training"):
+                if plain and eval_mode != "none":
+                    print("Measuring your model the same way ...", flush=True)
+                try:
+                    with writes_to(log):
+                        return pipeline.after_training(recipe, run_dir, args, log=log)
+                except pipeline.ChildFailed as failed:
+                    return _crashed(failed.log, failed.ended)
+            return code
+        finally:
+            if not (run_dir / RECEIPT_FILENAME).is_file():
+                _discard_scored(run_dir / scored_export)
 
 
 def _discard_scored(folder: Path) -> None:
@@ -1668,9 +1794,11 @@ def _serves(recipe: Any) -> bool:
                 )
             return False
         return True
+    from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+
     return (
         _generates_with_vllm(recipe)
-        and recipe.trainer_settings.vllm_mode in ("server", "async")
+        and is_dedicated_vllm_server(recipe.trainer_settings.vllm_mode, use_vllm=True)
         and SERVER_ENV not in os.environ
         and not external_url
     )
@@ -1705,6 +1833,9 @@ def _run_argv(args: Any, recipe: Any) -> list[str]:
             argv += [f"--{name.replace('_', '-')}", str(value)]
     if getattr(args, "early_stop", False):
         argv.append("--early-stop")
+    stop_after = getattr(args, "stop_after_round", None)
+    if stop_after is not None:
+        argv += ["--stop-after-round", str(int(stop_after))]
     if getattr(args, "overwrite", False):
         argv.append("--overwrite")
     if getattr(args, "verbose", False):
@@ -1883,6 +2014,64 @@ _FIT_WARNED: set[tuple[Any, ...]] = set()
 ``check_before_download`` run on the same recipe in one process."""
 
 
+def _resolve_launch_vllm_weight_sharing(
+    recipe: Any,
+    *,
+    gpus: int = 1,
+    config: Any = None,
+) -> str:
+    """Resolve ``training.vllm_weight_sharing`` before spawning the training subprocess."""
+    settings = getattr(recipe, "trainer_settings", None)
+    if settings is None or not getattr(settings, "use_vllm", False):
+        return "none"
+    raw = getattr(settings, "vllm_weight_sharing", None)
+    if raw in (None, "none", "off", False):
+        return "none"
+    if gpus > 1:
+        return "none"
+    if raw in ("shared", "sleep"):
+        return str(raw)
+    if raw != "auto":
+        return "none"
+    cfg = config
+    if cfg is None:
+        try:
+            from actuator.recipes import memory
+
+            cfg = memory.read_config(
+                recipe.model,
+                read_hub=False,
+                gguf_file=getattr(recipe, "gguf_file", None),
+            )
+        except Exception:  # noqa: BLE001
+            cfg = None
+    from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
+
+    return resolve_vllm_weight_sharing_auto(cfg, recipe, gpus=gpus)
+
+
+def _disable_expandable_segments_in_env(env: dict[str, str]) -> None:
+    """Strip ``expandable_segments:True`` from CUDA allocator env vars for vLLM sleep mode."""
+    for var in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        raw = env.get(var)
+        if not raw:
+            continue
+        parts = []
+        changed = False
+        for token in raw.split(","):
+            stripped = token.strip()
+            if not stripped:
+                continue
+            key, sep, val = stripped.partition(":")
+            if key.strip().lower() == "expandable_segments" and sep and val.strip().lower() == "true":
+                parts.append("expandable_segments:False")
+                changed = True
+            else:
+                parts.append(stripped)
+        if changed:
+            env[var] = ",".join(parts)
+
+
 def _warn_fit_once(key: tuple[Any, ...], message: str) -> None:
     if key not in _FIT_WARNED:
         _FIT_WARNED.add(key)
@@ -1983,17 +2172,33 @@ def _check_fit(
             "not_checked", None, f"this run trains on {settings.device}, whose memory is not checked"
         )
     processes, card = len(sizes), min(size for size in sizes if size is not None)
-    vllm, whose = hardware.colocated_share(
-        {
-            "training": {
-                "use_vllm": settings.use_vllm,
-                "vllm_mode": settings.vllm_mode,
-                "engine": settings.engine,
-            },
-            "trainer_args": dict(recipe.trainer_args),
-        }
-    )
-    room = int(card * (1 - vllm))
+    colocated_doc = {
+        "model": getattr(recipe, "model", None),
+        "gguf_file": getattr(recipe, "gguf_file", None),
+        "lora": getattr(recipe, "lora", None),
+        "quantization": getattr(recipe, "quantization", None),
+        "transform": {
+            "kind": getattr(getattr(recipe, "transform", None), "kind", None),
+            "harness": getattr(getattr(recipe, "transform", None), "harness", None),
+        },
+        "training": {
+            "use_vllm": settings.use_vllm,
+            "vllm_mode": settings.vllm_mode,
+            "vllm_weight_sharing": getattr(settings, "vllm_weight_sharing", None),
+            "engine": settings.engine,
+            "dtype": settings.dtype,
+            "optim": settings.optim,
+            "distill_on_policy": getattr(settings, "distill_on_policy", False),
+            "gguf_packed": getattr(settings, "gguf_packed", "auto"),
+            "experts_in_4bit": getattr(settings, "experts_in_4bit", None),
+            "engram_offload": getattr(settings, "engram_offload", None),
+            "ple_cpu_offload": getattr(settings, "ple_cpu_offload", None),
+            "chat_template": getattr(settings, "chat_template", None),
+            "qat_scheme": getattr(settings, "qat_scheme", None),
+            "fp8_training": getattr(settings, "fp8_training", None),
+        },
+        "trainer_args": dict(recipe.trainer_args),
+    }
     try:
         gguf_file = getattr(recipe, "gguf_file", None)
         config = (
@@ -2001,6 +2206,8 @@ def _check_fit(
             if read_hub
             else memory.read_config(recipe.model, read_hub=False, gguf_file=gguf_file)
         )
+        vllm, whose = hardware.colocated_share(colocated_doc, config=config)
+        room = int(card * (1 - vllm))
         s = memory.as_loaded(
             config,
             memory.settings_of(recipe)
@@ -3796,10 +4003,13 @@ def managed_vllm_server(
             f"max_model_len must be a positive integer, got {max_model_len!r}. Nothing was run."
         )
 
+    cards = visible_gpus()
     if gpu_index is not None:
-        card = str(gpu_index)
+        if cards and -len(cards) <= gpu_index < len(cards):
+            card = cards[gpu_index][0]
+        else:
+            card = str(gpu_index)
     else:
-        cards = visible_gpus()
         if not cards:
             raise ActuatorRefusal(
                 "Starting a managed local vLLM server requires at least one visible CUDA GPU, "
@@ -3899,6 +4109,7 @@ def run_training_step_with_launch(
         recipe=str(recipe_file),
         out=str(out_path),
         gpus=gpus,
+        force_subprocess=False,
         fsdp_offload=False,
         overwrite=True,
         dry_run=False,
@@ -3908,7 +4119,7 @@ def run_training_step_with_launch(
         verify_export=False,
         strict_gate=bool(getattr(recipe, "strict_gate", False)),
         export_mode=getattr(recipe, "export_mode", "adapter"),
-        canary=bool(getattr(recipe, "canary", False)),
+        canary=getattr(recipe, "canary", False),
         judge=getattr(recipe, "judge", None),
         new_run_id=None,
         no_cache=False,
@@ -3930,13 +4141,24 @@ def run_training_step_with_launch(
             if getattr(getattr(recipe, "transform", None), "execution_mode", None) == "sleep_wake_1gpu":
                 os.environ[SLEEP_MODE_ENV] = "1"
             # When sharing an external/pipeline vLLM server hosted on the last visible GPU,
-            # partition training onto the remaining GPU(s) so training does not collide with vLLM.
+            # partition training onto the remaining GPU(s) in an isolated subprocess so training
+            # does not collide with vLLM or wrap all GPUs in DataParallel if CUDA is initialized.
             cards = visible_gpus()
             if len(cards) >= 2:
                 requested = 1 if gpus is None else max(1, int(gpus))
                 train_cards = cards[:-1][:requested]
                 if train_cards:
+                    if gpus is not None and len(train_cards) < requested:
+                        print(
+                            f"[actuator] Reserving 1 of {len(cards)} visible GPUs for the shared "
+                            f"vLLM server; training on {len(train_cards)} GPU(s) instead of "
+                            f"{requested}.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(c for c, _ in train_cards)
+                    step_args.gpus = len(train_cards)
+                    step_args.force_subprocess = True
 
         with task_folder(recipe) as folder:
             try:

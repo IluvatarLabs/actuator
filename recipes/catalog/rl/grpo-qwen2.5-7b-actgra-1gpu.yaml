@@ -1,0 +1,65 @@
+# 1-GPU Full-Weight Math RLVR (GRPO) with ActGRA + Zero-Copy Shared vLLM
+# Trains all weights of Qwen2.5-Math-7B on a single 24-32 GB NVIDIA GPU (Ampere or newer):
+# ActGRA stores compact 4-bit stochastic rounding remainders + rank-128 projected Adam state,
+# and vllm_weight_sharing: shared aliases 1x BF16 weights with colocated vLLM while releasing
+# KV cache between rollout and backward.
+#
+# Install RL + vLLM extras:
+#   pip install "actuator-train[cuda,rl,vllm]"
+# Run:
+#   actuator run recipes/catalog/rl/grpo-qwen2.5-7b-actgra-1gpu.yaml
+
+run:
+  id: grpo-qwen2.5-7b-actgra-1gpu
+  seed: 42
+
+model: Qwen/Qwen2.5-Math-7B
+
+transform:
+  kind: grpo
+  dataset: trl-lib/DeepMath-103K
+  reward: trl:accuracy_reward
+
+budget:
+  steps: 300
+
+training:
+  engine: actuator
+  optim: actgra
+  actgra_rank: 128
+  actgra_remainder_bits: 4
+  learning_rate: 1e-6
+  beta: 0.0
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: colocate
+  vllm_weight_sharing: shared
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: merged
+
+report: runs/grpo-qwen2.5-7b-actgra-1gpu/

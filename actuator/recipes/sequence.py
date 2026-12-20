@@ -58,6 +58,7 @@ __all__ = [
     "DraftHeadStage",
     "EvalStage",
     "ExportStage",
+    "KernelOptStage",
     "MergeStage",
     "PipelineContext",
     "PipelineRecipe",
@@ -330,11 +331,35 @@ class PruneStage(_StrictStage):
     calibration_samples: int = Field(default=512, gt=0)
 
 
+class KernelOptStage(_StrictStage):
+    """Custom GPU kernel profiling, roofline calibration, autotuning, and verification."""
+
+    kind: Literal["kernel_opt"] = "kernel_opt"
+    target_families: tuple[str, ...] = ()
+    roofline: dict[str, Any] = Field(default_factory=dict)
+    proxy_log: str | None = None
+    candidate: str | None = None
+    backend: Literal["auto", "cuda_torch", "mlx_metal", "python_array"] = "auto"
+
+
 class ExportStage(_StrictStage):
-    """Write a deployable runtime artifact for GGUF, vLLM, MLX, or TorchAO."""
+    """Write a deployable runtime artifact for GGUF, vLLM, MLX, TorchAO, or kernel serving-kit."""
 
     kind: Literal["export"] = "export"
-    runtime: Literal["gguf", "vllm", "mlx", "torchao"]
+    runtime: Literal["gguf", "vllm", "mlx", "torchao", "kernel-kit"]
+    format: Literal["kernel-kit"] | None = None
+    optimization_class: Literal["parity_preserving", "bounded_loss"] | None = None
+    parity: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_kernel_kit_runtime(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            payload = dict(data)
+            if payload.get("runtime") is None and payload.get("format") == "kernel-kit":
+                payload["runtime"] = "kernel-kit"
+            return payload
+        return data
 
     # GGUF options
     quant: str | tuple[str, ...] | None = None
@@ -567,6 +592,7 @@ StageSpec = Annotated[
         ConvertStage,
         RotateStage,
         PruneStage,
+        KernelOptStage,
         ExportStage,
         RecoverStage,
         DraftHeadStage,
@@ -981,7 +1007,7 @@ def _expected_stage_kind(stage: StageSpec, current_kind: ArtifactKind) -> Artifa
         if str(stage.method or "actuator").strip().lower() in ("actuator", "spellbreaker") and stage.output == "adapter":
             return "peft-adapter"
         return "hf-16bit"
-    if stage.kind in {"merge", "convert", "rotate", "prune"}:
+    if stage.kind in {"merge", "convert", "rotate", "prune", "kernel_opt"}:
         return "hf-16bit"
     if stage.kind == "export":
         return {
@@ -989,6 +1015,7 @@ def _expected_stage_kind(stage: StageSpec, current_kind: ArtifactKind) -> Artifa
             "vllm": "compressed-tensors",
             "mlx": "mlx",
             "torchao": "torchao",
+            "kernel-kit": "compressed-tensors",
         }[stage.runtime]
     if stage.kind == "recover":
         return "peft-adapter"
@@ -1703,6 +1730,46 @@ def _default_prune_executor(stage: StageSpec, context: PipelineContext, stage_di
 
 def _default_export_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
     assert isinstance(stage, ExportStage)
+
+    if stage.runtime == "kernel-kit":
+        import argparse
+
+        from actuator.cli.artifact import _export_kernel_kit_cli
+
+        source_dir = Path(context.current_artifact).expanduser()
+        out_kit = stage_dir / "kit"
+        parity_path: Path | None = None
+        if isinstance(stage.parity, Mapping) and stage.parity:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            parity_path = stage_dir / "_parity_receipt.json"
+            parity_path.write_text(
+                json.dumps(dict(stage.parity), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        ns = argparse.Namespace(
+            out=str(out_kit),
+            verbose=False,
+            parity_receipt=str(parity_path) if parity_path is not None else None,
+        )
+        rc = _export_kernel_kit_cli(ns, source_dir)
+        if rc != 0:
+            raise ActuatorRefusal(
+                f"Pipeline `export` (kernel-kit) stage failed with exit code {rc} (see {stage_dir}).",
+                code="kernel_kit_export_failed",
+                facts={"exit_code": rc, "source": str(source_dir)},
+            )
+        kit_dir = out_kit / "serving-kit"
+        return StageResult(
+            artifact=str(kit_dir if kit_dir.is_dir() else out_kit),
+            artifact_kind="compressed-tensors",
+            reference_16bit=context.reference_16bit,
+            metadata={
+                "runtime": "kernel-kit",
+                "source": str(source_dir),
+                "optimization_class": stage.optimization_class or "parity_preserving",
+            },
+        )
+
     from actuator.actuators import quantize
 
     model_path = quantize.resolve_model_source(
@@ -2922,6 +2989,190 @@ def _default_deferred_block_executor(
     )
 
 
+def _resolve_kernel_opt_backend(requested: str) -> str:
+    """Resolve ``KernelOptStage.backend`` without importing ``torch`` or ``mlx`` in the parent process."""
+    norm = str(requested or "auto").strip().lower()
+    if norm in ("cuda_torch", "mlx_metal", "python_array"):
+        return norm
+    if norm == "auto":
+        import importlib.util
+
+        from actuator.recipes.hardware import detect as _detect_hw
+
+        hw_kind = _detect_hw().kind
+        if hw_kind == "cuda" and importlib.util.find_spec("torch") is not None:
+            return "cuda_torch"
+        if hw_kind == "mps" and importlib.util.find_spec("mlx") is not None:
+            return "mlx_metal"
+        return "python_array"
+    raise ActuatorRefusal(
+        f"Unsupported kernel_opt backend {requested!r}; expected 'auto', 'cuda_torch', 'mlx_metal', or 'python_array'.",
+        code="invalid_kernel_opt_backend",
+    )
+
+
+def _default_kernel_opt_executor(
+    stage: StageSpec, context: PipelineContext, stage_dir: Path
+) -> StageResult:
+    assert isinstance(stage, KernelOptStage)
+    import argparse
+    import shutil
+
+    from actuator.kernels.cli import run_kernel_opt_cli
+
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    families = [str(f).strip() for f in stage.target_families if str(f).strip()]
+    measure_d2d = bool(stage.roofline.get("measure_d2d", False))
+    resolved_backend = _resolve_kernel_opt_backend(stage.backend)
+
+    if stage.candidate and families:
+        raw_cand = str(stage.candidate).strip()
+        cand_dir = Path(raw_cand).expanduser()
+        cand_is_dir = cand_dir.is_dir()
+
+        def _resolve_family_candidate(fam: str) -> str:
+            if raw_cand in ("builtin", "builtin:auto", "builtin:"):
+                return f"builtin:{fam}"
+            if cand_is_dir:
+                fam_py = cand_dir / f"{fam}.py"
+                if not fam_py.is_file():
+                    raise ActuatorRefusal(
+                        f"Kernel candidate directory {cand_dir} is missing {fam}.py for family {fam!r}.",
+                        code="kernel_opt_missing_candidate",
+                    )
+                return str(fam_py)
+            return raw_cand
+
+        if len(families) == 1:
+            fam = families[0]
+            k_args = argparse.Namespace(
+                kernel_opt_action="optimize",
+                op_family=fam,
+                candidate=_resolve_family_candidate(fam),
+                model_sha=str(context.current_artifact or "default"),
+                gpu_arch="sm_90",
+                driver_ver="unknown",
+                out=str(stage_dir),
+                max_seconds=60.0,
+                isolation="subprocess_local",
+                backend=resolved_backend,
+                negative_control=False,
+                roofline=measure_d2d,
+                parity_receipt=None,
+            )
+            rc = run_kernel_opt_cli(k_args)
+            if rc != 0:
+                raise ActuatorRefusal(
+                    f"Pipeline `kernel_opt` stage failed for family {fam!r} with exit code {rc} (see {stage_dir}).",
+                    code="kernel_opt_failed",
+                    facts={"exit_code": rc, "action": "optimize", "op_family": fam, "stage_dir": str(stage_dir)},
+                )
+        else:
+            all_receipts: list[dict[str, Any]] = []
+            family_results: dict[str, dict[str, Any]] = {}
+            kernels_dir = stage_dir / "kernels"
+            kernels_dir.mkdir(parents=True, exist_ok=True)
+            last_doc: dict[str, Any] = {}
+
+            for fam in families:
+                fam_dir = stage_dir / "families" / fam
+                fam_dir.mkdir(parents=True, exist_ok=True)
+                k_args = argparse.Namespace(
+                    kernel_opt_action="optimize",
+                    op_family=fam,
+                    candidate=_resolve_family_candidate(fam),
+                    model_sha=str(context.current_artifact or "default"),
+                    gpu_arch="sm_90",
+                    driver_ver="unknown",
+                    out=str(fam_dir),
+                    max_seconds=60.0,
+                    isolation="subprocess_local",
+                    backend=resolved_backend,
+                    negative_control=False,
+                    roofline=measure_d2d,
+                    parity_receipt=None,
+                )
+                rc = run_kernel_opt_cli(k_args)
+                if rc != 0:
+                    raise ActuatorRefusal(
+                        f"Pipeline `kernel_opt` stage failed for family {fam!r} with exit code {rc} (see {fam_dir}).",
+                        code="kernel_opt_failed",
+                        facts={"exit_code": rc, "action": "optimize", "op_family": fam, "stage_dir": str(fam_dir)},
+                    )
+                fam_res_path = fam_dir / "kernel_opt_result.json"
+                fam_doc = json.loads(fam_res_path.read_text(encoding="utf-8"))
+                family_results[fam] = fam_doc
+                last_doc = fam_doc
+                all_receipts.extend(fam_doc.get("verification_receipts") or [])
+                fam_kernel_py = fam_dir / "kernels" / f"{fam}.py"
+                if fam_kernel_py.is_file():
+                    shutil.copyfile(fam_kernel_py, kernels_dir / f"{fam}.py")
+
+            combined_doc: dict[str, Any] = {
+                "model_id": str(context.current_artifact or "default"),
+                "gpu_arch": str(last_doc.get("gpu_arch") or "sm_90"),
+                "backend": resolved_backend,
+                "op_family": families[0],
+                "op_families": families,
+                "optimization_class": last_doc.get("optimization_class") or "parity_preserving",
+                "parity": last_doc.get("parity") or {"mode": "unverified", "status": "unverified"},
+                "verification_receipts": all_receipts,
+                "roofline": last_doc.get("roofline"),
+                "roofline_measure_d2d": measure_d2d,
+                "roofline_measured_live": bool(last_doc.get("roofline_measured_live", False)),
+                "families": family_results,
+            }
+            (stage_dir / "kernel_opt_result.json").write_text(
+                json.dumps(combined_doc, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        action_used = "optimize"
+    else:
+        k_args = argparse.Namespace(
+            kernel_opt_action="profile",
+            model=str(context.current_artifact or ""),
+            proxy_log=stage.proxy_log,
+            events_json=None,
+            hidden_size=4096,
+            num_heads=32,
+            head_dim=128,
+            roofline=measure_d2d,
+            device=0,
+            out=str(stage_dir / "profile.json"),
+        )
+        rc = run_kernel_opt_cli(k_args)
+        if rc != 0:
+            raise ActuatorRefusal(
+                f"Pipeline `kernel_opt` stage failed with exit code {rc} (see {stage_dir}).",
+                code="kernel_opt_failed",
+                facts={
+                    "exit_code": rc,
+                    "action": k_args.kernel_opt_action,
+                    "stage_dir": str(stage_dir),
+                },
+            )
+        action_used = "profile"
+
+    meta: dict[str, Any] = {
+        "action": action_used,
+        "backend": resolved_backend,
+        "target_families": families,
+        "roofline_measure_d2d": measure_d2d,
+    }
+    result_json = stage_dir / "kernel_opt_result.json"
+    kernels_dir = stage_dir / "kernels"
+    if result_json.is_file():
+        meta["result_path"] = str(result_json)
+    if kernels_dir.is_dir():
+        meta["kernels_dir"] = str(kernels_dir)
+    return StageResult(
+        artifact=str(stage_dir),
+        artifact_kind="hf-16bit",
+        reference_16bit=context.reference_16bit,
+        metadata=meta,
+    )
+
+
 _DEFAULT_EXECUTORS: dict[str, StageExecutor] = {
     "train": _default_train_executor,
     "merge": _default_merge_executor,
@@ -2929,6 +3180,7 @@ _DEFAULT_EXECUTORS: dict[str, StageExecutor] = {
     "convert": _execute_convert_stage,
     "rotate": _default_rotate_executor,
     "prune": _default_prune_executor,
+    "kernel_opt": _default_kernel_opt_executor,
     "export": _default_export_executor,
     "recover": _default_recover_executor,
     "draft_head": _default_draft_head_executor,

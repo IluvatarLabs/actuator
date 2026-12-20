@@ -118,11 +118,12 @@ def _retention_text() -> str:
         )
 
     passages = [str(t).strip() for t in general_texts if str(t).strip()]
+    from actuator.data.jsonl import iter_jsonl_lines
+
     sample = resources.files("actuator.examples") / "tiny-sft.jsonl"
-    for line in sample.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            row = json.loads(line)
-            passages.append(f"{row['prompt']}\n{row['completion']}")
+    for line in iter_jsonl_lines(sample.read_text(encoding="utf-8")):
+        row = json.loads(line)
+        passages.append(f"{row['prompt']}\n{row['completion']}")
     return "\n\n".join(passages) + "\n"
 
 
@@ -212,10 +213,11 @@ def judge_text_from_file(path: str | Path) -> JudgeText:
         return JudgeText(text=src.read_text(encoding="utf-8"), source=f"the text of {src.name}")
     try:
         if src.suffix.lower() == ".jsonl":
+            from actuator.data.jsonl import iter_jsonl_lines
+
             rows: list[Any] = [
                 json.loads(line)
-                for line in src.read_text(encoding="utf-8").splitlines()
-                if line.strip()
+                for line in iter_jsonl_lines(src.read_text(encoding="utf-8"))
             ]
         else:
             loaded = json.loads(src.read_text(encoding="utf-8"))

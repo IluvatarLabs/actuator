@@ -133,10 +133,10 @@ def _traces(path: Path, held: Mapping[str, Any] | None) -> tuple[list[dict[str, 
         raise ActuatorRefusal(
             f"{path} could not be read ({exc.strerror or exc}). Nothing was scored."
         ) from exc
+    from actuator.data.jsonl import iter_jsonl_lines_numbered
+
     traces: list[dict[str, Any]] = []
-    for number, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
+    for number, line in iter_jsonl_lines_numbered(text):
         try:
             entry = json.loads(line)
         except ValueError:

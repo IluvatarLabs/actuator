@@ -253,6 +253,20 @@ class _Walks:
                 delattr(model, name)
 
 
+def _unwrap_custom_grad_optimizer(trainer: Any) -> Any:
+    """Unwrap ``trainer.optimizer`` (including Accelerate wrappers) if it owns custom gradients."""
+    opt = getattr(trainer, "optimizer", None)
+    seen: set[int] = set()
+    while opt is not None and id(opt) not in seen:
+        seen.add(id(opt))
+        if callable(getattr(opt, "clip_grad_norm_", None)) and callable(
+            getattr(opt, "grad_norm", None)
+        ):
+            return opt
+        opt = getattr(opt, "optimizer", None)
+    return None
+
+
 class _LeanStep:
     """The overrides on every trainer class this part covers."""
 
@@ -286,6 +300,9 @@ class _LeanStep:
         return 0 if count is None else 6 * inputs[main_input].numel() * count
 
     def _clip_grad_norm(self, model: Any) -> Any:
+        custom_opt = _unwrap_custom_grad_optimizer(self)
+        if custom_opt is not None:
+            return custom_opt.clip_grad_norm_(float(self.args.max_grad_norm))
         # accelerate's clip (it unscales an fp16 loss scale first), at the bound in force now:
         # Actuator's optim.max_grad_norm knob writes args.max_grad_norm between steps.
         parameters = self._actuator_lean_step.of(model).parameters
@@ -295,8 +312,12 @@ class _LeanStep:
         # With no clip in force (max_grad_norm 0, as when Actuator owns the clip) transformers
         # measures the norm through the same call with an infinite bound.
         if grad_norm is None:
-            parameters = self._actuator_lean_step.of(model).parameters
-            grad_norm = self.accelerator.clip_grad_norm_(parameters, float("inf"))
+            custom_opt = _unwrap_custom_grad_optimizer(self)
+            if custom_opt is not None:
+                grad_norm = custom_opt.grad_norm()
+            else:
+                parameters = self._actuator_lean_step.of(model).parameters
+                grad_norm = self.accelerator.clip_grad_norm_(parameters, float("inf"))
         return super()._get_grad_norm(model, grad_norm=grad_norm)
 
     def _actuator_read_metrics(self) -> None:
@@ -515,13 +536,14 @@ def _checkpoint_bypasses_no_grad(trainer: Any) -> bool:
     except Exception:  # noqa: BLE001
         return False
     gc_kwargs = getattr(getattr(trainer, "args", None), "gradient_checkpointing_kwargs", None)
-    if gc_kwargs and (fp_ckpt._TORCH_ONLY & set(gc_kwargs)):
+    if gc_kwargs and (
+        (fp_ckpt._TORCH_ONLY & set(gc_kwargs)) or gc_kwargs.get("use_reentrant") is False
+    ):
         return False
-    if (
-        modeling_utils.checkpoint is not fp_ckpt.checkpoint
-        or not getattr(trainer, "actuator_fast_path", {})
-        .get("compile_layers", {})
-        .get("active", False)
+    fp = getattr(trainer, "actuator_fast_path", {}) or {}
+    if modeling_utils.checkpoint is not fp_ckpt.checkpoint or not (
+        fp.get("checkpoint", {}).get("active", False)
+        or fp.get("compile_layers", {}).get("active", False)
     ):
         return False
     walks = getattr(trainer, "_actuator_lean_step", None)
@@ -541,10 +563,14 @@ def _checkpoint_bypasses_no_grad(trainer: Any) -> bool:
         found_registered = False
         for m in flagged:
             raw_fn = getattr(m, "_gradient_checkpointing_func", None)
-            if getattr(raw_fn, "func", None) is not fp_ckpt.checkpoint:
+            if (
+                raw_fn is not fp_ckpt.checkpoint
+                and getattr(raw_fn, "func", None) is not fp_ckpt.checkpoint
+            ):
                 result = False
                 break
-            if fp_ckpt._TORCH_ONLY & set(getattr(raw_fn, "keywords", None) or ()):
+            raw_kw = getattr(raw_fn, "keywords", None) or {}
+            if fp_ckpt._TORCH_ONLY & set(raw_kw):
                 result = False
                 break
             if m in fp_ckpt._LAYERS:
@@ -827,7 +853,8 @@ def install(trainer: Any) -> dict[str, Any]:
     from trl import DPOTrainer, SFTTrainer
 
     cls = type(trainer)
-    if cls is SFTTrainer:
+    base_cls = getattr(cls, "_actuator_actgra_base", cls)
+    if base_cls is SFTTrainer:
         if getattr(trainer, "num_virtual_tokens", 0):
             return _not_installed(
                 trainer,
@@ -835,7 +862,7 @@ def install(trainer: Any) -> dict[str, Any]:
                 "route lean_step does not reproduce, so TRL's own step runs",
             )
         overrides: type = _LeanSFT
-    elif cls is DPOTrainer:
+    elif base_cls is DPOTrainer:
         overrides = _LeanDPO
     else:
         return _not_installed(

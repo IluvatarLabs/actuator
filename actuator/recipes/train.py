@@ -64,6 +64,11 @@ from actuator.eval.spec import (
     normalize_canary_suites,
 )
 from actuator.recipes import hardware, named
+from actuator.recipes.optimizers import (
+    get_custom_optimizer,
+    is_actgra_optimizer,
+    is_custom_optimizer,
+)
 from actuator.recipes.pipeline import local_dataset_path, looks_like_local_dataset_path
 from actuator.recipes.schema import (
     ASYNC_IMPORTANCE_SAMPLING_MODE,
@@ -79,8 +84,10 @@ from actuator.recipes.schema import (
     is_gguf_source,
     offload_layers_active,
     parse_recipe,
+    rollout_kv_cache_mode,
     steps_for_epochs,
     training_defaults,
+    vllm_weight_sharing_active,
 )
 
 __all__ = [
@@ -836,6 +843,32 @@ def compile_train(
         system_prompt = chosen("transform.system_prompt")
         if system_prompt:
             sources = [with_system_prompt(src, system_prompt) for src in sources]
+        exclude_specs = [
+            str(s).strip()
+            for s in (getattr(args, "exclude_datasets_of", None) or ())
+            if str(s).strip()
+        ]
+        if exclude_specs:
+            from actuator.data.quality import exclude_datasets_of
+
+            filtered_sources: list[Validated] = []
+            removed_total = 0
+            for src in sources:
+                kept_rows, report = exclude_datasets_of(src.rows, exclude_specs)
+                removed_total += int(report.get("excluded_rows", 0))
+                if not kept_rows:
+                    raise ActuatorRefusal(
+                        f"--exclude-datasets-of removed all {len(src.rows)} row(s) from "
+                        f"{src.path}; nothing remains to train on. Nothing was written."
+                    )
+                filtered_sources.append(replace(src, rows=kept_rows))
+            sources = filtered_sources
+            if notices is not None:
+                msg = (
+                    f"--exclude-datasets-of removed {removed_total} contaminated row(s) "
+                    f"matching {', '.join(exclude_specs)}"
+                )
+                notices.append((msg, msg))
         rows = sources[0]
         tasks = rows.shape == "tasks"
         if tasks and len(sources) > 1:
@@ -862,7 +895,7 @@ def compile_train(
             else "embedding and reranker fine-tuning runs on PyTorch/SentenceTransformers rather than mlx-lm"
             if kind in ("embed", "rerank")
             else "frozen-backbone specialist workflows run on PyTorch rather than mlx-lm"
-            if kind in ("decision", "router")
+            if kind in ("decision", "router", "cartridge", "reward_head")
             else "interactive RL environments run on TRL rather than mlx-lm"
             if (tasks or managed_env is not None)
             else "multimodal image rows train through TRL's vision path rather than mlx-lm"
@@ -1055,6 +1088,15 @@ def compile_train(
                     raise ActuatorRefusal(f"In {spec}: {problem}. Nothing was written.")
 
     full = bool(getattr(args, "full_finetuning", False))
+    chosen_optim = chosen("training.optim")
+    custom_opt = get_custom_optimizer(chosen_optim if isinstance(chosen_optim, str) else None)
+    actgra_full = bool(custom_opt is not None and custom_opt.requires_full_weights)
+    if custom_opt is not None and kind not in custom_opt.supported_kinds:
+        supported = ", ".join(custom_opt.supported_kinds)
+        raise ActuatorRefusal(
+            f"--optim {custom_opt.name} supports {supported}, not {kind!r}. Leave out "
+            f"--optim {custom_opt.name} or choose a supported goal. Nothing was written."
+        )
     if full and kind == "circuit_breaker":
         raise ActuatorRefusal(
             "--full-finetuning cannot combine with --goal circuit-breaker: Circuit Breaker trains "
@@ -1210,13 +1252,14 @@ def compile_train(
         export_mode = explicit_export_mode or "merged"
     else:
         es_use_lora = False
-        use_lora = not full
-        export_mode = explicit_export_mode or "adapter"
-    if full:
+        use_lora = (not full) and (not actgra_full)
+        export_mode = explicit_export_mode or ("merged" if actgra_full else "adapter")
+    if full or actgra_full:
         # What cannot combine with full weights, refused before anything is written, naming the
         # switch: a 4-bit base or a LoRA setting, typed or composed by a named recipe (the
         # low-memory recipe's quantization: nf4), and an engine that trains LoRA alone; a model
         # stored in 4 bits once --model is read (below).
+        full_flag = "--full-finetuning" if full else f"--optim {custom_opt.name}"
         lora_typed = sorted(
             named.flag(key) for key in typed if key.startswith("lora.") or key == "lora_args"
         )
@@ -1228,21 +1271,21 @@ def compile_train(
                 else f"the named recipe {composed['quantization'][1]}'s quantization: {quantized}"
             )
             raise ActuatorRefusal(
-                f"--full-finetuning trains every weight of the model, and {source} holds the base "
+                f"{full_flag} trains every weight of the model, and {source} holds the base "
                 f"in 4 bits, where only a LoRA adapter trains. Leave out one of them. Nothing was "
                 f"written."
             )
         if lora_typed:
             raise ActuatorRefusal(
-                f"--full-finetuning trains every weight of the model, with no LoRA adapter, and "
+                f"{full_flag} trains every weight of the model, with no LoRA adapter, and "
                 f"you typed {', '.join(lora_typed)}, which set one up. Leave out one of them. "
                 f"Nothing was written."
             )
         if engine_typed in _FULL_LORA_ENGINES and not (kind == "es" and engine_typed == "mlx"):
             raise ActuatorRefusal(
-                f"--full-finetuning trains every weight of the model, and the {engine_typed} "
+                f"{full_flag} trains every weight of the model, and the {engine_typed} "
                 f"engine (--engine {engine_typed}) trains a LoRA adapter only. Leave out "
-                f"--engine {engine_typed}, or --full-finetuning. Nothing was written."
+                f"--engine {engine_typed}, or {full_flag}. Nothing was written."
             )
     lengths = [key for key in named.LENGTHS if key in typed]
     if len(lengths) > 1:
@@ -1613,6 +1656,8 @@ def compile_train(
                         if (kind == "es" and es_backend in ("torch", "vllm"))
                         else "--full-finetuning trains all weights; MLX trains LoRA only"
                         if (full and kind != "es")
+                        else f"--optim {custom_opt.name} trains full BF16 weights on CUDA; MLX trains LoRA only"
+                        if actgra_full
                         else None
                     ),
                     mac_lacks=mac_lacks,
@@ -1713,6 +1758,21 @@ def compile_train(
                 "control.preserve.project_conflicts=True: A-GEM gradient conflict projection requested via --agem"
             )
         defaults = training_defaults(kind, lora=use_lora, on_policy=on_policy)
+        if is_actgra_optimizer(chosen_optim if isinstance(chosen_optim, str) else None):
+            if kind == "sft":
+                defaults["training.learning_rate"] = (
+                    3e-6,
+                    "full-weight ActGRA SFT learning rate (scaled for projected-basis updates)",
+                )
+            elif kind in ("orpo", "dpo"):
+                defaults["training.learning_rate"] = (
+                    1e-6,
+                    f"full-weight ActGRA {kind.upper()} learning rate",
+                )
+            defaults.setdefault(
+                "training.gradient_checkpointing",
+                (True, "ActGRA low-memory full-weight training keeps activation memory bounded"),
+            )
         typed_trainer_args = typed.get("trainer_args") or {}
         for key, (value, why) in defaults.items():
             if key in typed:
@@ -1723,6 +1783,11 @@ def compile_train(
             comments.append(f"{key}={value}: default chosen because {why}")
         if full:
             comments.append(f"lora: not written: {FULL_FINETUNING_WHY}")
+        elif actgra_full:
+            comments.append(
+                f"lora: not written: --optim {custom_opt.name} trains all model weights with no "
+                "LoRA adapter"
+            )
         elif kind == "es" and not use_lora:
             comments.append(
                 "lora: not written: Evolution Strategies defaults to full-parameter updates "
@@ -1919,6 +1984,80 @@ def compile_train(
         _compile_epochs(
             document, comments, typed, mine, kind, rows, len(split_[1]["train"]), processes
         )
+        raw_max_cost = getattr(args, "max_cost_usd", None)
+        if raw_max_cost is not None:
+            if isinstance(raw_max_cost, bool) or float(raw_max_cost) <= 0.0:
+                raise ActuatorRefusal(
+                    f"--max-cost-usd must be a positive USD amount, got {raw_max_cost!r}. Nothing was written."
+                )
+            document.setdefault("budget", {})["max_cost_usd"] = float(raw_max_cost)
+            comments.append(
+                f"budget.max_cost_usd={float(raw_max_cost):g}: hard USD spend cap (--max-cost-usd)"
+            )
+        raw_gpu_hourly = getattr(args, "gpu_hourly_usd", None)
+        if raw_gpu_hourly is not None:
+            if isinstance(raw_gpu_hourly, bool) or float(raw_gpu_hourly) <= 0.0:
+                raise ActuatorRefusal(
+                    f"--gpu-hourly-usd must be a positive USD/hr rate, got {raw_gpu_hourly!r}. Nothing was written."
+                )
+            document.setdefault("budget", {})["gpu_hourly_usd"] = float(raw_gpu_hourly)
+            comments.append(
+                f"budget.gpu_hourly_usd={float(raw_gpu_hourly):g}: hourly GPU compute rate (--gpu-hourly-usd)"
+            )
+        raw_lr_mode = (
+            typed.get("training.lr_mode")
+            or getattr(args, "lr_mode", None)
+            or (document.get("training") or {}).get("lr_mode")
+        )
+        if raw_lr_mode is not None:
+            norm_lr_mode = str(raw_lr_mode).strip().lower()
+            if norm_lr_mode not in ("fixed", "auto"):
+                raise ActuatorRefusal(
+                    f"--lr-mode must be 'fixed' or 'auto', got {raw_lr_mode!r}. Nothing was written."
+                )
+            if norm_lr_mode == "auto":
+                from actuator.recipes.plan import compute_auto_lr, default_reference_batch
+
+                _put(document, "training.lr_mode", "auto")
+                if not any(c.startswith("training.lr_mode=") for c in comments):
+                    comments.append(
+                        "training.lr_mode=auto: opt-in automatic learning-rate scaling (--lr-mode auto)"
+                    )
+                if "training.learning_rate" not in typed:
+                    tr_doc = document.get("training") or {}
+                    lr_defaults = training_defaults(
+                        kind, lora=document.get("lora") is not None, on_policy=on_policy
+                    )
+                    per_dev_bs = int(
+                        tr_doc.get("per_device_train_batch_size")
+                        or lr_defaults["training.per_device_train_batch_size"][0]
+                    )
+                    grad_acc = int(
+                        tr_doc.get("gradient_accumulation_steps")
+                        or lr_defaults["training.gradient_accumulation_steps"][0]
+                    )
+                    eff_batch = max(1, per_dev_bs * grad_acc * max(1, int(processes)))
+                    ref_batch = default_reference_batch(
+                        kind,
+                        lora=document.get("lora") is not None,
+                        on_policy=on_policy,
+                    )
+                    auto_lr = compute_auto_lr(
+                        kind,
+                        eff_batch,
+                        lora=document.get("lora") is not None,
+                        on_policy=on_policy,
+                        reference_batch=ref_batch,
+                    )
+                    _put(document, "training.learning_rate", auto_lr)
+                    comments[:] = [
+                        c for c in comments if not c.startswith("training.learning_rate=")
+                    ]
+                    comments.append(
+                        f"training.learning_rate={auto_lr:g}: auto-scaled via "
+                        f"sqrt(effective_batch={eff_batch} / {ref_batch}) "
+                        f"(--lr-mode auto)"
+                    )
         if apple and engine != "mlx" and mps is not False:
             mps_dtype = "bfloat16" if kind == "es" else "float32"
             for key, value in (("training.device", "mps"), ("training.dtype", mps_dtype)):
@@ -2000,22 +2139,23 @@ def compile_train(
     if args.model:
         model = _model("model", args.model, model_notes, unpinned)
         gguf_arg = typed.get("gguf_file") or getattr(args, "gguf_file", None)
-        if full and is_gguf_source(model, gguf_arg):
+        full_flag = "--full-finetuning" if full else (f"--optim {custom_opt.name}" if actgra_full else "--full-finetuning")
+        if (full or actgra_full) and is_gguf_source(model, gguf_arg):
             raise ActuatorRefusal(
-                f"--full-finetuning trains every weight of the model, and {args.model} is a packed "
-                "GGUF model where only a LoRA adapter trains. Leave out --full-finetuning to train "
+                f"{full_flag} trains every weight of the model, and {args.model} is a packed "
+                f"GGUF model where only a LoRA adapter trains. Leave out {full_flag} to train "
                 "a LoRA adapter on it, or train a 16-bit HF checkpoint. Nothing was written."
             )
-        if (full or (kind == "es" and not use_lora)) and _stored_in_4bit(model, gguf_file=gguf_arg):  # before the run's own check, in the switch's words
-            if kind == "es" and not full:
+        if (full or actgra_full or (kind == "es" and not use_lora)) and _stored_in_4bit(model, gguf_file=gguf_arg):  # before the run's own check, in the switch's words
+            if kind == "es" and not (full or actgra_full):
                 raise ActuatorRefusal(
                     f"Full-parameter ES cannot perturb 4-bit quantized weights in place, and "
                     f"{args.model} is stored in 4 bits. Pass --es-lora to run LoRA ES on it, or "
                     f"train the model's 16-bit original. Nothing was written."
                 )
             raise ActuatorRefusal(
-                f"--full-finetuning trains every weight of the model, and {args.model} is stored "
-                f"in 4 bits, where only a LoRA adapter trains. Leave out --full-finetuning to "
+                f"{full_flag} trains every weight of the model, and {args.model} is stored "
+                f"in 4 bits, where only a LoRA adapter trains. Leave out {full_flag} to "
                 f"train an adapter on it, or train the model's 16-bit original. Nothing was "
                 f"written."
             )
@@ -2338,7 +2478,11 @@ def _engine(
                 and value not in (False, None, 0)
             )
             or (name == "training.offload_layers" and offload_layers_active(value))
+            or (name == "training.cpu_offload_activations" and value is True)
             or (name == "training.engram_offload" and value not in (None, "none"))
+            or (name == "training.vllm_weight_sharing" and vllm_weight_sharing_active(value))
+            or (name == "training.optim" and is_custom_optimizer(value))
+            or (name in ("training.actgra_rank", "training.actgra_remainder_bits") and value is not None)
             or (name == "training.gguf_packed" and value is True)
             or (name == "gguf_file" and bool(value))
             or (name in ("trainer_args", "lora_args", "model_args") and value)
@@ -2502,7 +2646,10 @@ def _put_named(
         ("training.use_vllm", "vLLM generation"),
     ):
         taken = _not_taken_by(document, kind, engine, key) is None
-        asked = key == "training.use_vllm" and "training.vllm_mode" in typed
+        asked = key == "training.use_vllm" and (
+            "training.vllm_mode" in typed
+            or vllm_weight_sharing_active(typed.get("training.vllm_weight_sharing"))
+        )
         if composed.get(key, (False,))[0] and key not in typed and taken and not asked:
             why_not = available[key]()
             if why_not:
@@ -2535,6 +2682,25 @@ def _put_named(
         _put(document, key, value)
         reason = "switched off" if off else named.summary(key)
         comments.append(f"{key}={value}: {_as_typed(key, value)}: {reason}")
+    if (
+        vllm_weight_sharing_active(typed.get("training.vllm_weight_sharing"))
+        and "training.use_vllm" not in typed
+        and not document.get("training", {}).get("use_vllm")
+        and _not_taken_by(document, kind, engine, "training.use_vllm", True) is None
+    ):
+        _put(document, "training.use_vllm", True)
+        comments.append(
+            f"training.use_vllm=True: enabled by --vllm-weight-sharing "
+            f"{typed['training.vllm_weight_sharing']}"
+        )
+    if (
+        typed.get("training.vllm_mode") == "sequential"
+        and "training.use_vllm" not in typed
+        and not document.get("training", {}).get("use_vllm")
+        and _not_taken_by(document, kind, engine, "training.use_vllm", True) is None
+    ):
+        _put(document, "training.use_vllm", True)
+        comments.append("training.use_vllm=True: enabled by --vllm-mode sequential")
     engine_args = document.get("engine_args", {})
     if (
         engine == "actuator"
@@ -2619,7 +2785,11 @@ def _fit_vllm(
     share of the GPU its engine gives vLLM (:func:`actuator.recipes.hardware.vllm_fits`);
     typed, or asked for by a typed ``--vllm-mode``, it is written as typed."""
     training = document.get("training", {})
-    if not training.get("use_vllm") or {"training.use_vllm", "training.vllm_mode"} & set(typed):
+    if (
+        not training.get("use_vllm")
+        or {"training.use_vllm", "training.vllm_mode"} & set(typed)
+        or typed.get("training.vllm_weight_sharing") in ("shared", "sleep")
+    ):
         return
     why_not = hardware.vllm_fits(machine, document, processes=gpus)
     if why_not:
@@ -2846,8 +3016,6 @@ def _fit_memory(
     if not cards or None in cards:
         return
     card = int(min(cards) * memory.GIB)
-    vllm, whose = hardware.colocated_share(document)
-    room = int(card * (1 - vllm))
     recipe = parse_recipe(
         {**document, "report": str(out), "budget": {"steps": 1}},
         source=str(out / RECIPE_FILENAME),
@@ -2857,6 +3025,9 @@ def _fit_memory(
         config = memory.read_config(
             str(document["model"]), gguf_file=document.get("gguf_file")
         )
+        # Pass the loaded model config so vllm_weight_sharing: auto resolves against real traits.
+        vllm, whose = hardware.colocated_share(document, config=config)
+        room = int(card * (1 - vllm))
         # A checkpoint stored in 4 bits reads its own quantization (no second one is written).
         s = memory.as_loaded(config, memory.settings_of(recipe, strict_eval=strict_eval))
         # The estimate raises Unavailable only from the model's config and its count, which this
@@ -3004,11 +3175,20 @@ def _fit_memory(
             or training.get("fp8_training") is not None
         ):
             return  # typed, written, QAT/FP8-training, or stored in 4 bits: never add a 4-bit base
-        served = training.get("vllm_mode") in ("server", "async")
+        from actuator.adapters.trl.vllm_placement import (
+            is_dedicated_vllm_server,
+            is_sequential_vllm,
+        )
+
+        served = is_dedicated_vllm_server(training.get("vllm_mode"), use_vllm=True)
+        sequential = is_sequential_vllm(training.get("vllm_mode"), use_vllm=True)
         cannot = (
             training.get("use_vllm")
             and memory.bitsandbytes_4bit(config, "nf4")  # not a checkpoint stored in MXFP4
-            and hardware.vllm_4bit_unavailable(server=served)
+            and hardware.vllm_4bit_unavailable(
+                server=(served or sequential),
+                disk_lora_sync=(sequential and document.get("lora") is not None),
+            )
         )
         if cannot:  # vLLM's copy cannot be held in 4 bits here (hardware.vllm_fits)
             asked = {"training.use_vllm", "training.vllm_mode"} & set(typed)
@@ -3335,7 +3515,11 @@ def _synthesize_harness_pipeline(
             "guard": bool(guard),
             "switch_patience_steps": 20,
             "weight_steps_per_cycle": steps_per_cycle,
-            "harness_rollout_budget_per_cycle": 80,
+            "harness_rollout_budget_per_cycle": 280,
+            "k_dev_attempts": 2,
+            "baseline_noise_repeats": 2,
+            "max_dev_tasks": 20,
+            "max_wall_seconds": 3600,
             "evaluate_interaction_grid": True,
             # The model trained alone on the same rollout budget, as the catalog's
             # harness/coopt-alternating runs it: the only comparison the verdict reports a
@@ -3498,7 +3682,11 @@ def _synthesize_harness_pipeline(
             "harness": harness,
             "weights_frozen": True,
             "max_iterations": 6,
-            "rollout_budget": 120,
+            "rollout_budget": 280,
+            "k_dev_attempts": 2,
+            "baseline_noise_repeats": 2,
+            "max_dev_tasks": 20,
+            "max_wall_seconds": 3600,
             "semantic_floor": True,
             "guard": bool(guard),
             "sandbox": sandbox,
@@ -3959,7 +4147,12 @@ def _not_taken_by(
             and value not in (None, False, 0)
         )
         or (field == "offload_layers" and offload_layers_active(value))
+        or (field == "cpu_offload_activations" and value is True)
         or (field == "engram_offload" and value not in (None, "none"))
+        or (field == "vllm_weight_sharing" and vllm_weight_sharing_active(value))
+        or (field == "rollout_kv_cache" and rollout_kv_cache_mode(value) is not None)
+        or (field == "optim" and is_custom_optimizer(value))
+        or (field in ("actgra_rank", "actgra_remainder_bits") and value is not None)
         or (field == "gguf_packed" and value is True)
         or (key == "gguf_file" and bool(value))
     ):
@@ -3979,8 +4172,14 @@ def _not_taken_by(
     if key == "training.packing":
         return None if kind == "sft" else kind
     on_policy = document.get("training", {}).get("distill_on_policy")
-    if kind == "distill" and field in ("use_vllm", "vllm_mode") and not on_policy:
+    if kind == "distill" and field in ("use_vllm", "vllm_mode", "vllm_weight_sharing") and not on_policy:
         return "distillation without training.distill_on_policy"
+    if (
+        field in ("use_vllm", "vllm_mode", "vllm_weight_sharing")
+        and (document.get("training") or {}).get("gguf_packed") is not False
+        and is_gguf_source(str(document.get("model", "")), document.get("gguf_file"))
+    ):
+        return "a packed GGUF model (vLLM cannot sync packed GGUF weights)"
     if kind == "distill" and field == "activation_offloading" and on_policy:
         return "on-policy distillation (DistillationConfig has no activation_offloading)"
     kinds = TOGGLE_KINDS.get(field)

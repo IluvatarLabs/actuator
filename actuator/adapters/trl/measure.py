@@ -307,6 +307,16 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
         batch = 1  # lm-eval's Transformers backend's default (module docstring)
     if batch is not None:
         profile = replace(profile, batch_size=batch)
+    raw_kv_cache = spec.get("kv_cache")
+    kv_cache_mode: str | None = None
+    if raw_kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_cache_mode = normalize_kv_cache_mode(raw_kv_cache)
+    elif declared is not None and declared.kv_cache is not None:
+        kv_cache_mode = declared.kv_cache
+    if kv_cache_mode is not None:
+        profile = replace(profile, kv_cache=kv_cache_mode)
     result: dict[str, Any] = {
         "completions": generate_with(model, tokenizer, packs, profile=profile) if packs else {},
         "numerics": [reading.device, reading.dtype],
@@ -315,6 +325,7 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
         "heldout": None,
         "lm_eval": {},
         **({"digest": identity} if identity is not None else {}),
+        **({"kv_cache": kv_cache_mode} if kv_cache_mode is not None else {}),
     }
     if kl:
         result["kl"] = {
@@ -326,8 +337,13 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
         }
     if heldout is not None:
         result["heldout"] = _heldout(
-            model, tokenizer, heldout, profile.batch, device,
+            model,
+            tokenizer,
+            heldout,
+            profile.batch,
+            device,
             processor=encoder if images else None,
+            kv_cache=kv_cache_mode,
         )
     vllm = declared is not None and declared.vllm
     loaded = None if vllm else (model, tokenizer)
@@ -721,6 +737,7 @@ def _heldout(
     device: str,
     *,
     processor: Any = None,
+    kv_cache: str | None = None,
 ) -> dict:
     """One model on the held-out rows (:mod:`actuator.eval.heldout`): ``nll`` and ``margin``
     teacher-forced, each sequence cut from its prompt's start (:func:`_answer_kept`) to the plan's
@@ -816,6 +833,7 @@ def _heldout(
                 device=device,
                 sampled=sampled,
                 processor=processor,
+                kv_cache=kv_cache,
             )
         except torch.cuda.OutOfMemoryError:
             if gen_batch <= batch:
@@ -830,6 +848,7 @@ def _heldout(
                 device=device,
                 sampled=sampled,
                 processor=processor,
+                kv_cache=kv_cache,
             )
         return texts, eos_flags
 
@@ -839,10 +858,17 @@ def _heldout(
             [row for row in rows for _ in range(samples)], sampled=samples > 1
         )
         ids = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in completions]
+        finish_reasons = ["stop" if stopped else "length" for stopped in eos_flags]
+        truncated = [not stopped for stopped in eos_flags]
+        group_ids = [row_idx for row_idx in range(len(rows)) for _ in range(samples)]
         return {
             "metric": metric,
             "completions": completions,
             "completion_ids": ids,
+            "completions_eos": list(eos_flags),
+            "finish_reasons": finish_reasons,
+            "truncated": truncated,
+            "group_ids": group_ids,
             "answers": completions[: len(shown) * samples : samples],
             "answers_eos": eos_flags[: len(shown) * samples : samples],
             "samples": samples,
@@ -1085,20 +1111,22 @@ def _lm_eval(
     return {"items": item_scores(report, task), "digest": item_digest(report, task)}
 
 
-def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> list[float]:
+def grade(
+    reward: str,
+    plan: Mapping[str, Any],
+    measured: Mapping[str, Any],
+    *,
+    nan_on_unscored: bool = False,
+) -> list[float]:
     """The recipe's reward (``transform.reward``, ``probes.reward.reward_functions``) on the
     greedy completion of each of ``plan``'s prompt-only rows, called as TRL 1.14.2's GRPO
     trainer calls its reward functions (``grpo_trainer.py:1674-1732``): the prompts, the
     completions (chat turns for a chat prompt), their token ids and every other column as
     keyword lists; the functions' weighted sum per row, a ``None`` reward adding nothing
-    (TRL's ``nansum``). The rows in the form the measurement asked them in, the form training
-    gave the functions: the gate's as the plan holds them (:func:`_heldout`); with ``measured
-    ["chat"]``, a text prompt first put in TRL's conversational form, for answers asked through
-    the chat template (``actuator data generate``); the columns from every row, a row without
-    one holding ``None``, as the training dataset's columns are (``appliance._dataset``, TRL's
-    tool-calling form); the rows reach
-    ``reward_functions`` as they are, a list, so no Arrow typing fills a field's missing keys
-    or raises on its types.
+    (TRL's ``nansum``). When ``nan_on_unscored=True``, rows where every reward function
+    returned ``None`` or non-finite become ``float("nan")`` rather than ``0.0``. Runtime
+    ``group_ids``, ``finish_reasons``, ``truncated``, ``answer_judge``, and ``trainer_state``
+    from ``measured`` strictly override dataset columns of the same name.
 
     Run in the training process on both models' measured completions, so the untouched and
     the trained model are graded by the same functions, the reference cache holds model
@@ -1117,6 +1145,8 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
     from actuator.probes.reward import reward_functions
 
     rows = [dict(row) for row in plan["rows"]]
+    if not rows:
+        return []
     if measured.get("chat"):
         from actuator.data.rows import conversational
 
@@ -1126,21 +1156,83 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
     completions: list[Any] = list(measured["completions"])
     if is_conversational({"prompt": prompts[0]}):
         completions = [[{"role": "assistant", "content": text}] for text in completions]
+    reserved_runtime = frozenset(
+        {
+            "prompt",
+            "prompts",
+            "completion",
+            "completions",
+            "completion_ids",
+            "group_id",
+            "group_ids",
+            "finish_reason",
+            "finish_reasons",
+            "truncated",
+            "answer_judge",
+            "trainer_state",
+        }
+    )
     columns = {
         key: [row.get(key) for row in rows]
         for key in dict.fromkeys(key for row in rows for key in row)
-        if key not in ("prompt", "completion", "completion_ids")
+        if key not in reserved_runtime
     }
+    runtime_ctx: dict[str, Any] = {
+        "completion_ids": measured["completion_ids"],
+        "trainer_state": measured.get("trainer_state") or TrainerState(),
+        "log_extra": lambda *args, **kwargs: None,
+        "log_metric": lambda *args, **kwargs: None,
+    }
+    if measured.get("answer_judge") is not None:
+        runtime_ctx["answer_judge"] = measured["answer_judge"]
+    if measured.get("group_ids") is not None:
+        gids = list(measured["group_ids"])
+    else:
+        samples_val = max(1, int(measured.get("samples") or plan.get("samples") or 1))
+        gids = [idx // samples_val for idx in range(len(rows))]
+    runtime_ctx["group_ids"] = gids
+    runtime_ctx["group_id"] = gids
+    if measured.get("finish_reasons") is not None:
+        runtime_ctx["finish_reasons"] = measured["finish_reasons"]
+        runtime_ctx["finish_reason"] = measured["finish_reasons"]
+    elif measured.get("completions_eos") is not None:
+        derived_reasons = [
+            "stop" if stopped else "length" for stopped in measured["completions_eos"]
+        ]
+        runtime_ctx["finish_reasons"] = derived_reasons
+        runtime_ctx["finish_reason"] = derived_reasons
+    if measured.get("truncated") is not None:
+        runtime_ctx["truncated"] = measured["truncated"]
+    elif "finish_reasons" in runtime_ctx:
+        runtime_ctx["truncated"] = [
+            str(reason or "").strip().lower() == "length"
+            for reason in runtime_ctx["finish_reasons"]
+        ]
+    elif measured.get("completions_eos") is not None:
+        runtime_ctx["truncated"] = [not bool(stopped) for stopped in measured["completions_eos"]]
+
     totals = [0.0] * len(rows)
+    valid_counts = [0] * len(rows)
     for func, weight in zip(funcs, weights or [1.0] * len(funcs), strict=True):
+        call_kwargs: dict[str, Any] = dict(columns)
+        try:
+            sig = inspect.signature(func)
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            for key, val in runtime_ctx.items():
+                if accepts_kwargs or key in sig.parameters:
+                    call_kwargs[key] = val
+                else:
+                    call_kwargs.pop(key, None)
+            if not accepts_kwargs:
+                call_kwargs = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            call_kwargs.update(runtime_ctx)
         scores = func(
             prompts=prompts,
             completions=completions,
-            completion_ids=measured["completion_ids"],
-            trainer_state=TrainerState(),
-            log_extra=lambda *args, **kwargs: None,
-            log_metric=lambda *args, **kwargs: None,
-            **columns,
+            **call_kwargs,
         )
         if inspect.isawaitable(scores):  # TRL also takes async reward functions
             scores = asyncio.run(scores)
@@ -1151,6 +1243,12 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
             if not math.isfinite(numeric):
                 continue
             totals[index] += float(weight) * numeric
+            valid_counts[index] += 1
+    if nan_on_unscored:
+        return [
+            totals[i] if valid_counts[i] > 0 else float("nan")
+            for i in range(len(rows))
+        ]
     return totals
 
 
@@ -1792,12 +1890,19 @@ def _greedy_detailed(
     device: Any,
     sampled: bool = False,
     processor: Any = None,
+    kv_cache: str | None = None,
 ) -> tuple[list[str], list[bool], dict[str, Any]]:
     """Greedy (or GRPO-sampled) completions plus per-example EOS termination flags."""
     import torch
     from transformers import GenerationConfig
 
     from actuator.adapters.inference.transformers import GRPO_SAMPLING
+
+    kv_mode: str | None = None
+    if kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+        kv_mode = normalize_kv_cache_mode(kv_cache)
 
     eos_raw = getattr(tokenizer, "eos_token_id", None)
     eos_ids = _eos_token_ids(model, tokenizer)
@@ -1815,15 +1920,72 @@ def _greedy_detailed(
     if sampled:
         settings.update(GRPO_SAMPLING)
     config = GenerationConfig(**settings)
+    if kv_mode is not None:
+        config.cache_implementation = None
+        if hasattr(config, "cache_config"):
+            config.cache_config = None
+        config.use_cache = True
     context = _context(model)
     texts: list[str] = []
     eos_stopped: list[bool] = []
-    with torch.no_grad():
-        for start in range(0, len(rows), 1 if processor is not None else batch_size):
-            if processor is not None:  # one row, its images in the layout its processor makes
-                inputs = _asked(processor, rows[start]).to(device)
-                width = inputs["input_ids"].shape[1]
+    prev_attn: str | None = None
+    attn_swapped = False
+    cache_kw = "past_key_values"
+    if kv_mode is not None:
+        from actuator.adapters.inference.kv_cache import (
+            CompressedKVCache,
+            cache_generate_kwarg,
+            enable_compressed_kv_attention,
+            partition_equal_length_groups,
+            restore_attn_implementation,
+        )
+
+        prev_attn = enable_compressed_kv_attention(model)
+        attn_swapped = True
+        cache_kw = cache_generate_kwarg(model)
+
+    def _decode_generated(seq_list: Sequence[list[int]]) -> tuple[list[str], list[bool]]:
+        out_t: list[str] = []
+        out_e: list[bool] = []
+        for ids in seq_list:
+            stop_at = next((idx for idx, tok in enumerate(ids) if tok in eos_ids), None)
+            if stop_at is not None:
+                ids = ids[:stop_at]
+                out_e.append(True)
             else:
+                out_e.append(False)
+            out_t.append(tokenizer.decode(ids, skip_special_tokens=True))
+        return out_t, out_e
+
+    try:
+        with torch.no_grad():
+            for start in range(0, len(rows), 1 if processor is not None else batch_size):
+                chunk_rows = rows[start : start + (1 if processor is not None else batch_size)]
+                if processor is not None:  # one row, its images in the layout its processor makes
+                    inputs = _asked(processor, chunk_rows[0]).to(device)
+                    width = inputs["input_ids"].shape[1]
+                    room = (
+                        int(min(max_new_tokens, context - width))
+                        if context != float("inf")
+                        else max_new_tokens
+                    )
+                    config.max_new_tokens = room
+                    extra_gen: dict[str, Any] = {}
+                    if kv_mode is not None:
+                        extra_gen[cache_kw] = CompressedKVCache(mode=kv_mode, model=model)
+                        extra_gen["cache_implementation"] = None
+                    generated = (
+                        model.generate(**inputs, generation_config=config, **extra_gen)[
+                            :, width:
+                        ].tolist()
+                        if room > 0
+                        else [[]]
+                    )
+                    c_texts, c_eos = _decode_generated(generated)
+                    texts.extend(c_texts)
+                    eos_stopped.extend(c_eos)
+                    continue
+
                 prompts = [
                     _rendered(
                         tokenizer,
@@ -1834,8 +1996,42 @@ def _greedy_detailed(
                     )
                     if isinstance(row["prompt"], list)
                     else tokenizer(row["prompt"])["input_ids"]
-                    for row in rows[start : start + batch_size]
+                    for row in chunk_rows
                 ]
+                if kv_mode is not None:
+                    groups = partition_equal_length_groups(prompts, by_identity=False)
+                    batch_texts: list[str] = [""] * len(prompts)
+                    batch_eos: list[bool] = [False] * len(prompts)
+                    for idxs in groups:
+                        width = len(prompts[idxs[0]])
+                        room = (
+                            int(min(max_new_tokens, context - width))
+                            if context != float("inf")
+                            else max_new_tokens
+                        )
+                        if room <= 0:
+                            continue
+                        config.max_new_tokens = room
+                        group_ids = torch.tensor(
+                            [prompts[i] for i in idxs], dtype=torch.long, device=device
+                        )
+                        group_mask = torch.ones_like(group_ids)
+                        kv_obj = CompressedKVCache(mode=kv_mode, model=model)
+                        generated = model.generate(
+                            input_ids=group_ids,
+                            attention_mask=group_mask,
+                            generation_config=config,
+                            cache_implementation=None,
+                            **{cache_kw: kv_obj},
+                        )[:, width:].tolist()
+                        g_texts, g_eos = _decode_generated(generated)
+                        for local_i, orig_i in enumerate(idxs):
+                            batch_texts[orig_i] = g_texts[local_i]
+                            batch_eos[orig_i] = g_eos[local_i]
+                    texts.extend(batch_texts)
+                    eos_stopped.extend(batch_eos)
+                    continue
+
                 width = max(len(ids) for ids in prompts)
                 input_ids = torch.full((len(prompts), width), pad, dtype=torch.long)
                 attention = torch.zeros((len(prompts), width), dtype=torch.long)
@@ -1843,30 +2039,37 @@ def _greedy_detailed(
                     input_ids[i, width - len(ids) :] = torch.tensor(ids)
                     attention[i, width - len(ids) :] = 1
                 inputs = {"input_ids": input_ids.to(device), "attention_mask": attention.to(device)}
-            room = int(min(max_new_tokens, context - width)) if context != float("inf") else max_new_tokens
-            if room < max_new_tokens and len(inputs["input_ids"]) > 1:  # each by its own prompt
-                for row in rows[start : start + batch_size]:
-                    alone, alone_eos, _ = _greedy_detailed(
-                        model, tokenizer, [row], max_new_tokens=max_new_tokens, batch_size=1,
-                        device=device, sampled=sampled,
-                    )
-                    texts.extend(alone)
-                    eos_stopped.extend(alone_eos)
-                continue
-            config.max_new_tokens = room
-            generated = (
-                model.generate(**inputs, generation_config=config)[:, width:].tolist()
-                if room > 0
-                else [[]]  # the prompt fills the context: an empty answer
-            )
-            for ids in generated:
-                stop_at = next((idx for idx, tok in enumerate(ids) if tok in eos_ids), None)
-                if stop_at is not None:
-                    ids = ids[:stop_at]
-                    eos_stopped.append(True)
-                else:
-                    eos_stopped.append(False)
-                texts.append(tokenizer.decode(ids, skip_special_tokens=True))
+                room = (
+                    int(min(max_new_tokens, context - width))
+                    if context != float("inf")
+                    else max_new_tokens
+                )
+                if room < max_new_tokens and len(inputs["input_ids"]) > 1:  # each by its own prompt
+                    for row in chunk_rows:
+                        alone, alone_eos, _ = _greedy_detailed(
+                            model,
+                            tokenizer,
+                            [row],
+                            max_new_tokens=max_new_tokens,
+                            batch_size=1,
+                            device=device,
+                            sampled=sampled,
+                        )
+                        texts.extend(alone)
+                        eos_stopped.extend(alone_eos)
+                    continue
+                config.max_new_tokens = room
+                generated = (
+                    model.generate(**inputs, generation_config=config)[:, width:].tolist()
+                    if room > 0
+                    else [[]]  # the prompt fills the context: an empty answer
+                )
+                c_texts, c_eos = _decode_generated(generated)
+                texts.extend(c_texts)
+                eos_stopped.extend(c_eos)
+    finally:
+        if attn_swapped:
+            restore_attn_implementation(model, prev_attn)
     return texts, eos_stopped, settings
 
 
@@ -2026,6 +2229,7 @@ def generate_in_process(
     sampled: bool = False,
     processor: Any = None,
     device: str | None = None,
+    kv_cache: str | None = None,
 ) -> tuple[list[str], list[bool]]:
     """Run greedy (or sampled) generation on an already-loaded model in-process.
 
@@ -2048,6 +2252,7 @@ def generate_in_process(
             device=target_device,
             sampled=sampled,
             processor=processor,
+            kv_cache=kv_cache,
         )
     return texts, eos_stopped
 

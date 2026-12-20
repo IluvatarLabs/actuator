@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (86 total across 10 categories: 64 training, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines) across **33M to 70B+** models, single consumer GPUs (including 8–16 GB packed-GGUF 3-tier streaming), multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (89 total across 10 categories: 67 training, decision/router specialist, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines) across **33M to 70B+** models, single consumer GPUs (including 8–16 GB packed-GGUF 3-tier streaming), multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -41,6 +41,8 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [continued-pretraining.yaml](sft/continued-pretraining.yaml) | `Qwen/Qwen3-4B` | Your field's raw text, every word trained (4-bit QLoRA + word tables) | 16 GB | RTX 4080 / RTX 3090 / 24 GB L4 |
 | [qwen4-35b-gguf-8gb.yaml](sft/qwen4-35b-gguf-8gb.yaml) | Packed GGUF (`Qwen4-35B-A3B` Q4_K) | Direct packed-GGUF LoRA + 3-tier layer streaming + `lora-gguf` export | 8 GB | RTX 3060 / RTX 4060 / 8 GB GPU + 48 GB RAM |
 | [deepseek-v4.1-flash-gguf-16gb.yaml](sft/deepseek-v4.1-flash-gguf-16gb.yaml) | Packed GGUF (`DeepSeek-V4.1-Flash` IQ1_M) | Direct packed-GGUF LoRA + 3-tier RAM/NVMe streaming + SSD Engram | 16 GB | 16 GB GPU + 96 GB RAM + NVMe SSD |
+| [support-ticket-triage-decision.yaml](sft/support-ticket-triage-decision.yaml) | `Qwen/Qwen3-0.6B` | Calibrated `decision` classifier head | 4 GB | 1× 4 GB+ CUDA GPU, Apple Silicon, or CPU |
+| [cost-quality-model-router.yaml](sft/cost-quality-model-router.yaml) | `Qwen/Qwen3-0.6B` | Calibrated `router` head (cost-quality Pareto sweep) | 4 GB | 1× 4 GB+ CUDA GPU, Apple Silicon, or CPU |
 
 ## Vision-Language Fine-Tuning (`vision/`)
 
@@ -118,6 +120,7 @@ template until a held-out run shows it beats the catalog recipe.
 | [topic-abliterate-protected.yaml](safety/topic-abliterate-protected.yaml) | `Qwen/Qwen3-8B` | `--mode topic --protect` | 24 GB | Removes refusals on a user-defined topic while protecting another (16-bit surgery + KL healing) |
 | [company-policy-alignment.yaml](safety/company-policy-alignment.yaml) | `Qwen/Qwen3-8B` | Policy SFT + DPO + behavioral audit | 16 GB | Domain policy alignment with separated Performance & Behavior gates |
 | [spellbreaker-reasoning-uncensor.yaml](safety/spellbreaker-reasoning-uncensor.yaml) | `Qwen/Qwen3-4B` | `--method spellbreaker` | 16 GB | Reasoning-model uncensoring via attention-only LoRA, benign null-space projection, and symmetric post-`</think>` Zero-SFT Bounded-IPO + Forward-KL |
+| [prompt-injection-decision.yaml](safety/prompt-injection-decision.yaml) | `Qwen/Qwen3-0.6B` | Calibrated `decision` classifier (`noul` + `choice`) | 4 GB | Low-latency prompt-injection detection and attack-category classification with temperature calibration and clustered Ship-Gate (1× 4 GB+ CUDA GPU, Apple Silicon, or CPU) |
 
 ## Scientific AI (`science/`)
 

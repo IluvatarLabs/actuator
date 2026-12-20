@@ -44,6 +44,7 @@ from actuator.harness.semantic_floor import (
 
 __all__ = [
     "AblationStepRecord",
+    "CompleteTaskTokenAccount",
     "EdgAblationReport",
     "EdgConfig",
     "ScaffoldingSection",
@@ -54,6 +55,106 @@ __all__ = [
 _HEADING_RE = re.compile(r"(?m)^#{1,6}\s+.+$")
 _STRUCTURED_SUFFIXES = frozenset({".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"})
 _EPS = 1e-12
+
+
+@dataclass
+class CompleteTaskTokenAccount:
+    """Complete-Task Token Accounting across authorship, selection, retries, cached input, and failures.
+
+    Ensures harness and co-optimization comparisons report all token spend honestly
+    rather than counting only winning-path completion tokens.
+    """
+
+    authorship_tokens: int = 0
+    selection_tokens: int = 0
+    retry_tokens: int = 0
+    cached_input_tokens: int = 0
+    failure_tokens: int = 0
+    weight_train_tokens: int = 0
+    completed_tasks: int = 0
+
+    def record(
+        self,
+        *,
+        authorship: int = 0,
+        selection: int = 0,
+        retries: int = 0,
+        cached_input: int = 0,
+        failures: int = 0,
+        weight_train: int = 0,
+        completed_tasks: int = 0,
+    ) -> None:
+        for name, val in (
+            ("authorship", authorship),
+            ("selection", selection),
+            ("retries", retries),
+            ("cached_input", cached_input),
+            ("failures", failures),
+            ("weight_train", weight_train),
+            ("completed_tasks", completed_tasks),
+        ):
+            if int(val) < 0:
+                raise ValueError(f"{name} increment must be non-negative, got {val!r}")
+        self.authorship_tokens += int(authorship)
+        self.selection_tokens += int(selection)
+        self.retry_tokens += int(retries)
+        self.cached_input_tokens += int(cached_input)
+        self.failure_tokens += int(failures)
+        self.weight_train_tokens += int(weight_train)
+        self.completed_tasks += int(completed_tasks)
+
+    def merge(self, other: CompleteTaskTokenAccount | Mapping[str, Any]) -> None:
+        if isinstance(other, Mapping):
+            self.record(
+                authorship=int(other.get("authorship_tokens", 0) or 0),
+                selection=int(other.get("selection_tokens", 0) or 0),
+                retries=int(other.get("retry_tokens", 0) or 0),
+                cached_input=int(other.get("cached_input_tokens", 0) or 0),
+                failures=int(other.get("failure_tokens", 0) or 0),
+                weight_train=int(other.get("weight_train_tokens", 0) or 0),
+                completed_tasks=int(other.get("completed_tasks", 0) or 0),
+            )
+        else:
+            self.record(
+                authorship=other.authorship_tokens,
+                selection=other.selection_tokens,
+                retries=other.retry_tokens,
+                cached_input=other.cached_input_tokens,
+                failures=other.failure_tokens,
+                weight_train=other.weight_train_tokens,
+                completed_tasks=other.completed_tasks,
+            )
+
+    @property
+    def total_tokens(self) -> int:
+        return (
+            self.authorship_tokens
+            + self.selection_tokens
+            + self.retry_tokens
+            + self.cached_input_tokens
+            + self.failure_tokens
+            + self.weight_train_tokens
+        )
+
+    @property
+    def tokens_per_completed_task(self) -> float | None:
+        if self.completed_tasks <= 0:
+            return None
+        return self.total_tokens / self.completed_tasks
+
+    def to_dict(self) -> dict[str, Any]:
+        tpt = self.tokens_per_completed_task
+        return {
+            "authorship_tokens": self.authorship_tokens,
+            "selection_tokens": self.selection_tokens,
+            "retry_tokens": self.retry_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "failure_tokens": self.failure_tokens,
+            "weight_train_tokens": self.weight_train_tokens,
+            "total_tokens": self.total_tokens,
+            "completed_tasks": self.completed_tasks,
+            "tokens_per_completed_task": None if tpt is None else round(tpt, 3),
+        }
 
 
 @dataclass(frozen=True)

@@ -143,10 +143,10 @@ def load_trace_records(input_path: str | Path) -> list[dict[str, Any]]:
             else:
                 raise DataRefusal(f"{file}: expected a JSON object or array of trace objects")
         else:
-            for lineno, raw_line in enumerate(text.split("\n"), start=1):
+            from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+            for lineno, raw_line in iter_jsonl_lines_numbered(text):
                 line = raw_line.strip()
-                if not line:
-                    continue
                 try:
                     parsed = json.loads(line)
                 except ValueError as exc:

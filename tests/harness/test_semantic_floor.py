@@ -861,3 +861,475 @@ def test_empty_split_raises_refusal_and_local_reflector_clamps_max_tokens(tmp_pa
         srv.shutdown()
         srv.server_close()
 
+
+def test_refine_harness_pre_spend_budget_refusal_and_max_dev_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.stages import StepSpec
+
+    # Invalid max_dev_tasks and boolean numeric knobs rejected at both RefineConfig and StepSpec layers.
+    for bad in (0, -3, True, False):
+        with pytest.raises(ValueError, match="max_dev_tasks"):
+            RefineConfig(max_dev_tasks=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_dev_tasks"):
+            StepSpec(id="ref", kind="harness_refine", config={"max_dev_tasks": bad})
+
+    for knob in ("k_dev_attempts", "k_train_attempts", "baseline_noise_repeats", "max_rollout_calls"):
+        with pytest.raises(ValueError, match=knob):
+            RefineConfig(**{knob: True})  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=knob):
+            StepSpec(id="ref", kind="harness_refine", config={knob: True})
+    for bad_wall in (True, False, 0.0, -5.0):
+        with pytest.raises(ValueError, match="max_wall_seconds"):
+            RefineConfig(max_wall_seconds=bad_wall)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_wall_seconds"):
+            StepSpec(id="ref", kind="harness_refine", config={"max_wall_seconds": bad_wall})
+    with pytest.raises(ValueError, match="rollout_budget"):
+        StepSpec(id="ref", kind="harness_refine", config={"rollout_budget": True})
+    with pytest.raises(ValueError, match="harness_rollout_budget_per_cycle"):
+        StepSpec(id="co", kind="coopt", config={"harness_rollout_budget_per_cycle": False})
+
+    # skillopt_sleep does not support max_dev_tasks and rejects it as unknown.
+    with pytest.raises(ValueError, match="unknown config key.*max_dev_tasks"):
+        StepSpec(id="sleep", kind="skillopt_sleep", config={"max_dev_tasks": 10})
+
+    _editable, _floor, surface = _make_surface_dirs(tmp_path)
+    train_ids = tuple(f"train_{i:02d}" for i in range(1, 5))
+    dev_ids_10 = tuple(f"dev_{i:02d}" for i in range(1, 11))
+    dev_ids_6 = dev_ids_10[:6]
+    test_ids = tuple(f"test_{i:02d}" for i in range(1, 4))
+
+    def _split_for(devs: tuple[str, ...]) -> QualifiedTaskSplit:
+        return QualifiedTaskSplit(
+            dataset="unit-budget",
+            harness_name="pi",
+            base_model="Qwen/Qwen3-4B",
+            train_ids=train_ids,
+            dev_ids=devs,
+            test_ids=test_ids,
+            all_fail_ids=(),
+            all_pass_ids=(),
+            family_map={
+                tid: f"fam_{tid}" for tid in (*train_ids, *devs, *test_ids)
+            },
+            median_passing_tool_calls={},
+            split_digests={"train": "tr", "dev": "dv", "test": "ts"},
+            mde=MDEEstimate(len(test_ids), 2, 0.25, 0.1, 2, True, "ok"),
+        )
+
+    all_ids = (*train_ids, *dev_ids_10, *test_ids)
+    task_dirs = {tid: tmp_path / "tasks" / tid for tid in all_ids}
+    target = HarnessTarget(name="pi", dataset="unit-budget", model="Qwen/Qwen3-4B")
+
+    floor_calls = 0
+
+    def _counting_floor(_dir: Path) -> tuple[list[Any], float]:
+        nonlocal floor_calls
+        floor_calls += 1
+        return _make_clean_controls(), 0.01
+
+    guard = SemanticFloorGuard(surface, _counting_floor)
+
+    seen_dev_runs: list[str] = []
+    rollout_count = 0
+
+    class _RecordingRunner:
+        def run_rollouts(self, requests: Any) -> list[RolloutResult]:
+            nonlocal rollout_count
+            out: list[RolloutResult] = []
+            for req in requests:
+                rollout_count += 1
+                if req.task_id in dev_ids_10:
+                    seen_dev_runs.append(req.task_id)
+                assert req.task_id not in test_ids
+                prompt_text = ""
+                if req.harness_patch_dir is not None:
+                    p = Path(req.harness_patch_dir) / "system_prompt.md"
+                    if p.is_file():
+                        prompt_text = p.read_text(encoding="utf-8")
+                improved = "BETTER_WORKFLOW" in prompt_text
+                score = 0.95 if improved else 0.25
+                out.append(
+                    RolloutResult(
+                        task_id=req.task_id,
+                        group_id=req.group_id,
+                        attempt_idx=req.attempt_idx,
+                        harness_name="pi",
+                        ok=True,
+                        reward=score,
+                        correctness=score,
+                        n_tool_calls=2,
+                        output_tokens=64,
+                        final_text="ok" if improved else "fail",
+                    )
+                )
+            return out
+
+    runner = _RecordingRunner()
+
+    # (a1) Direct budget underflow: 2 dev tasks, repeats=2, k_dev=3, k_train=1 -> min_needed=19.
+    split_2 = _split_for(dev_ids_10[:2])
+    with pytest.raises(ActuatorRefusal) as exc_direct:
+        refine_harness(
+            config=RefineConfig(
+                engine="gepa",
+                max_rollout_calls=18,
+                k_dev_attempts=3,
+                baseline_noise_repeats=2,
+                k_train_attempts=1,
+            ),
+            surface=surface,
+            target=target,
+            split=split_2,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / "refuse_direct",
+            proposer_fn=lambda cand, _ds, _c: cand,
+        )
+    assert exc_direct.value.code == "refused"
+    assert exc_direct.value.facts["min_needed"] == 19
+    assert exc_direct.value.facts["remaining_rollouts"] == 18
+    assert rollout_count == 0
+    assert floor_calls == 0
+
+    # (a2) 10-dev split with max_dev_tasks=None and rollout budget=20 refuses pre-spend.
+    split_10 = _split_for(dev_ids_10)
+    with pytest.raises(ActuatorRefusal) as exc_ten:
+        refine_harness(
+            config=RefineConfig(
+                engine="gepa",
+                max_rollout_calls=20,
+                k_dev_attempts=2,
+                baseline_noise_repeats=2,
+                max_dev_tasks=None,
+            ),
+            surface=surface,
+            target=target,
+            split=split_10,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / "refuse_ten",
+            proposer_fn=lambda cand, _ds, _c: cand,
+        )
+    assert exc_ten.value.code == "refused"
+    assert exc_ten.value.facts["dev_tasks"] == 10
+    assert exc_ten.value.facts["min_needed"] == 61
+    assert "max_dev_tasks" in str(exc_ten.value)
+    assert rollout_count == 0
+    assert floor_calls == 0
+
+    # (b) 6-dev split with budget=30 fails without max_dev_tasks (min_needed=37),
+    #     and succeeds deterministically with max_dev_tasks=2 (min_needed=13).
+    split_6 = _split_for(dev_ids_6)
+    with pytest.raises(ActuatorRefusal):
+        refine_harness(
+            config=RefineConfig(
+                engine="gepa",
+                max_rollout_calls=30,
+                k_dev_attempts=2,
+                baseline_noise_repeats=2,
+                max_dev_tasks=None,
+            ),
+            surface=surface,
+            target=target,
+            split=split_6,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / "refuse_six",
+            proposer_fn=lambda cand, _ds, _c: cand,
+        )
+    assert rollout_count == 0
+
+    def _run_capped(out_name: str) -> tuple[Any, tuple[str, ...]]:
+        seen_dev_runs.clear()
+        art = refine_harness(
+            config=RefineConfig(
+                engine="gepa",
+                max_rollout_calls=30,
+                max_iterations=2,
+                k_dev_attempts=2,
+                baseline_noise_repeats=2,
+                max_dev_tasks=2,
+                seed=42,
+                require_statistical_significance=False,
+            ),
+            surface=surface,
+            target=target,
+            split=split_6,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / out_name,
+            proposer_fn=lambda cand, _ds, _c: {
+                "system_prompt.md": cand["system_prompt.md"] + "\nBETTER_WORKFLOW: verify checks.\n"
+            },
+        )
+        return art, tuple(sorted(set(seen_dev_runs)))
+
+    art_one, devs_one = _run_capped("capped_run_1")
+    art_two, devs_two = _run_capped("capped_run_2")
+    assert art_one.promoted is True
+    assert art_two.promoted is True
+    assert devs_one == devs_two
+    assert len(devs_one) == 2
+    assert set(devs_one) < set(dev_ids_6)
+    assert not (set(devs_one) & set(test_ids))
+
+    # Leakage guard still forbids unselected dev task IDs when max_dev_tasks caps dev evaluation.
+    unselected_dev = next(tid for tid in dev_ids_6 if tid not in devs_one)
+    art_leak = refine_harness(
+        config=RefineConfig(
+            engine="gepa",
+            max_rollout_calls=30,
+            max_iterations=1,
+            k_dev_attempts=2,
+            baseline_noise_repeats=2,
+            max_dev_tasks=2,
+            seed=42,
+            require_statistical_significance=False,
+        ),
+        surface=surface,
+        target=target,
+        split=split_6,
+        task_dirs=task_dirs,
+        rollout_runner=runner,
+        semantic_floor=guard,
+        out_dir=tmp_path / "capped_leak_check",
+        proposer_fn=lambda cand, _ds, _c: {
+            "system_prompt.md": cand["system_prompt.md"]
+            + f"\nBETTER_WORKFLOW: solve {unselected_dev} specifically.\n"
+        },
+    )
+    assert art_leak.promoted is False
+
+    # (c) Explicit max_dev_tasks=4 with require_statistical_significance=True refuses pre-spend.
+    rollout_before = rollout_count
+    floor_before = floor_calls
+    with pytest.raises(ActuatorRefusal) as exc_sig:
+        refine_harness(
+            config=RefineConfig(
+                engine="gepa",
+                max_rollout_calls=200,
+                k_dev_attempts=2,
+                baseline_noise_repeats=2,
+                max_dev_tasks=4,
+                require_statistical_significance=True,
+                has_deterministic_verifier=True,
+            ),
+            surface=surface,
+            target=target,
+            split=split_6,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / "refuse_sig_cap",
+            proposer_fn=lambda cand, _ds, _c: cand,
+        )
+    assert exc_sig.value.code == "refused"
+    assert exc_sig.value.facts["dev_tasks"] == 4
+    assert exc_sig.value.facts["min_dev_tasks_for_significance"] == 5
+    assert "require_statistical_significance" in str(exc_sig.value)
+    assert rollout_count == rollout_before
+    assert floor_calls == floor_before
+
+    # When max_dev_tasks >= min_sig_n (e.g. default 20) on a small 3-dev split, it must NOT
+    # falsely refuse on the max_dev_tasks check; when max_dev_tasks=4 on that 3-dev split, it
+    # refuses and accurately notes both max_dev_tasks and the 3-dev split.
+    split_3 = _split_for(dev_ids_10[:3])
+    with pytest.raises(ActuatorRefusal) as exc_sig_small:
+        refine_harness(
+            config=RefineConfig(
+                engine="gepa",
+                max_rollout_calls=200,
+                k_dev_attempts=2,
+                baseline_noise_repeats=2,
+                max_dev_tasks=4,
+                require_statistical_significance=True,
+                has_deterministic_verifier=True,
+            ),
+            surface=surface,
+            target=target,
+            split=split_3,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / "refuse_sig_small_split",
+            proposer_fn=lambda cand, _ds, _c: cand,
+        )
+    assert "3 dev tasks" in str(exc_sig_small.value)
+    assert rollout_count == rollout_before
+    assert floor_calls == floor_before
+
+    small_art = refine_harness(
+        config=RefineConfig(
+            engine="gepa",
+            max_rollout_calls=40,
+            max_iterations=1,
+            k_dev_attempts=2,
+            baseline_noise_repeats=2,
+            max_dev_tasks=20,
+            require_statistical_significance=True,
+            has_deterministic_verifier=True,
+        ),
+        surface=surface,
+        target=target,
+        split=split_3,
+        task_dirs=task_dirs,
+        rollout_runner=runner,
+        semantic_floor=guard,
+        out_dir=tmp_path / "allow_default_cap_small_split",
+        proposer_fn=lambda cand, _ds, _c: cand,
+    )
+    assert small_art.promoted is False
+    rollout_before = rollout_count
+    floor_before = floor_calls
+
+    # (d) skillopt requires full minibatch_rollouts in min_needed and breaks before burning
+    #     a second iteration's train rollouts when remaining budget cannot cover train + dev gate.
+    #     split_6 with max_dev_tasks=2, repeats=2, k_dev=2, minibatch=3, k_train=1:
+    #     baseline=8, reserve=4, minibatch=3 -> min_needed=15.
+    with pytest.raises(ActuatorRefusal) as exc_skill_budget:
+        refine_harness(
+            config=RefineConfig(
+                engine="skillopt",
+                max_rollout_calls=13,  # baseline(8) + reserve(4) + 1 < min_needed(15)
+                minibatch_size=3,
+                k_dev_attempts=2,
+                baseline_noise_repeats=2,
+                k_train_attempts=1,
+                max_dev_tasks=2,
+                require_statistical_significance=False,
+            ),
+            surface=surface,
+            target=target,
+            split=split_6,
+            task_dirs=task_dirs,
+            rollout_runner=runner,
+            semantic_floor=guard,
+            out_dir=tmp_path / "refuse_skillopt_minibatch",
+            proposer_fn=lambda _skill, _fb, _notes: None,
+        )
+    assert exc_skill_budget.value.code == "refused"
+    assert exc_skill_budget.value.facts["min_needed"] == 15
+    assert exc_skill_budget.value.facts["min_search_rollouts"] == 3
+    assert rollout_count == rollout_before
+    assert floor_calls == floor_before
+
+    skill_proposer_calls = 0
+
+    class _SkillRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run_rollouts(self, requests: Any) -> list[RolloutResult]:
+            out: list[RolloutResult] = []
+            for req in requests:
+                self.calls += 1
+                assert req.task_id not in test_ids
+                skill_text = ""
+                if req.harness_patch_dir is not None:
+                    s = Path(req.harness_patch_dir) / "skills" / "harness_skill.md"
+                    if s.is_file():
+                        skill_text = s.read_text(encoding="utf-8")
+                score = 0.95 if "BETTER_SKILL" in skill_text else 0.25
+                out.append(
+                    RolloutResult(
+                        task_id=req.task_id,
+                        group_id=req.group_id,
+                        attempt_idx=req.attempt_idx,
+                        harness_name="pi",
+                        ok=True,
+                        reward=score,
+                        correctness=score,
+                        n_tool_calls=2,
+                        output_tokens=64,
+                        final_text="ok" if score > 0.5 else "fail",
+                    )
+                )
+            return out
+
+    def _skill_proposer(_skill: str, _fb: str, _notes: list[str]) -> dict[str, Any]:
+        nonlocal skill_proposer_calls
+        skill_proposer_calls += 1
+        return {
+            "reasoning": "Add exit-code verification steps.",
+            "edits": [
+                {
+                    "op": "append",
+                    "content": (
+                        "BETTER_SKILL: Always inspect exit status, verify edits locally, "
+                        "and confirm invariants before finishing."
+                    ),
+                }
+            ],
+        }
+
+    skill_runner = _SkillRunner()
+    skill_art = refine_harness(
+        config=RefineConfig(
+            engine="skillopt",
+            max_rollout_calls=17,  # baseline(8) + iter0(3 train + 4 dev) = 15; rem=2 < 3+4 -> stops cleanly
+            max_iterations=3,
+            minibatch_size=3,
+            k_dev_attempts=2,
+            baseline_noise_repeats=2,
+            k_train_attempts=1,
+            max_dev_tasks=2,
+            seed=42,
+            require_statistical_significance=False,
+        ),
+        surface=surface,
+        target=target,
+        split=split_6,
+        task_dirs=task_dirs,
+        rollout_runner=skill_runner,
+        semantic_floor=guard,
+        out_dir=tmp_path / "skillopt_clean_stop",
+        proposer_fn=_skill_proposer,
+    )
+    assert skill_art.promoted is True
+    assert skill_proposer_calls == 1
+    assert skill_runner.calls == 15
+
+    # (e) GEPA offline proposer path at exact min_needed with k_train_attempts=2
+    #     (baseline=8, reserve=4, search=2 -> 14) caps search batch and preserves
+    #     reserve_dev_rollouts so final dev gate completes cleanly regardless of gepa install.
+    monkeypatch.setitem(sys.modules, "gepa", None)
+    monkeypatch.setitem(sys.modules, "gepa.optimize_anything", None)
+    gepa_exact_ledger = BudgetLedger(max_rollout_calls=14, max_reflection_calls=5)
+    gepa_exact_art = refine_harness(
+        config=RefineConfig(
+            engine="gepa",
+            max_rollout_calls=14,
+            max_iterations=3,
+            minibatch_size=3,
+            k_dev_attempts=2,
+            baseline_noise_repeats=2,
+            k_train_attempts=2,
+            max_dev_tasks=2,
+            seed=42,
+            require_statistical_significance=False,
+        ),
+        surface=surface,
+        target=target,
+        split=split_6,
+        task_dirs=task_dirs,
+        rollout_runner=runner,
+        semantic_floor=guard,
+        out_dir=tmp_path / "gepa_exact_min_needed",
+        ledger=gepa_exact_ledger,
+        proposer_fn=lambda cand, _ds, _c: {
+            "system_prompt.md": cand["system_prompt.md"] + "\nBETTER_WORKFLOW: verify checks.\n"
+        },
+    )
+    assert gepa_exact_art.promoted is True
+    assert gepa_exact_ledger.rollout_calls == 14
+
+
+
+

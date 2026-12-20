@@ -1,0 +1,55 @@
+# 1-GPU Full-Weight SFT with ActGRA (Qwen2.5-7B-Instruct, 24 GB GPU)
+# Trains all weights of Qwen2.5-7B-Instruct in BF16 on a single 24 GB NVIDIA GPU
+# (Ampere or newer) using ActGRA rank-128 projected Adam and compact 4-bit stochastic
+# rounding remainders, exporting a merged 16-bit checkpoint.
+#
+# Run:
+#   actuator run recipes/catalog/sft/qwen2.5-7b-actgra-1gpu.yaml
+# Swap in your own data:
+#   actuator train my-data.jsonl --model Qwen/Qwen2.5-7B-Instruct --optim actgra
+
+run:
+  id: qwen2.5-7b-actgra-1gpu
+  seed: 42
+
+model: Qwen/Qwen2.5-7B-Instruct
+
+transform:
+  kind: sft
+  dataset: mlabonne/FineTome-100k
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  optim: actgra
+  actgra_rank: 128
+  actgra_remainder_bits: 4
+  learning_rate: 3e-6
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  gradient_checkpointing: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: merged
+
+report: runs/qwen2.5-7b-actgra-1gpu/

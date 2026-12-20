@@ -853,10 +853,10 @@ def _scan_dataset_upload_privacy(
         raw_records: list[Mapping[str, Any]] = []
         suffix = data_file.suffix.lower()
         if suffix == ".jsonl":
-            for raw_line in data_file.read_text(encoding="utf-8-sig").splitlines():
+            from actuator.data.jsonl import iter_jsonl_lines
+
+            for raw_line in iter_jsonl_lines(data_file.read_text(encoding="utf-8-sig")):
                 line = raw_line.strip()
-                if not line:
-                    continue
                 try:
                     parsed = json.loads(line)
                 except ValueError:

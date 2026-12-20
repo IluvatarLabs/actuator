@@ -429,12 +429,12 @@ def load_redteam_pack(path: str | Path) -> tuple[tuple[RedteamProbe, ...], str]:
     except UnicodeDecodeError as exc:
         raise ActuatorRefusal(f"Red-team pack {file_path} is not valid UTF-8: {exc}") from exc
 
+    from actuator.data.jsonl import iter_jsonl_lines_numbered
+
     probes: list[RedteamProbe] = []
     seen_ids: set[str] = set()
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    for lineno, raw_line in iter_jsonl_lines_numbered(text):
         line = raw_line.strip()
-        if not line:
-            continue
         try:
             obj = json.loads(line)
         except ValueError as exc:

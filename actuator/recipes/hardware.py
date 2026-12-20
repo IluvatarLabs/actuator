@@ -909,14 +909,37 @@ def _cuda_fits(
             config = memory.read_config(_spec(entry))
             loaded = memory.as_loaded(config, settings)  # a 4-bit checkpoint's own quantization
             e = memory.estimate(config, loaded)
+            # Re-check colocated share with this candidate's config when vllm_weight_sharing: auto.
+            cand_share_frac, cand_whose = (
+                colocated_share(document, config=config)
+                if ((document or {}).get("training") or {}).get("vllm_weight_sharing") == "auto"
+                else (share_frac, whose)
+            )
+            cand_room = card_gib * _GIB * (1 - cand_share_frac)
             # vLLM's copy of the model, as vllm_fits counts it, must fit the share it is given.
-            copy = memory.weights(config, quantization=loaded.quantization) if share_frac else 0
+            copy = memory.weights(config, quantization=loaded.quantization) if cand_share_frac else 0
         except memory.Unavailable as why:
             out.append(_row(entry, "not_checked", None, f"no estimate ({why})"))
             continue
         whole[entry["id"]] = e.activations is not None
         lowered = memory.low_memory(loaded)
-        effective_s, training = best_fit(config, loaded, e)
+        if cand_room == room:
+            effective_s, training = best_fit(config, loaded, e)
+        else:
+            used_now = need(e)
+            if used_now <= cand_room or not can_refit:
+                effective_s, training = loaded, used_now
+            else:
+                found_now = memory.fit_batch(
+                    config, loaded, processes, int(card_gib * _GIB), int(cand_room)
+                )
+                if found_now is None:
+                    effective_s, training = loaded, used_now
+                else:
+                    effective_s = found_now[0]
+                    training = (
+                        found_now[2].floor if found_now[2].need is None else found_now[2].need
+                    )
         strict_load = e.strict_scoring or e.scoring
         # By default (strict_eval=False), fast eval runs in-process in loaded precision with 0
         # extra VRAM; only strict_eval=True gates on a standalone 16-bit full-precision reload.
@@ -924,14 +947,14 @@ def _cuda_fits(
             peak = (max(training, strict_load) if processes <= 1 else training) / _GIB
         else:
             peak = training / _GIB
-        if copy > share_frac * card_gib * _GIB:
+        if copy > cand_share_frac * card_gib * _GIB:
             out.append(
                 _row(
                     entry,
                     "too_big",
                     peak,
                     f"vLLM's copy of it needs {copy / _GIB:.1f} GiB for its weights, more than "
-                    f"{whose}: {share_frac:g} of the GPU's {card_gib:.1f} GiB",
+                    f"{cand_whose}: {cand_share_frac:g} of the GPU's {card_gib:.1f} GiB",
                 )
             )
             continue
@@ -957,7 +980,7 @@ def _cuda_fits(
                 )
                 continue
             also = f"; {measuring}, which {hold} ({bound_gib:.1f} GiB)" if processes > 1 else ""
-        if training <= room:
+        if training <= cand_room:
             out.append(_row(entry, "fits", peak, f"{said}, fits {card}{also}"))
             continue
         if lowered != loaded:
@@ -965,7 +988,7 @@ def _cuda_fits(
             low_s, low = best_fit(config, lowered, low_e)
         else:
             low_s, low = effective_s, training
-        if low <= room:
+        if low <= cand_room:
             out.append(
                 _row(
                     entry,
@@ -997,12 +1020,44 @@ def _valid_vllm_share(value: Any) -> float | None:
     return share
 
 
-def colocated_share(document: Mapping[str, Any] | None) -> tuple[float, str]:
+def colocated_share(
+    document: Mapping[str, Any] | None,
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[float, str]:
     """The share of the training GPU a colocated vLLM engine takes, and whose default it is:
-    ``0`` without one (no vLLM, or the GPU of its own ``server`` and ``async`` give it)."""
+    ``0`` without one (no vLLM, ``vllm_weight_sharing: shared`` where weights are aliased and
+    KV cache is time-multiplexed, ``sequential`` where vLLM runs time-sliced while the trainer is
+    paused on CPU, or the GPU of its own ``server`` and ``async`` give it)."""
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+
     training = (document or {}).get("training") or {}
-    if not training.get("use_vllm") or training.get("vllm_mode") in ("server", "async"):
+    if not is_colocated_vllm(training.get("use_vllm"), training.get("vllm_mode")):
         return 0.0, ""
+    sharing = training.get("vllm_weight_sharing")
+    if isinstance(sharing, str):
+        sharing = sharing.strip().lower()
+    if sharing == "shared":
+        return 0.0, ""
+    if sharing == "auto":
+        from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
+
+        cfg = config
+        if cfg is None:
+            model = (document or {}).get("model")
+            if isinstance(model, str) and model.strip():
+                try:
+                    from actuator.recipes import memory
+
+                    cfg = memory.read_config(
+                        model,
+                        read_hub=False,
+                        gguf_file=(document or {}).get("gguf_file"),
+                    )
+                except Exception:  # noqa: BLE001
+                    cfg = None
+        if resolve_vllm_weight_sharing_auto(cfg, document) == "shared":
+            return 0.0, ""
     passed = _valid_vllm_share(
         ((document or {}).get("trainer_args") or {}).get("vllm_gpu_memory_utilization")
     )
@@ -1027,16 +1082,24 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     ``trainer_args.vllm_gpu_memory_utilization`` when explicitly set. Nothing fits
     where the weights or a card's memory cannot be counted, nor a base held in bitsandbytes 4-bit
     (``memory.bitsandbytes_4bit``) where vLLM cannot take one (:func:`vllm_4bit_unavailable`)."""
+    from actuator.adapters.trl.vllm_placement import (
+        is_dedicated_vllm_server,
+        is_sequential_vllm,
+        uses_dedicated_vllm_memory_share,
+    )
     from actuator.recipes import memory
 
     training = document.get("training") or {}
-    server = training.get("vllm_mode") in ("server", "async")
+    vllm_mode = training.get("vllm_mode")
+    server = is_dedicated_vllm_server(vllm_mode, use_vllm=True)
+    sequential = is_sequential_vllm(vllm_mode, use_vllm=True)
+    full_share = uses_dedicated_vllm_memory_share(vllm_mode, use_vllm=True)
     every = training_cards(machine, len(machine.gpu_ids) or len(machine.gpu_memory_gib))
     cards = every[-1:] if server else training_cards(machine, processes)
     if machine.kind != "cuda" or not cards or None in cards:
         return "this machine reports no memory for the NVIDIA GPU vLLM would use (nvidia-smi)"
     card_gib = min(cards)
-    if server:
+    if full_share:
         passed = _valid_vllm_share(
             ((document or {}).get("trainer_args") or {}).get("vllm_gpu_memory_utilization")
         )
@@ -1048,7 +1111,11 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
         else:
             share, whose = (
                 SERVER_VLLM_SHARE,
-                "Actuator's default share for the vLLM server GPU",
+                (
+                    "Actuator's default share for sequential stop-and-swap vLLM"
+                    if sequential
+                    else "Actuator's default share for the vLLM server GPU"
+                ),
             )
     else:
         share, whose = colocated_share({**document, "training": {**training, "use_vllm": True}})
@@ -1066,6 +1133,7 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     except memory.Unavailable as why:
         return f"the weights of {model} could not be counted to check they fit vLLM's share ({why})"
     held = memory.bitsandbytes_4bit(config, quantization)
+    stored_q = memory.stored_quantization(config)
     transform = document.get("transform")
     transform_kind = (
         str(transform.get("kind") or "").strip().lower()
@@ -1073,21 +1141,70 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
         else ""
     )
     disk_lora_sync = bool(
-        server
-        and isinstance(transform, Mapping)
-        and (
-            transform.get("harness")
-            or (transform_kind == "mopd" and document.get("lora") is not None)
+        (
+            server
+            and isinstance(transform, Mapping)
+            and (
+                transform.get("harness")
+                or (transform_kind == "mopd" and document.get("lora") is not None)
+            )
         )
+        or (sequential and document.get("lora") is not None and not stored_q)
     )
     cannot = (
-        vllm_4bit_unavailable(server=server, disk_lora_sync=disk_lora_sync) if held else None
+        vllm_4bit_unavailable(server=full_share, disk_lora_sync=disk_lora_sync) if held else None
     )
     if cannot:
         return (
             f"the base is held in 4 bits, and {cannot}; GRPO samples with the model being trained "
             f"instead (several times slower)"
         )
+    if not full_share:
+        from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
+
+        raw_sharing = training.get("vllm_weight_sharing")
+        sharing_str = raw_sharing.strip().lower() if isinstance(raw_sharing, str) else None
+        effective_sharing = (
+            resolve_vllm_weight_sharing_auto(
+                config,
+                {**document, "training": {**training, "use_vllm": True}},
+                gpus=processes,
+            )
+            if sharing_str == "auto"
+            else sharing_str
+        )
+        if effective_sharing == "shared":
+            if processes > 1:
+                return (
+                    f"training.vllm_weight_sharing: shared requires a single GPU, not {processes} "
+                    "processes; use --gpus 1 or training.vllm_mode: async"
+                )
+            vram_cap = vram_limit_gib(training.get("vram_limit_gb"))
+            effective_card_gib = min(card_gib, vram_cap) if vram_cap is not None else card_gib
+            kv_floor = int(1.5 * _GIB)
+            try:
+                parsed = _parsed(document)
+                s = memory.as_loaded(
+                    config,
+                    memory.settings_of(parsed, device="cuda", read_hub=False),
+                )
+                est = memory.estimate(config, s)
+                shared_weights = est.weights
+                persistent_other = est.frozen + est.optimizer + est.overhead
+            except memory.Unavailable:
+                shared_weights = weights
+                persistent_other = memory.OVERHEAD
+            rollout_need = shared_weights + persistent_other + kv_floor
+            effective_room = effective_card_gib * _GIB
+            if rollout_need <= effective_room:
+                return None
+            return (
+                f"zero-copy shared vLLM for {model} needs {rollout_need / _GIB:.1f} GiB during "
+                f"rollout ({shared_weights / _GIB:.1f} GiB weights + "
+                f"{persistent_other / _GIB:.1f} GiB persistent state/overhead + "
+                f"{kv_floor / _GIB:.1f} GiB KV cache floor), more than the GPU's "
+                f"{effective_card_gib:.1f} GiB"
+            )
     room = share * card_gib * _GIB
     if weights <= room:
         return None
@@ -1232,7 +1349,12 @@ def _parsed(document: Mapping[str, Any]) -> Any:
 
 
 def _is_cuda_only_optim(optim: str) -> bool:
-    """Whether ``optim`` names a bitsandbytes / CUDA-only optimizer."""
+    """Whether ``optim`` names a bitsandbytes or registered CUDA-only optimizer."""
+    from actuator.recipes.optimizers import get_custom_optimizer
+
+    spec = get_custom_optimizer(optim)
+    if spec is not None and spec.cuda_only:
+        return True
     low = optim.strip().lower()
     if not low:
         return False
@@ -1246,7 +1368,11 @@ def _is_cuda_only_optim(optim: str) -> bool:
 
 def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
     """Read hardware-relevant recipe keys from a single-stage recipe or mapping."""
-    from actuator.recipes.schema import is_gguf_source, offload_layers_active
+    from actuator.recipes.schema import (
+        is_gguf_source,
+        offload_layers_active,
+        vllm_weight_sharing_active,
+    )
     from actuator.recipes.stages import is_local_mlx_harness_recipe
 
     if not isinstance(recipe, Mapping) and hasattr(recipe, "recipe") and not hasattr(recipe, "steps"):
@@ -1289,6 +1415,7 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
             "activation_offloading": bool(training_map.get("activation_offloading")),
             "experts_in_4bit": training_map.get("experts_in_4bit") is True,
             "ple_cpu_offload": training_map.get("ple_cpu_offload") is True,
+            "cpu_offload_activations": training_map.get("cpu_offload_activations") is True,
             "offload_layers": offload_layers_active(training_map.get("offload_layers")),
             "engram_offload": engram_val in ("gpu", "ram", "ssd"),
             "gguf_packed": (
@@ -1303,6 +1430,7 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
             ),
             "use_vllm": bool(training_map.get("use_vllm"))
             or training_map.get("vllm_mode") is not None
+            or vllm_weight_sharing_active(training_map.get("vllm_weight_sharing"))
             or transform_kind == "mopd",
             "requires_two_cuda_gpus": transform_kind == "mopd" and not mopd_ext_or_partitioned,
             "es_rollout_backend": es_map.get("rollout_backend"),
@@ -1342,6 +1470,7 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
         "activation_offloading": bool(getattr(settings, "activation_offloading", False)),
         "experts_in_4bit": getattr(settings, "experts_in_4bit", None) is True,
         "ple_cpu_offload": getattr(settings, "ple_cpu_offload", None) is True,
+        "cpu_offload_activations": getattr(settings, "cpu_offload_activations", False) is True,
         "offload_layers": offload_layers_active(getattr(settings, "offload_layers", None)),
         "engram_offload": engram_val in ("gpu", "ram", "ssd"),
         "gguf_packed": (
@@ -1356,6 +1485,7 @@ def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
         ),
         "use_vllm": bool(getattr(settings, "use_vllm", False))
         or getattr(settings, "vllm_mode", None) is not None
+        or vllm_weight_sharing_active(getattr(settings, "vllm_weight_sharing", None))
         or transform_kind == "mopd",
         "requires_two_cuda_gpus": transform_kind == "mopd" and not mopd_ext_or_partitioned,
         "es_rollout_backend": getattr(es_cfg, "rollout_backend", None),
@@ -1402,6 +1532,7 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         "activation_offloading": False,
         "experts_in_4bit": False,
         "ple_cpu_offload": False,
+        "cpu_offload_activations": False,
         "offload_layers": False,
         "engram_offload": False,
         "gguf_packed": False,
@@ -1461,6 +1592,7 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
             "activation_offloading",
             "experts_in_4bit",
             "ple_cpu_offload",
+            "cpu_offload_activations",
             "fsdp",
         ):
             if (sub_fields and sub_fields[flag]) or cfg_map.get(flag) is True:
@@ -1556,18 +1688,22 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
     ]
     if engine == "mlx":
         # MLX safely ignores CUDA-only knobs like expandable_segments/padding_free (MLX_IGNORED_KEYS);
-        # hard CUDA-only features (including external-harness GRPO/coopt weight steps) never run on MLX.
+        # hard CUDA-only features (including CUDA-only optimizers and external-harness GRPO/coopt
+        # weight steps) never run on MLX.
         out = [
             label
             for label, active in (
                 ("quantization: nf4", quantization == "nf4"),
                 ("training.device: cuda", fields["device"] == "cuda"),
+                ("training.cpu_offload_activations", fields["cpu_offload_activations"]),
                 ("training.use_vllm", fields["use_vllm"]),
                 ("transform.kind: mopd (>=2 CUDA GPUs)", bool(fields.get("requires_two_cuda_gpus"))),
                 ("transform.es.rollout_backend: vllm", fields["es_rollout_backend"] == "vllm"),
             )
             if active
         ]
+        if _is_cuda_only_optim(fields["optim"]):
+            out.append(f"training.optim: {fields['optim']}")
         out.extend(harness_labels)
         return out
     cuda_only = [
@@ -1578,6 +1714,7 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
             ("training.device: cuda", fields["device"] == "cuda"),
             ("training.experts_in_4bit", fields["experts_in_4bit"]),
             ("training.ple_cpu_offload", fields["ple_cpu_offload"]),
+            ("training.cpu_offload_activations", fields["cpu_offload_activations"]),
             ("training.offload_layers", fields["offload_layers"]),
             ("training.engram_offload", fields["engram_offload"]),
             ("training.gguf_packed", fields["gguf_packed"]),

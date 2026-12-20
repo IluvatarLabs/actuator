@@ -54,6 +54,7 @@ import concurrent.futures
 import contextlib
 import csv
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -61,6 +62,7 @@ import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -639,7 +641,7 @@ def _combine_scores(
     return combined
 
 
-def _hf_batched_generate(
+def _hf_batched_generate_with_meta(
     model: str,
     prompts: Sequence[Any],
     *,
@@ -647,11 +649,12 @@ def _hf_batched_generate(
     max_new_tokens: int,
     seed: int,
     enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
     batch_size: int | None = None,
     quantization: str | None = None,
-) -> list[list[str]]:
-    """Generate ``samples`` rollouts per prompt using batched ``num_return_sequences=K`` with OOM
-    halving; ``quantization: nf4`` loads the weights in 4 bits as the run trains them."""
+    on_prompt_done: Callable[[int, list[str], list[str | None]], None] | None = None,
+) -> tuple[list[list[str]], list[list[str | None]]]:
+    """Generate ``samples`` rollouts and finish reasons per prompt on local ``transformers``."""
     import torch
     from transformers import set_seed
 
@@ -691,18 +694,37 @@ def _hf_batched_generate(
             source, revision=revision, device_map="auto", torch_dtype="auto", **quantized
         ).eval()
 
+    effort_clean = (
+        str(reasoning_effort).strip()
+        if reasoning_effort is not None and str(reasoning_effort).strip()
+        else None
+    )
+
     def encode(prompt: Any) -> list[int]:
         turns = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
-        return list(
-            _apply_chat_template(
+        extra: dict[str, Any] = {}
+        if effort_clean is not None:
+            extra["reasoning_effort"] = effort_clean
+        try:
+            encoded = _apply_chat_template(
                 tokenizer,
                 turns,
                 enable_thinking=enable_thinking,
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=True,
-            )["input_ids"]
-        )
+                **extra,
+            )
+        except TypeError:
+            encoded = _apply_chat_template(
+                tokenizer,
+                turns,
+                enable_thinking=enable_thinking,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+            )
+        return list(encoded["input_ids"])
 
     encoded_ids = [encode(prompt) for prompt in prompts]
     if context(loaded.config) < float("inf"):
@@ -735,17 +757,30 @@ def _hf_batched_generate(
         elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
             torch.mps.empty_cache()
 
-    def _run_chunk(chunk_ids: list[list[int]], n_seqs: int, chunk_seed: int) -> list[list[str]]:
+    eos_ids: set[int] = set()
+    raw_eos = getattr(loaded.config, "eos_token_id", None)
+    if isinstance(raw_eos, int):
+        eos_ids.add(raw_eos)
+    elif isinstance(raw_eos, (list, tuple, set)):
+        eos_ids.update(int(x) for x in raw_eos if isinstance(x, int))
+    if isinstance(tokenizer.eos_token_id, int):
+        eos_ids.add(tokenizer.eos_token_id)
+
+    def _run_chunk(
+        chunk_ids: list[list[int]], n_seqs: int, chunk_seed: int
+    ) -> tuple[list[list[str]], list[list[str | None]]]:
         width = max(len(ids) for ids in chunk_ids)
         left = room(loaded.config, width, max_new_tokens)
         if left < max_new_tokens and len(chunk_ids) > 1:
-            return [
-                group
-                for offset, single in enumerate(chunk_ids)
-                for group in _run_chunk([single], n_seqs, chunk_seed + offset)
-            ]
+            t_groups: list[list[str]] = []
+            r_groups: list[list[str | None]] = []
+            for offset, single in enumerate(chunk_ids):
+                tg, rg = _run_chunk([single], n_seqs, chunk_seed + offset)
+                t_groups.extend(tg)
+                r_groups.extend(rg)
+            return t_groups, r_groups
         if left < 1:
-            return [[""] * n_seqs for _ in chunk_ids]
+            return [[""] * n_seqs for _ in chunk_ids], [["length"] * n_seqs for _ in chunk_ids]
         inputs = tokenizer.pad(
             {"input_ids": chunk_ids}, padding=True, padding_side="left", return_tensors="pt"
         ).to(loaded.device)
@@ -759,10 +794,23 @@ def _hf_batched_generate(
                 pad_token_id=tokenizer.pad_token_id,
                 **GRPO_SAMPLING,
             )
-        decoded = tokenizer.batch_decode(output[:, prompt_width:], skip_special_tokens=True)
-        return [decoded[i * n_seqs : (i + 1) * n_seqs] for i in range(len(chunk_ids))]
+        gen_only = output[:, prompt_width:]
+        decoded = tokenizer.batch_decode(gen_only, skip_special_tokens=True)
+        pad_id = tokenizer.pad_token_id
+        reasons: list[str | None] = []
+        for row_idx in range(gen_only.shape[0]):
+            seq = gen_only[row_idx].tolist()
+            # Count generated non-pad tokens; hit length cap when full `left` tokens have no EOS.
+            non_pad = [tok for tok in seq if pad_id is None or tok != pad_id]
+            hit_eos = any(tok in eos_ids for tok in non_pad) if eos_ids else False
+            reasons.append("length" if (len(non_pad) >= left and not hit_eos) else "stop")
+        return (
+            [decoded[i * n_seqs : (i + 1) * n_seqs] for i in range(len(chunk_ids))],
+            [reasons[i * n_seqs : (i + 1) * n_seqs] for i in range(len(chunk_ids))],
+        )
 
     answers: list[list[str]] = []
+    finish_reasons: list[list[str | None]] = []
     cur_batch = max(1, min(effective_batch, len(encoded_ids)))
     cur_seq_chunk = samples
     idx = 0
@@ -770,16 +818,20 @@ def _hf_batched_generate(
         chunk = encoded_ids[idx : idx + cur_batch]
         try:
             if cur_seq_chunk >= samples:
-                chunk_answers = _run_chunk(chunk, samples, seed + idx)
+                chunk_answers, chunk_reasons = _run_chunk(chunk, samples, seed + idx)
             else:
                 chunk_answers = [[] for _ in chunk]
+                chunk_reasons = [[] for _ in chunk]
                 remaining = samples
                 part = 0
                 while remaining > 0:
                     take = min(cur_seq_chunk, remaining)
-                    partial = _run_chunk(chunk, take, seed + idx * samples + part)
-                    for target_list, added in zip(chunk_answers, partial, strict=True):
-                        target_list.extend(added)
+                    partial_t, partial_r = _run_chunk(chunk, take, seed + idx * samples + part)
+                    for target_t, added_t, target_r, added_r in zip(
+                        chunk_answers, partial_t, chunk_reasons, partial_r, strict=True
+                    ):
+                        target_t.extend(added_t)
+                        target_r.extend(added_r)
                     remaining -= take
                     part += 1
         except RuntimeError as exc:
@@ -801,9 +853,43 @@ def _hf_batched_generate(
                 )
                 continue
             raise
-        answers.extend(chunk_answers)
+        for offset, (ans_group, reason_group) in enumerate(
+            zip(chunk_answers, chunk_reasons, strict=True)
+        ):
+            answers.append(ans_group)
+            finish_reasons.append(reason_group)
+            if on_prompt_done is not None:
+                on_prompt_done(idx + offset, ans_group, reason_group)
         idx += len(chunk)
         print(f"answered {idx} of {len(encoded_ids)} prompts ({samples} samples each)", flush=True)
+    return answers, finish_reasons
+
+
+def _hf_batched_generate(
+    model: str,
+    prompts: Sequence[Any],
+    *,
+    samples: int,
+    max_new_tokens: int,
+    seed: int,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    batch_size: int | None = None,
+    quantization: str | None = None,
+) -> list[list[str]]:
+    """Generate ``samples`` rollouts per prompt using batched ``num_return_sequences=K`` with OOM
+    halving; ``quantization: nf4`` loads the weights in 4 bits as the run trains them."""
+    answers, _reasons = _hf_batched_generate_with_meta(
+        model,
+        prompts,
+        samples=samples,
+        max_new_tokens=max_new_tokens,
+        seed=seed,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        batch_size=batch_size,
+        quantization=quantization,
+    )
     return answers
 
 
@@ -821,7 +907,7 @@ def _vllm_endpoint(vllm_url: str | None) -> tuple[str, bool]:
     return f"{base}/v1/chat/completions", True
 
 
-def _vllm_batched_generate(
+def _vllm_batched_generate_with_meta(
     model: str,
     prompts: Sequence[Any],
     *,
@@ -830,9 +916,11 @@ def _vllm_batched_generate(
     seed: int,
     vllm_url: str | None = None,
     enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
     batch_size: int | None = None,
-) -> list[list[str]]:
-    """Generate ``samples`` rollouts per prompt via a vLLM OpenAI-compatible HTTP server."""
+    on_prompt_done: Callable[[int, list[str], list[str | None]], None] | None = None,
+) -> tuple[list[list[str]], list[list[str | None]]]:
+    """Generate ``samples`` rollouts and ``finish_reason`` flags per prompt via vLLM HTTP."""
     from actuator.eval.runtime import DEFAULT_BATCH_SIZE
 
     endpoint, is_chat = _vllm_endpoint(vllm_url)
@@ -842,6 +930,11 @@ def _vllm_batched_generate(
         headers["Authorization"] = f"Bearer {api_key}"
 
     send_thinking = enable_thinking is not None and is_chat
+    effort_clean = (
+        str(reasoning_effort).strip()
+        if reasoning_effort is not None and str(reasoning_effort).strip()
+        else None
+    )
 
     def _post(body: Mapping[str, Any]) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -853,7 +946,7 @@ def _vllm_batched_generate(
         with urllib.request.urlopen(req, timeout=VLLM_TIMEOUT_SECONDS) as resp:
             return json.load(resp)
 
-    def _request_one(index_and_prompt: tuple[int, Any]) -> list[str]:
+    def _request_one(index_and_prompt: tuple[int, Any]) -> tuple[list[str], list[str | None]]:
         nonlocal send_thinking
         idx, prompt = index_and_prompt
         if is_chat:
@@ -869,6 +962,8 @@ def _vllm_batched_generate(
             }
             if send_thinking:
                 body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+            if effort_clean is not None:
+                body["reasoning_effort"] = effort_clean
         else:
             prompt_text = (
                 "\n".join(
@@ -888,6 +983,8 @@ def _vllm_batched_generate(
                 "top_p": 1.0,
                 "seed": seed + idx,
             }
+            if effort_clean is not None:
+                body["reasoning_effort"] = effort_clean
         try:
             payload = _post(body)
         except urllib.error.HTTPError as exc:
@@ -920,10 +1017,14 @@ def _vllm_batched_generate(
             key=lambda item: item[1].get("index", item[0]) if isinstance(item[1], Mapping) else item[0],
         )
         texts: list[str] = []
+        reasons: list[str | None] = []
         for _, choice in ordered:
             if not isinstance(choice, Mapping):
                 texts.append("")
+                reasons.append(None)
                 continue
+            raw_reason = choice.get("finish_reason")
+            reasons.append(str(raw_reason) if raw_reason is not None else None)
             if is_chat:
                 message = choice.get("message")
                 content = message.get("content") if isinstance(message, Mapping) else None
@@ -932,18 +1033,23 @@ def _vllm_batched_generate(
                 texts.append(str(content))
             else:
                 texts.append(str(choice.get("text") or ""))
-        return texts
+        return texts, reasons
 
     workers = max(1, min(batch_size or DEFAULT_BATCH_SIZE, len(prompts)))
     answers: list[list[str]] = [[] for _ in prompts]
+    finish_reasons: list[list[str | None]] = [[] for _ in prompts]
     if workers == 1:
         for idx, prompt in enumerate(prompts):
-            answers[idx] = _request_one((idx, prompt))
+            texts, reasons = _request_one((idx, prompt))
+            answers[idx] = texts
+            finish_reasons[idx] = reasons
+            if on_prompt_done is not None:
+                on_prompt_done(idx, texts, reasons)
             print(
                 f"answered {idx + 1} of {len(prompts)} prompts ({samples} samples each)",
                 flush=True,
             )
-        return answers
+        return answers, finish_reasons
 
     completed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -952,28 +1058,419 @@ def _vllm_batched_generate(
         }
         for future in concurrent.futures.as_completed(futures):
             idx = futures[future]
-            answers[idx] = future.result()
+            texts, reasons = future.result()
+            answers[idx] = texts
+            finish_reasons[idx] = reasons
+            if on_prompt_done is not None:
+                on_prompt_done(idx, texts, reasons)
             completed += 1
             if completed % workers == 0 or completed == len(prompts):
                 print(
                     f"answered {completed} of {len(prompts)} prompts ({samples} samples each)",
                     flush=True,
                 )
+    return answers, finish_reasons
+
+
+def _vllm_batched_generate(
+    model: str,
+    prompts: Sequence[Any],
+    *,
+    samples: int,
+    max_new_tokens: int,
+    seed: int,
+    vllm_url: str | None = None,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    batch_size: int | None = None,
+) -> list[list[str]]:
+    """Generate ``samples`` rollouts per prompt via a vLLM OpenAI-compatible HTTP server."""
+    answers, _reasons = _vllm_batched_generate_with_meta(
+        model,
+        prompts,
+        samples=samples,
+        max_new_tokens=max_new_tokens,
+        seed=seed,
+        vllm_url=vllm_url,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+        batch_size=batch_size,
+    )
     return answers
+
+
+_FILTER_STAGES = frozenset({"all", "generate", "grade"})
+
+
+def _filter_row_identities(rows: Sequence[Mapping[str, Any]]) -> tuple[list[str], list[str], str]:
+    """Compute stable ``(prompt_ids, prompt_hashes, dataset_fingerprint)`` for filter staging."""
+    raw_ids = [
+        str(row.get("prompt_id") or row.get("id") or "").strip()
+        for row in rows
+    ]
+    use_raw = bool(raw_ids) and all(raw_ids) and len(set(raw_ids)) == len(raw_ids)
+    prompt_ids = raw_ids if use_raw else [f"row_{idx:05d}" for idx in range(len(rows))]
+    prompt_hashes = [
+        hashlib.sha256(
+            json.dumps(row.get("prompt"), sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()
+        for row in rows
+    ]
+    fp_payload = json.dumps(
+        list(zip(prompt_ids, prompt_hashes, strict=True)),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return prompt_ids, prompt_hashes, hashlib.sha256(fp_payload).hexdigest()
+
+
+_REQUIRED_FILTER_MANIFEST_KEYS: tuple[str, ...] = (
+    "model",
+    "model_source",
+    "revision",
+    "samples",
+    "temperature",
+    "top_p",
+    "max_new_tokens",
+    "enable_thinking",
+    "reasoning_effort",
+    "seed",
+    "dataset_fingerprint",
+)
+
+
+def _validate_filter_manifest_complete(
+    manifest: Mapping[str, Any], manifest_path: Path
+) -> None:
+    """Require a complete, well-typed ``filter_manifest.json`` before reusing staged rollouts."""
+    missing = [k for k in _REQUIRED_FILTER_MANIFEST_KEYS if k not in manifest]
+    if missing:
+        raise DataRefusal(
+            f"{manifest_path}: incomplete staging manifest (missing {', '.join(missing)}). "
+            "Remove stale cache files or use a fresh --work-dir."
+        )
+    for str_key in ("model", "model_source", "dataset_fingerprint"):
+        if not isinstance(manifest.get(str_key), str) or not str(manifest.get(str_key)).strip():
+            raise DataRefusal(
+                f"{manifest_path}: invalid or empty {str_key!r} in staging manifest. "
+                "Use a fresh --work-dir."
+            )
+    for int_key in ("samples", "max_new_tokens", "seed"):
+        val = manifest.get(int_key)
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise DataRefusal(
+                f"{manifest_path}: invalid {int_key!r}={val!r} in staging manifest. "
+                "Use a fresh --work-dir."
+            )
+    for float_key in ("temperature", "top_p"):
+        val = manifest.get(float_key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise DataRefusal(
+                f"{manifest_path}: invalid {float_key!r}={val!r} in staging manifest. "
+                "Use a fresh --work-dir."
+            )
+
+
+def _load_filter_jsonl_cache(path: Path) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Load a resumable filter staging JSONL file strictly via :func:`iter_jsonl_lines`.
+
+    Inspects raw bytes first:
+    - Every complete newline-terminated line is decoded and validated via :func:`iter_jsonl_lines`,
+      raising :class:`DataRefusal` loudly on any invalid UTF-8 or malformed complete record.
+    - When raw bytes do NOT end with ``b"\\n"``, first tries decoding the trailing slice after the
+      last ``b"\\n"`` as UTF-8 and parsing with :func:`json.loads`. If it parses as a valid JSON
+      object (``dict``), preserves the record and appends ``b"\\n"`` to repair the file cleanly.
+      ONLY discards the trailing slice (setting ``needs_repair=True``) when it is undecodable
+      UTF-8 or invalid/truncated JSON.
+    """
+    from actuator.data.jsonl import iter_jsonl_lines
+
+    out: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return out, False
+    raw = path.read_bytes()
+    if not raw:
+        return out, False
+
+    needs_repair = False
+    trailing_bytes = b""
+    if not raw.endswith(b"\n"):
+        last_nl = raw.rfind(b"\n")
+        complete_bytes = raw[: last_nl + 1] if last_nl != -1 else b""
+        trailing_bytes = raw[last_nl + 1 :] if last_nl != -1 else raw
+    else:
+        complete_bytes = raw
+
+    try:
+        text = complete_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DataRefusal(
+            f"{path}: invalid UTF-8 in completed staging records: {exc}"
+        ) from exc
+
+    for pos, line in enumerate(iter_jsonl_lines(text)):
+        try:
+            obj = json.loads(line)
+        except ValueError as exc:
+            raise DataRefusal(
+                f"{path}: corrupted staging record at line {pos + 1}: {exc}"
+            ) from exc
+        if isinstance(obj, dict):
+            pid = str(obj.get("prompt_id") or "").strip()
+            if pid:
+                out[pid] = obj
+
+    if not raw.endswith(b"\n"):
+        preserved_tail: dict[str, Any] | None = None
+        if trailing_bytes.strip():
+            try:
+                parsed_tail = json.loads(trailing_bytes.decode("utf-8").strip())
+            except (UnicodeDecodeError, ValueError):
+                parsed_tail = None
+            if isinstance(parsed_tail, dict):
+                preserved_tail = parsed_tail
+        if preserved_tail is not None:
+            pid = str(preserved_tail.get("prompt_id") or "").strip()
+            if pid:
+                out[pid] = preserved_tail
+            with path.open("ab") as repair_fh:
+                repair_fh.write(b"\n")
+            needs_repair = False
+        else:
+            needs_repair = True
+
+    return out, needs_repair
+
+
+def _split_model_revision(spec: str) -> tuple[str, str | None]:
+    """Split a model spec into canonical ``(source, revision)`` without loading torch."""
+    from actuator.recipes.schema import hub_source
+
+    try:
+        return hub_source(spec)
+    except ActuatorRefusal as exc:
+        raise DataRefusal(str(exc)) from exc
+
+
+def _reward_spec_fingerprint(reward_spec: str | None) -> dict[str, Any] | None:
+    """Build a content-addressed fingerprint for ``reward_spec`` (hashing file-backed scripts)."""
+    if not reward_spec:
+        return None
+    from actuator.probes.reward import _entries, _file_entry
+
+    try:
+        entries = _entries(reward_spec)
+    except ValueError:
+        return {"spec": reward_spec, "entries": []}
+
+    fingerprints: list[dict[str, Any]] = []
+    for entry, weight in entries:
+        found = _file_entry(entry)
+        if found is not None:
+            resolved_path = found[0].expanduser().resolve()
+            try:
+                file_sha = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
+            except OSError:
+                file_sha = None
+            fingerprints.append(
+                {
+                    "entry": entry,
+                    "weight": weight,
+                    "file": str(resolved_path),
+                    "function": found[1],
+                    "file_sha256": file_sha,
+                }
+            )
+        else:
+            fingerprints.append({"entry": entry, "weight": weight})
+    return {"spec": reward_spec, "entries": fingerprints}
+
+
+def _callable_cache_identity(fn: Any) -> tuple[str | None, bool]:
+    """Return ``(deterministic_identity, cacheable)`` for a runtime Python callable.
+
+    Unidentified runtime callables (lambdas, closures, nested local functions, partials,
+    bound methods, stateful callable objects, or functions without an on-disk source file)
+    return ``(None, False)`` so grade-cache reuse is disabled cleanly.
+    """
+    if fn is None:
+        return "", True
+    # Only cache pure top-level module functions with an on-disk source file and no closure;
+    # bound C builtins (e.g. dict.get), bound methods, partials, lambdas, and callable objects
+    # can hold mutable state and therefore disable grade-cache reuse cleanly.
+    if inspect.isfunction(fn):
+        name = getattr(fn, "__name__", "")
+        qualname = getattr(fn, "__qualname__", "")
+        if name == "<lambda>" or "<lambda>" in qualname or "<locals>" in qualname:
+            return None, False
+        if getattr(fn, "__closure__", None):
+            return None, False
+        try:
+            src_file = inspect.getsourcefile(fn)
+        except (TypeError, OSError):
+            src_file = None
+        if not src_file:
+            return None, False
+        src_path = Path(src_file)
+        if not src_path.is_file():
+            return None, False
+        try:
+            src_sha = hashlib.sha256(src_path.read_bytes()).hexdigest()
+        except OSError:
+            return None, False
+        return f"func:{getattr(fn, '__module__', '')}.{qualname}@{src_sha}", True
+    return None, False
+
+
+def _extract_judge_cache_config(
+    answer_judge: Any,
+    judge_reasoning_effort: str | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Extract deterministic judge config for cache keying, or ``(None, False)`` if uncacheable."""
+    if answer_judge is None:
+        return None, True
+    j_cfg = getattr(answer_judge, "config", None)
+    j_model = getattr(answer_judge, "model_name", None)
+    if j_cfg is not None and j_model is not None:
+        complete_fn = getattr(answer_judge, "complete_fn", None)
+        complete_id, complete_ok = _callable_cache_identity(complete_fn)
+        if not complete_ok:
+            return None, False
+        eff_effort = (
+            judge_reasoning_effort
+            if judge_reasoning_effort is not None
+            else getattr(j_cfg, "reasoning_effort", None)
+        )
+        cfg_dict: dict[str, Any] = {
+            "provider": str(getattr(j_cfg, "provider_kind", "") or ""),
+            "cli_id": getattr(j_cfg, "cli_id", None),
+            "model": str(j_model or getattr(j_cfg, "model", "") or ""),
+            "api_base": str(getattr(j_cfg, "base_url", "") or ""),
+            "reasoning_effort": eff_effort,
+            "mask_pii": bool(getattr(j_cfg, "mask_pii", False)),
+            "timeout": float(getattr(j_cfg, "timeout", 0.0) or 0.0),
+            "max_tokens": int(getattr(j_cfg, "max_tokens", 0) or 0),
+            "temperature": float(getattr(j_cfg, "temperature", 0.0) or 0.0),
+            "raw_spec": str(getattr(j_cfg, "raw_spec", "") or ""),
+        }
+        if complete_id:
+            cfg_dict["complete_fn"] = complete_id
+        return cfg_dict, True
+    j_id, j_ok = _callable_cache_identity(answer_judge)
+    if not j_ok:
+        return None, False
+    return {"callable": j_id}, True
+
+
+def _filter_grade_cache_key(
+    *,
+    prompt_sha256: str,
+    completions: Sequence[str],
+    finish_reasons: Sequence[str | None],
+    row: Mapping[str, Any],
+    reward_spec: str | None,
+    env_spec: str | None,
+    answer_judge_key: str = "",
+    judge_reasoning_effort: str | None = None,
+    scorer_key: str = "",
+    judge_config: Mapping[str, Any] | None = None,
+    answer_judge: Any = None,
+    scorer: Any = None,
+) -> str | None:
+    """Bind a cached grade record to prompt, completions, references, verifier file contents, and judge config.
+
+    Returns ``None`` (disabling grade-cache reuse) whenever an unidentified runtime Python
+    callable (lambda, closure, local function, partial, or stateful object) is supplied as
+    ``scorer`` or ``answer_judge`` / ``answer_judge.complete_fn``.
+    """
+    eff_scorer_key = scorer_key
+    if scorer is not None:
+        scorer_id, scorer_ok = _callable_cache_identity(scorer)
+        if not scorer_ok:
+            return None
+        eff_scorer_key = scorer_id or scorer_key
+
+    extracted_judge_cfg: dict[str, Any] | None = None
+    if answer_judge is not None:
+        extracted_judge_cfg, judge_ok = _extract_judge_cache_config(
+            answer_judge, judge_reasoning_effort
+        )
+        if not judge_ok:
+            return None
+
+    eff_judge_cfg: dict[str, Any] = dict(extracted_judge_cfg or {})
+    if isinstance(judge_config, Mapping):
+        for k, v in judge_config.items():
+            if k != "api_key":
+                eff_judge_cfg[str(k)] = v
+
+    ref_fields = {k: v for k, v in row.items() if k != "prompt"}
+    payload = {
+        "prompt_sha256": prompt_sha256,
+        "completions": list(completions),
+        "finish_reasons": list(finish_reasons),
+        "reference": ref_fields,
+        "reward": _reward_spec_fingerprint(reward_spec),
+        "env": env_spec,
+        "answer_judge": answer_judge_key,
+        "judge_config": eff_judge_cfg or None,
+        "judge_reasoning_effort": judge_reasoning_effort,
+        "scorer": eff_scorer_key,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _rewrite_filter_jsonl_cache(path: Path, records: Mapping[str, Mapping[str, Any]]) -> None:
+    """Atomically rewrite a repaired JSONL staging cache so subsequent appends start on a fresh line."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records.values()),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def _normalize_custom_generator_output(
+    raw_groups: Sequence[Sequence[Any]],
+    n_prompts: int,
+    samples: int,
+) -> tuple[list[list[str]], list[list[str | None]]]:
+    if len(raw_groups) != n_prompts or any(len(group) != samples for group in raw_groups):
+        raise DataRefusal(
+            f"custom generator must return {n_prompts} groups of {samples} answers"
+        )
+    texts: list[list[str]] = []
+    reasons: list[list[str | None]] = []
+    for group in raw_groups:
+        g_t: list[str] = []
+        g_r: list[str | None] = []
+        for item in group:
+            if isinstance(item, Mapping):
+                g_t.append(str(item.get("text") or ""))
+                raw_r = item.get("finish_reason")
+                g_r.append(str(raw_r) if raw_r is not None else None)
+            else:
+                g_t.append(str(item))
+                g_r.append(None)
+        texts.append(g_t)
+        reasons.append(g_r)
+    return texts, reasons
 
 
 def filter_prompts(
     data: str | Path,
     *,
-    model: str,
+    model: str | None = None,
     reward: str | None = None,
     env: str | None = None,
     samples: int = 8,
-    out: str | Path,
+    out: str | Path | None = None,
     min_pass: float | None = None,
     max_pass: float | None = None,
     pass_threshold: float = 0.5,
     enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
     max_new_tokens: int | None = None,
     max_length: int | None = None,
     seed: int = 0,
@@ -981,30 +1478,42 @@ def filter_prompts(
     vllm_url: str | None = None,
     batch_size: int | None = None,
     quantization: str | None = None,
-    generator: Callable[[Sequence[Any], int, int], list[list[str]]] | None = None,
+    work_dir: str | Path | None = None,
+    stage: str = "all",
+    answer_judge: Any = None,
+    judge_reasoning_effort: str | None = None,
+    judge_params_b: float | None = None,
+    policy_params_b: float | None = None,
+    generator: Callable[[Sequence[Any], int, int], list[list[Any]]] | None = None,
     scorer: Callable[[Sequence[Mapping[str, Any]], Sequence[Sequence[str]]], list[list[float]]]
     | None = None,
 ) -> dict[str, Any]:
-    """Keep the rows of ``data`` that ``model`` can learn from.
+    """Keep the rows of ``data`` that ``model`` can learn from, with optional 2-phase resume.
 
-    Each prompt is answered ``samples`` times (using batched ``num_return_sequences=K`` with
-    automatic OOM batch-size halving on local ``transformers``, the weights in 4 bits where
-    ``quantization`` is ``nf4``, or an OpenAI-compatible vLLM server when ``use_vllm`` or
-    ``vllm_url`` is set), then scored by ``reward``, ``env``, or both (the lower of the two).
-    Non-finite scores (``NaN``) are unscored and never count.
+    Supports both single-pass filtering (``stage="all"``, default) and checkpointed 2-phase
+    sequential filtering via ``work_dir`` + ``stage="generate"`` / ``stage="grade"`` so a large
+    policy model and a large independent judge never share GPU VRAM at the same time and any
+    preempted run resumes cleanly from ``<work_dir>/raw_rollouts.jsonl`` and
+    ``<work_dir>/graded_prompts.jsonl`` (parsed strictly via :func:`iter_jsonl_lines`).
 
-    With neither ``min_pass`` nor ``max_pass`` (the default rule), a row is kept when its scored
-    answers do not all earn the same reward: a group of equal rewards gives GRPO no advantage
-    and no gradient. With either, the band rule: a row's pass rate is ``passes / scored``, an
-    answer passing at ``score >= pass_threshold``, and a row is kept when
-    ``min_pass <= pass_rate <= max_pass`` (an omitted side keeps the strict ``> 0.0`` or
-    ``< 1.0`` bound). Kept rows are staged to ``<out>.partial`` and renamed to ``out``, with
-    the record (the rule, the counts and ``pass_count_histogram``) beside them at
-    :func:`filter_record`.
+    Forwards ``reasoning_effort``, ``finish_reason == "length"`` truncation flags, and
+    ``answer_judge`` (validated against ``model`` for anti-same-family and judge-size safety
+    before generating or grading) into reward scoring.
     """
     from actuator.data.rows import validate
-    from actuator.errors import ActuatorRefusal
     from actuator.probes.reward import reward_problem, spec_problem
+
+    stage_norm = str(stage or "all").strip().lower()
+    if stage_norm not in _FILTER_STAGES:
+        raise DataRefusal(
+            f"--stage {stage!r} is not valid; choose one of: all, generate, grade"
+        )
+    if stage_norm in ("generate", "grade") and work_dir is None:
+        raise DataRefusal(
+            f"--stage {stage_norm} requires --work-dir DIR to store and resume staged rollouts"
+        )
+    if stage_norm in ("all", "grade") and out is None:
+        raise DataRefusal(f"--stage {stage_norm} requires --out FILE")
 
     if samples < 2:
         raise DataRefusal(
@@ -1025,25 +1534,212 @@ def filter_prompts(
 
     reward_spec = reward.strip() if isinstance(reward, str) and reward.strip() else None
     env_spec = env.strip() if isinstance(env, str) and env.strip() else None
-    if scorer is None and reward_spec is None and env_spec is None:
+    if stage_norm in ("all", "grade") and scorer is None and reward_spec is None and env_spec is None:
         raise DataRefusal("give --reward SPEC or --env SPEC (or both) to score each answer")
+
+    work_path = Path(work_dir).expanduser() if work_dir is not None else None
+    manifest_path = (work_path / "filter_manifest.json") if work_path is not None else None
+    raw_cache_path = (work_path / "raw_rollouts.jsonl") if work_path is not None else None
+    graded_cache_path = (work_path / "graded_prompts.jsonl") if work_path is not None else None
+
+    existing_manifest: dict[str, Any] | None = None
+    if manifest_path is not None and manifest_path.is_file():
+        try:
+            loaded_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise DataRefusal(f"{manifest_path}: invalid JSON manifest: {exc}") from exc
+        if not isinstance(loaded_m, dict):
+            raise DataRefusal(
+                f"{manifest_path}: invalid staging manifest (expected JSON object, got "
+                f"{type(loaded_m).__name__}). Use a fresh --work-dir."
+            )
+        _validate_filter_manifest_complete(loaded_m, manifest_path)
+        existing_manifest = loaded_m
+
+    existing_rollout_files: list[Path] = []
+    if work_path is not None:
+        for candidate_cache in (raw_cache_path, work_path / "generations.jsonl"):
+            if (
+                candidate_cache is not None
+                and candidate_cache.is_file()
+                and candidate_cache.stat().st_size > 0
+            ):
+                existing_rollout_files.append(candidate_cache)
+
+    effort_clean = (
+        str(reasoning_effort).strip()
+        if reasoning_effort is not None and str(reasoning_effort).strip()
+        else None
+    )
+    judge_effort_clean = (
+        str(judge_reasoning_effort).strip()
+        if judge_reasoning_effort is not None and str(judge_reasoning_effort).strip()
+        else None
+    )
+    gen_temperature = 1.0
+    gen_top_p = 1.0
+
+    supplied_model = model.strip() if isinstance(model, str) and model.strip() else ""
+    if stage_norm == "grade":
+        if existing_manifest is None:
+            raise DataRefusal(
+                f"{manifest_path}: missing generation manifest required for --stage grade. "
+                f"Run `actuator data filter --stage generate --work-dir {work_path} ...` first."
+            )
+        manifest_model = str(existing_manifest.get("model") or "").strip()
+        if not manifest_model:
+            raise DataRefusal(
+                f"{manifest_path}: generation manifest has no recorded policy model; "
+                "cannot validate judge safety or grade cached rollouts."
+            )
+        manifest_src, manifest_rev = _split_model_revision(manifest_model)
+        if existing_manifest.get("model_source"):
+            manifest_src = str(existing_manifest["model_source"])
+        if "revision" in existing_manifest:
+            manifest_rev = existing_manifest.get("revision")
+        if supplied_model:
+            sup_src, sup_rev = _split_model_revision(supplied_model)
+            if (sup_src, sup_rev) != (manifest_src, manifest_rev):
+                raise DataRefusal(
+                    f"{work_path}: --model {supplied_model!r} disagrees with the generation "
+                    f"manifest policy {manifest_model!r}. Drop --model (the graded policy is "
+                    "derived from the generation manifest) or use a fresh --work-dir."
+                )
+        effective_model = manifest_model
+        model_source, model_revision = manifest_src, manifest_rev
+    else:
+        effective_model = (
+            supplied_model
+            if supplied_model
+            else (
+                str(existing_manifest.get("model") or "").strip()
+                if existing_manifest is not None
+                else ""
+            )
+        )
+        if not effective_model:
+            raise DataRefusal(f"--stage {stage_norm} requires --model MODEL")
+        model_source, model_revision = _split_model_revision(effective_model)
+
+    # Resolve & preflight-validate answer_judge before any generation or weight loading.
+    resolved_answer_judge: Any = None
+    answer_judge_key = ""
+    if answer_judge is not None:
+        if isinstance(answer_judge, str):
+            spec_str = answer_judge.strip()
+            if spec_str:
+                from actuator.probes.verifiers.answer_judge import connect_answer_judge
+
+                resolved_answer_judge = connect_answer_judge(
+                    spec_str,
+                    policy_model=effective_model,
+                    judge_params_b=judge_params_b,
+                    policy_params_b=policy_params_b,
+                    reasoning_effort=judge_effort_clean,
+                )
+                answer_judge_key = (
+                    f"{resolved_answer_judge.model_name}@"
+                    f"{resolved_answer_judge.config.base_url or resolved_answer_judge.config.provider_kind}"
+                )
+        else:
+            # Validate already-constructed AnswerEquivalenceJudge against policy_model when present.
+            j_model = getattr(answer_judge, "model_name", None)
+            if j_model:
+                from actuator.eval.providers import validate_judge_against_policy
+
+                validate_judge_against_policy(
+                    str(j_model),
+                    effective_model,
+                    judge_params_b=judge_params_b,
+                    policy_params_b=policy_params_b,
+                    allow_smaller_judge=bool(getattr(answer_judge, "allow_smaller_judge", False)),
+                    context="data filter answer judging",
+                )
+                j_cfg = getattr(answer_judge, "config", None)
+                j_ep = getattr(j_cfg, "base_url", "") or getattr(j_cfg, "provider_kind", "")
+                answer_judge_key = f"{j_model}@{j_ep}" if j_ep else str(j_model)
+            else:
+                answer_judge_key = (
+                    f"{getattr(answer_judge, '__module__', '')}."
+                    f"{getattr(answer_judge, '__qualname__', getattr(answer_judge, '__name__', type(answer_judge).__name__))}"
+                )
+            resolved_answer_judge = answer_judge
+    if judge_effort_clean is None and resolved_answer_judge is not None:
+        j_cfg = getattr(resolved_answer_judge, "config", None)
+        cfg_eff = getattr(j_cfg, "reasoning_effort", None)
+        if cfg_eff is not None and str(cfg_eff).strip():
+            judge_effort_clean = str(cfg_eff).strip()
 
     rows = validate(data)
     if any(not isinstance(row.get("prompt"), str | list) for row in rows.rows):
         raise DataRefusal(f"{data}: every row needs a prompt for the model to answer")
 
-    if scorer is None and reward_spec is not None:
+    prompt_ids, prompt_hashes, dataset_fingerprint = _filter_row_identities(rows.rows)
+
+    if stage_norm in ("all", "generate") and existing_rollout_files and existing_manifest is None:
+        names = ", ".join(p.name for p in existing_rollout_files)
+        raise DataRefusal(
+            f"{work_path}: found existing cached rollout file(s) ({names}) without "
+            f"{manifest_path.name if manifest_path is not None else 'filter_manifest.json'}. "
+            f"Refusing to attribute orphan cached rollouts to policy {effective_model!r}; "
+            "remove the stale files or use a fresh --work-dir."
+        )
+
+    if existing_manifest is not None:
+        prev_fp = str(existing_manifest["dataset_fingerprint"])
+        if prev_fp != dataset_fingerprint:
+            raise DataRefusal(
+                f"{work_path}: staging manifest matches a different dataset "
+                f"(expected fingerprint {prev_fp[:12]}, got {dataset_fingerprint[:12]}). "
+                "Use a fresh --work-dir for a new dataset."
+            )
+        prev_samples = int(existing_manifest["samples"])
+        if prev_samples != samples:
+            raise DataRefusal(
+                f"{work_path}: staging manifest recorded samples={prev_samples}, "
+                f"but --samples={samples} was requested. Match --samples or use a new --work-dir."
+            )
+        if stage_norm in ("all", "generate"):
+            mismatches: list[str] = []
+            prev_model = str(existing_manifest["model"]).strip()
+            prev_src = str(existing_manifest["model_source"])
+            prev_rev = existing_manifest["revision"]
+            if (prev_src, prev_rev) != (model_source, model_revision):
+                mismatches.append(
+                    f"model/revision (manifest={prev_model!r}, requested={effective_model!r})"
+                )
+            for field_name, expected_val in (
+                ("max_new_tokens", cap_tokens),
+                ("enable_thinking", enable_thinking),
+                ("reasoning_effort", effort_clean),
+                ("temperature", gen_temperature),
+                ("top_p", gen_top_p),
+                ("seed", seed),
+            ):
+                if existing_manifest[field_name] != expected_val:
+                    mismatches.append(
+                        f"{field_name} (manifest={existing_manifest[field_name]!r}, requested={expected_val!r})"
+                    )
+            if mismatches:
+                raise DataRefusal(
+                    f"{work_path}: staging manifest generation provenance mismatch: "
+                    + "; ".join(mismatches)
+                    + ". Match the original generation settings or use a fresh --work-dir."
+                )
+
+    if stage_norm in ("all", "grade") and scorer is None and reward_spec is not None:
         problem = spec_problem(reward_spec) or reward_problem(reward_spec, rows.rows)
         if problem is not None:
             raise DataRefusal(problem)
 
-    target = Path(out)
-    staged = target.with_name(target.name + ".partial")
-    if target.exists() or staged.exists():
-        raise DataRefusal(f"{target} already exists; write the kept rows to a new file")
+    target: Path | None = Path(out) if out is not None else None
+    staged: Path | None = target.with_name(target.name + ".partial") if target is not None else None
+    if stage_norm in ("all", "grade") and target is not None and staged is not None:
+        if target.exists() or staged.exists():
+            raise DataRefusal(f"{target} already exists; write the kept rows to a new file")
 
     loaded_env: Any = None
-    if scorer is None and env_spec is not None:
+    if stage_norm in ("all", "grade") and scorer is None and env_spec is not None:
         from actuator.probes.envs import load_environment
 
         try:
@@ -1053,52 +1749,293 @@ def filter_prompts(
 
     try:
         prompts = [row["prompt"] for row in rows.rows]
-        if generator is not None:
-            answers = generator(prompts, samples, seed)
-            if len(answers) != len(prompts) or any(len(group) != samples for group in answers):
-                raise DataRefusal(
-                    f"custom generator must return {len(prompts)} groups of {samples} answers"
-                )
-        elif use_vllm or vllm_url:
-            answers = _vllm_batched_generate(
-                model,
-                prompts,
-                samples=samples,
-                max_new_tokens=cap_tokens,
-                seed=seed,
-                vllm_url=vllm_url,
-                enable_thinking=enable_thinking,
-                batch_size=batch_size,
-            )
-        else:
-            answers = _hf_batched_generate(
-                model,
-                prompts,
-                samples=samples,
-                max_new_tokens=cap_tokens,
-                seed=seed,
-                enable_thinking=enable_thinking,
-                batch_size=batch_size,
-                quantization=quantization,
-            )
+        answers: list[list[str]] = [[] for _ in prompts]
+        finish_reasons: list[list[str | None]] = [[] for _ in prompts]
+        cached_raw_count = 0
+        generated_raw_count = 0
 
-        if scorer is not None:
-            rewards = [
-                [_as_finite_score(score) for score in group]
-                for group in scorer(rows.rows, answers)
-            ]
+        if work_path is not None:
+            assert manifest_path is not None and raw_cache_path is not None
+            work_path.mkdir(parents=True, exist_ok=True)
+            raw_cache, raw_needs_repair = _load_filter_jsonl_cache(raw_cache_path)
+            if existing_manifest is None and stage_norm in ("all", "generate"):
+                manifest_payload = {
+                    "schema": FILTER_SCHEMA,
+                    "source": str(data),
+                    "model": effective_model,
+                    "model_source": model_source,
+                    "revision": model_revision,
+                    "samples": samples,
+                    "temperature": gen_temperature,
+                    "top_p": gen_top_p,
+                    "total_rows": len(rows.rows),
+                    "enable_thinking": enable_thinking,
+                    "reasoning_effort": effort_clean,
+                    "max_new_tokens": cap_tokens,
+                    "max_length": recorded_max_length,
+                    "seed": seed,
+                    "dataset_fingerprint": dataset_fingerprint,
+                }
+                tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
+                tmp_manifest.write_text(
+                    json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8"
+                )
+                tmp_manifest.replace(manifest_path)
+
+            todo_indices: list[int] = []
+            for idx, (pid, phash) in enumerate(zip(prompt_ids, prompt_hashes, strict=True)):
+                rec = raw_cache.get(pid)
+                rec_samples = rec.get("samples") if isinstance(rec, Mapping) else None
+                if (
+                    isinstance(rec, Mapping)
+                    and rec.get("prompt_sha256") == phash
+                    and isinstance(rec_samples, list)
+                    and len(rec_samples) == samples
+                ):
+                    answers[idx] = [str(s.get("text") or "") for s in rec_samples]
+                    finish_reasons[idx] = [
+                        (str(s.get("finish_reason")) if s.get("finish_reason") is not None else None)
+                        for s in rec_samples
+                    ]
+                    cached_raw_count += 1
+                else:
+                    todo_indices.append(idx)
+
+            if raw_needs_repair and stage_norm in ("all", "generate"):
+                _rewrite_filter_jsonl_cache(raw_cache_path, raw_cache)
+                raw_needs_repair = False
+
+            if stage_norm == "grade":
+                if todo_indices:
+                    raise DataRefusal(
+                        f"{raw_cache_path}: missing cached rollouts for {len(todo_indices)} of "
+                        f"{len(rows.rows)} prompt(s). Run `actuator data filter --stage generate "
+                        f"--work-dir {work_path} ...` first."
+                    )
+            elif todo_indices:
+                todo_prompts = [prompts[i] for i in todo_indices]
+                with raw_cache_path.open("a", encoding="utf-8") as raw_fh:
+                    def _append_raw(local_pos: int, texts: list[str], reasons: list[str | None]) -> None:
+                        orig_idx = todo_indices[local_pos]
+                        rec_obj = {
+                            "prompt_id": prompt_ids[orig_idx],
+                            "row_index": orig_idx,
+                            "prompt_sha256": prompt_hashes[orig_idx],
+                            "samples": [
+                                {"text": t, "finish_reason": r}
+                                for t, r in zip(texts, reasons, strict=True)
+                            ],
+                        }
+                        raw_fh.write(json.dumps(rec_obj, ensure_ascii=False) + "\n")
+                        raw_fh.flush()
+
+                    if generator is not None:
+                        gen_texts, gen_reasons = _normalize_custom_generator_output(
+                            generator(todo_prompts, samples, seed),
+                            len(todo_prompts),
+                            samples,
+                        )
+                        for local_pos, (t_grp, r_grp) in enumerate(
+                            zip(gen_texts, gen_reasons, strict=True)
+                        ):
+                            _append_raw(local_pos, t_grp, r_grp)
+                    elif use_vllm or vllm_url:
+                        gen_texts, gen_reasons = _vllm_batched_generate_with_meta(
+                            effective_model,
+                            todo_prompts,
+                            samples=samples,
+                            max_new_tokens=cap_tokens,
+                            seed=seed,
+                            vllm_url=vllm_url,
+                            enable_thinking=enable_thinking,
+                            reasoning_effort=effort_clean,
+                            batch_size=batch_size,
+                            on_prompt_done=_append_raw,
+                        )
+                    else:
+                        gen_texts, gen_reasons = _hf_batched_generate_with_meta(
+                            effective_model,
+                            todo_prompts,
+                            samples=samples,
+                            max_new_tokens=cap_tokens,
+                            seed=seed,
+                            enable_thinking=enable_thinking,
+                            reasoning_effort=effort_clean,
+                            batch_size=batch_size,
+                            quantization=quantization,
+                            on_prompt_done=_append_raw,
+                        )
+
+                for local_pos, orig_idx in enumerate(todo_indices):
+                    answers[orig_idx] = gen_texts[local_pos]
+                    finish_reasons[orig_idx] = gen_reasons[local_pos]
+                generated_raw_count = len(todo_indices)
+
+            if stage_norm == "generate":
+                return {
+                    "schema": FILTER_SCHEMA,
+                    "status": "generated",
+                    "stage": "generate",
+                    "source": str(data),
+                    "model_id": effective_model,
+                    "model": effective_model,
+                    "work_dir": str(work_path),
+                    "raw_rollouts_path": str(raw_cache_path),
+                    "samples": samples,
+                    "max_length": recorded_max_length,
+                    "max_new_tokens": cap_tokens,
+                    "enable_thinking": enable_thinking,
+                    "reasoning_effort": effort_clean,
+                    "seed": seed,
+                    "total_rows": len(rows.rows),
+                    "cached_rows": cached_raw_count,
+                    "generated_rows": generated_raw_count,
+                    "dataset_fingerprint": dataset_fingerprint,
+                }
         else:
+            if generator is not None:
+                answers, finish_reasons = _normalize_custom_generator_output(
+                    generator(prompts, samples, seed),
+                    len(prompts),
+                    samples,
+                )
+            elif use_vllm or vllm_url:
+                answers, finish_reasons = _vllm_batched_generate_with_meta(
+                    effective_model,
+                    prompts,
+                    samples=samples,
+                    max_new_tokens=cap_tokens,
+                    seed=seed,
+                    vllm_url=vllm_url,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=effort_clean,
+                    batch_size=batch_size,
+                )
+            else:
+                answers, finish_reasons = _hf_batched_generate_with_meta(
+                    effective_model,
+                    prompts,
+                    samples=samples,
+                    max_new_tokens=cap_tokens,
+                    seed=seed,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=effort_clean,
+                    batch_size=batch_size,
+                    quantization=quantization,
+                )
+            generated_raw_count = len(prompts)
+
+        # Grading stage (resumable when work_dir is set).
+        def _score_subset(sub_indices: Sequence[int]) -> list[list[float]]:
+            sub_rows = [rows.rows[i] for i in sub_indices]
+            sub_answers = [answers[i] for i in sub_indices]
+            sub_reasons = [finish_reasons[i] for i in sub_indices]
+            if scorer is not None:
+                return [
+                    [_as_finite_score(score) for score in group]
+                    for group in scorer(sub_rows, sub_answers)
+                ]
             reward_scores = (
-                _grade(reward_spec, rows.rows, answers, chat=True)
+                _grade(
+                    reward_spec,
+                    sub_rows,
+                    sub_answers,
+                    chat=True,
+                    finish_reasons=sub_reasons,
+                    answer_judge=resolved_answer_judge,
+                )
                 if reward_spec is not None
                 else None
             )
             env_scores = (
-                _grade_env(loaded_env, rows.rows, answers)
+                _grade_env(loaded_env, sub_rows, sub_answers)
                 if loaded_env is not None
                 else None
             )
-            rewards = _combine_scores(reward_scores, env_scores)
+            return _combine_scores(reward_scores, env_scores)
+
+        rewards: list[list[float]] = [[] for _ in rows.rows]
+        cached_graded_count = 0
+        newly_graded_count = 0
+        scorer_key = (
+            f"{getattr(scorer, '__module__', '')}."
+            f"{getattr(scorer, '__qualname__', getattr(scorer, '__name__', type(scorer).__name__))}"
+            if scorer is not None
+            else ""
+        )
+        if work_path is not None:
+            assert graded_cache_path is not None
+            graded_cache, graded_needs_repair = _load_filter_jsonl_cache(graded_cache_path)
+            if graded_needs_repair:
+                _rewrite_filter_jsonl_cache(graded_cache_path, graded_cache)
+                graded_needs_repair = False
+            grade_keys: list[str | None] = [
+                _filter_grade_cache_key(
+                    prompt_sha256=phash,
+                    completions=answers[idx],
+                    finish_reasons=finish_reasons[idx],
+                    row=rows.rows[idx],
+                    reward_spec=reward_spec,
+                    env_spec=env_spec,
+                    answer_judge_key=answer_judge_key,
+                    judge_reasoning_effort=judge_effort_clean,
+                    scorer_key=scorer_key,
+                    answer_judge=resolved_answer_judge,
+                    scorer=scorer,
+                )
+                for idx, phash in enumerate(prompt_hashes)
+            ]
+            todo_grade: list[int] = []
+            for idx, (pid, phash) in enumerate(zip(prompt_ids, prompt_hashes, strict=True)):
+                gkey = grade_keys[idx]
+                rec = graded_cache.get(pid) if gkey is not None else None
+                rec_scores = rec.get("scores") if isinstance(rec, Mapping) else None
+                if (
+                    gkey is not None
+                    and isinstance(rec, Mapping)
+                    and rec.get("grade_key") == gkey
+                    and rec.get("prompt_sha256") == phash
+                    and rec.get("reward") == reward_spec
+                    and rec.get("env") == env_spec
+                    and rec.get("answer_judge") == answer_judge_key
+                    and rec.get("judge_reasoning_effort") == judge_effort_clean
+                    and isinstance(rec_scores, list)
+                    and len(rec_scores) == samples
+                ):
+                    rewards[idx] = [_as_finite_score(s) for s in rec_scores]
+                    cached_graded_count += 1
+                else:
+                    todo_grade.append(idx)
+
+            if todo_grade:
+                cacheable_todo = [i for i in todo_grade if grade_keys[i] is not None]
+                uncacheable_todo = [i for i in todo_grade if grade_keys[i] is None]
+                if cacheable_todo:
+                    with graded_cache_path.open("a", encoding="utf-8") as graded_fh:
+                        for orig_idx in cacheable_todo:
+                            scored_group = _score_subset([orig_idx])[0]
+                            rewards[orig_idx] = scored_group
+                            rec_obj = {
+                                "prompt_id": prompt_ids[orig_idx],
+                                "row_index": orig_idx,
+                                "prompt_sha256": prompt_hashes[orig_idx],
+                                "grade_key": grade_keys[orig_idx],
+                                "reward": reward_spec,
+                                "env": env_spec,
+                                "answer_judge": answer_judge_key,
+                                "judge_reasoning_effort": judge_effort_clean,
+                                "scores": [
+                                    (float(s) if math.isfinite(s) else None) for s in scored_group
+                                ],
+                            }
+                            graded_fh.write(json.dumps(rec_obj, ensure_ascii=False) + "\n")
+                            graded_fh.flush()
+                for orig_idx in uncacheable_todo:
+                    rewards[orig_idx] = _score_subset([orig_idx])[0]
+                newly_graded_count = len(todo_grade)
+        else:
+            rewards = _score_subset(list(range(len(rows.rows))))
+            newly_graded_count = len(rows.rows)
     finally:
         if loaded_env is not None and callable(getattr(loaded_env, "close", None)):
             loaded_env.close()
@@ -1108,6 +2045,7 @@ def filter_prompts(
             f"scorer returned {len(rewards)} score groups for {len(rows.rows)} rows"
         )
 
+    assert target is not None and staged is not None
     pass_count_histogram: dict[str, int] = {str(k): 0 for k in range(samples + 1)}
     kept: list[dict[str, Any]] = []
     dropped_all_fail = 0
@@ -1169,13 +2107,17 @@ def filter_prompts(
     record: dict[str, Any] = {
         "schema": FILTER_SCHEMA,
         "status": "complete" if kept else "empty",
+        "stage": stage_norm,
         "rule": "band" if banded else "variance",
         "source": str(data),
-        "model_id": model,
-        "model": model,
+        "model_id": effective_model,
+        "model": effective_model,
         "max_length": recorded_max_length,
         "max_new_tokens": cap_tokens,
         "enable_thinking": enable_thinking,
+        **({"reasoning_effort": effort_clean} if effort_clean is not None else {}),
+        **({"work_dir": str(work_path)} if work_path is not None else {}),
+        **({"answer_judge": answer_judge_key} if answer_judge_key else {}),
         "samples": samples,
         "min_pass": min_pass,
         "max_pass": max_pass,
@@ -1185,6 +2127,10 @@ def filter_prompts(
         "seed": seed,
         "total_rows": total_rows,
         "kept_rows": len(kept),
+        "cached_rollout_rows": cached_raw_count,
+        "generated_rollout_rows": generated_raw_count,
+        "cached_graded_rows": cached_graded_count,
+        "newly_graded_rows": newly_graded_count,
         "dropped_all_fail": dropped_all_fail,
         "dropped_all_pass": dropped_all_pass,
         "dropped_out_of_band": dropped_out_of_band,
@@ -1220,7 +2166,7 @@ def filter_prompts(
             f"{why}, so nothing was written to {target}; the counts are in "
             f"{filter_record(target)}"
         )
-    staged.write_text("".join(json.dumps(row) + "\n" for row in kept), encoding="utf-8")
+    staged.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in kept), encoding="utf-8")
     staged.replace(target)
     return record
 
@@ -1486,24 +2432,189 @@ def _row(prompt: Any, answer: str, provenance: Mapping[str, Any]) -> dict[str, A
     }
 
 
-def _grade(
-    reward: str, rows: Sequence[Mapping[str, Any]], answers: Sequence[Sequence[str]], *, chat: bool
-) -> list[list[float]]:
-    """Each row's answers graded by ``reward`` as GRPO grades a group (``measure.grade``):
-    every answer beside its row's columns, the prompt in TRL's conversational form."""
-    from actuator.adapters.trl.measure import grade
+def _reward_needs_trl(reward: str) -> bool:
+    for item in reward.split(","):
+        entry = item.split("=", 1)[0].strip()
+        if entry.startswith(("trl:", "rm:")):
+            return True
+    return False
 
-    flat = [(dict(row), text) for row, group in zip(rows, answers, strict=True) for text in group]
-    plan = {"rows": [row for row, _ in flat], "shape": "prompt-only"}
-    measured = {
-        "completions": [text for _, text in flat],
-        "completion_ids": [[] for _ in flat],
-        "chat": chat,
+
+@dataclass
+class _FilterTrainerState:
+    """Minimal ``TrainerState``-compatible stub for zero-torch reward callables."""
+
+    global_step: int = 0
+    epoch: float | None = 0.0
+    max_steps: int = 0
+    num_train_epochs: int = 0
+    log_history: list[Any] = field(default_factory=list)
+    is_local_process_zero: bool = True
+    is_world_process_zero: bool = True
+
+
+def _grade(
+    reward: str,
+    rows: Sequence[Mapping[str, Any]],
+    answers: Sequence[Sequence[str]],
+    *,
+    chat: bool,
+    finish_reasons: Sequence[Sequence[str | None]] | None = None,
+    answer_judge: Any = None,
+) -> list[list[float]]:
+    """Each row's answers graded by ``reward`` as GRPO grades a group.
+
+    Runs zero-torch pure Python for stdlib verifiers, environments, probe packs, LLM judges,
+    and user reward files — forwarding runtime ``group_ids``, ``truncated``, ``finish_reasons``,
+    ``answer_judge``, and ``trainer_state`` (strictly overriding dataset columns) — and
+    delegates to :func:`actuator.adapters.trl.measure.grade` with the same runtime context
+    when ``trl:`` or ``rm:`` entries require TRL/PyTorch. Rows where every reward returns
+    ``None`` or non-finite yield ``float("nan")`` (unscored), never ``0.0``.
+    """
+    flat_rows: list[dict[str, Any]] = []
+    flat_texts: list[str] = []
+    flat_group_ids: list[int] = []
+    flat_reasons: list[str | None] = []
+    for row_idx, (row, group) in enumerate(zip(rows, answers, strict=True)):
+        reason_group = (
+            finish_reasons[row_idx]
+            if finish_reasons is not None and row_idx < len(finish_reasons)
+            else [None] * len(group)
+        )
+        for text, reason in zip(group, reason_group, strict=True):
+            flat_rows.append(dict(row))
+            flat_texts.append(text)
+            flat_group_ids.append(row_idx)
+            flat_reasons.append(reason)
+
+    if not flat_rows:
+        return [[] for _ in answers]
+
+    truncated_flags = [
+        str(reason or "").strip().lower() == "length" for reason in flat_reasons
+    ]
+
+    if _reward_needs_trl(reward):
+        from actuator.adapters.trl.measure import grade
+
+        plan = {"rows": flat_rows, "shape": "prompt-only"}
+        measured: dict[str, Any] = {
+            "completions": flat_texts,
+            "completion_ids": [[] for _ in flat_rows],
+            "chat": chat,
+            "group_ids": flat_group_ids,
+            "finish_reasons": flat_reasons,
+            "truncated": truncated_flags,
+        }
+        if answer_judge is not None:
+            measured["answer_judge"] = answer_judge
+        scores = grade(reward, plan, measured, nan_on_unscored=True)
+        out, start = [], 0
+        for group in answers:
+            out.append(scores[start : start + len(group)])
+            start += len(group)
+        return out
+
+    import asyncio
+    import inspect
+
+    from actuator.probes.reward import reward_functions
+
+    if chat:
+        from actuator.data.rows import conversational
+
+        flat_rows = [conversational(row, "prompt-only") for row in flat_rows]
+
+    funcs, weights = reward_functions(reward, flat_rows)
+    prompts = [row["prompt"] for row in flat_rows]
+    is_conv = (
+        isinstance(prompts[0], list)
+        and bool(prompts[0])
+        and isinstance(prompts[0][0], Mapping)
+        and "role" in prompts[0][0]
+    )
+    completions: list[Any] = (
+        [[{"role": "assistant", "content": text}] for text in flat_texts]
+        if is_conv
+        else list(flat_texts)
+    )
+    reserved_runtime = frozenset(
+        {
+            "prompt",
+            "prompts",
+            "completion",
+            "completions",
+            "completion_ids",
+            "group_id",
+            "group_ids",
+            "finish_reason",
+            "finish_reasons",
+            "truncated",
+            "answer_judge",
+            "trainer_state",
+        }
+    )
+    columns = {
+        key: [row.get(key) for row in flat_rows]
+        for key in dict.fromkeys(key for row in flat_rows for key in row)
+        if key not in reserved_runtime
     }
-    scores = grade(reward, plan, measured)
-    out, start = [], 0
+    extra_ctx: dict[str, Any] = {
+        "group_ids": flat_group_ids,
+        "group_id": flat_group_ids,
+        "finish_reasons": flat_reasons,
+        "finish_reason": flat_reasons,
+        "truncated": truncated_flags,
+        "completion_ids": [[] for _ in flat_rows],
+        "trainer_state": _FilterTrainerState(),
+        "log_extra": lambda *a, **kw: None,
+        "log_metric": lambda *a, **kw: None,
+    }
+    if answer_judge is not None:
+        extra_ctx["answer_judge"] = answer_judge
+
+    totals = [0.0] * len(flat_rows)
+    valid_counts = [0] * len(flat_rows)
+    for func, weight in zip(funcs, weights or [1.0] * len(funcs), strict=True):
+        call_kwargs: dict[str, Any] = dict(columns)
+        try:
+            sig = inspect.signature(func)
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            for key, val in extra_ctx.items():
+                if accepts_kwargs or key in sig.parameters:
+                    call_kwargs[key] = val
+                else:
+                    call_kwargs.pop(key, None)
+            if not accepts_kwargs:
+                call_kwargs = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            call_kwargs.update(extra_ctx)
+        raw_scores = func(
+            prompts=prompts,
+            completions=completions,
+            **call_kwargs,
+        )
+        if inspect.isawaitable(raw_scores):
+            raw_scores = asyncio.run(raw_scores)
+        for index, score in enumerate(raw_scores):
+            if score is None:
+                continue
+            numeric = float(score)
+            if not math.isfinite(numeric):
+                continue
+            totals[index] += float(weight) * numeric
+            valid_counts[index] += 1
+
+    final_scores = [
+        totals[i] if valid_counts[i] > 0 else float("nan")
+        for i in range(len(flat_rows))
+    ]
+    out: list[list[float]] = []
+    start = 0
     for group in answers:
-        out.append(scores[start : start + len(group)])
+        out.append(final_scores[start : start + len(group)])
         start += len(group)
     return out
 
@@ -1521,12 +2632,15 @@ def _best(
     rewards = _grade(reward, asked, [[text for text, _ in group] for group in kept], chat=True)
     rows = []
     for row, group, scores in zip(asked, kept, rewards, strict=True):
-        best = max(range(len(group)), key=lambda i: (scores[i], -i))
+        finite_indices = [i for i, s in enumerate(scores) if math.isfinite(s)]
+        if not finite_indices:
+            continue
+        best = max(finite_indices, key=lambda i: (scores[i], -i))
         provenance = {**group[best][1], "reward": scores[best], "best_of": len(group)}
         if not pairs:
             rows.append(_row(row["prompt"], group[best][0], provenance))
             continue
-        worst = min(range(len(group)), key=lambda i: (scores[i], i))
+        worst = min(finite_indices, key=lambda i: (scores[i], i))
         if scores[best] == scores[worst]:
             continue
         prompt = row["prompt"]
@@ -1638,10 +2752,10 @@ def load_prompt_rows(prompts_file: str | Path) -> list[dict[str, Any]]:
     suffix = path.suffix.lower()
     raw_rows: list[Mapping[str, Any]] = []
     if suffix == ".jsonl":
-        for lineno, line in enumerate(text.splitlines(), 1):
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+        for lineno, line in iter_jsonl_lines_numbered(text):
             stripped = line.strip()
-            if not stripped:
-                continue
             try:
                 obj = json.loads(stripped)
             except ValueError as exc:

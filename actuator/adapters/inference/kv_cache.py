@@ -24,6 +24,7 @@ import math
 import sys
 import textwrap
 import threading
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,7 +38,10 @@ __all__ = [
     "enable_compressed_kv_attention",
     "model_uses_compressed_kv_attention",
     "normalize_kv_cache_mode",
+    "partition_equal_length_groups",
     "register_compressed_kv_attention",
+    "restore_attn_implementation",
+    "scoped_compressed_kv_attention",
 ]
 
 KV_CACHE_MODES: tuple[str, ...] = ("int4", "int3")
@@ -56,31 +60,42 @@ _FP16_DOT_Q_MAX_ABS = 1024.0
 _MAX_TRANSFORM_CACHE_ENTRIES = 512
 
 
+_KV_CACHE_DISABLED: frozenset[str] = frozenset({"none", "off", "false", ""})
+
+
 def normalize_kv_cache_mode(mode: Any) -> str | None:
     """Validate and normalize an optional KV cache mode before any model loads.
 
-    Accepts ``None`` (disabled), ``"int4"``, or ``"int3"`` (case-insensitive, stripped).
-    Raises :class:`~actuator.errors.ActuatorRefusal` for any other value.
+    Accepts ``None``, ``"none"``/``"off"`` (disabled -> ``None``), ``"int4"``, or ``"int3"``
+    (case-insensitive, stripped). Raises :class:`~actuator.errors.ActuatorRefusal` for any
+    other value.
     """
     if mode is None:
         return None
     if isinstance(mode, bool) or not isinstance(mode, str):
         raise ActuatorRefusal(
-            f"--kv-cache {mode!r}: choose 'int4' or 'int3', or leave it out for full precision."
+            f"--kv-cache {mode!r}: choose 'int4', 'int3', or 'none' (full precision)."
         )
     cleaned = mode.strip().lower()
+    if cleaned in _KV_CACHE_DISABLED:
+        return None
     if cleaned in KV_CACHE_MODES:
         return cleaned
     choices = ", ".join(repr(m) for m in KV_CACHE_MODES)
     raise ActuatorRefusal(
         f"--kv-cache {mode!r}: unsupported KV cache mode; choose one of {choices}, "
-        f"or leave it out for full precision."
+        f"or 'none' for full precision."
     )
 
 
 def _resolve_bits(mode: Any = None, bits: Any = None) -> int:
     """Resolve and validate quantization bits from ``mode`` and/or ``bits`` (stdlib only)."""
     norm_mode = normalize_kv_cache_mode(mode)
+    if mode is not None and norm_mode is None:
+        raise ActuatorRefusal(
+            f"CompressedKVCache(mode={mode!r}) disables KV compression; omit CompressedKVCache "
+            "or choose mode='int4' or mode='int3'."
+        )
     if bits is not None and (isinstance(bits, bool) or not isinstance(bits, int) or bits not in (3, 4)):
         raise ActuatorRefusal(
             f"bits={bits!r}: unsupported KV cache quantization bits; expected 3 or 4."
@@ -1117,7 +1132,16 @@ def _fused_quantized_decode_attention(
             o_quant_unrot.zero_()
             lse_quant.fill_(-float("inf"))
 
-        out = torch.empty((b, 1, h_q, d), dtype=query_states.dtype, device=query_states.device)
+        out_dtype = query_states.dtype
+        layer_dt = getattr(layer, "dtype", None)
+        if (
+            layer_dt is not None
+            and query_states.is_floating_point()
+            and layer_dt.is_floating_point
+            and layer_dt.itemsize < query_states.dtype.itemsize
+        ):
+            out_dtype = layer_dt
+        out = torch.empty((b, 1, h_q, d), dtype=out_dtype, device=query_states.device)
         kernels["merge"][(b * h_q,)](
             q_raw,
             layer.exact_k,
@@ -1199,6 +1223,18 @@ def _has_unsupported_attention_modifier(module: Any, layer: Any, kwargs: dict[st
     if sw is None:
         sw = getattr(module, "sliding_window", None)
     return isinstance(sw, int) and sw > 0 and layer.total_seen > sw
+
+
+def _common_attention_dtype(query: Any, value: Any) -> Any:
+    """Select the narrower floating dtype between ``query`` and ``value`` (defaulting to ``value.dtype``)."""
+    common_dtype = value.dtype
+    if (
+        query.is_floating_point()
+        and value.is_floating_point()
+        and query.element_size() < value.element_size()
+    ):
+        common_dtype = query.dtype
+    return common_dtype
 
 
 def _eager_attention_fallback(
@@ -1289,10 +1325,11 @@ def _eager_attention_fallback(
     if dropout > 0.0 and getattr(module, "training", False):
         probs = F.dropout(probs, p=dropout, training=True)
 
-    attn_output = torch.matmul(probs, value_states.float()).to(query.dtype)
+    out_dtype = _common_attention_dtype(query, value_states)
+    attn_output = torch.matmul(probs, value_states.float()).to(out_dtype)
     attn_output = attn_output.transpose(1, 2).contiguous()
     want_weights = _wants_output_attentions(module, kwargs)
-    return attn_output, (probs.to(query.dtype) if want_weights else None)
+    return attn_output, (probs.to(out_dtype) if want_weights else None)
 
 
 def _compressed_kv_attention_forward(
@@ -1354,6 +1391,15 @@ def _compressed_kv_attention_forward(
             is_causal=is_causal,
             **kwargs,
         )
+
+    if query.dtype != value.dtype or key.dtype != value.dtype:
+        common_dtype = _common_attention_dtype(query, value)
+        if query.dtype != common_dtype:
+            query = query.to(common_dtype)
+        if key.dtype != common_dtype:
+            key = key.to(common_dtype)
+        if value.dtype != common_dtype:
+            value = value.to(common_dtype)
 
     return sdpa_attention_forward(
         module,
@@ -1835,6 +1881,119 @@ def enable_compressed_kv_attention(model: Any) -> str | None:
     return prev
 
 
+def restore_attn_implementation(model: Any, prev: str | None) -> None:
+    """Restore ``model``'s text-decoder attention implementation after scoped compressed KV use.
+
+    Mirrors :func:`enable_compressed_kv_attention` for causal LMs, PEFT-wrapped models, and
+    composite VLMs (restoring only ``text_config`` / ``text_decoder`` so vision encoders are
+    never modified). Safely handles ``prev=None`` (restoring transformers' default via
+    ``set_attn_implementation(None)`` or resetting bare configs back to ``None``) and ensures
+    Actuator's ``fast_attention`` is restored before subsequent training backward passes.
+    """
+    if model is None or prev == ATTN_IMPL_NAME:
+        return
+    current = _read_attn_impl(model)
+    if prev is not None and current == prev:
+        return
+    if prev is None and current != ATTN_IMPL_NAME:
+        return
+
+    base = _unwrap_base_model(model)
+    text_decoder, text_cfg, is_composite = _get_text_decoder_and_config(model)
+
+    def _direct_set(cfg_obj: Any, value: str | None) -> None:
+        if cfg_obj is None:
+            return
+        if hasattr(cfg_obj, "_attn_implementation_internal"):
+            cfg_obj._attn_implementation_internal = value
+        elif hasattr(cfg_obj, "_attn_implementation"):
+            cfg_obj._attn_implementation = value
+
+    def _needs_fallback() -> bool:
+        now = _read_attn_impl(model)
+        if prev is None:
+            return now == ATTN_IMPL_NAME
+        return now != prev
+
+    def _direct_restore_tree(root: Any, value: str | None) -> None:
+        seen_cfgs: set[int] = set()
+        for cfg_obj in (text_cfg, getattr(root, "config", None)):
+            if cfg_obj is not None and id(cfg_obj) not in seen_cfgs:
+                seen_cfgs.add(id(cfg_obj))
+                _direct_set(cfg_obj, value)
+        modules_fn = getattr(root, "modules", None)
+        if callable(modules_fn):
+            for sub in modules_fn():
+                sub_cfg = getattr(sub, "config", None)
+                if sub_cfg is None or id(sub_cfg) in seen_cfgs:
+                    continue
+                if getattr(sub_cfg, "_attn_implementation", None) == ATTN_IMPL_NAME:
+                    seen_cfgs.add(id(sub_cfg))
+                    _direct_set(sub_cfg, value)
+
+    if is_composite:
+        base_setter = getattr(base, "set_attn_implementation", None)
+        if callable(base_setter):
+            with contextlib.suppress(ValueError, NotImplementedError, AttributeError, TypeError):
+                base_setter({"text_config": prev})
+        if _needs_fallback() and text_decoder is not base:
+            dec_setter = getattr(text_decoder, "set_attn_implementation", None)
+            if callable(dec_setter):
+                with contextlib.suppress(ValueError, NotImplementedError, AttributeError, TypeError):
+                    dec_setter(prev)
+        if _needs_fallback():
+            _direct_restore_tree(text_decoder, prev)
+        return
+
+    setter = getattr(base, "set_attn_implementation", None)
+    if callable(setter):
+        with contextlib.suppress(ValueError, NotImplementedError, AttributeError, TypeError):
+            setter(prev)
+    if _needs_fallback():
+        _direct_restore_tree(base, prev)
+
+
+@contextlib.contextmanager
+def scoped_compressed_kv_attention(model: Any) -> Iterator[str | None]:
+    """Temporarily enable compressed KV attention on ``model`` and restore on exit."""
+    prev = enable_compressed_kv_attention(model)
+    try:
+        yield prev
+    finally:
+        restore_attn_implementation(model, prev)
+
+
+def partition_equal_length_groups(
+    sequences: Sequence[Sequence[int]],
+    *,
+    max_group_size: int | None = None,
+    by_identity: bool = False,
+) -> list[list[int]]:
+    """Partition sequence indices into zero-padding equal-length sub-batches.
+
+    Keeping every sub-batch strictly equal-length (zero left-padding) ensures
+    ``attention_mask is None`` inside compressed KV decode attention so the fused Triton
+    Split-K kernel stays active without pad-token sink/whitening corruption or FP32 fallback.
+
+    - ``by_identity=True``: group identical prompts together (e.g., GRPO single-prompt
+      ``G``-completion sub-batches), capped at ``max_group_size``.
+    - ``by_identity=False``: group sequences with the same token length together, capped at
+      ``max_group_size``.
+    """
+    cap = None if max_group_size is None else max(1, int(max_group_size))
+    groups: list[list[int]] = []
+    open_by_key: dict[Any, int] = {}
+    for idx, seq in enumerate(sequences):
+        key: Any = tuple(seq) if by_identity else len(seq)
+        g_idx = open_by_key.get(key)
+        if g_idx is not None and (cap is None or len(groups[g_idx]) < cap):
+            groups[g_idx].append(idx)
+        else:
+            open_by_key[key] = len(groups)
+            groups.append([idx])
+    return groups
+
+
 def cache_generate_kwarg(model: Any = None) -> str:
     """Return the ``generate()`` keyword name for an explicit KV cache.
 
@@ -2135,8 +2294,16 @@ def _build_cache_classes() -> tuple[type, type]:
 
             def lazy_initialization(self, key_states: Any, value_states: Any) -> None:
                 self.device = key_states.device
-                self.dtype = key_states.dtype
-                self._elem_size = int(key_states.element_size())
+                if (
+                    value_states.is_floating_point()
+                    and key_states.is_floating_point()
+                    and value_states.element_size() < key_states.element_size()
+                ):
+                    self.dtype = value_states.dtype
+                    self._elem_size = int(value_states.element_size())
+                else:
+                    self.dtype = key_states.dtype
+                    self._elem_size = int(key_states.element_size())
                 self.total_seen = 0
 
                 # Transparent unquantized fallback for non-4D or asymmetric K/V (e.g. MLA)
@@ -2389,8 +2556,8 @@ def _build_cache_classes() -> tuple[type, type]:
                         return
                 cur_recent_k = self.exact_k[:, :, s : self.exact_len, :]
                 cur_recent_v = self.exact_v[:, :, s : self.exact_len, :]
-                comb_k = torch.cat([cur_recent_k, key_states], dim=2)
-                comb_v = torch.cat([cur_recent_v, value_states], dim=2)
+                comb_k = torch.cat([cur_recent_k, key_states.to(cur_recent_k.dtype)], dim=2)
+                comb_v = torch.cat([cur_recent_v, value_states.to(cur_recent_v.dtype)], dim=2)
                 comb_len = int(comb_k.shape[2])
                 if comb_len <= self.recent_tokens + self.block_size:
                     self.exact_k[:, :, s : s + comb_len, :] = comb_k
@@ -2480,8 +2647,8 @@ def _build_cache_classes() -> tuple[type, type]:
                 # so incoming tokens' whitening statistics cannot leak backward within the chunk.
                 if prev_seen > 0 and q_len > 1:
                     prev_k, prev_v = self.dequantize_full_kv()
-                    k_out = torch.cat([prev_k, key_states], dim=2)
-                    v_out = torch.cat([prev_v, value_states], dim=2)
+                    k_out = torch.cat([prev_k, key_states.to(prev_k.dtype)], dim=2)
+                    v_out = torch.cat([prev_v, value_states.to(prev_v.dtype)], dim=2)
                     self._ingest_tokens(key_states, value_states)
                     if self.stats_counter is not None:
                         self.stats_counter["deq_sdpa_calls"] += 1
@@ -3278,3 +3445,8 @@ class CompressedKVCache(metaclass=_CompressedKVCacheMeta):
     def enable(model: Any) -> str | None:
         """Register and enable fused compressed KV attention on ``model``."""
         return enable_compressed_kv_attention(model)
+
+    @staticmethod
+    def restore(model: Any, prev: str | None) -> None:
+        """Restore ``model``'s prior attention implementation after scoped compressed KV use."""
+        restore_attn_implementation(model, prev)

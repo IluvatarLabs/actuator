@@ -113,6 +113,25 @@ def _softcap_of(target: Any) -> float:
     return float(cap) if isinstance(cap, (int, float)) and cap > 0 else 0.0
 
 
+def _logit_scale_of(target: Any) -> float:
+    """Read post-head logit multiplier matching TRL 1.19 ``add_fused_lm_head`` (1.0 when absent)."""
+    config = getattr(target, "config", None)
+    if config is None:
+        return 1.0
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    for attr in ("logit_scale", "output_multiplier", "lm_head_multiplier"):
+        val = getattr(text, attr, None)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    logits_scaling = getattr(text, "logits_scaling", None)
+    if isinstance(logits_scaling, (int, float)) and not isinstance(logits_scaling, bool):
+        if getattr(text, "model_type", None) == "hyperclovax":
+            return float(logits_scaling)
+        if float(logits_scaling) != 0.0:
+            return 1.0 / float(logits_scaling)
+    return 1.0
+
+
 def _has_fused_forward(target: Any) -> bool:
     """Whether TRL 1.19's ``add_fused_lm_head`` patched ``target.forward``."""
     previous = vars(target).get("forward")
@@ -1881,6 +1900,171 @@ def _backprop_packed_head_tiled(
     return acc.to(out_dtype)
 
 
+def _capture_autocast_state(device_type: str) -> tuple[bool, torch.dtype | None]:
+    """Capture the active PyTorch autocast ``(enabled, dtype)`` state for ``device_type``."""
+    try:
+        enabled = bool(torch.is_autocast_enabled(device_type))
+        dtype = torch.get_autocast_dtype(device_type) if enabled else None
+        return enabled, dtype
+    except TypeError:
+        if device_type == "cuda":
+            enabled = bool(torch.is_autocast_enabled())
+            dtype = torch.get_autocast_gpu_dtype() if enabled else None
+            return enabled, dtype
+        if device_type == "cpu":
+            enabled = bool(torch.is_autocast_cpu_enabled())
+            dtype = torch.get_autocast_cpu_dtype() if enabled else None
+            return enabled, dtype
+        return False, None
+
+
+def _replay_autocast(
+    device_type: str, enabled: bool, dtype: torch.dtype | None
+) -> contextlib.AbstractContextManager[Any]:
+    """Replay forward autocast state during custom ``autograd.Function.backward``."""
+    if device_type not in ("cuda", "cpu", "xpu", "mps", "hpu"):
+        return contextlib.nullcontext()
+    if enabled:
+        return torch.autocast(device_type=device_type, dtype=dtype, enabled=True)
+    return torch.autocast(device_type=device_type, enabled=False)
+
+
+def _backprop_head_fused_tiled(
+    head: Any,
+    hidden_chunk: torch.Tensor,
+    safe_targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    log_z_chunk: torch.Tensor,
+    grad_logps_chunk: torch.Tensor | None,
+    grad_ent_chunk: torch.Tensor | None,
+    ent_chunk: torch.Tensor | None,
+    *,
+    softcap: float = 0.0,
+    inv_t: float = 1.0,
+    logit_scale: float = 1.0,
+    out_dtype: torch.dtype,
+    is_packed: bool,
+    vocab_tile: int = _PACKED_VOCAB_TILE,
+    autocast_enabled: bool = False,
+    autocast_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Single-dequant-pass vocab-tiled backward for combined ``log_probs`` + differentiable ``entropy``.
+
+    Recomputes per-tile logits from saved ``(hidden_chunk, log_z_chunk, ent_chunk)`` without
+    materializing ``(chunk, vocab)`` float32 tensors, decoding each packed vocab tile once.
+    Replays forward autocast / linear projection arithmetic exactly under mixed-precision AMP.
+    """
+    import torch.nn.functional as F
+
+    if is_packed:
+        from actuator.adapters.trl.fastpath.gguf_kernels import _decode_for_linear
+
+        vocab = int(head.out_features)
+        total_out = int(getattr(head, "total_out_features", vocab))
+        in_features = int(head.in_features)
+        cdtype = getattr(head, "compute_dtype", None) or (
+            hidden_chunk.dtype if hidden_chunk.is_floating_point() else torch.bfloat16
+        )
+        base_off = int(getattr(head, "row_offset", 0))
+        weight_scale = getattr(head, "weight_scale", None)
+        h_in = hidden_chunk.to(cdtype) if hidden_chunk.dtype != cdtype else hidden_chunk
+        mm_dtype = cdtype
+    else:
+        w = head.weight
+        vocab = int(w.shape[0])
+        total_out = vocab
+        in_features = int(w.shape[1])
+        cdtype = w.dtype
+        base_off = 0
+        weight_scale = None
+        # Under AMP, keep hidden_chunk in its forward dtype so F.linear applies the exact same
+        # autocast downcast & bias addition as forward's head(h_c).float().
+        h_in = (
+            hidden_chunk
+            if autocast_enabled or hidden_chunk.dtype == cdtype
+            else hidden_chunk.to(cdtype)
+        )
+        mm_dtype = autocast_dtype if (autocast_enabled and autocast_dtype is not None) else cdtype
+
+    bias = getattr(head, "bias", None)
+    do_softcap = softcap > 0.0
+    row_factor = (valid_mask.to(torch.float32) * (inv_t * logit_scale)).unsqueeze(-1)
+    log_z_col = log_z_chunk.unsqueeze(-1)
+    g_lp_col = None if grad_logps_chunk is None else grad_logps_chunk.unsqueeze(-1)
+    g_ent_col = (
+        None
+        if (grad_ent_chunk is None or ent_chunk is None)
+        else grad_ent_chunk.unsqueeze(-1)
+    )
+    ent_col = None if ent_chunk is None else ent_chunk.unsqueeze(-1)
+
+    acc = torch.zeros((h_in.shape[0], in_features), dtype=torch.float32, device=h_in.device)
+    for v0 in range(0, vocab, vocab_tile):
+        vc = min(vocab_tile, vocab - v0)
+        if is_packed:
+            w_tile = _decode_for_linear(
+                head.weight,
+                head.ggml_type,
+                total_out,
+                in_features,
+                cdtype,
+                row_offset=base_off + v0,
+                row_count=vc,
+                weight_scale=weight_scale,
+                consume_recompute=False,
+            )
+            raw_tile = torch.mm(h_in, w_tile.t()).float()
+            if bias is not None:
+                raw_tile = raw_tile + bias[v0 : v0 + vc].to(device=h_in.device, dtype=torch.float32)
+        else:
+            w_tile = head.weight[v0 : v0 + vc]
+            if w_tile.device != h_in.device:
+                w_tile = w_tile.to(device=h_in.device)
+            b_tile = None
+            if bias is not None:
+                b_tile = bias[v0 : v0 + vc]
+                if b_tile.device != h_in.device:
+                    b_tile = b_tile.to(device=h_in.device)
+            raw_tile = F.linear(h_in, w_tile, b_tile).float()
+        y_tile = raw_tile * logit_scale if logit_scale != 1.0 else raw_tile
+        if do_softcap:
+            tanh_v = torch.tanh(y_tile / softcap)
+            z_tile = (softcap * tanh_v) * inv_t
+            d_cap: Any = 1.0 - tanh_v * tanh_v
+        else:
+            z_tile = y_tile * inv_t if inv_t != 1.0 else y_tile
+            d_cap = None
+
+        log_p_tile = z_tile - log_z_col
+        p_tile = log_p_tile.exp()
+
+        d_z_tile: torch.Tensor | None = None
+        if g_lp_col is not None and grad_logps_chunk is not None:
+            d_lp = -g_lp_col * p_tile
+            in_tile = valid_mask & (safe_targets >= v0) & (safe_targets < v0 + vc)
+            if bool(in_tile.any().item()):
+                row_idx = torch.nonzero(in_tile, as_tuple=False).squeeze(1)
+                col_idx = safe_targets.index_select(0, row_idx) - v0
+                g_sel = grad_logps_chunk.index_select(0, row_idx)
+                # Exact d(log p_y)/dz_y = 1 - p_y = -expm1(log p_y) avoids cancellation near p_y=1.
+                d_lp[row_idx, col_idx] = -g_sel * torch.expm1(log_p_tile[row_idx, col_idx])
+            d_z_tile = d_lp
+
+        if g_ent_col is not None and ent_col is not None:
+            safe_lp = torch.where(p_tile > 0, log_p_tile, torch.zeros_like(log_p_tile))
+            d_ent = -g_ent_col * (p_tile * (safe_lp + ent_col))
+            d_z_tile = d_ent if d_z_tile is None else (d_z_tile + d_ent)
+
+        if d_z_tile is not None:
+            d_z_tile = d_z_tile * row_factor
+            if d_cap is not None:
+                d_z_tile = d_z_tile * d_cap
+            w_bwd = w_tile if w_tile.dtype == mm_dtype else w_tile.to(mm_dtype)
+            acc = acc + torch.mm(d_z_tile.to(mm_dtype), w_bwd).float()
+
+    return acc.to(out_dtype)
+
+
 class _PackedChunkedCE(torch.autograd.Function):
     """Token-chunked causal-LM cross-entropy over a frozen packed-GGUF or dense output head.
 
@@ -2010,9 +2194,10 @@ class _PackedChunkedCE(torch.autograd.Function):
 
 
 class _PackedChunkedLogps(torch.autograd.Function):
-    """Token-chunked per-token log-probabilities (and optional entropies) over a frozen head.
+    """Token-chunked per-token log-probabilities (and optional differentiable entropies) over a frozen head.
 
-    Computes ``d(logp_t)/d(h_t)`` per chunk in forward without retaining ``(B, T, V)`` logits.
+    Never materializes full ``(B, T, V)`` logits. Supports temperature scaling, logit scaling,
+    softcapping, and exact differentiable per-token entropy for GRPO.
     """
 
     @staticmethod
@@ -2023,23 +2208,33 @@ class _PackedChunkedLogps(torch.autograd.Function):
         head: Any,
         chunk_size: int,
         softcap: float,
+        temperature: float,
+        logit_scale: float,
         compute_entropy: bool,
+        differentiable_entropy: bool,
         need_grad: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        import torch.nn.functional as F
-
+        # Keep unused output gradients as None (e.g. standard GRPO with entropy_coef == 0) so
+        # backward skips per-tile entropy gradient computation.
+        ctx.set_materialize_grads(False)
         positions, hidden_dim = hidden_flat.shape
-        logps_out = torch.zeros((positions,), dtype=torch.float32, device=hidden_flat.device)
+        dev = hidden_flat.device
+        logps_out = torch.zeros((positions,), dtype=torch.float32, device=dev)
         ent_out = (
-            torch.zeros((positions,), dtype=torch.float32, device=hidden_flat.device)
+            torch.zeros((positions,), dtype=torch.float32, device=dev)
             if compute_entropy
             else None
         )
+        diff_ent = bool(differentiable_entropy and compute_entropy)
+        inv_t = 1.0 / float(temperature)
+        scale = float(logit_scale)
+
         if positions == 0:
             if need_grad:
+                ctx.use_fused_bwd = False
                 ctx.save_for_backward(torch.zeros_like(hidden_flat))
                 ctx.input_dtype = hidden_flat.dtype
-            if ent_out is not None:
+            if ent_out is not None and not diff_ent:
                 ctx.mark_non_differentiable(ent_out)
             return logps_out, ent_out
 
@@ -2047,10 +2242,14 @@ class _PackedChunkedLogps(torch.autograd.Function):
             getattr(head, "is_gguf_output_head", False) or getattr(head, "is_gguf_linear", False)
         )
         do_softcap = softcap > 0.0
+        use_fused_bwd = bool(need_grad and diff_ent)
         grad_h = (
-            torch.zeros((positions, hidden_dim), dtype=hidden_flat.dtype, device=hidden_flat.device)
-            if need_grad
+            torch.zeros((positions, hidden_dim), dtype=hidden_flat.dtype, device=dev)
+            if (need_grad and not use_fused_bwd)
             else None
+        )
+        log_z_all = (
+            torch.zeros((positions,), dtype=torch.float32, device=dev) if use_fused_bwd else None
         )
         step = max(1, int(chunk_size))
 
@@ -2068,26 +2267,35 @@ class _PackedChunkedLogps(torch.autograd.Function):
                 else:
                     raw = head(h_c).float()
 
+                y = raw * scale if scale != 1.0 else raw
                 if do_softcap:
-                    tanh_v = torch.tanh(raw / softcap)
-                    z = softcap * tanh_v
+                    tanh_v = torch.tanh(y / softcap)
+                    z = (softcap * tanh_v) * inv_t
                     d_cap: Any = 1.0 - tanh_v * tanh_v
                 else:
-                    z = raw
+                    z = y * inv_t if inv_t != 1.0 else y
                     d_cap = 1.0
 
-                log_p = F.log_softmax(z, dim=-1)
+                log_z = torch.logsumexp(z, dim=-1)
+                if log_z_all is not None:
+                    log_z_all[start:end] = log_z
+                log_p = z - log_z.unsqueeze(-1)
                 safe_t = torch.where(valid, t_c, torch.zeros_like(t_c)).long()
                 gathered = log_p.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
                 logps_out[start:end] = torch.where(valid, gathered, torch.zeros_like(gathered))
 
-                probs = log_p.exp() if (compute_entropy or (need_grad and grad_h is not None)) else None
+                probs = (
+                    log_p.exp()
+                    if (compute_entropy or (need_grad and grad_h is not None))
+                    else None
+                )
                 if compute_entropy and ent_out is not None and probs is not None:
-                    ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
+                    ent_row = -(
+                        probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))
+                    ).sum(dim=-1)
                     ent_out[start:end] = torch.where(valid, ent_row, torch.zeros_like(ent_row))
 
                 if need_grad and grad_h is not None and probs is not None:
-                    # d(logp_t)/dz_t = onehot(y_t) - softmax(z_t)
                     d_z = -probs
                     d_z.scatter_add_(
                         -1,
@@ -2098,7 +2306,7 @@ class _PackedChunkedLogps(torch.autograd.Function):
                             torch.zeros_like(gathered),
                         ).unsqueeze(-1),
                     )
-                    d_z = d_z * valid.to(torch.float32).unsqueeze(-1)
+                    d_z = d_z * (valid.to(torch.float32) * (inv_t * scale)).unsqueeze(-1)
                     if do_softcap:
                         d_z = d_z * d_cap
                     if is_packed:
@@ -2109,21 +2317,84 @@ class _PackedChunkedLogps(torch.autograd.Function):
                         w = head.weight
                         grad_h[start:end] = torch.mm(d_z.to(w.dtype), w).to(hidden_flat.dtype)
 
-                del raw, z, log_p, probs
+                del raw, y, z, log_p, probs
 
-        if need_grad and grad_h is not None:
-            ctx.save_for_backward(grad_h)
+        if need_grad:
             ctx.input_dtype = hidden_flat.dtype
-        if ent_out is not None:
+            ctx.use_fused_bwd = use_fused_bwd
+            if use_fused_bwd and log_z_all is not None and ent_out is not None:
+                ac_enabled, ac_dtype = _capture_autocast_state(dev.type)
+                ctx.head = head
+                ctx.chunk_size = step
+                ctx.softcap = softcap
+                ctx.inv_t = inv_t
+                ctx.logit_scale = scale
+                ctx.is_packed = is_packed
+                ctx.autocast_enabled = ac_enabled
+                ctx.autocast_dtype = ac_dtype
+                ctx.save_for_backward(hidden_flat, targets_flat, log_z_all, ent_out)
+            elif grad_h is not None:
+                ctx.save_for_backward(grad_h)
+        if ent_out is not None and not diff_ent:
             ctx.mark_non_differentiable(ent_out)
         return logps_out, ent_out
 
     @staticmethod
-    def backward(ctx: Any, grad_logps: torch.Tensor, _grad_ent: Any = None) -> tuple[Any, ...]:
-        (grad_h,) = ctx.saved_tensors
-        g = grad_logps.to(device=grad_h.device, dtype=torch.float32).unsqueeze(-1)
-        scaled = (grad_h * g).to(ctx.input_dtype)
-        return scaled, None, None, None, None, None, None
+    def backward(ctx: Any, grad_logps: Any, grad_ent: Any = None) -> tuple[Any, ...]:
+        if not getattr(ctx, "use_fused_bwd", False):
+            (grad_h,) = ctx.saved_tensors
+            if grad_logps is None:
+                return torch.zeros_like(grad_h), None, None, None, None, None, None, None, None, None
+            g = grad_logps.to(device=grad_h.device, dtype=torch.float32).unsqueeze(-1)
+            scaled = (grad_h * g).to(ctx.input_dtype)
+            return scaled, None, None, None, None, None, None, None, None, None
+
+        hidden_flat, targets_flat, log_z_all, ent_all = ctx.saved_tensors
+        positions = hidden_flat.shape[0]
+        grad_h = torch.zeros_like(hidden_flat)
+        if positions == 0 or (grad_logps is None and grad_ent is None):
+            return grad_h, None, None, None, None, None, None, None, None, None
+
+        step = ctx.chunk_size
+        dev = hidden_flat.device
+        ac_enabled = bool(getattr(ctx, "autocast_enabled", False))
+        ac_dtype = getattr(ctx, "autocast_dtype", None)
+        with torch.no_grad(), _replay_autocast(dev.type, ac_enabled, ac_dtype):
+            for start in range(0, positions, step):
+                end = min(start + step, positions)
+                t_c = targets_flat[start:end]
+                valid = t_c != -100
+                if not bool(valid.any().item()):
+                    continue
+                safe_t = torch.where(valid, t_c, torch.zeros_like(t_c)).long()
+                g_lp_c = (
+                    None
+                    if grad_logps is None
+                    else grad_logps[start:end].to(device=dev, dtype=torch.float32)
+                )
+                g_ent_c = (
+                    None
+                    if grad_ent is None
+                    else grad_ent[start:end].to(device=dev, dtype=torch.float32)
+                )
+                grad_h[start:end] = _backprop_head_fused_tiled(
+                    ctx.head,
+                    hidden_flat[start:end],
+                    safe_t,
+                    valid,
+                    log_z_all[start:end],
+                    g_lp_c,
+                    g_ent_c,
+                    ent_all[start:end] if g_ent_c is not None else None,
+                    softcap=ctx.softcap,
+                    inv_t=ctx.inv_t,
+                    logit_scale=ctx.logit_scale,
+                    out_dtype=ctx.input_dtype,
+                    is_packed=ctx.is_packed,
+                    autocast_enabled=ac_enabled,
+                    autocast_dtype=ac_dtype,
+                )
+        return grad_h, None, None, None, None, None, None, None, None, None
 
 
 def packed_chunked_causal_lm_loss(
@@ -2254,32 +2525,49 @@ def packed_chunked_per_token_logps(
     labels: Any,
     *,
     softcap: float | None = None,
+    temperature: float = 1.0,
+    logit_scale: float = 1.0,
     chunk_size: int = 256,
     compute_entropy: bool = False,
+    differentiable_entropy: bool = False,
 ) -> tuple[Any, Any | None]:
-    """Chunked per-token log-probabilities (and optional entropies) without full ``(B, T, V)`` logits.
+    """Chunked per-token log-probabilities (and optional differentiable entropies) without full
+    ``(B, T, V)`` logits.
 
-    Supports both ``ActuatorGGUFOutputHead`` and dense ``lm_head`` projections for DPO / RLHF.
+    Supports both ``ActuatorGGUFOutputHead`` and dense ``lm_head`` projections for DPO / GRPO.
     """
     import torch.nn.functional as F
     import torch.utils.checkpoint as _ckpt
 
+    eff_temp = float(temperature)
+    if eff_temp <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature!r}")
+    eff_scale = float(logit_scale)
     eff_softcap = float(softcap) if softcap is not None and float(softcap) > 0.0 else 0.0
     lead_shape = tuple(hidden_states.shape[:-1])
     h_flat = hidden_states.reshape(-1, hidden_states.size(-1))
     t_flat = labels.reshape(-1).to(device=h_flat.device, dtype=torch.long)
 
+    is_packed = bool(
+        getattr(head, "is_gguf_output_head", False) or getattr(head, "is_gguf_linear", False)
+    )
+    diff_ent = bool(differentiable_entropy and compute_entropy)
     head_has_trainable = any(p.requires_grad for p in head.parameters())
     need_grad = torch.is_grad_enabled() and (h_flat.requires_grad or head_has_trainable)
 
-    if not head_has_trainable:
+    # Route frozen dense heads with differentiable entropy (or non-Linear dense wrappers) through
+    # the chunked checkpointed path so PyTorch autograd replays head(h_c) and AMP autocast identically.
+    if not head_has_trainable and (is_packed or (isinstance(head, torch.nn.Linear) and not diff_ent)):
         logps_flat, ent_flat = _PackedChunkedLogps.apply(
             h_flat,
             t_flat,
             head,
             max(1, int(chunk_size)),
             eff_softcap,
+            eff_temp,
+            eff_scale,
             bool(compute_entropy),
+            bool(differentiable_entropy),
             bool(need_grad and h_flat.requires_grad),
         )
         return (
@@ -2293,28 +2581,40 @@ def packed_chunked_per_token_logps(
         return empty, (empty.clone() if compute_entropy else None)
 
     step = max(1, int(chunk_size))
+    inv_t = 1.0 / eff_temp
+    diff_ent = bool(differentiable_entropy and compute_entropy)
     logp_chunks: list[torch.Tensor] = []
+    ent_grad_chunks: list[torch.Tensor] = []
     ent_chunks: dict[int, torch.Tensor] = {}
 
-    def _chunk_logps(h_c: torch.Tensor, t_c: torch.Tensor, chunk_key: int) -> torch.Tensor:
+    def _chunk_logps(h_c: torch.Tensor, t_c: torch.Tensor, chunk_key: int) -> Any:
         logits = head(h_c).float()
+        if eff_scale != 1.0:
+            logits = logits * eff_scale
         if eff_softcap > 0.0:
             logits = eff_softcap * torch.tanh(logits / eff_softcap)
+        if inv_t != 1.0:
+            logits = logits * inv_t
         log_p = F.log_softmax(logits, dim=-1)
         valid = t_c != -100
         safe_t = torch.where(valid, t_c, torch.zeros_like(t_c)).long()
+        gathered = log_p.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
+        lp_masked = torch.where(valid, gathered, torch.zeros_like(gathered))
+        if diff_ent:
+            probs = log_p.exp()
+            ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
+            return lp_masked, torch.where(valid, ent_row, torch.zeros_like(ent_row))
         if compute_entropy and chunk_key not in ent_chunks:
             with torch.no_grad():
                 probs = log_p.exp()
                 ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
                 ent_chunks[chunk_key] = torch.where(valid, ent_row, torch.zeros_like(ent_row))
-        gathered = log_p.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
-        return torch.where(valid, gathered, torch.zeros_like(gathered))
+        return lp_masked
 
     for start in range(0, positions, step):
         end = min(start + step, positions)
         if need_grad:
-            c_lp = _ckpt.checkpoint(
+            c_res = _ckpt.checkpoint(
                 _chunk_logps,
                 h_flat[start:end],
                 t_flat[start:end],
@@ -2322,10 +2622,17 @@ def packed_chunked_per_token_logps(
                 use_reentrant=False,
             )
         else:
-            c_lp = _chunk_logps(h_flat[start:end], t_flat[start:end], start)
-        logp_chunks.append(c_lp)
+            c_res = _chunk_logps(h_flat[start:end], t_flat[start:end], start)
+        if diff_ent:
+            c_lp, c_ent = c_res
+            logp_chunks.append(c_lp)
+            ent_grad_chunks.append(c_ent)
+        else:
+            logp_chunks.append(c_res)
 
     logps_out = torch.cat(logp_chunks, dim=0).reshape(lead_shape)
+    if diff_ent:
+        return logps_out, torch.cat(ent_grad_chunks, dim=0).reshape(lead_shape)
     if compute_entropy:
         ent_out = torch.cat([ent_chunks[k] for k in sorted(ent_chunks)], dim=0).reshape(lead_shape)
         return logps_out, ent_out
@@ -2333,7 +2640,10 @@ def packed_chunked_per_token_logps(
 
 
 class _PackedChunkedFusedLogps(torch.autograd.Function):
-    """Exact token-chunked per-token log-probs + detached TRL 1.19 fused-head stats over packed heads."""
+    """Exact token-chunked per-token log-probs + TRL 1.19 fused-head stats over packed heads.
+
+    Supports temperature scaling, logit scaling, softcapping, and differentiable entropy for GRPO.
+    """
 
     @staticmethod
     def forward(
@@ -2343,13 +2653,17 @@ class _PackedChunkedFusedLogps(torch.autograd.Function):
         head: Any,
         chunk_size: int,
         softcap: float,
+        temperature: float,
+        logit_scale: float,
         compute_entropy: bool,
         compute_top1: bool,
         compute_mean_logits: bool,
+        differentiable_entropy: bool,
         need_grad: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        import torch.nn.functional as F
-
+        # Keep unused output gradients as None (e.g. standard GRPO with entropy_coef == 0) so
+        # backward skips per-tile entropy gradient computation.
+        ctx.set_materialize_grads(False)
         positions, hidden_dim = hidden_flat.shape
         dev = hidden_flat.device
         logps_out = torch.zeros((positions,), dtype=torch.float32, device=dev)
@@ -2360,23 +2674,34 @@ class _PackedChunkedFusedLogps(torch.autograd.Function):
             if compute_mean_logits
             else None
         )
+        diff_ent = bool(differentiable_entropy and compute_entropy)
+        inv_t = 1.0 / float(temperature)
+        scale = float(logit_scale)
+
         if positions == 0:
             if need_grad:
+                ctx.use_fused_bwd = False
                 ctx.save_for_backward(torch.zeros_like(hidden_flat))
                 ctx.input_dtype = hidden_flat.dtype
-            for extra in (ent_out, top1_out, mean_out):
+            for extra in (top1_out, mean_out):
                 if extra is not None:
                     ctx.mark_non_differentiable(extra)
+            if ent_out is not None and not diff_ent:
+                ctx.mark_non_differentiable(ent_out)
             return logps_out, ent_out, top1_out, mean_out
 
         is_packed = bool(
             getattr(head, "is_gguf_output_head", False) or getattr(head, "is_gguf_linear", False)
         )
         do_softcap = softcap > 0.0
+        use_fused_bwd = bool(need_grad and diff_ent)
         grad_h = (
             torch.zeros((positions, hidden_dim), dtype=hidden_flat.dtype, device=dev)
-            if need_grad
+            if (need_grad and not use_fused_bwd)
             else None
+        )
+        log_z_all = (
+            torch.zeros((positions,), dtype=torch.float32, device=dev) if use_fused_bwd else None
         )
         step = max(1, int(chunk_size))
 
@@ -2394,15 +2719,19 @@ class _PackedChunkedFusedLogps(torch.autograd.Function):
                 else:
                     raw = head(h_c).float()
 
+                y = raw * scale if scale != 1.0 else raw
                 if do_softcap:
-                    tanh_v = torch.tanh(raw / softcap)
-                    z = softcap * tanh_v
+                    tanh_v = torch.tanh(y / softcap)
+                    z = (softcap * tanh_v) * inv_t
                     d_cap: Any = 1.0 - tanh_v * tanh_v
                 else:
-                    z = raw
+                    z = y * inv_t if inv_t != 1.0 else y
                     d_cap = 1.0
 
-                log_p = F.log_softmax(z, dim=-1)
+                log_z = torch.logsumexp(z, dim=-1)
+                if log_z_all is not None:
+                    log_z_all[start:end] = log_z
+                log_p = z - log_z.unsqueeze(-1)
                 safe_t = torch.where(valid, t_c, torch.zeros_like(t_c)).long()
                 gathered = log_p.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
                 logps_out[start:end] = torch.where(valid, gathered, torch.zeros_like(gathered))
@@ -2413,9 +2742,15 @@ class _PackedChunkedFusedLogps(torch.autograd.Function):
                     mean_row = z.mean(dim=-1)
                     mean_out[start:end] = torch.where(valid, mean_row, torch.zeros_like(mean_row))
 
-                probs = log_p.exp() if (compute_entropy or (need_grad and grad_h is not None)) else None
+                probs = (
+                    log_p.exp()
+                    if (compute_entropy or (need_grad and grad_h is not None))
+                    else None
+                )
                 if compute_entropy and ent_out is not None and probs is not None:
-                    ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
+                    ent_row = -(
+                        probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))
+                    ).sum(dim=-1)
                     ent_out[start:end] = torch.where(valid, ent_row, torch.zeros_like(ent_row))
 
                 if need_grad and grad_h is not None and probs is not None:
@@ -2429,7 +2764,7 @@ class _PackedChunkedFusedLogps(torch.autograd.Function):
                             torch.zeros_like(gathered),
                         ).unsqueeze(-1),
                     )
-                    d_z = d_z * valid.to(torch.float32).unsqueeze(-1)
+                    d_z = d_z * (valid.to(torch.float32) * (inv_t * scale)).unsqueeze(-1)
                     if do_softcap:
                         d_z = d_z * d_cap
                     if is_packed:
@@ -2440,28 +2775,106 @@ class _PackedChunkedFusedLogps(torch.autograd.Function):
                         w = head.weight
                         grad_h[start:end] = torch.mm(d_z.to(w.dtype), w).to(hidden_flat.dtype)
 
-                del raw, z, log_p, probs
+                del raw, y, z, log_p, probs
 
-        if need_grad and grad_h is not None:
-            ctx.save_for_backward(grad_h)
+        if need_grad:
             ctx.input_dtype = hidden_flat.dtype
-        for extra in (ent_out, top1_out, mean_out):
+            ctx.use_fused_bwd = use_fused_bwd
+            if use_fused_bwd and log_z_all is not None and ent_out is not None:
+                ac_enabled, ac_dtype = _capture_autocast_state(dev.type)
+                ctx.head = head
+                ctx.chunk_size = step
+                ctx.softcap = softcap
+                ctx.inv_t = inv_t
+                ctx.logit_scale = scale
+                ctx.is_packed = is_packed
+                ctx.autocast_enabled = ac_enabled
+                ctx.autocast_dtype = ac_dtype
+                ctx.save_for_backward(hidden_flat, targets_flat, log_z_all, ent_out)
+            elif grad_h is not None:
+                ctx.save_for_backward(grad_h)
+        for extra in (top1_out, mean_out):
             if extra is not None:
                 ctx.mark_non_differentiable(extra)
+        if ent_out is not None and not diff_ent:
+            ctx.mark_non_differentiable(ent_out)
         return logps_out, ent_out, top1_out, mean_out
 
     @staticmethod
     def backward(
         ctx: Any,
-        grad_logps: torch.Tensor,
-        _grad_ent: Any = None,
+        grad_logps: Any,
+        grad_ent: Any = None,
         _grad_top1: Any = None,
         _grad_mean: Any = None,
     ) -> tuple[Any, ...]:
-        (grad_h,) = ctx.saved_tensors
-        g = grad_logps.to(device=grad_h.device, dtype=torch.float32).unsqueeze(-1)
-        scaled = (grad_h * g).to(ctx.input_dtype)
-        return scaled, None, None, None, None, None, None, None, None
+        if not getattr(ctx, "use_fused_bwd", False):
+            (grad_h,) = ctx.saved_tensors
+            if grad_logps is None:
+                return (
+                    torch.zeros_like(grad_h),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            g = grad_logps.to(device=grad_h.device, dtype=torch.float32).unsqueeze(-1)
+            scaled = (grad_h * g).to(ctx.input_dtype)
+            return scaled, None, None, None, None, None, None, None, None, None, None, None
+
+        hidden_flat, targets_flat, log_z_all, ent_all = ctx.saved_tensors
+        positions = hidden_flat.shape[0]
+        grad_h = torch.zeros_like(hidden_flat)
+        if positions == 0 or (grad_logps is None and grad_ent is None):
+            return grad_h, None, None, None, None, None, None, None, None, None, None, None
+
+        step = ctx.chunk_size
+        dev = hidden_flat.device
+        ac_enabled = bool(getattr(ctx, "autocast_enabled", False))
+        ac_dtype = getattr(ctx, "autocast_dtype", None)
+        with torch.no_grad(), _replay_autocast(dev.type, ac_enabled, ac_dtype):
+            for start in range(0, positions, step):
+                end = min(start + step, positions)
+                t_c = targets_flat[start:end]
+                valid = t_c != -100
+                if not bool(valid.any().item()):
+                    continue
+                safe_t = torch.where(valid, t_c, torch.zeros_like(t_c)).long()
+                g_lp_c = (
+                    None
+                    if grad_logps is None
+                    else grad_logps[start:end].to(device=dev, dtype=torch.float32)
+                )
+                g_ent_c = (
+                    None
+                    if grad_ent is None
+                    else grad_ent[start:end].to(device=dev, dtype=torch.float32)
+                )
+                grad_h[start:end] = _backprop_head_fused_tiled(
+                    ctx.head,
+                    hidden_flat[start:end],
+                    safe_t,
+                    valid,
+                    log_z_all[start:end],
+                    g_lp_c,
+                    g_ent_c,
+                    ent_all[start:end] if g_ent_c is not None else None,
+                    softcap=ctx.softcap,
+                    inv_t=ctx.inv_t,
+                    logit_scale=ctx.logit_scale,
+                    out_dtype=ctx.input_dtype,
+                    is_packed=ctx.is_packed,
+                    autocast_enabled=ac_enabled,
+                    autocast_dtype=ac_dtype,
+                )
+        return grad_h, None, None, None, None, None, None, None, None, None, None, None
 
 
 def packed_chunked_fused_outputs(
@@ -2470,37 +2883,54 @@ def packed_chunked_fused_outputs(
     targets: Any,
     *,
     softcap: float | None = None,
+    temperature: float = 1.0,
+    logit_scale: float = 1.0,
     chunk_size: int = 256,
     compute_entropy: bool = True,
     compute_top1: bool = True,
     compute_mean_logits: bool = False,
+    differentiable_entropy: bool = False,
 ) -> tuple[Any, Any | None, Any | None, Any | None]:
     """Chunked per-token ``(log_probs, entropy, is_top1, mean_logits)`` for TRL 1.19 ``FusedCausalLMOutput``.
 
     Avoids full ``(B, T, V)`` logit materialization on ``ActuatorGGUFOutputHead`` (or any head),
-    supporting both frozen packed heads and trainable/LoRA-wrapped heads.
+    supporting both frozen packed heads and trainable/LoRA-wrapped heads, temperature scaling,
+    logit scaling, softcapping, and differentiable entropy for GRPO.
     """
     import torch.nn.functional as F
     import torch.utils.checkpoint as _ckpt
 
+    eff_temp = float(temperature)
+    if eff_temp <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature!r}")
+    eff_scale = float(logit_scale)
     eff_softcap = float(softcap) if softcap is not None and float(softcap) > 0.0 else 0.0
     lead_shape = tuple(hidden_states.shape[:-1])
     h_flat = hidden_states.reshape(-1, hidden_states.size(-1))
     t_flat = targets.reshape(-1).to(device=h_flat.device, dtype=torch.long)
 
+    is_packed = bool(
+        getattr(head, "is_gguf_output_head", False) or getattr(head, "is_gguf_linear", False)
+    )
+    diff_ent = bool(differentiable_entropy and compute_entropy)
     head_has_trainable = any(p.requires_grad for p in head.parameters())
     need_grad = torch.is_grad_enabled() and (h_flat.requires_grad or head_has_trainable)
 
-    if not head_has_trainable:
+    # Route frozen dense heads with differentiable entropy (or non-Linear dense wrappers) through
+    # the chunked checkpointed path so PyTorch autograd replays head(h_c) and AMP autocast identically.
+    if not head_has_trainable and (is_packed or (isinstance(head, torch.nn.Linear) and not diff_ent)):
         logps_flat, ent_flat, top1_flat, mean_flat = _PackedChunkedFusedLogps.apply(
             h_flat,
             t_flat,
             head,
             max(1, int(chunk_size)),
             eff_softcap,
+            eff_temp,
+            eff_scale,
             bool(compute_entropy),
             bool(compute_top1),
             bool(compute_mean_logits),
+            bool(differentiable_entropy),
             bool(need_grad and h_flat.requires_grad),
         )
         return (
@@ -2522,23 +2952,25 @@ def packed_chunked_fused_outputs(
         )
 
     step = max(1, int(chunk_size))
+    inv_t = 1.0 / eff_temp
+    diff_ent = bool(differentiable_entropy and compute_entropy)
     logp_chunks: list[torch.Tensor] = []
+    ent_grad_chunks: list[torch.Tensor] = []
     ent_chunks: dict[int, torch.Tensor] = {}
     top1_chunks: dict[int, torch.Tensor] = {}
     mean_chunks: dict[int, torch.Tensor] = {}
 
-    def _chunk_fused(h_c: torch.Tensor, t_c: torch.Tensor, chunk_key: int) -> torch.Tensor:
+    def _chunk_fused(h_c: torch.Tensor, t_c: torch.Tensor, chunk_key: int) -> Any:
         logits = head(h_c).float()
+        if eff_scale != 1.0:
+            logits = logits * eff_scale
         if eff_softcap > 0.0:
             logits = eff_softcap * torch.tanh(logits / eff_softcap)
+        if inv_t != 1.0:
+            logits = logits * inv_t
         log_p = F.log_softmax(logits, dim=-1)
         valid = t_c != -100
         safe_t = torch.where(valid, t_c, torch.zeros_like(t_c)).long()
-        if compute_entropy and chunk_key not in ent_chunks:
-            with torch.no_grad():
-                probs = log_p.exp()
-                ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
-                ent_chunks[chunk_key] = torch.where(valid, ent_row, torch.zeros_like(ent_row))
         if compute_top1 and chunk_key not in top1_chunks:
             with torch.no_grad():
                 top1_chunks[chunk_key] = (logits.argmax(dim=-1) == safe_t) & valid
@@ -2547,12 +2979,22 @@ def packed_chunked_fused_outputs(
                 mean_row = logits.mean(dim=-1)
                 mean_chunks[chunk_key] = torch.where(valid, mean_row, torch.zeros_like(mean_row))
         gathered = log_p.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
-        return torch.where(valid, gathered, torch.zeros_like(gathered))
+        lp_masked = torch.where(valid, gathered, torch.zeros_like(gathered))
+        if diff_ent:
+            probs = log_p.exp()
+            ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
+            return lp_masked, torch.where(valid, ent_row, torch.zeros_like(ent_row))
+        if compute_entropy and chunk_key not in ent_chunks:
+            with torch.no_grad():
+                probs = log_p.exp()
+                ent_row = -(probs * torch.where(probs > 0, log_p, torch.zeros_like(log_p))).sum(dim=-1)
+                ent_chunks[chunk_key] = torch.where(valid, ent_row, torch.zeros_like(ent_row))
+        return lp_masked
 
     for start in range(0, positions, step):
         end = min(start + step, positions)
         if need_grad:
-            c_lp = _ckpt.checkpoint(
+            c_res = _ckpt.checkpoint(
                 _chunk_fused,
                 h_flat[start:end],
                 t_flat[start:end],
@@ -2560,14 +3002,23 @@ def packed_chunked_fused_outputs(
                 use_reentrant=False,
             )
         else:
-            c_lp = _chunk_fused(h_flat[start:end], t_flat[start:end], start)
-        logp_chunks.append(c_lp)
+            c_res = _chunk_fused(h_flat[start:end], t_flat[start:end], start)
+        if diff_ent:
+            c_lp, c_ent = c_res
+            logp_chunks.append(c_lp)
+            ent_grad_chunks.append(c_ent)
+        else:
+            logp_chunks.append(c_res)
 
     logps_out = torch.cat(logp_chunks, dim=0).reshape(lead_shape)
     ent_out = (
-        torch.cat([ent_chunks[k] for k in sorted(ent_chunks)], dim=0).reshape(lead_shape)
-        if compute_entropy
-        else None
+        torch.cat(ent_grad_chunks, dim=0).reshape(lead_shape)
+        if diff_ent
+        else (
+            torch.cat([ent_chunks[k] for k in sorted(ent_chunks)], dim=0).reshape(lead_shape)
+            if compute_entropy
+            else None
+        )
     )
     top1_out = (
         torch.cat([top1_chunks[k] for k in sorted(top1_chunks)], dim=0).reshape(lead_shape)

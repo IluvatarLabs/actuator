@@ -64,7 +64,11 @@ steps:
       reflection_model: claude-sonnet-5-5
       enable_merge: false
       max_iterations: 6
-      rollout_budget: 120
+      rollout_budget: 280
+      k_dev_attempts: 2
+      baseline_noise_repeats: 2
+      max_dev_tasks: 20
+      max_wall_seconds: 3600
       editable_paths:
         - system_prompt.md
         - skills

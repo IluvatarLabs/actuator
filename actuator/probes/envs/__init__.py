@@ -12,6 +12,7 @@ Exposes zero-setup built-in environments (``env:<name>``):
 8. ``sci-chem`` — SMILES canonicalization, RDKit molecular design, and reaction stoichiometry balancing
 9. ``sci-code`` — deterministic scientific computing, statistics, and numerical verification
 10. ``sci-provenance`` — grounded citation, numeric faithfulness, and abstention verification
+11. ``kernel-bench`` — 15-family LLM-inference GPU kernel optimization suite (60 tasks) with parent-graded parity and physical roofline checks
 
 :func:`load_environment` also dispatches ``vf:<name>`` (Prime Intellect ``verifiers``),
 ``harbor:<dataset>`` (Harbor Docker container task sets), and
@@ -37,6 +38,7 @@ from actuator.probes.envs.base import (
 from actuator.probes.envs.countdown_code import CountdownCodeEnvironment
 from actuator.probes.envs.format_follow import FormatFollowEnvironment
 from actuator.probes.envs.json_schema import JsonSchemaEnvironment
+from actuator.probes.envs.kernel_bench import KernelBenchEnvironment
 from actuator.probes.envs.math_verify import MathVerifyEnvironment
 from actuator.probes.envs.python_exec import PythonExecEnvironment
 from actuator.probes.envs.sci_chem import SciChemEnvironment
@@ -57,6 +59,7 @@ __all__ = [
     "EnvironmentTask",
     "FormatFollowEnvironment",
     "JsonSchemaEnvironment",
+    "KernelBenchEnvironment",
     "MathVerifyEnvironment",
     "PythonExecEnvironment",
     "RolloutEnvironment",
@@ -88,6 +91,7 @@ _REGISTRY: dict[str, Callable[..., RolloutEnvironment]] = {
     "sci-chem": SciChemEnvironment,
     "sci-code": SciCodeEnvironment,
     "sci-provenance": SciProvenanceEnvironment,
+    "kernel-bench": KernelBenchEnvironment,
 }
 if ContextCompactionEnv is not None:
     _REGISTRY["context-compaction"] = ContextCompactionEnv

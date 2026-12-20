@@ -4,6 +4,30 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.8
+
+Actuator `0.3.8` expands the catalog to **101 production recipes across 12 categories**, introducing **Open Tri-Axis Recursive Self-Improvement (`actuator forge`, `actuator kernel-opt`, `actuator trainer-api`, `actuator triaxis`)**, **Apple Silicon MLX Kernel Optimization & Speculative Decoding**, **PocketRL Shared-Weight Colocated vLLM & Clean-Room `ActGRA`**, **Resident & Streamed Packed-GGUF GRPO (`35B+` MoE in `<16 GiB`)**, **Composable Soft-Prompt RL Experts (`compose-prompts`)**, **Long-Context RLVR & `Qwen4` 3D QSA**, and **Mega-Cache & Spellbreaker Thinking-ON Hardening**.
+
+### Open Tri-Axis RSI, Kernel Optimization, Trainer API & MLX Acceleration
+- **Open Tri-Axis RSI & `actuator forge` (`actuator forge`, `actuator triaxis`):** Adds modular recursive self-improvement blocks (`actuator/harness/blocks/*`), shared-backbone MoE LoRA with zero-merge `init_adapter_path`, `--plan` / `lr_mode: auto` adaptive scheduling, `SpendLedger` cost accounting, standalone `cartridge` and `reward_head` workflows, and opt-in training stabilization levers (`Antidoom`, `GracefulRL`, `Flint` LM-head, `RAL`, `BOOST`, `SSD`).
+- **GPU Kernel Optimization (`actuator kernel-opt`, `--kernel-kit`, `env:kernel-bench`):** Adds automated kernel search and verification across 15 operator families with isolated benchmarking and pluggable kernel kits.
+- **Interactive Apache-2.0 Trainer API (`actuator trainer-api`):** Exposes a local and token-authenticated HTTP trainer control plane (`TrainerApiServer` / `TrainerApiClient`) with strict loopback defaults, explicit host allowlisting, and request size guards.
+- **Apple Silicon MLX Acceleration:** Brings native MLX `kernel-opt`, `SoloSpec` speculative decoding, and `Allotrope` optimization workflows to Apple Silicon Macs.
+
+### PocketRL Shared-Weight Colocated vLLM & Clean-Room `ActGRA`
+- **Zero-copy shared-weight colocated vLLM (`vllm_shared.py`):** Shares GPU model weights directly between training and colocated vLLM rollouts using `storage.resize_(0)` and vLLM sleep/wake transitions, dramatically cutting single-GPU GRPO VRAM overhead.
+- **Clean-room `ActGRA` optimizer (`actgra.py` & `recipes/optimizers.py`):** Adds zero-torch optimizer registry wiring and memory-efficient `ActGRAOptimizer` with 4-bit and 8-bit `RoundingRemainder` state compression plus two new starter recipes.
+
+### Resident & Streamed Packed-GGUF GRPO, Sequential vLLM & Composable Soft-Prompt Experts
+- **Resident & streamed packed-GGUF GRPO (`35B+` MoE in `<16 GiB`):** Extends `SequentialGRPOTrainer` with `LayerStreamHandle.pause()/resume()/discard()`, `_ResidentPauseController`, and `LlamaServerRolloutBackend` (logical Hub shard resolution, joint per-layer KV/SSM/sliding-window budgeting, single-GPU UUID pinning, strict log-probability scoring, paused `llama-server` paired/canary/safety evaluation, persistent `stop_after_round`, and grouped-RMSNorm fixes), alongside resident packed-GGUF GRPO and partitioned `CompressedKVCache` (`eval --kv-cache int4`) plus unified `vllm_placement.py` and `vllm_mode: sequential`.
+- **Composable Soft-Prompt RL Experts (`compose-prompts`, `soft_prompt_compose`):** Unifies RL-expert soft-prompt cartridges (`mode: rl_expert`, length-normalized NLL, 50% bidirectional prefix-response training, native `logits_to_keep`, pinned snapshots, and zero-race live model weight digest verification) with CLI and Stage-3 pipeline composition, upfront HF-only compatibility guards, and two new catalog recipes.
+
+### Long-Context RLVR, `Qwen4` 3D QSA, Mega-Cache & Core Hardening
+- **Long-Context RLVR & `Qwen4` 3D QSA:** Adds `verifier:long_context_rlvr` with `AnswerEquivalenceJudge`, two-phase `actuator data filter`, batch-safe 3D `qwen4_qsa.py` attention (`bmm`) scaling to `256K` context, and `cpu_offload_activations`.
+- **Mega-Cache, Spellbreaker & Core Reliability:** Adds persistent `torch.compile` mega-cache and decoupled `OffloadedCheckpoint` fastpaths, Huber k3 KL stabilization (`_huber_k3_loss`) and capped importance sampling in `HarnessGRPOTrainer`, pure-stdlib JSONL ingestion (`data/jsonl.py`), `chat_template_kwargs`, `fused_recurrent_gated_delta_rule`, `actuator.run(**overrides)`, and Spellbreaker Thinking-ON hardening.
+
+---
+
 ## v0.3.7
 
 Actuator `0.3.7` expands the catalog to **89 production recipes across 10 categories**, adding **Unified Corpus Building & Studio Vibe-Corpus**, **Model-Agnostic Decision & Model-Router Specialist Workflows**, **5 Production Trace Connectors (SITREP, Langfuse, LangSmith, Braintrust, PostHog)**, and the **Studio Visual Lego Pipeline Builder, Native SVG Attribution Charts & Verified Coupled Bundle Download**.

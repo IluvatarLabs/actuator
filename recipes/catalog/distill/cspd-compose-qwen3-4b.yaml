@@ -1,0 +1,67 @@
+# Composable Soft-Prompt Distillation (CSPD) Multi-Expert Pipeline on Qwen3-4B
+# Independently distills two domain RL experts (for example math reasoning and strict
+# instruction following) into 256-token prefix-robust soft-prompt cartridges on the frozen
+# Qwen/Qwen3-4B backbone, then concatenates them [P_math; P_format] with zero joint
+# retraining via `soft_prompt_compose` (fail-closed base_model_fingerprint and context-budget
+# verification).
+#
+# Supported serving target: Hugging Face `inputs_embeds` via `actuator.load_cartridge(...)`.
+# GGUF, Ollama, MLX, and vLLM serving/export are not supported for soft-prompt cartridges.
+#
+# Run:
+#   actuator run recipes/catalog/distill/cspd-compose-qwen3-4b.yaml
+
+run:
+  id: cspd-compose-qwen3-4b
+  seed: 42
+
+model: Qwen/Qwen3-4B
+
+steps:
+  - id: distill_math_expert
+    kind: cartridge
+    config:
+      dataset: example:tiny-sft  # Replace with your own verified math RL teacher completions JSONL
+      mode: rl_expert
+      num_prefix_tokens: 256
+      insert_position: system_start
+      prefix_robust_prob: 0.5
+      prefix_robust_max_tokens: 256
+      optimizer: muon
+      lr: 2.0e-2
+      steps: 200
+      batch_size: 4
+      grad_accum_steps: 2
+      max_seq_len: 2048
+      enable_thinking: false
+
+  - id: distill_format_expert
+    kind: cartridge
+    config:
+      dataset: example:tiny-sft  # Replace with your own verified format RL teacher completions JSONL
+      mode: rl_expert
+      num_prefix_tokens: 256
+      insert_position: system_start
+      prefix_robust_prob: 0.5
+      prefix_robust_max_tokens: 256
+      optimizer: muon
+      lr: 2.0e-2
+      steps: 200
+      batch_size: 4
+      grad_accum_steps: 2
+      max_seq_len: 2048
+      enable_thinking: false
+
+  - id: compose_experts
+    kind: soft_prompt_compose
+    inputs:
+      expert_1:
+        from_step: distill_math_expert
+        artifact: cartridge_bundle
+      expert_2:
+        from_step: distill_format_expert
+        artifact: cartridge_bundle
+    config:
+      min_remaining_context: 512
+
+report: runs/cspd-compose-qwen3-4b/

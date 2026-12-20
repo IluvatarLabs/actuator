@@ -860,13 +860,29 @@ def mlx_unavailable(
             f"The Mac engine (training.engine: mlx) does not support model_type {bad_type!r} "
             f"in {recipe.model}. Train it with training.engine: trl."
         )
-    from actuator.data.rows import split_parts, validate
+    from actuator.data.rows import clean_chat_template_kwargs, split_parts, validate
 
     parts = split_parts(recipe.transform.dataset)
     if parts is None:  # the document's own refusal (flows._refuse_unrunnable_document)
         return None
     settings = recipe.trainer_settings
     train, (batch, _accumulate) = validate(parts["train"]), _batches(recipe)
+    if any(clean_chat_template_kwargs(r.get("chat_template_kwargs")) for r in train.rows):
+        return (
+            "The Mac engine (training.engine: mlx) does not consume per-row "
+            "chat_template_kwargs during training, so training and held-out evaluation would "
+            "disagree. Remove the chat_template_kwargs column from your dataset or train with "
+            "training.engine: actuator or trl."
+        )
+    if "dev" in parts:
+        dev_check = validate(parts["dev"])
+        if any(clean_chat_template_kwargs(r.get("chat_template_kwargs")) for r in dev_check.rows):
+            return (
+                "The Mac engine (training.engine: mlx) does not consume per-row "
+                "chat_template_kwargs during training, so training and held-out evaluation would "
+                "disagree. Remove the chat_template_kwargs column from your dataset or train with "
+                "training.engine: actuator or trl."
+            )
     if train.images:  # the data step's count of the rows that carry images
         return (
             "The Mac engine (training.engine: mlx) trains text with mlx-lm, and these rows "
@@ -1128,8 +1144,10 @@ def train_to_artifact(
     from actuator.adapters.trl.methods import pinned_snapshot
     from actuator.data.rows import split_parts, validate
     from actuator.recipes.pipeline import SCORED_EXPORT
+    from actuator.recipes.plan import resolve_auto_lr_recipe
     from actuator.recipes.schema import GRPO_NUM_GENERATIONS, training_defaults
 
+    recipe = resolve_auto_lr_recipe(recipe, gpus=1)
     reason = mlx_unavailable(recipe)
     if reason is not None:
         raise ActuatorRefusal(f"{reason} Nothing was trained.")
@@ -1892,6 +1910,9 @@ def _resolve_resume_checkpoint(
 
 def _schedule(recipe: ApplianceRecipe) -> tuple[dict[str, Any] | None, int]:
     """mlx-lm's ``lr_schedule`` for the recipe's transformers schedule."""
+    from actuator.recipes.plan import resolve_auto_lr_recipe
+
+    recipe = resolve_auto_lr_recipe(recipe, gpus=1)
     settings, steps = recipe.trainer_settings, recipe.budget.steps
     name = settings.lr_scheduler_type or "linear"
     if name == "cosine_with_restarts":

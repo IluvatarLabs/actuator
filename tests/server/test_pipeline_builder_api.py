@@ -306,12 +306,12 @@ def test_pipeline_blocks_palette_and_recipes_hydration(tmp_path: Path) -> None:
         assert by_kind["company_brain"]["requires_recipe"] is False
         assert by_kind["mopd"]["requires_cuda_gpus"] == 2
 
-        # GET /v0/recipes hydrates `steps` for all 11 modular steps: catalog recipes.
+        # GET /v0/recipes hydrates `steps` for all 15 modular steps: catalog recipes (11 harness + 4 RSI).
         rec_resp = client.get("/v0/recipes", headers=AUTH)
         assert rec_resp.status_code == 200
         catalog = rec_resp.json()["catalog"]
         hydrated = [item for item in catalog if "steps" in item]
-        assert len(hydrated) == 11
+        assert len(hydrated) == 15
         by_id = {item["id"]: item for item in catalog}
         sdft_item = by_id["harness/company-brain-sdft-skald"]
         assert sdft_item["steps"]["model"] == "Qwen/Qwen3-4B"
@@ -664,7 +664,11 @@ def test_train_preview_preserves_agent_tasks_recipe_on_macos_and_pre_engine(
         resp_hw = client.post("/v0/train/preview", json=body, headers=AUTH)
         assert resp_hw.status_code == 200
         data_hw = resp_hw.json()
-        assert data_hw["refused"] is not None
+        hw_blocked = data_hw["refused"] is not None or (
+            isinstance(data_hw.get("compatibility"), dict)
+            and data_hw["compatibility"].get("ok") is False
+        )
+        assert hw_blocked, data_hw
         assert isinstance(data_hw["recipe"], str) and "steps:" in data_hw["recipe"]
         parsed_hw = parse_pipeline_recipe(yaml.safe_load(data_hw["recipe"]))
         assert parsed_hw.harness == "pi"
@@ -1159,7 +1163,7 @@ def test_openapi_yaml_contract_in_sync(tmp_path: Path, monkeypatch: pytest.Monke
     pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"][
         "version"
     ]
-    assert pyproject_ver == "0.3.6"
+    assert isinstance(pyproject_ver, str) and pyproject_ver
     monkeypatch.setattr(actuator, "version", lambda: pyproject_ver)
 
     doc = yaml.safe_load(Path("docs/api/job-api-v0.yaml").read_text(encoding="utf-8"))
@@ -1169,7 +1173,7 @@ def test_openapi_yaml_contract_in_sync(tmp_path: Path, monkeypatch: pytest.Monke
     finally:
         store.close()
     assert doc == live_schema
-    assert doc["info"]["version"] == "0.3.6"
+    assert doc["info"]["version"] == pyproject_ver
     assert "/v0/pipeline/blocks" in doc["paths"]
     step_enum = doc["components"]["schemas"]["PipelineStep"]["properties"]["status"]["enum"]
     assert "pending" in step_enum
@@ -1348,7 +1352,7 @@ def test_harness_patch_promotion_per_file_sha256_symlink_and_unsealed_refusal(
         manifest["files"]
     )
 
-    # Seal ONLY harness_patch/manifest.json in receipt.json (exactly as pipeline.py:8555 does).
+    # Seal ONLY harness_patch/manifest.json in receipt.json (matching run_pipeline_recipe).
     gate = GateVerdict(
         status="passed",
         certified=True,

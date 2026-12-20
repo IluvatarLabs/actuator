@@ -49,6 +49,11 @@ from typing import Any
 
 from actuator.errors import ActuatorRefusal, as_refusal
 from actuator.recipes import named
+from actuator.recipes.optimizers import (
+    get_custom_optimizer,
+    is_actgra_optimizer,
+    is_custom_optimizer,
+)
 from actuator.recipes.schema import (
     TOGGLE_KINDS,
     ApplianceRecipe,
@@ -64,6 +69,7 @@ from actuator.recipes.schema import (
 __all__ = [
     "Estimate",
     "HarnessMemoryEstimate",
+    "SHARED_BACKBONE_TARGET",
     "Settings",
     "Share",
     "Unavailable",
@@ -81,18 +87,23 @@ __all__ = [
     "freezes_moe_router",
     "is_excluded_lora_target_name",
     "is_moe_router_name",
+    "is_routed_expert_name",
+    "is_shared_backbone_targets",
     "least_batch",
     "low_keys",
     "low_memory",
     "outside",
     "read_config",
     "refittable",
+    "resolve_shared_backbone_modules",
     "settings_of",
     "share",
+    "shared_backbone_linear",
     "stored_quantization",
     "summary",
     "toggles",
     "train_default_settings",
+    "validate_init_adapter_envelope",
     "weights",
 ]
 
@@ -234,6 +245,12 @@ class Settings:
     """Optional MoE router policy (``freeze`` excludes routers from ``all-linear``; ``train`` keeps them)."""
     graft_branch_width: int = 0
     """``training.graft_branch_width`` (>0 when ``training.route_flagged`` is active; 0 otherwise)."""
+    actgra_rank: int = 128
+    """``training.actgra_rank``: gradient projection basis rank for ActGRA."""
+    actgra_remainder_bits: int = 4
+    """``training.actgra_remainder_bits``: compact stochastic rounding remainder bits (4 or 8)."""
+    vllm_weight_sharing: str | None = None
+    """``training.vllm_weight_sharing``: single-GPU colocated vLLM sharing mode."""
 
 
 @dataclass(frozen=True)
@@ -493,7 +510,8 @@ class _Shape:
     def adapter_features(self, s: Settings, *, experts_held4: bool = False) -> int:
         """Sum of (in + out) features over adapted projections, multiplied by rank r."""
         targets = s.lora_targets
-        wanted_all = targets == "all-linear"
+        is_shared_bb = is_shared_backbone_targets(targets)
+        wanted_all = targets == "all-linear" or is_shared_bb
         target_set = set() if wanted_all else set(targets)
 
         def _take(name: str) -> bool:
@@ -509,7 +527,7 @@ class _Shape:
             )
             if self.shared_experts > 0:
                 total += self.moe_layers * self.shared_experts * moe_mlp_feat
-            if s.lora_experts and not experts_held4:
+            if s.lora_experts and not experts_held4 and not is_shared_bb:
                 total += self.moe_layers * self.num_experts * moe_mlp_feat
         return total
 
@@ -694,8 +712,81 @@ _MOE_GATE_PARENTS = frozenset(
     )
 )
 _ROUTER_LEAF_WRAPPERS = frozenset(("wg", "linear", "layer", "classifier", "proj"))
-_ALWAYS_EXCLUDED_SEGMENTS = frozenset(("shared_expert_gate", "indexer", "qsa_indexer", "sparse_indexer"))
+_ALWAYS_EXCLUDED_SEGMENTS = frozenset(
+    ("shared_expert_gate", "indexer", "qsa_indexer", "sparse_indexer", "mtp")
+)
 _ALWAYS_EXCLUDED_LEAVES = frozenset(("shared_expert_gate", "index_qk_proj"))
+SHARED_BACKBONE_TARGET = "shared-backbone"
+_ROUTED_EXPERT_SEGMENTS = frozenset(("experts", "routed_experts", "local_experts", "routed_expert"))
+_SHARED_BACKBONE_EXTRA_SEGMENTS = frozenset(
+    (
+        "shared_expert",
+        "shared_experts",
+        "shared_mlp",
+        "shared_ffn",
+        "linear_attn",
+        "deltanet",
+        "delta_net",
+        "gated_delta_net",
+        "gated_delta",
+        "ssm",
+        "mamba",
+        "gla",
+        "rwkv",
+        "retnet",
+        "input_mix",
+        "block_inject",
+        "residual_mix",
+    )
+)
+_SHARED_BACKBONE_LEAF_PREFIXES = ("in_proj_", "input_mix_", "block_inject_")
+_SHARED_BACKBONE_EXTRA_LEAVES = frozenset(
+    (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "qkv_proj",
+        "out_proj",
+        "in_proj",
+        "key_proj",
+        "value_proj",
+        "query_proj",
+        "input_mix",
+        "block_inject",
+        "residual_mix",
+    )
+)
+_CODEC_EXCLUDED_SEGMENTS = frozenset(
+    ("codec_model", "audio_tokenizer", "acoustic_tokenizer", "semantic_tokenizer")
+)
+
+
+def is_shared_backbone_targets(targets: Any) -> bool:
+    """Return True when ``targets`` requests canonical ``shared-backbone`` MoE LoRA targeting."""
+    return isinstance(targets, str) and targets == SHARED_BACKBONE_TARGET
+
+
+def is_routed_expert_name(name: str) -> bool:
+    """Return True when ``name`` structurally identifies a routed MoE expert subtree.
+
+    Matches routed containers (``*.experts.*``, ``*.block_sparse_moe.experts.*``,
+    ``*.mlp.experts.*``, ``*.routed_experts.*``, ``*.local_experts.*``, ``*.expert.<idx>.*``)
+    while never matching ``shared_expert``, ``shared_experts``, or dense MLP projections.
+    """
+    parts = [part for part in name.strip().lower().split(".") if part]
+    if parts and parts[-1] == "base_layer":
+        parts = parts[:-1]
+    if not parts:
+        return False
+    if any(part in _ROUTED_EXPERT_SEGMENTS for part in parts):
+        return True
+    for idx, part in enumerate(parts):
+        if part == "expert" and idx + 1 < len(parts):
+            nxt = parts[idx + 1]
+            if nxt.isdigit() or nxt in MLP_NAMES or nxt in ("w1", "w2", "w3"):
+                return True
+    return False
 
 
 def is_moe_router_name(name: str) -> bool:
@@ -726,18 +817,25 @@ def is_moe_router_name(name: str) -> bool:
 
 
 def freezes_moe_router(recipe: Any) -> bool:
-    """Whether a run keeps an MoE model's routers frozen and out of its ``all-linear`` adapter:
-    reinforcement learning (``transform.kind: grpo``) unless ``training.moe_router: train``. The
-    other methods adapt the routers as PEFT's ``all-linear`` takes them, as before; a dense model
-    has none to keep (``rl_stability.freeze_moe_routers`` finds none)."""
+    """Whether a run keeps an MoE model's routers frozen and out of its adapter:
+
+    - Always True when ``lora.targets == "shared-backbone"`` across ALL training methods
+      (SFT, DPO, KTO, ORPO, SimPO, GRPO, SDFT, SDPO, etc.).
+    - Otherwise True on reinforcement learning (``transform.kind: grpo``) unless
+      ``training.moe_router: train``.
+    """
+    lora = getattr(recipe, "lora", None)
+    if lora is not None and is_shared_backbone_targets(getattr(lora, "targets", None)):
+        return True
     return recipe.transform.kind == "grpo" and recipe.trainer_settings.moe_router != "train"
 
 
 def is_excluded_lora_target_name(name: str, *, freeze_moe_router: bool = True) -> bool:
     """Return True when ``name`` must be excluded from ``all-linear`` LoRA targeting.
 
-    Always excludes scalar ``shared_expert_gate`` modules and sparse-attention ``indexer``
-    projections; additionally excludes MoE router modules when ``freeze_moe_router=True``.
+    Always excludes scalar ``shared_expert_gate`` modules, sparse-attention ``indexer``
+    projections, and multi-token-prediction (``mtp``) heads; additionally excludes MoE router
+    modules when ``freeze_moe_router=True``.
     """
     parts = [part for part in name.strip().lower().split(".") if part]
     if parts and parts[-1] == "base_layer":
@@ -753,6 +851,125 @@ def is_excluded_lora_target_name(name: str, *, freeze_moe_router: bool = True) -
     return False
 
 
+def shared_backbone_linear(
+    names: Iterable[str],
+    kind: str = "",
+    built: str = "",
+) -> set[str]:
+    """Canonical ``shared-backbone`` linear module selector over full dotted module paths.
+
+    Selects non-routed linear modules: full attention (``q/k/v/o_proj``), linear-attention /
+    DeltaNet (``in_proj_*``, ``out_proj``, ``key_proj``, ``value_proj``), residual-mix /
+    block-inject (``input_mix_*``, ``block_inject_*``), and ``shared_expert*`` MLPs, while
+    unconditionally excluding routed MoE expert subtrees (:func:`is_routed_expert_name`),
+    MoE routers (:func:`is_moe_router_name`), ``_ALWAYS_EXCLUDED_SEGMENTS`` /
+    ``_ALWAYS_EXCLUDED_LEAVES`` (``shared_expert_gate``, ``index_qk_proj``), and ``lm_head``.
+
+    On dense models (no routed experts or routers), selects the exact same non-excluded linear
+    modules as :func:`all_linear` (plus any residual-mix / linear-attention modules).
+    """
+    eligible: set[str] = set()
+    for name in names:
+        if not name:
+            continue
+        lower_parts = [part for part in name.strip().lower().split(".") if part]
+        if not lower_parts or lower_parts[-1] == "lm_head":
+            continue
+        if is_excluded_lora_target_name(name, freeze_moe_router=True):
+            continue
+        if is_routed_expert_name(name):
+            continue
+        eligible.add(name)
+    if not eligible:
+        return set()
+
+    chosen = all_linear(eligible, kind, built, exclude_moe_router=True)
+    for name in eligible:
+        if name in chosen:
+            continue
+        parts = [part for part in name.strip().lower().split(".") if part]
+        if any(part in _CODEC_EXCLUDED_SEGMENTS for part in parts):
+            continue
+        leaf = parts[-1]
+        if any(part in _SHARED_BACKBONE_EXTRA_SEGMENTS for part in parts):
+            chosen.add(name)
+            continue
+        if any(leaf.startswith(prefix) for prefix in _SHARED_BACKBONE_LEAF_PREFIXES):
+            chosen.add(name)
+            continue
+        if leaf in _SHARED_BACKBONE_EXTRA_LEAVES and re.search(r"\.\d+\.", name):
+            chosen.add(name)
+    return chosen
+
+
+def _is_linear_like_module(module: Any) -> bool:
+    """Return True if ``module`` is a linear-like layer without importing ``torch`` eagerly."""
+    cls_name = type(module).__name__
+    if cls_name == "ActuatorGGUFOutputHead" or getattr(module, "_actuator_gguf_output_head", False):
+        return False
+    if cls_name == "ActuatorGGUFLinear" or getattr(module, "_actuator_gguf_linear", False):
+        return True
+    gguf_mod = sys.modules.get("actuator.adapters.trl.fastpath.gguf_packed")
+    if gguf_mod is not None:
+        is_out = getattr(gguf_mod, "is_gguf_output_head", None)
+        if callable(is_out) and is_out(module):
+            return False
+        is_lin = getattr(gguf_mod, "is_gguf_linear", None)
+        if callable(is_lin) and is_lin(module):
+            return True
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        nn = getattr(torch_mod, "nn", None)
+        if nn is not None and isinstance(module, nn.Linear):
+            return True
+    if cls_name == "Conv1D" and hasattr(module, "weight") and getattr(module, "nf", None) is not None:
+        return True
+    if (
+        cls_name != "Gemma4ClippableLinear"
+        and hasattr(module, "in_features")
+        and hasattr(module, "out_features")
+    ):
+        named_children = getattr(module, "named_children", None)
+        if not callable(named_children) or not any(True for _ in named_children()):
+            return True
+    return False
+
+
+def _matches_exclude_modules(exclude_modules: Any, name: str) -> bool:
+    """Match PEFT ``exclude_modules`` (regex string or exact/suffix iterable)."""
+    if not exclude_modules:
+        return False
+    if isinstance(exclude_modules, str):
+        return bool(re.fullmatch(exclude_modules, name))
+    return any(name == str(ex) or name.endswith(f".{ex}") for ex in exclude_modules)
+
+
+def resolve_shared_backbone_modules(
+    model: Any,
+    *,
+    exclude_modules: Any = None,
+) -> set[str]:
+    """Canonical single resolver for ``lora.targets: "shared-backbone"`` on a loaded ``model``.
+
+    Returns exact full dotted module paths (never bare leaf names such as ``"gate_proj"``),
+    preventing PEFT or ``experts_adapted`` from attaching LoRA to routed 2D or 3D MoE experts.
+    Works without importing ``torch`` at module load time.
+    """
+    out_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    candidates: list[str] = []
+    for name, module in model.named_modules():
+        if not name or module is out_emb:
+            continue
+        if _matches_exclude_modules(exclude_modules, name):
+            continue
+        if _is_linear_like_module(module):
+            candidates.append(name)
+    cfg = getattr(model, "config", None)
+    kind = str(getattr(cfg, "model_type", "") or "")
+    built = " ".join(getattr(cfg, "architectures", None) or [])
+    return shared_backbone_linear(candidates, kind, built)
+
+
 def all_linear(
     names: Iterable[str],
     kind: str,
@@ -763,8 +980,9 @@ def all_linear(
     """Select the linear modules PEFT's ``all-linear`` adapts (matching attention and MLP blocks).
 
     Structurally excludes scalar ``shared_expert_gate`` modules, sparse-attention ``indexer``
-    projections, and (when ``exclude_moe_router=True``) MoE router linear modules while
-    preserving dense SwiGLU projections such as ``gate_proj`` and ``gate_up_proj``.
+    projections, multi-token-prediction (``mtp``) heads, and (when ``exclude_moe_router=True``)
+    MoE router linear modules while preserving dense SwiGLU projections such as ``gate_proj``
+    and ``gate_up_proj``.
     """
     every = {
         name
@@ -799,7 +1017,11 @@ def all_linear(
 
 def experts_adapted(targets: str | Sequence[str], dropout: float, args: Mapping[str, Any]) -> bool:
     """Whether a LoRA adapter adapts a mixture of experts' fused expert weights."""
-    wanted = targets == "all-linear" or any(t in MLP_NAMES for t in targets)
+    if is_shared_backbone_targets(targets):
+        return False
+    wanted = targets == "all-linear" or (
+        not isinstance(targets, str) and any(t in MLP_NAMES for t in targets)
+    )
     initialised = args.get("init_lora_weights", True)
     return bool(
         wanted
@@ -812,6 +1034,505 @@ def experts_adapted(targets: str | Sequence[str], dropout: float, args: Mapping[
         )
         and (isinstance(initialised, bool) or initialised == "gaussian")
     )
+
+
+def _normalize_quant_label(raw: Any, *, model_spec: str | None = None) -> str | None:
+    """Normalize quantization labels across recipes, envelopes, and adapter configs."""
+    if raw is not None:
+        text = str(raw).strip().lower()
+        if text in ("", "none", "null", "false", "16bit", "bf16", "fp16", "float16", "bfloat16", "fp32", "float32"):
+            return "none"
+        if text in ("nf4", "4bit", "4-bit", "bnb_4bit", "qlora", "fp4"):
+            return "nf4"
+        if text in ("affine4", "mlx-4bit", "mlx_4bit"):
+            return "affine4"
+        if text in ("gguf", "gguf_packed", "packed_gguf"):
+            return "gguf_packed"
+        if text in ("mxfp4",):
+            return "mxfp4"
+        return text
+    if model_spec:
+        low = str(model_spec).strip().lower()
+        if low.endswith(".gguf"):
+            return "gguf_packed"
+        if any(tok in low for tok in ("-bnb-4bit", "-nf4", "-4bit")):
+            return "nf4"
+        if any(tok in low for tok in ("-mlx-4bit", "-affine4")):
+            return "affine4"
+    return None
+
+
+def _normalize_model_ref(spec: str | None) -> tuple[str | None, str | None]:
+    """Return ``(normalized_id, revision)`` for a Hub model id or local path."""
+    if not spec or not isinstance(spec, str):
+        return None, None
+    cleaned = spec.strip()
+    if not cleaned:
+        return None, None
+    repo, rev = hub_source(cleaned)
+    repo_norm = repo.strip().rstrip("/")
+    rev_norm = rev.strip() if isinstance(rev, str) and rev.strip() else None
+    return repo_norm, rev_norm
+
+
+def _read_optional_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def validate_init_adapter_envelope(
+    init_adapter_path: str | Path,
+    recipe: Any,
+    *,
+    model_meta: Mapping[str, Any] | None = None,
+    allow_mismatch: bool | None = None,
+) -> dict[str, Any]:
+    """Validate envelope parity between a Stage-1 PEFT adapter directory and a Stage-2 recipe.
+
+    Checks ``adapter_config.json`` (and optional sibling envelope/tokenizer metadata when present):
+    - ``base_model_name_or_path`` (model id and revision when recorded)
+    - quantization mode
+    - LoRA rank ``r`` and scaling ``lora_alpha``
+    - ``target_modules`` and ``target_parameters`` (including strict ``shared-backbone`` checks)
+    - ``vocab_size`` (when recorded in adapter metadata and ``model_meta``)
+    - ``chat_template``, ``enable_thinking``, and ``assistant_only_loss`` compatibility
+
+    Raises :class:`~actuator.errors.ActuatorRefusal` on missing/malformed adapter files (always
+    fatal) or envelope mismatches (unless ``allow_mismatch=True`` or
+    ``recipe.transform.allow_init_adapter_mismatch`` is True). Pure Python; zero ``torch`` imports.
+    """
+    target = Path(init_adapter_path).expanduser()
+    cfg_path = target / "adapter_config.json"
+    if not target.is_dir() or not cfg_path.is_file():
+        raise ActuatorRefusal(
+            f"Initial LoRA adapter path is missing or does not contain adapter_config.json: {target}",
+            code="refused",
+            facts={"init_adapter_path": str(target)},
+        )
+    try:
+        adapter_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"Could not parse adapter_config.json in {target}: {exc}",
+            code="refused",
+            facts={"init_adapter_path": str(target)},
+        ) from None
+    if not isinstance(adapter_cfg, dict):
+        raise ActuatorRefusal(
+            f"adapter_config.json in {target} must be a JSON object",
+            code="refused",
+            facts={"init_adapter_path": str(target)},
+        )
+
+    # Read optional sibling metadata (envelope / receipt / tokenizer_config) when present.
+    sibling_env: dict[str, Any] = {}
+    for fname in ("actuator_envelope.json", "run_envelope.json", "receipt.json"):
+        doc = _read_optional_json(target / fname)
+        if doc:
+            sibling_env.update(doc)
+    tok_cfg = _read_optional_json(target / "tokenizer_config.json")
+
+    def _from_recipe(attr: str, default: Any = None) -> Any:
+        if isinstance(recipe, Mapping):
+            return recipe.get(attr, default)
+        return getattr(recipe, attr, default)
+
+    transform = _from_recipe("transform")
+    lora = _from_recipe("lora")
+    lora_args = _from_recipe("lora_args") or {}
+    training = _from_recipe("training")
+    trainer_settings = getattr(recipe, "trainer_settings", None)
+    meta = dict(model_meta or {})
+
+    if allow_mismatch is None:
+        allow_mismatch = bool(
+            (transform.get("allow_init_adapter_mismatch") if isinstance(transform, Mapping) else getattr(transform, "allow_init_adapter_mismatch", False))
+        )
+
+    mismatches: list[dict[str, Any]] = []
+
+    def _add_mismatch(field: str, expected: Any, actual: Any, message: str) -> None:
+        mismatches.append(
+            {
+                "field": field,
+                "expected": expected,
+                "actual": actual,
+                "message": message,
+            }
+        )
+
+    # 1. Base model id + revision parity
+    recipe_model_raw = meta.get("model_id") or _from_recipe("model")
+    recipe_repo, recipe_rev = _normalize_model_ref(
+        str(recipe_model_raw) if recipe_model_raw is not None else None
+    )
+    if meta.get("revision"):
+        recipe_rev = str(meta["revision"]).strip()
+    adapter_base_raw = adapter_cfg.get("base_model_name_or_path") or sibling_env.get("model")
+    adapter_repo, adapter_rev = _normalize_model_ref(
+        str(adapter_base_raw) if adapter_base_raw is not None else None
+    )
+    if not adapter_rev:
+        raw_rev = adapter_cfg.get("revision") or sibling_env.get("revision")
+        if isinstance(raw_rev, str) and raw_rev.strip():
+            adapter_rev = raw_rev.strip()
+    if recipe_repo and adapter_repo:
+        same_model = recipe_repo == adapter_repo
+        if not same_model:
+            try:
+                p_rec = Path(recipe_repo).expanduser()
+                p_adp = Path(adapter_repo).expanduser()
+                if p_rec.exists() and p_adp.exists() and p_rec.resolve() == p_adp.resolve():
+                    same_model = True
+            except OSError:
+                pass
+        if not same_model:
+            _add_mismatch(
+                "base_model_name_or_path",
+                recipe_repo,
+                adapter_repo,
+                f"Base model mismatch: recipe uses {recipe_repo!r}, but init_adapter_path was "
+                f"trained on {adapter_repo!r}.",
+            )
+    if recipe_rev and adapter_rev and recipe_rev != adapter_rev:
+        _add_mismatch(
+            "revision",
+            recipe_rev,
+            adapter_rev,
+            f"Model revision mismatch: recipe pins revision {recipe_rev!r}, but init_adapter_path "
+            f"recorded revision {adapter_rev!r}.",
+        )
+
+    # 2. Quantization parity
+    recipe_gguf = _from_recipe("gguf_file")
+    recipe_quant_raw = meta.get("quantization")
+    if recipe_quant_raw is None:
+        if recipe_model_raw and is_gguf_source(str(recipe_model_raw), recipe_gguf):
+            recipe_quant_raw = "gguf_packed"
+        else:
+            recipe_quant_raw = _from_recipe("quantization")
+            if recipe_quant_raw is None:
+                recipe_quant_raw = "none"
+    recipe_quant = _normalize_quant_label(recipe_quant_raw, model_spec=str(recipe_model_raw or ""))
+    adapter_quant_raw = (
+        adapter_cfg.get("quantization")
+        or sibling_env.get("quantization")
+        or (
+            sibling_env.get("training", {}).get("quantization")
+            if isinstance(sibling_env.get("training"), Mapping)
+            else None
+        )
+    )
+    if adapter_quant_raw is None and isinstance(adapter_cfg.get("quantization_config"), Mapping):
+        qcfg = adapter_cfg["quantization_config"]
+        adapter_quant_raw = "nf4" if qcfg.get("load_in_4bit") else qcfg.get("quant_method")
+    adapter_quant = _normalize_quant_label(
+        adapter_quant_raw,
+        model_spec=str(adapter_base_raw or "") if adapter_quant_raw is None else None,
+    )
+    if adapter_quant is not None and recipe_quant is not None and adapter_quant != recipe_quant:
+        _add_mismatch(
+            "quantization",
+            recipe_quant,
+            adapter_quant,
+            f"Quantization mismatch: recipe uses {recipe_quant!r}, but init_adapter_path "
+            f"recorded {adapter_quant!r}.",
+        )
+
+    # 3. LoRA r and lora_alpha parity
+    if lora is not None:
+        recipe_r = lora.get("r") if isinstance(lora, Mapping) else getattr(lora, "r", None)
+        recipe_alpha = (
+            lora.get("alpha") if isinstance(lora, Mapping) else getattr(lora, "alpha", None)
+        )
+        adapter_r = adapter_cfg.get("r")
+        adapter_alpha = adapter_cfg.get("lora_alpha")
+        if recipe_r is not None and adapter_r is not None and int(adapter_r) != int(recipe_r):
+            _add_mismatch(
+                "r",
+                int(recipe_r),
+                int(adapter_r),
+                f"LoRA rank mismatch: recipe sets lora.r={int(recipe_r)}, but init_adapter_path "
+                f"has r={int(adapter_r)}. Set lora.r: {int(adapter_r)}.",
+            )
+        if (
+            recipe_alpha is not None
+            and adapter_alpha is not None
+            and not math.isclose(float(adapter_alpha), float(recipe_alpha), rel_tol=1e-6, abs_tol=1e-9)
+        ):
+            _add_mismatch(
+                "lora_alpha",
+                float(recipe_alpha),
+                float(adapter_alpha),
+                f"LoRA alpha mismatch: recipe sets lora.alpha={float(recipe_alpha)}, but "
+                f"init_adapter_path has lora_alpha={float(adapter_alpha)}. Set lora.alpha: {adapter_alpha}.",
+            )
+
+    # 4. target_modules / target_parameters parity
+    raw_targets = (
+        lora.get("targets")
+        if isinstance(lora, Mapping)
+        else getattr(lora, "targets", None)
+    )
+    adapter_tm = adapter_cfg.get("target_modules")
+    adapter_tp = adapter_cfg.get("target_parameters")
+    adapter_tm_list: list[str] | None = (
+        [str(x) for x in adapter_tm]
+        if isinstance(adapter_tm, (list, tuple, set))
+        else None
+    )
+    adapter_tp_list: list[str] = (
+        [str(x) for x in adapter_tp]
+        if isinstance(adapter_tp, (list, tuple, set))
+        else ([str(adapter_tp)] if isinstance(adapter_tp, str) and adapter_tp else [])
+    )
+
+    if is_shared_backbone_targets(raw_targets):
+        if adapter_tp_list:
+            _add_mismatch(
+                "target_parameters",
+                [],
+                adapter_tp_list,
+                "Target parameters mismatch: recipe uses lora.targets='shared-backbone' (which "
+                f"forbids routed expert parameters), but init_adapter_path adapts target_parameters={adapter_tp_list!r}.",
+            )
+        if adapter_tm == "all-linear":
+            _add_mismatch(
+                "target_modules",
+                "shared-backbone",
+                "all-linear",
+                "Target modules mismatch: recipe uses lora.targets='shared-backbone', but "
+                "init_adapter_path declares target_modules='all-linear'.",
+            )
+        elif adapter_tm_list is not None:
+            resolved_targets = meta.get("resolved_targets")
+            model_module_names = meta.get("model_module_names")
+            adapter_excl = adapter_cfg.get("exclude_modules")
+            expanded_set: set[str] | None = None
+            candidate_pool: list[str] | None = None
+            if model_module_names is not None:
+                candidate_pool = [str(x) for x in model_module_names]
+            elif resolved_targets is not None:
+                candidate_pool = [str(x) for x in resolved_targets]
+            if candidate_pool is not None:
+                # PEFT >= 0.22 compacts >= 20 full module paths into a minimal suffix set before
+                # saving adapter_config.json. Expand saved target_modules using PEFT's suffix match
+                # rule (name == t or name.endswith("." + t)) against the model's module names.
+                expanded: set[str] = set()
+                unmatched: set[str] = set()
+                for target_pat in adapter_tm_list:
+                    hits = [
+                        name
+                        for name in candidate_pool
+                        if not _matches_exclude_modules(adapter_excl, name)
+                        and (name == target_pat or name.endswith(f".{target_pat}"))
+                    ]
+                    if hits:
+                        expanded.update(hits)
+                    else:
+                        unmatched.add(target_pat)
+                expanded_set = expanded | unmatched
+
+            names_to_check = sorted(expanded_set) if expanded_set is not None else adapter_tm_list
+            bad_routed = [m for m in names_to_check if is_routed_expert_name(m)]
+            bad_router = [m for m in names_to_check if is_moe_router_name(m)]
+            bad_excl = [
+                m
+                for m in names_to_check
+                if is_excluded_lora_target_name(m, freeze_moe_router=False)
+            ]
+            if bad_routed or bad_router or bad_excl:
+                offenders = (bad_routed + bad_router + bad_excl)[:5]
+                _add_mismatch(
+                    "target_modules",
+                    "shared-backbone",
+                    offenders,
+                    "Target modules mismatch: recipe uses lora.targets='shared-backbone', but "
+                    f"init_adapter_path targets forbidden MoE/excluded modules: {offenders!r}.",
+                )
+            if resolved_targets is not None:
+                expected_set = {str(x) for x in resolved_targets}
+                actual_set = expanded_set if expanded_set is not None else set(adapter_tm_list)
+                if actual_set != expected_set:
+                    missing_t = sorted(expected_set - actual_set)[:5]
+                    extra_t = sorted(actual_set - expected_set)[:5]
+                    _add_mismatch(
+                        "target_modules",
+                        len(expected_set),
+                        len(actual_set),
+                        f"Resolved shared-backbone target_modules mismatch: missing={missing_t!r}, "
+                        f"extra={extra_t!r}.",
+                    )
+    elif isinstance(raw_targets, (list, tuple)) and raw_targets:
+        declared_leaves = {str(t) for t in raw_targets}
+        if adapter_tm_list is not None:
+            adapter_leaves = {m.rsplit(".", 1)[-1] for m in adapter_tm_list}
+            declared_leaf_names = {t.rsplit(".", 1)[-1] for t in declared_leaves}
+            if adapter_leaves != declared_leaf_names and set(adapter_tm_list) != declared_leaves:
+                _add_mismatch(
+                    "target_modules",
+                    sorted(declared_leaves),
+                    sorted(adapter_leaves),
+                    f"LoRA target_modules mismatch: recipe declares lora.targets={sorted(declared_leaves)!r}, "
+                    f"but init_adapter_path adapts {sorted(adapter_leaves)!r}.",
+                )
+
+    recipe_tp = lora_args.get("target_parameters") if isinstance(lora_args, Mapping) else None
+    if recipe_tp is not None:
+        expected_tp = (
+            [str(recipe_tp)]
+            if isinstance(recipe_tp, str)
+            else sorted(str(x) for x in recipe_tp)
+        )
+        if sorted(adapter_tp_list) != sorted(expected_tp):
+            _add_mismatch(
+                "target_parameters",
+                expected_tp,
+                sorted(adapter_tp_list),
+                f"LoRA target_parameters mismatch: recipe sets {expected_tp!r}, but "
+                f"init_adapter_path has {sorted(adapter_tp_list)!r}.",
+            )
+    elif (
+        lora is not None
+        and raw_targets is not None
+        and not is_shared_backbone_targets(raw_targets)
+        and adapter_tp_list
+    ):
+        dropout = (
+            float(lora.get("dropout", 0.0))
+            if isinstance(lora, Mapping)
+            else float(getattr(lora, "dropout", 0.0))
+        )
+        if not experts_adapted(raw_targets, dropout, lora_args if isinstance(lora_args, Mapping) else {}):
+            _add_mismatch(
+                "target_parameters",
+                [],
+                adapter_tp_list,
+                "LoRA target_parameters mismatch: recipe does not adapt routed MoE experts, "
+                f"but init_adapter_path has target_parameters={adapter_tp_list!r}.",
+            )
+
+    # 5. vocab_size parity (when recorded)
+    adapter_vocab = (
+        adapter_cfg.get("vocab_size")
+        or sibling_env.get("vocab_size")
+        or tok_cfg.get("vocab_size")
+    )
+    model_vocab = meta.get("vocab_size")
+    if (
+        isinstance(adapter_vocab, int)
+        and not isinstance(adapter_vocab, bool)
+        and isinstance(model_vocab, int)
+        and not isinstance(model_vocab, bool)
+        and adapter_vocab != model_vocab
+    ):
+        _add_mismatch(
+            "vocab_size",
+            model_vocab,
+            adapter_vocab,
+            f"Vocabulary size mismatch: loaded model/tokenizer has vocab_size={model_vocab}, "
+            f"but init_adapter_path recorded vocab_size={adapter_vocab}.",
+        )
+
+    # 6. chat_template / enable_thinking / assistant_only_loss parity
+    def _setting_val(key: str) -> Any:
+        if key in meta and meta[key] is not None:
+            return meta[key]
+        if training is not None:
+            val = training.get(key) if isinstance(training, Mapping) else getattr(training, key, None)
+            if val is not None:
+                return val
+        if trainer_settings is not None:
+            return getattr(trainer_settings, key, None)
+        return None
+
+    adapter_chat_tpl = (
+        adapter_cfg.get("chat_template")
+        or sibling_env.get("chat_template")
+    )
+    recipe_chat_tpl = _setting_val("chat_template")
+    if (
+        isinstance(adapter_chat_tpl, str)
+        and adapter_chat_tpl.strip()
+        and isinstance(recipe_chat_tpl, str)
+        and recipe_chat_tpl.strip()
+        and adapter_chat_tpl.strip() != recipe_chat_tpl.strip()
+    ):
+        _add_mismatch(
+            "chat_template",
+            recipe_chat_tpl.strip(),
+            adapter_chat_tpl.strip(),
+            f"Chat template mismatch: recipe uses training.chat_template={recipe_chat_tpl!r}, "
+            f"but init_adapter_path recorded {adapter_chat_tpl!r}.",
+        )
+
+    adapter_thinking = (
+        adapter_cfg.get("enable_thinking")
+        if "enable_thinking" in adapter_cfg
+        else sibling_env.get("enable_thinking")
+    )
+    recipe_thinking = _setting_val("enable_thinking")
+    if (
+        isinstance(adapter_thinking, bool)
+        and isinstance(recipe_thinking, bool)
+        and adapter_thinking != recipe_thinking
+    ):
+        _add_mismatch(
+            "enable_thinking",
+            recipe_thinking,
+            adapter_thinking,
+            f"Reasoning template mismatch: recipe resolves training.enable_thinking={recipe_thinking}, "
+            f"but init_adapter_path was trained with enable_thinking={adapter_thinking}.",
+        )
+
+    adapter_aol = (
+        adapter_cfg.get("assistant_only_loss")
+        if "assistant_only_loss" in adapter_cfg
+        else sibling_env.get("assistant_only_loss")
+    )
+    recipe_aol = (
+        training.get("assistant_only_loss")
+        if isinstance(training, Mapping)
+        else getattr(training, "assistant_only_loss", None)
+    )
+    if recipe_aol is None and "assistant_only_loss" in meta:
+        recipe_aol = meta["assistant_only_loss"]
+    if (
+        isinstance(adapter_aol, bool)
+        and isinstance(recipe_aol, bool)
+        and adapter_aol != recipe_aol
+    ):
+        _add_mismatch(
+            "assistant_only_loss",
+            recipe_aol,
+            adapter_aol,
+            f"Loss-masking mismatch: recipe sets training.assistant_only_loss={recipe_aol}, "
+            f"but init_adapter_path recorded assistant_only_loss={adapter_aol}.",
+        )
+
+    if mismatches and not allow_mismatch:
+        details = "\n".join(f"  - {m['message']}" for m in mismatches)
+        raise ActuatorRefusal(
+            f"Initial LoRA adapter envelope mismatch for {target}:\n{details}\n"
+            "Align the Stage-2 recipe settings with the Stage-1 adapter (or set "
+            "transform.allow_init_adapter_mismatch: true to override intentionally).",
+            code="init_adapter_envelope_mismatch",
+            facts={"init_adapter_path": str(target), "mismatches": mismatches},
+            remedies=({"setting": "transform.allow_init_adapter_mismatch", "value": True},),
+        )
+
+    return {
+        "ok": True,
+        "overridden": bool(mismatches),
+        "path": str(target.resolve()),
+        "adapter_config": adapter_cfg,
+        "mismatches": mismatches,
+    }
 
 
 def _targeted(name: str, targets: Sequence[str]) -> bool:
@@ -1207,6 +1928,63 @@ def _graft_branch_params(
     return 2 * projs * layers * hidden * branch_width
 
 
+def _actgra_memory_terms(
+    shape: _Shape | None,
+    c: _Count | None,
+    s: Settings,
+) -> tuple[int, int]:
+    """Compute ``(gradients_bytes, optimizer_bytes)`` for ActGRA full-weight BF16 training.
+
+    Projected decoder 2D linear matrices hold:
+    - Projected FP32 gradient buffers: ``sum(out * min(rank, out, in) * 4)``
+    - Compact stochastic rounding remainder: ``projected_params * (0.5 if 4-bit else 1.0)``
+    - Projected Adam state + basis: ``sum(out * r * 2 + out * 4 + in * r * 2)`` (BF16 momentum,
+      FP32 row variance, BF16 basis)
+    Tiny 1D norms/biases use standard FP32 gradients (``4 B/param``) and FP32 Adam masters/moments
+    (``12 B/param``). Embeddings and ``lm_head`` remain frozen.
+    """
+    rank = max(1, int(s.actgra_rank))
+    rem_bytes = 0.5 if int(s.actgra_remainder_bits) == 4 else 1.0
+    if shape is not None:
+        projected_params = shape.dense_linear
+        grad_proj = 0
+        opt_proj = 0
+        attn_mods = list(shape.attn_modules().values())
+        for in_f, out_f in attn_mods:
+            r = min(rank, in_f, out_f)
+            grad_proj += shape.layers * out_f * r * 4
+            opt_proj += shape.layers * (out_f * r * 2 + out_f * 4 + in_f * r * 2)
+        if shape.dense_layers > 0:
+            for in_f, out_f in shape.mlp_modules().values():
+                r = min(rank, in_f, out_f)
+                grad_proj += shape.dense_layers * out_f * r * 4
+                opt_proj += shape.dense_layers * (out_f * r * 2 + out_f * 4 + in_f * r * 2)
+        if shape.is_moe and shape.shared_experts > 0 and shape.moe_layers > 0:
+            moe_i = shape.moe_intermediate or shape.intermediate
+            count = shape.moe_layers * shape.shared_experts
+            for in_f, out_f in shape.mlp_modules(moe_i).values():
+                r = min(rank, in_f, out_f)
+                grad_proj += count * out_f * r * 4
+                opt_proj += count * (out_f * r * 2 + out_f * 4 + in_f * r * 2)
+        norm_1d = (2 * shape.layers + 1) * shape.hidden
+        gradients = grad_proj + norm_1d * 4
+        optimizer = int(projected_params * rem_bytes) + opt_proj + norm_1d * 12
+        return gradients, optimizer
+    if c is not None:
+        projected_params = c.quantizable
+        sum_in_out = sum(feat for _, feat in (c.adapted or ()))
+        if sum_in_out <= 0 and c.layers > 0 and c.hidden > 0:
+            sum_in_out = c.layers * 14 * c.hidden
+        est_out = sum_in_out // 2
+        grad_proj = est_out * rank * 4
+        opt_proj = sum_in_out * rank * 2 + est_out * 4
+        norm_1d = (2 * c.layers + 1) * c.hidden
+        gradients = grad_proj + norm_1d * 4
+        optimizer = int(projected_params * rem_bytes) + opt_proj + norm_1d * 12
+        return gradients, optimizer
+    return 0, 0
+
+
 def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     """Estimate memory terms in bytes for ``config`` under ``s``.
 
@@ -1228,7 +2006,8 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         )
     is_mlx = s.engine == "mlx"
     is_graft = (not s.lora) and s.graft_branch_width > 0
-    dtype = s.dtype or shape.dtype
+    is_actgra = (not s.lora) and is_actgra_optimizer(s.optim)
+    dtype = "bfloat16" if (is_actgra and s.dtype is None) else (s.dtype or shape.dtype)
     width = _BYTES[dtype]
     experts_4bit = s.experts_in_4bit if s.lora else False
     base4 = (s.quantization or ("nf4" if shape.stored4 else None)) if s.lora else None
@@ -1280,6 +2059,9 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         # SplitMomentAdamW (exp_avg + exp_avg_sq = 8 B/param) states on branch params only.
         gradients = 2 * trainable * trained_width
         optimizer = trainable * 8
+        activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
+    elif is_actgra:
+        gradients, optimizer = _actgra_memory_terms(shape, None, s)
         activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
     else:
         gradients = trainable * trained_width + saved * width
@@ -1664,7 +2446,8 @@ def _counted_estimate(
         )
     is_mlx = s.engine == "mlx"
     is_graft = (not s.lora) and s.graft_branch_width > 0
-    dtype = s.dtype or c.dtype
+    is_actgra = (not s.lora) and is_actgra_optimizer(s.optim)
+    dtype = "bfloat16" if (is_actgra and s.dtype is None) else (s.dtype or c.dtype)
     width = _BYTES[dtype]
     experts_4bit = s.experts_in_4bit if s.lora else False
     base4 = (s.quantization or ("nf4" if c.stored4 else None)) if s.lora else None
@@ -1744,6 +2527,14 @@ def _counted_estimate(
             )
         else:
             activations, during, loss = None, 0, 0
+    elif is_actgra:
+        gradients, optimizer = _actgra_memory_terms(shape, c, s)
+        if shape is not None:
+            activations, during, loss = _activation_terms(
+                shape, s, width, quantized=base4 is not None
+            )
+        else:
+            activations, during, loss = None, 0, 0
     else:
         gradients = trainable * trained_width + saved * width
         optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
@@ -1813,6 +2604,10 @@ the run ``--low-memory`` starts."""
 
 def low_keys(s: Settings) -> dict[str, Any]:
     """``--low-memory``'s levers that are off under ``s`` and applicable to its method/engine."""
+    if is_custom_optimizer(s.optim):
+        # Custom full-weight optimizers (such as ActGRA) manage their own low-memory state;
+        # replacing them with paged_adamw_8bit would increase full-weight VRAM.
+        return {}
     if s.graft_branch_width > 0:
         # GRAFT requires unquantized 16-bit base weights, forbids use_liger_kernel, and always
         # trains branch parameters with SplitMomentAdamW, so none of --low-memory's levers apply.
@@ -1943,8 +2738,11 @@ def settings_of(
         if getattr(t, "graft_branch_width", None) is not None
         else 128
     ) if is_graft else 0
+    custom_opt = get_custom_optimizer(t.optim)
     if t.dtype is not None:
         dtype = t.dtype
+    elif custom_opt is not None and custom_opt.requires_bf16_weights:
+        dtype = "bfloat16"
     elif t.engine == "mlx":
         dtype = None
     else:
@@ -2047,6 +2845,13 @@ def settings_of(
         lora_merge_aware=getattr(t, "lora_merge_aware", None),
         moe_router=getattr(t, "moe_router", None),
         graft_branch_width=graft_branch_width,
+        actgra_rank=int(t.actgra_rank) if getattr(t, "actgra_rank", None) is not None else 128,
+        actgra_remainder_bits=(
+            int(t.actgra_remainder_bits)
+            if getattr(t, "actgra_remainder_bits", None) is not None
+            else 4
+        ),
+        vllm_weight_sharing=getattr(t, "vllm_weight_sharing", None),
     )
 
 
@@ -2094,6 +2899,7 @@ _METHOD_WORDS = {
     "distill": "distillation",
     "self_distill": "self-distillation",
     "reward": "reward-model training",
+    "cartridge": "KV-cache cartridge training",
     "circuit_breaker": "circuit-breaker training",
 }
 
@@ -2106,6 +2912,8 @@ def basis(s: Settings) -> str:
             if s.kind == "es"
             else f"GRAFT (branch width {s.graft_branch_width})"
             if s.graft_branch_width > 0
+            else f"full fine-tuning (ActGRA rank {s.actgra_rank}, {s.actgra_remainder_bits}-bit remainder)"
+            if is_actgra_optimizer(s.optim)
             else "full fine-tuning"
         )
         if not s.lora
@@ -2399,6 +3207,8 @@ def _config_json(model: str, *, read_hub: bool = True) -> dict[str, Any]:
 
 
 def _expert(features: dict[str, int], name: str, count: int) -> None:
+    if is_excluded_lora_target_name(name, freeze_moe_router=False):
+        return
     leaf = name.rpartition(".")[2]
     if leaf in MLP_NAMES:
         features[leaf] = features.get(leaf, 0) + count
@@ -2408,14 +3218,18 @@ def _adapted(c: _Count, s: Settings, experts_held: bool) -> int:
     if c.adapted is None:
         return 0
     names = {name for name, _features in c.adapted}
-    if s.lora_targets == "all-linear":
+    is_shared_bb = is_shared_backbone_targets(s.lora_targets)
+    if is_shared_bb:
+        kind, _, built = c.kind.partition(" ")
+        taken = shared_backbone_linear(names, kind, built)
+    elif s.lora_targets == "all-linear":
         kind, _, built = c.kind.partition(" ")
         frozen = s.kind == "grpo" and s.moe_router != "train"  # freezes_moe_router's rule
         taken = all_linear(names, kind, built, exclude_moe_router=frozen)
     else:
         taken = {name for name in names if _targeted(name, s.lora_targets)}
     total = sum(features for name, features in c.adapted if name in taken)
-    if s.lora_experts and not experts_held:
+    if s.lora_experts and not experts_held and not is_shared_bb:
         wanted = MLP_NAMES if s.lora_targets == "all-linear" else MLP_NAMES & set(s.lora_targets)
         for leaf, features in c.expert_features:
             if leaf == "down_proj":
@@ -2794,11 +3608,18 @@ def describe(document: Mapping[str, Any], *, gpus: int = 1) -> str:
             else f"lora_args.modules_to_save ({named_mods}) names none of this model's modules as "
             f"the estimate reads them, so nothing is counted for it."
         )
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm, is_sequential_vllm
+
     training = document.get("training") or {}
-    if training.get("use_vllm") and training.get("vllm_mode") not in ("server", "async"):
+    if is_colocated_vllm(training.get("use_vllm"), training.get("vllm_mode")):
         lines.append(
             "vLLM, generating on the same GPU, takes its own share of the GPU's memory "
             "besides this (TRL's vllm_gpu_memory_utilization, 0.3 by default)."
+        )
+    elif is_sequential_vllm(training.get("vllm_mode"), use_vllm=training.get("use_vllm")):
+        lines.append(
+            "vLLM runs sequentially (stop-and-swap) on this GPU while training is paused on CPU, "
+            "so it takes zero colocated GPU VRAM share alongside training."
         )
     term = main.floor if main.training is None else main.training
     if main.after > term or s.engine == "mlx" or s.device == "mps":
@@ -2862,10 +3683,11 @@ def _hardware_fit_note(
     else:
         if s.device not in (None, "cuda") or not machine.gpu_memory_gib:
             return None
+        from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+
         training = document.get("training") or {}
-        serves_vllm = bool(training.get("use_vllm")) and training.get("vllm_mode") in (
-            "server",
-            "async",
+        serves_vllm = is_dedicated_vllm_server(
+            training.get("vllm_mode"), use_vllm=training.get("use_vllm")
         )
         requested = max(1, int(gpus))
         processes = max(1, requested - 1) if serves_vllm and requested > 1 else requested

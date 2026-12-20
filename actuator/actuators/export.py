@@ -41,6 +41,7 @@ __all__ = [
     "export_gguf",
     "export_harness_bundle",
     "export_harness_patch",
+    "export_kernel_kit",
     "export_lora_gguf",
     "export_mlx",
     "inspect_artifact",
@@ -789,4 +790,148 @@ def export_harness_patch(
         receipt_path=receipt_path,
         acl_scope=acl_scope,
         format_name="harness_patch",
+    )
+
+
+def export_kernel_kit(
+    destination: str | Path,
+    *,
+    model_id: str,
+    gpu_arch: str,
+    kernels: Mapping[str, str],
+    verification_receipts: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+    parity: Any,
+    optimization_class: str = "parity_preserving",
+    quality_gate_receipt: Mapping[str, Any] | None = None,
+    modes: list[Any] | tuple[Any, ...] | None = None,
+    roofline: Mapping[str, Any] | None = None,
+    sglang_artifacts: Mapping[str, str] | None = None,
+    llamacpp_artifacts: Mapping[str, str] | None = None,
+) -> ExportArtifact:
+    """Publish a SHA-256 verified ``serving-kit/`` bundle at ``<destination>/serving-kit/``.
+
+    Stages into a sibling temporary directory via
+    :func:`actuator.kernels.serving_kit.build_serving_kit`, verifies every file's
+    SHA-256 digest and parity/optimization-class contracts via
+    :func:`actuator.kernels.serving_kit.verify_serving_kit`, and atomically moves
+    the verified ``serving-kit/`` directory into place without overwriting.
+    """
+    from actuator.kernels.serving_kit import (
+        ParityDeclaration,
+        ServingModeSpec,
+        build_serving_kit,
+        verify_serving_kit,
+    )
+
+    out_root = Path(destination).expanduser()
+    kit_target = out_root / "serving-kit"
+    if kit_target.exists() or kit_target.is_symlink():
+        raise ExportRefused(
+            f"export destination {kit_target} already exists; Actuator will not overwrite it"
+        )
+    if out_root.exists() and (not out_root.is_dir() or any(out_root.iterdir())):
+        raise ExportRefused(
+            f"export destination {out_root} already exists and is not empty; "
+            "Actuator will not overwrite it"
+        )
+
+    if isinstance(parity, ParityDeclaration):
+        parity_decl = parity
+    elif isinstance(parity, Mapping):
+        parity_decl = ParityDeclaration(
+            mode=str(parity.get("mode") or ""),
+            num_prompts=int(parity.get("num_prompts") or 0),
+            matched_prompts=int(parity.get("matched_prompts") or 0),
+            atol=parity.get("atol"),
+            rtol=parity.get("rtol"),
+            top1_agreement=parity.get("top1_agreement"),
+            dtype=str(parity.get("dtype") or "bf16"),
+        )
+    else:
+        raise ExportRefused(
+            f"unsupported parity declaration type {type(parity).__name__}; "
+            "expected ParityDeclaration or mapping"
+        )
+
+    coerced_modes: list[ServingModeSpec] | None = None
+    if modes is not None:
+        coerced_modes = []
+        for item in modes:
+            if isinstance(item, ServingModeSpec):
+                coerced_modes.append(item)
+            elif isinstance(item, Mapping):
+                coerced_modes.append(
+                    ServingModeSpec(
+                        name=str(item.get("name") or "default"),
+                        runtime=str(item.get("runtime") or "vllm"),
+                        optimization_class=str(item.get("optimization_class") or optimization_class),
+                        vllm_flags=tuple(str(f) for f in (item.get("vllm_flags") or ())),
+                        env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
+                        measured=bool(item.get("measured", False)),
+                        measured_shapes=tuple(str(s) for s in (item.get("measured_shapes") or ())),
+                        speedup_vs_stock=(
+                            float(item["speedup_vs_stock"])
+                            if item.get("speedup_vs_stock") is not None
+                            else None
+                        ),
+                    )
+                )
+            else:
+                raise ExportRefused(f"unsupported serving mode spec type {type(item).__name__}")
+
+    out_root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".actuator-kkit-", dir=out_root.parent) as work:
+        try:
+            staged_kit = build_serving_kit(
+                Path(work),
+                model_id=model_id,
+                gpu_arch=gpu_arch,
+                kernels=kernels,
+                verification_receipts=verification_receipts,
+                parity=parity_decl,
+                optimization_class=optimization_class,
+                quality_gate_receipt=quality_gate_receipt,
+                modes=coerced_modes,
+                roofline=roofline,
+                sglang_artifacts=sglang_artifacts,
+                llamacpp_artifacts=llamacpp_artifacts,
+            )
+        except (OSError, ValueError) as exc:
+            raise ExportRefused(f"failed to assemble kernel_kit: {exc}") from exc
+
+        ok, problems = verify_serving_kit(staged_kit)
+        if not ok:
+            raise ExportRefused(
+                f"kernel_kit failed SHA-256 verification: {'; '.join(problems)}"
+            )
+
+        manifest = json.loads((staged_kit / "manifest.json").read_text(encoding="utf-8"))
+        files = _artifact_files(staged_kit)
+        names = _relative_names(staged_kit, files)
+        digest = _digest(staged_kit, files)
+
+        if kit_target.exists() or kit_target.is_symlink():
+            raise ExportRefused(
+                f"export destination {kit_target} appeared during kit assembly; "
+                "refusing to overwrite it"
+            )
+        out_root.mkdir(parents=True, exist_ok=True)
+        staged_kit.rename(kit_target)
+
+    return ExportArtifact(
+        format="kernel-kit",
+        path=str(kit_target),
+        digest=digest,
+        files=names,
+        exporter="actuator.kernels.serving_kit.build_serving_kit",
+        metadata={
+            "artifact_kind": "kernel_kit",
+            "model_id": manifest.get("model_id", model_id),
+            "gpu_arch": manifest.get("gpu_arch", gpu_arch),
+            "optimization_class": manifest.get("optimization_class", optimization_class),
+            "parity": manifest.get("parity"),
+            "targets": manifest.get("targets"),
+            "kit_sha256": manifest.get("kit_sha256"),
+            "file_count": len(files),
+        },
     )

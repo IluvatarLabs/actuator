@@ -6,8 +6,8 @@ Provides modular, opt-in building blocks with zero top-level PyTorch imports:
   for asynchronous vLLM rollout payloads to invalidate stale prefix caches after weight sync.
 - :func:`is_moe_router_name` / :func:`is_excluded_lora_target_name`: canonical structural
   predicates shared with :mod:`actuator.recipes.memory` excluding ``shared_expert_gate``,
-  sparse-attention ``indexer`` projections, and MoE routers while preserving dense SwiGLU
-  projections such as ``gate_proj`` and ``gate_up_proj``.
+  sparse-attention ``indexer`` projections, multi-token-prediction (``mtp``) heads, and MoE
+  routers while preserving dense SwiGLU projections such as ``gate_proj`` and ``gate_up_proj``.
 - :func:`is_moe_model`: model-agnostic structural MoE trait discovery across configs and live
   modules.
 - :func:`freeze_moe_routers`: structurally freezes MoE router parameters (clean no-op on dense
@@ -385,8 +385,8 @@ def compute_rollout_drift_and_veto(
     # call, not one per number); masked sums over the valid tokens, zero where there are none.
     zero = t_lp.new_zeros(())
     counted = valid.sum().clamp(min=1).float()
-    clamped = safe_diff.clamp(min=-20.0, max=20.0)
-    k3 = torch.where(valid, torch.expm1(clamped) - clamped, torch.zeros_like(clamped))
+    d = safe_diff.clamp(-20.0, 20.0)
+    k3 = torch.where(valid, (torch.expm1(d) - d).clamp_min(0.0), torch.zeros_like(d))
     gaps = safe_diff.abs()
     vetoed = seq_vetoed.float()
     names = (

@@ -313,10 +313,10 @@ def load_concept_axes(path: str | Path) -> list[ConceptAxis]:
         for idx, item in enumerate(parsed):
             records.append((f"{file_path.name}[{idx}]", item))
     else:
-        for line_no, line in enumerate(raw_text.splitlines(), 1):
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+        for line_no, line in iter_jsonl_lines_numbered(raw_text):
             body = line.strip()
-            if not body:
-                continue
             try:
                 item = json.loads(body)
             except ValueError as exc:

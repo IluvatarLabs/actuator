@@ -802,6 +802,8 @@ class HarnessPatchArtifact:
     guard_block_rate_after: float
     promoted: bool
     reason: str = ""
+    per_task_scores_before: dict[str, float] = field(default_factory=dict)
+    per_task_scores_after: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -818,6 +820,12 @@ class HarnessPatchArtifact:
             "guard_block_rate_after": round(self.guard_block_rate_after, 4),
             "promoted": self.promoted,
             "reason": self.reason,
+            "per_task_scores_before": {
+                str(k): round(float(v), 4) for k, v in self.per_task_scores_before.items()
+            },
+            "per_task_scores_after": {
+                str(k): round(float(v), 4) for k, v in self.per_task_scores_after.items()
+            },
         }
 
 

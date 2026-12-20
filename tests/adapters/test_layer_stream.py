@@ -942,3 +942,95 @@ def test_shared_quant_state_code_not_dropped_in_layer_stream() -> None:
     assert torch.isfinite(out).all()
     uninstall_layer_stream(qm)
 
+
+def test_resident_only_handle_when_auto_plan_fits_and_refuse_generate() -> None:
+    """Auto offload attaches a resident-only handle when all layers fit in VRAM."""
+    from actuator.errors import ActuatorRefusal
+
+    model = _ToyCausalLM(num_layers=2, hidden=16, vocab=32)
+    gen_calls: list[int] = []
+    model.generate = lambda *a, **kw: (gen_calls.append(1), "ok")[1]  # type: ignore[method-assign]
+
+    handle = install_layer_stream(
+        model,
+        offload_layers="auto",
+        device="cpu",
+        refuse_generate=True,
+        _free_vram_bytes=64 * (1024**3),
+    )
+    assert not handle.active
+    assert not is_layer_streamed(model)
+    assert getattr(model, "_actuator_layer_stream_handle", None) is handle
+
+    # generate() MUST be refused while refuse_generate=True even when plan.active == False.
+    with pytest.raises(ActuatorRefusal, match="Naive token-by-token"):
+        model.generate()
+    assert gen_calls == []
+
+    # pause() / resume() work cleanly on the resident-only handle.
+    p_rep = handle.pause()
+    assert p_rep["paused"] is True and p_rep.get("resident_only") is True
+    assert handle.paused is True
+    with pytest.raises(RuntimeError, match="paused"):
+        model.generate()
+    r_rep = handle.resume()
+    assert r_rep["resumed"] is True and handle.paused is False
+
+    # Disabling refuse_generate allows generate(); uninstall restores original method.
+    assert handle.set_refuse_generate(False) is True
+    assert model.generate() == "ok"
+    assert gen_calls == [1]
+    uninstall_layer_stream(model)
+    assert getattr(model, "_actuator_layer_stream_handle", None) is None
+    assert model.generate() == "ok"
+
+
+def test_pause_rollback_on_mid_offload_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex #14: LayerStreamController.pause() rolls back atomically on mid-offload error."""
+    from actuator.adapters.trl.fastpath import layer_stream as ls_mod
+
+    model = _ToyCausalLM(num_layers=3, hidden=16, vocab=32)
+    handle = install_layer_stream(model, offload_layers=2, device="cpu")
+    ctrl = handle._controller
+    assert ctrl is not None
+    orig_slots = len(ctrl.slots)
+    assert orig_slots >= 1
+
+    def _boom(*args: object, **kwargs: object) -> dict[str, object]:
+        raise MemoryError("simulated host RAM OOM mid-pause")
+
+    monkeypatch.setattr(ls_mod, "offload_resident_gpu_state", _boom)
+    with pytest.raises(MemoryError, match="simulated host RAM OOM"):
+        handle.pause()
+
+    assert handle.paused is False
+    assert ctrl._pause_state is None
+    assert len(ctrl.slots) == orig_slots
+    out = model(torch.tensor([[1, 2, 3]]))
+    assert torch.isfinite(out).all()
+    uninstall_layer_stream(model)
+
+
+def test_probe_norm_arithmetic_meta_does_not_poison_cache() -> None:
+    """Seat 2 Nit 5: meta-device norm weight returns None without poisoning _PROBED_CLASSES."""
+    from actuator.adapters.trl.fastpath.norm import _PROBED_CLASSES, _probe_norm_arithmetic
+
+    class _CustomRMSNorm(nn.Module):
+        def __init__(self, width: int, device: str = "cpu") -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(width, device=device, dtype=torch.float32))
+            self.variance_epsilon = 1e-6
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
+            return (xf * r * self.weight.float()).to(x.dtype)
+
+    meta_mod = _CustomRMSNorm(16, device="meta")
+    assert _probe_norm_arithmetic(meta_mod, "variance_epsilon") is None
+    assert not any(k[0] is _CustomRMSNorm for k in _PROBED_CLASSES)
+
+    real_mod = _CustomRMSNorm(16, device="cpu")
+    res = _probe_norm_arithmetic(real_mod, "variance_epsilon")
+    assert res == (0.0, False)
+

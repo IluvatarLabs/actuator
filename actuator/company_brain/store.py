@@ -134,11 +134,11 @@ def _parse_file_records(file_path: Path, display_source: str) -> list[dict[str, 
         return [{"title": title, "content": raw, "source_path": display_source}]
 
     if suffix == ".jsonl":
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
         records: list[dict[str, Any]] = []
-        for line_no, line in enumerate(raw.splitlines(), 1):
+        for line_no, line in iter_jsonl_lines_numbered(raw):
             stripped = line.strip()
-            if not stripped:
-                continue
             try:
                 parsed = json.loads(stripped)
             except ValueError as exc:

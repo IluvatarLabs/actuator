@@ -43,6 +43,53 @@ def _noop_hook(args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
     return control
 
 
+def _unwrap_custom_grad_optimizer(optimizer: Any) -> Any:
+    """Unwrap ``optimizer`` (including Accelerate wrappers) if it exposes custom projected gradients."""
+    opt = optimizer
+    seen: set[int] = set()
+    while opt is not None and id(opt) not in seen:
+        seen.add(id(opt))
+        if (
+            callable(getattr(opt, "iter_grad_tensors", None))
+            and callable(getattr(opt, "zero_projected_grads", None))
+            and callable(getattr(opt, "clip_grad_norm_", None))
+        ):
+            return opt
+        opt = getattr(opt, "optimizer", None)
+    return None
+
+
+def _collect_extra_grads(
+    parameters: Iterable[Any] | None,
+    optimizer: Any,
+    *,
+    existing_grads: Sequence[Any] | None = None,
+) -> tuple[list[Any] | None, list[Any] | None]:
+    """Return ``(materialized_params, combined_grads)`` deduplicating custom optimizer grads."""
+    custom_opt = _unwrap_custom_grad_optimizer(optimizer)
+    if custom_opt is None:
+        return (list(parameters) if parameters is not None else None), (
+            list(existing_grads) if existing_grads is not None else None
+        )
+    param_list = list(parameters) if parameters is not None else None
+    seen_ids: set[int] = set()
+    if param_list is not None:
+        for param in param_list:
+            if param.grad is not None:
+                seen_ids.add(id(param.grad))
+    combined: list[Any] = []
+    if existing_grads is not None:
+        for grad in existing_grads:
+            if grad is not None and id(grad) not in seen_ids:
+                seen_ids.add(id(grad))
+                combined.append(grad)
+    for grad in custom_opt.iter_grad_tensors():
+        if grad is not None and id(grad) not in seen_ids:
+            seen_ids.add(id(grad))
+            combined.append(grad)
+    return param_list, (combined if combined else None)
+
+
 def _scale_lr(optimizer: Any, lr_scheduler: Any, factor: float) -> float | None:
     new_lr: float | None = None
     if optimizer is not None and hasattr(optimizer, "param_groups"):
@@ -161,12 +208,24 @@ class NonFiniteSensor:
         walk: GradWalk | None = None,
         parameters: Iterable[Any] | None = None,
         grads: Sequence[Any] | None = None,
+        optimizer: Any = None,
         loss: Any = None,
     ) -> NonFiniteReading:
-        if walk is None and parameters is None and grads is None and loss is None:
-            raise ValueError("NonFiniteSensor.check requires walk=, parameters=, grads=, or loss=")
-        if walk is None and (parameters is not None or grads is not None):
-            walk = walk_gradients(parameters, grads=grads)
+        if (
+            walk is None
+            and parameters is None
+            and grads is None
+            and optimizer is None
+            and loss is None
+        ):
+            raise ValueError(
+                "NonFiniteSensor.check requires walk=, parameters=, grads=, optimizer=, or loss="
+            )
+        if walk is None and (parameters is not None or grads is not None or optimizer is not None):
+            param_list, combined_grads = _collect_extra_grads(
+                parameters, optimizer, existing_grads=grads
+            )
+            walk = walk_gradients(param_list, grads=combined_grads)
 
         loss_bad = loss is not None and is_non_finite(loss)
         grads_bad = walk is not None and walk.non_finite and not walk.unmeasurable
@@ -203,7 +262,14 @@ class GradientInterlock:
             self.prevented += 1
             self.tensors_zeroed += int(prevented_tensors)
 
-    def check_and_neutralize(self, model: Any, walk: GradWalk, step: int) -> int | None:
+    def check_and_neutralize(
+        self,
+        model: Any,
+        walk: GradWalk,
+        step: int,
+        *,
+        optimizer: Any = None,
+    ) -> int | None:
         if not walk.non_finite or walk.unmeasurable:
             return None
         if not self.armed:
@@ -211,12 +277,21 @@ class GradientInterlock:
             return None
         import torch
 
+        custom_opt = _unwrap_custom_grad_optimizer(optimizer)
         with torch.no_grad():
             neutralised = 0
+            seen_ids: set[int] = set()
             for param in model.parameters():
                 if param.grad is not None:
+                    seen_ids.add(id(param.grad))
                     param.grad.zero_()
                     neutralised += 1
+            if custom_opt is not None:
+                for grad in custom_opt.iter_grad_tensors():
+                    if grad is not None and id(grad) not in seen_ids:
+                        seen_ids.add(id(grad))
+                        neutralised += 1
+                custom_opt.zero_projected_grads()
         self.observe(step=step, prevented_tensors=neutralised)
         logger.warning(
             "gradient interlock: zeroed %d tensor(s) at step %d (%d non-finite)",
@@ -459,6 +534,7 @@ class SafetyGuard:
         self.rollback_request: RollbackRequest | None = None
         self.last_step_result: SafetyStepResult | None = None
         self._accelerator: Any = None
+        self._trainer: Any = None
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("on_"):
@@ -467,6 +543,7 @@ class SafetyGuard:
 
     def attach_trainer(self, trainer: Any) -> SafetyGuard:
         """Adopt ``args.max_grad_norm`` behind ZClip sensing; refuse loss-scaled fp16."""
+        self._trainer = trainer
         self._accelerator = getattr(trainer, "accelerator", None)
         args = getattr(trainer, "args", None)
         if not self.config.zclip or args is None:
@@ -491,7 +568,22 @@ class SafetyGuard:
             args.max_grad_norm = 0.0
         return self
 
-    def _clip_model_gradients(self, model: Any, bound: float, accelerator: Any = None) -> None:
+    def _resolve_optimizer(self, optimizer: Any = None) -> Any:
+        if optimizer is not None:
+            return optimizer
+        return getattr(self._trainer, "optimizer", None)
+
+    def _clip_model_gradients(
+        self,
+        model: Any,
+        bound: float,
+        accelerator: Any = None,
+        optimizer: Any = None,
+    ) -> None:
+        custom_opt = _unwrap_custom_grad_optimizer(self._resolve_optimizer(optimizer))
+        if custom_opt is not None:
+            custom_opt.clip_grad_norm_(bound)
+            return
         import torch
 
         accel = accelerator if accelerator is not None else self._accelerator
@@ -522,7 +614,9 @@ class SafetyGuard:
         lr_scheduler: Any = None,
     ) -> SafetyStepResult:
         """Inspect gradients, neutralize non-finite grads, and apply adaptive ZClip."""
-        walk = walk_gradients(model.parameters())
+        resolved_opt = self._resolve_optimizer(optimizer)
+        param_list, extra_grads = _collect_extra_grads(model.parameters(), resolved_opt)
+        walk = walk_gradients(param_list, grads=extra_grads)
         nf = self.non_finite_sensor.check(walk=walk)
         self.last_raw_norm = walk.grad_norm
 
@@ -532,7 +626,9 @@ class SafetyGuard:
             return res
 
         if walk.non_finite:
-            zeroed = self.interlock.check_and_neutralize(model, walk, step)
+            zeroed = self.interlock.check_and_neutralize(
+                model, walk, step, optimizer=resolved_opt
+            )
             self.consecutive_non_finite += 1
             z_res = self.zclip.update(float("nan")) if self.config.zclip else None
             self.last_applied_norm = float("nan")
@@ -551,7 +647,9 @@ class SafetyGuard:
 
         applied_bound: float | None = None
         if bound > 0.0:
-            self._clip_model_gradients(model, bound, accelerator=accelerator)
+            self._clip_model_gradients(
+                model, bound, accelerator=accelerator, optimizer=resolved_opt
+            )
             applied_bound = bound
             self.last_applied_norm = min(walk.grad_norm, bound)
             if walk.grad_norm > bound:
@@ -565,7 +663,7 @@ class SafetyGuard:
                 self.lr_backoffs < self.config.max_lr_backoffs
                 and self.config.lr_backoff_factor < 1.0
             ):
-                _scale_lr(optimizer, lr_scheduler, self.config.lr_backoff_factor)
+                _scale_lr(resolved_opt, lr_scheduler, self.config.lr_backoff_factor)
                 self.lr_backoffs += 1
                 self.zclip.reset_latch()
                 lr_backed_off = True

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import types
 import warnings
 from collections import Counter
@@ -642,6 +643,36 @@ def _split_repo_revision(ref: str) -> tuple[str, str | None]:
     return ref, None
 
 
+def _require_complete_gguf_shards(
+    anchor: Path,
+    shards: tuple[Path, ...],
+    *,
+    source_desc: str,
+) -> tuple[Path, ...]:
+    """Verify every numbered sibling exists for a multi-shard GGUF path without resolving symlinks."""
+    probe = anchor if GGUF_SHARD_RE.match(anchor.name) else (shards[0] if shards else anchor)
+    match = GGUF_SHARD_RE.match(probe.name)
+    if match is None:
+        return shards
+    total = int(match.group("total"))
+    prefix = match.group("prefix")
+    width = len(match.group("index"))
+    expected: list[Path] = []
+    missing: list[str] = []
+    for idx in range(1, total + 1):
+        sib = probe.parent / f"{prefix}-{idx:0{width}d}-of-{total:0{width}d}.gguf"
+        if sib.is_file():
+            expected.append(sib)
+        else:
+            missing.append(sib.name)
+    if missing:
+        raise FileNotFoundError(
+            f"Multi-shard GGUF {source_desc!r} is incomplete: missing shard(s) "
+            f"{', '.join(missing)} in {probe.parent}."
+        )
+    return tuple(expected)
+
+
 def _resolve_gguf_shards(
     source: str | Path,
     *,
@@ -650,25 +681,30 @@ def _resolve_gguf_shards(
 ) -> tuple[tuple[Path, ...], str | None]:
     """Resolve ``source`` (+ optional ``gguf_file``) to local ordered GGUF shard paths.
 
-    Preserves ``@revision`` pins on Hub repo identifiers and guarantees zero network access
-    when ``local_files_only=True``. Returns ``(shard_paths, resolved_repo_id)``.
+    Preserves ``@revision`` pins on Hub repo identifiers and logical snapshot symlink filenames
+    (never dereferencing into hash blobs), guarantees zero network access when
+    ``local_files_only=True``, and fails loudly if any numbered sibling shard is missing.
+    Returns ``(shard_paths, resolved_repo_id)``.
     """
     src_str = str(source).strip()
     src_path = Path(src_str)
 
     if src_path.is_file() and src_path.suffix.lower() == ".gguf":
         shards = resolve_gguf_shard_paths(src_path)
-        return (shards if shards else (src_path,)), None
+        resolved = shards if shards else (src_path,)
+        return _require_complete_gguf_shards(src_path, resolved, source_desc=src_str), None
 
     if src_path.is_dir():
         if gguf_file:
             candidate = src_path / gguf_file
             shards = resolve_gguf_shard_paths(candidate)
             if shards:
-                return shards, None
+                return _require_complete_gguf_shards(candidate, shards, source_desc=str(candidate)), None
+            if GGUF_SHARD_RE.match(candidate.name) is not None:
+                _require_complete_gguf_shards(candidate, (), source_desc=str(candidate))
         shards = resolve_gguf_shard_paths(src_path)
         if shards:
-            return shards, None
+            return _require_complete_gguf_shards(shards[0], shards, source_desc=src_str), None
         raise FileNotFoundError(f"No .gguf files found in directory {src_path}.")
 
     # Remote Hugging Face Hub repository: preserve optional @revision pin
@@ -728,7 +764,7 @@ def _resolve_gguf_shards(
             raise FileNotFoundError(
                 f"Local cached snapshot {snap_dir} for {src_str!r} did not contain {rel_file!r}."
             )
-        return shards, repo_id
+        return _require_complete_gguf_shards(first_local, shards, source_desc=f"{src_str}:{rel_file}"), repo_id
 
     from huggingface_hub import snapshot_download
 
@@ -746,7 +782,7 @@ def _resolve_gguf_shards(
         raise FileNotFoundError(
             f"Downloaded snapshot {snap_dir} for {src_str!r} did not contain {rel_file!r}."
         )
-    return shards, repo_id
+    return _require_complete_gguf_shards(first_local, shards, source_desc=f"{src_str}:{rel_file}"), repo_id
 
 
 # ---------------------------------------------------------------------------
@@ -1016,14 +1052,15 @@ def _plan_layer_tiers(
         resident_count = num_layers - n_offload
     else:
         if vram_limit_bytes is not None:
-            vram_avail = max(0, int(vram_limit_bytes))
+            cuda_ctx_bytes = int(0.85 * 1024**3) if int(vram_limit_bytes) >= 12 * 1024**3 else 0
+            vram_avail = max(0, int(vram_limit_bytes) - cuda_ctx_bytes)
         elif device.type == "cuda" and torch.cuda.is_available():
             free_b, _ = torch.cuda.mem_get_info(device)
             vram_avail = int(free_b)
         else:
             vram_avail = 0
         if vram_avail >= 4 * 1024**3:
-            reserve_bytes = min(int(3.5 * 1024**3), max(int(2.25 * 1024**3), int(vram_avail * 0.28)))
+            reserve_bytes = min(int(4.75 * 1024**3), max(int(2.25 * 1024**3), int(vram_avail * 0.28)))
         elif vram_avail > 0:
             reserve_bytes = min(2 * 1024**3, max(256 * 1024**2, int(vram_avail * 0.15)))
         else:
@@ -2129,7 +2166,9 @@ def load_packed_gguf_model(
     manifest = GgufBaseManifest(
         schema_version=1,
         architecture=index.architecture,
-        base_gguf_paths=tuple(str(p.resolve()) for p in shards),
+        # Preserve logical snapshot filenames (never .resolve() symlinks into hash blobs!) so
+        # multi-shard GGUF sibling discovery works for llama-server and direct LoRA GGUF export.
+        base_gguf_paths=tuple(os.path.abspath(os.path.expanduser(str(p))) for p in shards),
         base_gguf_repo=resolved_repo,
         base_gguf_file=gguf_file or first_shard.name,
         base_gguf_sha256=first_sha,

@@ -56,6 +56,10 @@ _ON_POLICY_RL_KINDS: frozenset[str] = frozenset({"grpo", "sdpo", "harness_adapte
 _ON_POLICY_DISTILL_KINDS: frozenset[str] = frozenset({"self_distill", "sdft", "sdpo", "mopd"})
 _SURGERY_KINDS: frozenset[str] = frozenset({"abliterate", "steer"})
 _COMPOSITION_KINDS: frozenset[str] = frozenset({"lora_soup", "super_adapter"})
+_SOFT_PROMPT_COMPOSITION_KINDS: frozenset[str] = frozenset({"soft_prompt_compose"})
+_UNSUPPORTED_CARTRIDGE_TARGETS: frozenset[str] = frozenset(
+    {"gguf", "lora-gguf", "ollama", "mlx", "vllm", "torchao", "merged", "adapter"}
+)
 _VERIFICATION_KINDS: frozenset[str] = frozenset(
     {
         "eval_heldout",
@@ -722,11 +726,38 @@ def _step_modifies_weights(step: _StepView) -> bool:
     return step.kind in _ALWAYS_WEIGHT_MODIFYING_KINDS
 
 
+def _all_declared_export_formats(step: _StepView) -> tuple[str, ...]:
+    """Return every declared export/serving target across config, nested export, and recipe body."""
+    body = step.recipe_body
+    export_sec = _as_mapping(body.get("export"))
+    cfg_export = _as_mapping(step.config.get("export"))
+    found: list[str] = []
+    for src in (step.config, cfg_export, export_sec, body):
+        for key in ("format", "export_format", "export_mode", "target", "serving_target"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = val.strip().lower()
+                if norm not in found:
+                    found.append(norm)
+    if step.kind == "quantize":
+        for src in (step.config, body):
+            for key in ("backend", "runtime"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    norm = val.strip().lower()
+                    if norm not in found:
+                        found.append(norm)
+        if not found:
+            found.append("gguf")
+    return tuple(found)
+
+
 def _export_format_of(step: _StepView) -> str:
     body = step.recipe_body
     export_sec = _as_mapping(body.get("export"))
-    for src in (step.config, export_sec, body):
-        fmt = src.get("format") or src.get("export_format")
+    cfg_export = _as_mapping(step.config.get("export"))
+    for src in (step.config, cfg_export, export_sec, body):
+        fmt = src.get("format") or src.get("export_format") or src.get("export_mode")
         if isinstance(fmt, str) and fmt.strip():
             return fmt.strip().lower()
     if step.kind == "quantize":
@@ -735,6 +766,46 @@ def _export_format_of(step: _StepView) -> str:
             if isinstance(fmt, str) and fmt.strip():
                 return fmt.strip().lower()
     return ""
+
+
+def _step_produces_cartridge(step: _StepView) -> bool:
+    """Return True iff ``step`` effectively executes as a cartridge/soft-prompt producer.
+
+    Honors inline ``recipe_body.transform.kind`` when declared so a step labeled
+    ``kind: cartridge`` whose inline recipe overrides ``transform.kind: sft`` is NOT
+    misclassified as producing a ``cartridge_bundle``.
+    """
+    if step.kind == "soft_prompt_compose":
+        return True
+    tf_map = _as_mapping(_as_mapping(step.recipe_body).get("transform"))
+    tf_kind = str(tf_map.get("kind") or "").strip().lower()
+    if tf_kind:
+        return tf_kind == "cartridge"
+    return step.kind == "cartridge"
+
+
+def _ref_consumes_cartridge(
+    ref: Any,
+    sp_step_ids: set[str],
+    *,
+    known_step_ids: set[str] | None = None,
+) -> bool:
+    """Return True when a step input ref (typed ``StageArtifactRef``, mapping, ``$step``, or literal path) consumes a cartridge."""
+    from actuator.recipes.stages import parse_step_input_ref
+
+    parsed = parse_step_input_ref(ref, known_step_ids=known_step_ids or sp_step_ids)
+    if parsed is None:
+        return False
+    if parsed[0] == "path":
+        cand = parsed[1]
+        assert isinstance(cand, Path)
+        return cand.is_dir() and (
+            (cand / "cartridge_config.json").is_file()
+            or (cand / "cartridge.safetensors").is_file()
+        )
+    _, from_step, artifact = parsed
+    art_norm = str(artifact or "").strip().lower().replace("-", "_")
+    return from_step in sp_step_ids or art_norm == "cartridge_bundle"
 
 
 def _step_has_ptq_export(step: _StepView) -> bool:
@@ -2647,7 +2718,7 @@ def _check_canonical_ordering(
                         spec_label="Ordered + Trait-Checked",
                     )
                 )
-            elif step_a.kind in _COMPOSITION_KINDS and stage_b < 3:
+            elif step_a.kind in (_COMPOSITION_KINDS | _SOFT_PROMPT_COMPOSITION_KINDS) and stage_b < 3:
                 findings.append(
                     CompatFinding(
                         level="incompatible",
@@ -2656,17 +2727,17 @@ def _check_canonical_ordering(
                         block_b=step_b.kind,
                         stage_ids=(step_a.step_id, step_b.step_id),
                         message=(
-                            f"Adapter composition ({step_a.kind!r}, stage {stage_a}) cannot "
+                            f"Composition ({step_a.kind!r}, stage {stage_a}) cannot "
                             f"precede {step_b.kind!r} (stage {stage_b})."
                         ),
                         remedy=(
-                            f"Run {step_b.kind} before {step_a.kind} so adapters exist and "
+                            f"Run {step_b.kind} before {step_a.kind} so input artifacts exist and "
                             "are finalized before composition."
                         ),
                         spec_label="Ordered",
                     )
                 )
-            elif step_b.kind in _COMPOSITION_KINDS and stage_a > 3:
+            elif step_b.kind in (_COMPOSITION_KINDS | _SOFT_PROMPT_COMPOSITION_KINDS) and stage_a > 3:
                 findings.append(
                     CompatFinding(
                         level="incompatible",
@@ -2737,7 +2808,8 @@ def _check_canonical_ordering(
                 | _HARNESS_OPT_KINDS
                 | _SURGERY_KINDS
                 | _COMPOSITION_KINDS
-                | {"merge_base", "mergekit", "quantize", "export", "draft_head"}
+                | _SOFT_PROMPT_COMPOSITION_KINDS
+                | {"cartridge", "merge_base", "mergekit", "quantize", "export", "draft_head"}
             )
         )
         has_external_artifact = bool(step.inputs) or any(
@@ -3572,6 +3644,177 @@ def _check_harness_task_sets(
             )
 
 
+def _check_shared_backbone_and_init_adapter(
+    step: _StepView,
+    pipeline: _PipelineView,
+    findings: list[CompatFinding],
+) -> None:
+    """Validate ``lora.targets: shared-backbone`` and ``transform.init_adapter_path`` rules."""
+    from actuator.recipes.memory import is_shared_backbone_targets
+    from actuator.recipes.schema import INIT_ADAPTER_ALLOWED_KINDS
+
+    body = step.recipe_body
+    transform = _as_mapping(body.get("transform"))
+    training = _as_mapping(body.get("training"))
+    lora_raw = body.get("lora") if "lora" in body else step.config.get("lora")
+    lora_cfg = _as_mapping(lora_raw)
+    sources = _step_sources(step, pipeline)
+
+    _, raw_engine = _first_present(sources, ("engine",))
+    engine = str(raw_engine).strip().lower() if isinstance(raw_engine, str) and raw_engine.strip() else ""
+    _, raw_moe_router = _first_present(sources, ("moe_router",))
+    moe_router = (
+        str(raw_moe_router).strip().lower()
+        if isinstance(raw_moe_router, str) and raw_moe_router.strip()
+        else ""
+    )
+
+    lora_targets = lora_cfg.get("targets")
+    if lora_targets is None:
+        _, lora_targets = _first_present(sources, ("lora_targets",))
+
+    if is_shared_backbone_targets(lora_targets):
+        if engine == "unsloth":
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="shared_backbone_unsloth_unsupported",
+                    block_a="lora.targets:shared-backbone",
+                    block_b="engine:unsloth",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "lora.targets: 'shared-backbone' is not supported on training.engine: "
+                        "unsloth because Unsloth adapts routed MoE experts via leaf-name matching."
+                    ),
+                    remedy="Use training.engine: actuator or trl for shared-backbone MoE LoRA.",
+                )
+            )
+        elif engine == "mlx":
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="shared_backbone_mlx_unsupported",
+                    block_a="lora.targets:shared-backbone",
+                    block_b="engine:mlx",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "lora.targets: 'shared-backbone' is not supported on training.engine: mlx "
+                        "(mlx-lm adapts all-linear layers)."
+                    ),
+                    remedy="Use training.engine: actuator or trl, or switch lora.targets to all-linear on MLX.",
+                )
+            )
+        if moe_router == "train":
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="shared_backbone_moe_router_conflict",
+                    block_a="lora.targets:shared-backbone",
+                    block_b="moe_router:train",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "lora.targets: 'shared-backbone' freezes MoE routers across all methods "
+                        "and cannot combine with training.moe_router: train."
+                    ),
+                    remedy="Remove training.moe_router: train (or switch lora.targets to all-linear).",
+                )
+            )
+
+    init_adapter = (
+        step.config.get("init_adapter_path")
+        if step.config.get("init_adapter_path") is not None
+        else transform.get("init_adapter_path")
+    )
+    if init_adapter is None:
+        _, init_adapter = _first_present(sources, ("init_adapter_path",))
+
+    tmk = (
+        step.config.get("teacher_model_kind")
+        if step.config.get("teacher_model_kind") is not None
+        else transform.get("teacher_model_kind")
+    )
+    if isinstance(tmk, str) and tmk.strip().lower() == "init_adapter" and not init_adapter:
+        findings.append(
+            CompatFinding(
+                level="incompatible",
+                code="teacher_init_adapter_missing_path",
+                block_a="teacher_model_kind:init_adapter",
+                block_b="init_adapter_path",
+                stage_ids=(step.step_id,),
+                message=(
+                    "transform.teacher_model_kind: 'init_adapter' requires "
+                    "transform.init_adapter_path to be set."
+                ),
+                remedy="Set transform.init_adapter_path to a Stage-1 adapter directory or use teacher_model_kind: ema.",
+            )
+        )
+
+    if init_adapter:
+        if step.kind and step.kind not in INIT_ADAPTER_ALLOWED_KINDS:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="init_adapter_kind_unsupported",
+                    block_a=step.kind,
+                    block_b="init_adapter_path",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"transform.init_adapter_path is not supported on {step.kind!r}; "
+                        f"supported kinds: {', '.join(sorted(INIT_ADAPTER_ALLOWED_KINDS))}."
+                    ),
+                    remedy="Remove init_adapter_path or run on a supported LoRA post-training stage.",
+                )
+            )
+        if engine == "unsloth":
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="init_adapter_unsloth_unsupported",
+                    block_a="init_adapter_path",
+                    block_b="engine:unsloth",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "transform.init_adapter_path is not supported on training.engine: unsloth."
+                    ),
+                    remedy="Use training.engine: actuator or trl for zero-merge adapter chaining.",
+                )
+            )
+        elif engine == "mlx":
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="init_adapter_mlx_unsupported",
+                    block_a="init_adapter_path",
+                    block_b="engine:mlx",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "transform.init_adapter_path is not supported on training.engine: mlx."
+                    ),
+                    remedy="Use training.engine: actuator or trl for zero-merge adapter chaining.",
+                )
+            )
+        lora_explicitly_disabled = (
+            ("lora" in body and body.get("lora") is None)
+            or step.config.get("lora") is False
+            or training.get("full_finetuning") is True
+        )
+        if lora_explicitly_disabled:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="init_adapter_requires_lora",
+                    block_a="init_adapter_path",
+                    block_b="full_finetuning",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        "transform.init_adapter_path continues an existing PEFT LoRA adapter "
+                        "and cannot run with LoRA disabled."
+                    ),
+                    remedy="Enable a lora: block matching the Stage-1 adapter.",
+                )
+            )
+
+
 def check_compatibility(
     recipe: Any,
     *,
@@ -3580,6 +3823,7 @@ def check_compatibility(
     strict_unshipped: bool = True,
     has_reflection_lm: bool = False,
     check_task_sets: bool = False,
+    export_mode: str | None = None,
 ) -> CompatReport:
     """Validate cross-block compatibility, canonical ordering, hardware, traits, and ACLs.
 
@@ -3624,6 +3868,48 @@ def check_compatibility(
                     block_b="acl_scope",
                     message=str(exc),
                     remedy="Use 'public', 'org', 'tenant:<id>', or 'group:<id>'.",
+                )
+            )
+
+    # Rule 0: CLI/caller top-level export_mode override against multi-step or cartridge pipelines.
+    if export_mode is not None and str(export_mode).strip():
+        from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+        eff_export = str(export_mode).strip().lower()
+        sp_steps = [s for s in enabled_steps if s.kind in ("cartridge", "soft_prompt_compose")]
+        if sp_steps and unsupported_cartridge_export_targets(eff_export):
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="cartridge_unsupported_target",
+                    block_a="cartridge_bundle",
+                    block_b=f"export:{eff_export}",
+                    stage_ids=tuple(s.step_id for s in sp_steps),
+                    message=(
+                        f"Export target {eff_export!r} is unsupported for soft-prompt cartridge "
+                        "pipelines (`cartridge` / `soft_prompt_compose`); soft-prompt cartridges "
+                        "support Hugging Face inputs_embeds serving only (not GGUF, Ollama, MLX, "
+                        "vLLM, TorchAO, adapter, or merged checkpoints)."
+                    ),
+                    remedy=(
+                        "Omit `--export` (or use `bundle`) and load the delivered `cartridge_bundle` "
+                        "via `actuator.load_cartridge(...)`."
+                    ),
+                )
+            )
+        elif pipeline.is_multi_step and not sp_steps:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="pipeline_export_flag_unsupported",
+                    block_a="pipeline",
+                    block_b=f"export:{eff_export}",
+                    message=(
+                        f"Top-level `--export {eff_export}` is not supported on multi-step "
+                        "`steps:` pipeline recipes; declare an explicit `export` step in the "
+                        "pipeline YAML instead."
+                    ),
+                    remedy="Remove `--export` and configure an `export` step inside the pipeline.",
                 )
             )
 
@@ -4349,6 +4635,373 @@ def check_compatibility(
                     )
                 )
 
+        # Rule 9b: Cartridge & CSPD soft_prompt_compose upfront supported-outputs refusals
+        if step.kind in ("cartridge", "soft_prompt_compose"):
+            from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+            cfg_export_sp = _as_mapping(step.config.get("export"))
+            cfg_training_sp = _as_mapping(step.config.get("training"))
+            export_sec_sp = _as_mapping(body.get("export"))
+            step_ollama = bool(
+                export_sec_sp.get("ollama")
+                or cfg_export_sp.get("ollama")
+                or step.config.get("ollama")
+            )
+            bad_step_targets = unsupported_cartridge_export_targets(
+                *_all_declared_export_formats(step),
+                ollama=step_ollama,
+            )
+            if bad_step_targets:
+                bad_tgt = bad_step_targets[0]
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="cartridge_unsupported_target",
+                        block_a=step.kind,
+                        block_b=bad_tgt,
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) does not support export/serving "
+                            f"target {bad_tgt!r}; soft-prompt cartridges support Hugging Face "
+                            "inputs_embeds serving only (not GGUF, Ollama, MLX, vLLM, TorchAO, "
+                            "adapter, or merged checkpoints)."
+                        ),
+                        remedy=(
+                            "Emit a `cartridge_bundle` (`export.format: bundle`) and serve on a "
+                            "16-bit Hugging Face model via `actuator.load_cartridge(...)`."
+                        ),
+                    )
+                )
+            step_training_sp = _as_mapping(body.get("training"))
+            step_vllm = bool(
+                step_training_sp.get("use_vllm")
+                or cfg_training_sp.get("use_vllm")
+                or step.config.get("use_vllm")
+                or step_training_sp.get("vllm_mode")
+                or cfg_training_sp.get("vllm_mode")
+                or step.config.get("vllm_mode")
+            )
+            if step_vllm:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="cartridge_vllm_unsupported",
+                        block_a=step.kind,
+                        block_b="vllm",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) does not support vLLM serving "
+                            "or rollouts; soft-prompt cartridges support Hugging Face inputs_embeds only."
+                        ),
+                        remedy="Set `use_vllm: false` and omit `vllm_mode`.",
+                    )
+                )
+            step_engine_sp = str(
+                step_training_sp.get("engine")
+                or cfg_training_sp.get("engine")
+                or step.config.get("engine")
+                or ""
+            ).strip().lower()
+            if step_engine_sp == "mlx":
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="cartridge_mlx_unsupported",
+                        block_a=step.kind,
+                        block_b="mlx",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) does not support MLX; "
+                            "soft-prompt cartridges run on PyTorch / Hugging Face inputs_embeds."
+                        ),
+                        remedy="Use `engine: actuator` or `trl` (or omit `engine`).",
+                    )
+                )
+            if step.kind == "soft_prompt_compose":
+                from actuator.adapters.specialist.cartridge import (
+                    CARTRIDGE_CONFIG_FILENAME,
+                    CARTRIDGE_WEIGHTS_FILENAME,
+                    verify_cartridge_bundle,
+                )
+                from actuator.adapters.specialist.policy import ContractMismatch, IntegrityError
+                from actuator.errors import ActuatorRefusal
+
+                def _validate_literal_cartridge_path(raw_p: str | Path) -> str | None:
+                    p = Path(str(raw_p).strip()).expanduser()
+                    if not p.exists():
+                        return f"path {p!r} does not exist on disk"
+                    if not p.is_dir():
+                        return f"path {p!r} is not a cartridge bundle directory"
+                    if not (
+                        (p / CARTRIDGE_CONFIG_FILENAME).is_file()
+                        and (p / CARTRIDGE_WEIGHTS_FILENAME).is_file()
+                    ):
+                        return (
+                            f"directory {p!r} is not a valid cartridge bundle "
+                            f"(missing {CARTRIDGE_CONFIG_FILENAME} or {CARTRIDGE_WEIGHTS_FILENAME})"
+                        )
+                    try:
+                        verify_cartridge_bundle(p)
+                    except (IntegrityError, ContractMismatch, ActuatorRefusal, OSError, ValueError) as exc:
+                        return f"bundle {p!r} failed verification: {exc}"
+                    return None
+
+                from actuator.recipes.stages import parse_step_input_ref
+
+                cur_pos = next(
+                    (i for i, s in enumerate(enabled_steps) if s is step),
+                    len(enabled_steps),
+                )
+                preceding_by_id = {s.step_id: s for s in enabled_steps[:cur_pos]}
+                disabled_step_ids = {s.step_id for s in pipeline.steps if not s.enabled}
+                known_ids = set(preceding_by_id) | disabled_step_ids
+                cartridge_producer_ids: set[str] = set()
+                for prev in enabled_steps[:cur_pos]:
+                    if _step_produces_cartridge(prev):
+                        cartridge_producer_ids.add(prev.step_id)
+                    elif prev.kind == "export":
+                        if any(
+                            _ref_consumes_cartridge(
+                                prev_ref, cartridge_producer_ids, known_step_ids=known_ids
+                            )
+                            for prev_ref in prev.inputs.values()
+                        ) or any(
+                            (p_ref := parse_step_input_ref(prev_ref, known_step_ids=known_ids))
+                            is not None
+                            and p_ref[0] == "path"
+                            and _validate_literal_cartridge_path(p_ref[1]) is None
+                            for prev_ref in prev.inputs.values()
+                        ):
+                            cartridge_producer_ids.add(prev.step_id)
+
+                valid_bundle_count = 0
+                for in_key, ref in step.inputs.items():
+                    parsed_ref = parse_step_input_ref(ref, known_step_ids=known_ids)
+                    if parsed_ref is None:
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="soft_prompt_compose_invalid_input",
+                                block_a="soft_prompt_compose",
+                                block_b=f"inputs.{in_key}",
+                                stage_ids=(step.step_id,),
+                                message=(
+                                    f"Step {step.step_id!r} (soft_prompt_compose) has invalid "
+                                    f"input {in_key!r}: {ref!r}."
+                                ),
+                                remedy="Supply a preceding enabled cartridge step reference or a verified bundle path.",
+                            )
+                        )
+                        continue
+                    if parsed_ref[0] == "path":
+                        lit_err = _validate_literal_cartridge_path(parsed_ref[1])
+                        if lit_err is not None:
+                            findings.append(
+                                CompatFinding(
+                                    level="incompatible",
+                                    code="soft_prompt_compose_invalid_input",
+                                    block_a="soft_prompt_compose",
+                                    block_b=f"inputs.{in_key}",
+                                    stage_ids=(step.step_id,),
+                                    message=(
+                                        f"Step {step.step_id!r} (soft_prompt_compose) literal "
+                                        f"input {in_key!r} is invalid: {lit_err}."
+                                    ),
+                                    remedy=(
+                                        "Point the input to an existing, verified cartridge "
+                                        "bundle directory or a preceding cartridge step."
+                                    ),
+                                )
+                            )
+                        else:
+                            valid_bundle_count += 1
+                        continue
+                    _, from_id, ref_art = parsed_ref
+                    if not from_id or from_id not in preceding_by_id:
+                        reason = (
+                            "disabled"
+                            if from_id in disabled_step_ids
+                            else "missing or not executed before this step"
+                        )
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="soft_prompt_compose_invalid_input",
+                                block_a="soft_prompt_compose",
+                                block_b=f"inputs.{in_key}",
+                                stage_ids=(step.step_id,),
+                                message=(
+                                    f"Step {step.step_id!r} (soft_prompt_compose) input {in_key!r} "
+                                    f"references step {from_id!r}, which is {reason}."
+                                ),
+                                remedy=(
+                                    f"Enable step {from_id!r} before {step.step_id!r} or remove "
+                                    f"the unresolved input {in_key!r}."
+                                ),
+                            )
+                        )
+                    elif from_id not in cartridge_producer_ids:
+                        src_step = preceding_by_id[from_id]
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="soft_prompt_compose_invalid_input",
+                                block_a="soft_prompt_compose",
+                                block_b=f"inputs.{in_key}",
+                                stage_ids=(step.step_id,),
+                                message=(
+                                    f"Step {step.step_id!r} (soft_prompt_compose) input {in_key!r} "
+                                    f"references step {from_id!r} (kind={src_step.kind!r}), which "
+                                    "does not produce a 'cartridge_bundle'."
+                                ),
+                                remedy=(
+                                    "Reference a preceding `cartridge` or `soft_prompt_compose` "
+                                    "step that produces a `cartridge_bundle`."
+                                ),
+                            )
+                        )
+                    elif ref_art and ref_art.lower().replace("-", "_") not in (
+                        "cartridge_bundle",
+                        "bundle",
+                    ):
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="soft_prompt_compose_invalid_input",
+                                block_a="soft_prompt_compose",
+                                block_b=f"inputs.{in_key}",
+                                stage_ids=(step.step_id,),
+                                message=(
+                                    f"Step {step.step_id!r} (soft_prompt_compose) input {in_key!r} "
+                                    f"requests artifact {ref_art!r} from step {from_id!r}, "
+                                    "expected 'cartridge_bundle'."
+                                ),
+                                remedy="Set `artifact: cartridge_bundle` on the step input reference.",
+                            )
+                        )
+                    else:
+                        valid_bundle_count += 1
+
+                raw_bundles = step.config.get("bundles")
+                if raw_bundles is not None:
+                    if isinstance(raw_bundles, (str, bytes)) or not isinstance(
+                        raw_bundles, Sequence
+                    ):
+                        findings.append(
+                            CompatFinding(
+                                level="incompatible",
+                                code="soft_prompt_compose_invalid_input",
+                                block_a="soft_prompt_compose",
+                                block_b="config.bundles",
+                                stage_ids=(step.step_id,),
+                                message=(
+                                    f"Step {step.step_id!r} (soft_prompt_compose) config.bundles "
+                                    "must be a list of cartridge bundle paths."
+                                ),
+                                remedy="Set `config.bundles` to a YAML list of bundle directory paths.",
+                            )
+                        )
+                    else:
+                        for b_idx, b_path in enumerate(raw_bundles):
+                            if not isinstance(b_path, (str, Path)) or not str(b_path).strip():
+                                findings.append(
+                                    CompatFinding(
+                                        level="incompatible",
+                                        code="soft_prompt_compose_invalid_input",
+                                        block_a="soft_prompt_compose",
+                                        block_b=f"config.bundles[{b_idx}]",
+                                        stage_ids=(step.step_id,),
+                                        message=(
+                                            f"Step {step.step_id!r} (soft_prompt_compose) "
+                                            f"config.bundles[{b_idx}] must be a non-empty path."
+                                        ),
+                                        remedy="Provide valid cartridge bundle directory paths in `config.bundles`.",
+                                    )
+                                )
+                            else:
+                                lit_err = _validate_literal_cartridge_path(b_path)
+                                if lit_err is not None:
+                                    findings.append(
+                                        CompatFinding(
+                                            level="incompatible",
+                                            code="soft_prompt_compose_invalid_input",
+                                            block_a="soft_prompt_compose",
+                                            block_b=f"config.bundles[{b_idx}]",
+                                            stage_ids=(step.step_id,),
+                                            message=(
+                                                f"Step {step.step_id!r} (soft_prompt_compose) "
+                                                f"config.bundles[{b_idx}] is invalid: {lit_err}."
+                                            ),
+                                            remedy=(
+                                                "Provide existing, verified cartridge bundle "
+                                                "directory paths in `config.bundles`."
+                                            ),
+                                        )
+                                    )
+                                else:
+                                    valid_bundle_count += 1
+
+                if valid_bundle_count < 2:
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="soft_prompt_compose_too_few_bundles",
+                            block_a="soft_prompt_compose",
+                            block_b="inputs",
+                            stage_ids=(step.step_id,),
+                            message=(
+                                f"Step {step.step_id!r} (soft_prompt_compose) requires at least 2 "
+                                f"valid cartridge bundle inputs to concatenate, found {valid_bundle_count}."
+                            ),
+                            remedy="Provide at least 2 enabled cartridge step inputs or verified bundle paths in `config.bundles`.",
+                        )
+                    )
+
+        # Rule 9c: Refuse downstream unsupported export or quantize of a cartridge/soft_prompt_compose pipeline
+        if step.kind in ("export", "quantize"):
+            from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+            sp_step_ids = {s.step_id for s in enabled_steps if _step_produces_cartridge(s)}
+            all_step_ids = {s.step_id for s in pipeline.steps}
+            consumes_cartridge = any(
+                _ref_consumes_cartridge(ref, sp_step_ids, known_step_ids=all_step_ids)
+                for ref in step.inputs.values()
+            )
+            only_sp_producers = bool(sp_step_ids) and not any(
+                not _step_produces_cartridge(s)
+                and s.kind in (_TRAINING_KINDS | _COMPOSITION_KINDS | {"merge_base", "mergekit"})
+                for s in enabled_steps
+            )
+            if consumes_cartridge or only_sp_producers:
+                downstream_ollama = bool(
+                    _as_mapping(body.get("export")).get("ollama")
+                    or _as_mapping(step.config.get("export")).get("ollama")
+                    or step.config.get("ollama")
+                )
+                bad_downstream = unsupported_cartridge_export_targets(
+                    *_all_declared_export_formats(step),
+                    ollama=downstream_ollama,
+                )
+                if bad_downstream:
+                    bad_tgt = bad_downstream[0]
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="cartridge_unsupported_target",
+                            block_a="cartridge_bundle",
+                            block_b=f"{step.kind}:{bad_tgt}",
+                            stage_ids=(step.step_id,),
+                            message=(
+                                f"Step {step.step_id!r} ({step.kind}) targets {bad_tgt!r}, which is "
+                                "unsupported for soft-prompt cartridge bundles (HF inputs_embeds only)."
+                            ),
+                            remedy=(
+                                "Remove unsupported export/quantization targets after "
+                                "`cartridge` / `soft_prompt_compose`, and serve via `actuator.load_cartridge(...)`."
+                            ),
+                        )
+                    )
+
         # Rule 10: Restricted acl_scope on shared/org-wide adapter training without clearance
         if step.kind in _TRAINING_KINDS:
             step_acl_raw = _effective_step_acl(step, pipeline)
@@ -5000,6 +5653,9 @@ def check_compatibility(
 
         # Rule 16: Chunked Fused Adaptive KL safe fallback
         _check_chunked_kl_fallback(step, pipeline, hw, findings)
+
+        # Rule 17: shared-backbone MoE LoRA & zero-merge init_adapter_path guards
+        _check_shared_backbone_and_init_adapter(step, pipeline, findings)
 
     # Rule 16: Sub-4-bit QAT <-> Export grid pairing & Sub-3-bit uniform PTQ caveats
     _check_sub4bit_qat_and_ptq(enabled_steps, pipeline, findings)

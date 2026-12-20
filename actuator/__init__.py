@@ -32,26 +32,33 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "AllotropeKVSlab",
     "CompressedKVCache",
     "ContractMismatch",
     "ControlConfig",
     "EpisodicChatSession",
     "EpisodicMemory",
     "ExportResult",
+    "GracefulRewardWrapper",
     "IntegrityError",
     "LongContextClient",
     "LongContextConfig",
     "MemoryRecord",
+    "RalJudgeController",
     "RunResult",
+    "SoloSpecDecoder",
+    "TrainerApiClient",
     "Verdict",
     "__version__",
     "abliterate",
     "attach_control",
+    "build_antidoom_pairs",
     "check_compatibility",
     "company_brain_consolidate",
     "company_brain_ingest",
     "company_brain_query",
     "company_brain_revoke",
+    "compose_soft_prompts",
     "compress",
     "compress_draft_head",
     "compress_gguf",
@@ -61,25 +68,37 @@ __all__ = [
     "compress_search",
     "convert",
     "decision",
+    "detect_doom_loop",
     "detect_local_clis",
     "diff",
     "eval",
     "evaluate",
+    "evaluate_multi_harness_generalization",
     "export",
+    "export_kernel_kit",
+    "fit_boost_weights",
     "group_judge_reward",
+    "load_cartridge",
+    "load_cartridge_prefix",
     "load_traces",
     "merge",
+    "open_reward_head",
     "parse_pipeline_recipe",
     "patch_chunked_moe_mlp",
+    "plan_recipe",
+    "recover_lm_head_self_distill_torch",
     "repair_traces",
     "router",
     "run",
+    "run_forge",
     "run_pipeline",
     "run_skillopt_sleep",
+    "run_triaxis_coopt",
     "steer",
     "synthesize_tasks",
     "train",
     "unpatch_chunked_moe_mlp",
+    "verify_mlx_kernel",
     "verify_synthesized_task",
 ]
 
@@ -529,6 +548,9 @@ def train(
     offload_layers: str | int | None = None,
     engram_offload: str | None = None,
     vram_limit_gb: float | None = None,
+    vllm_weight_sharing: str | bool | None = None,
+    actgra_rank: int | None = None,
+    actgra_remainder_bits: int | None = None,
     goal: str | None = None,
     method: str | None = None,
     engine: str | None = None,  # None: the engine `actuator train` picks for this computer
@@ -624,6 +646,13 @@ def train(
         argv += ["--engram-offload", engram_val]
     if vram_limit_gb is not None:
         argv += ["--vram-limit-gb", str(vram_limit_gb)]
+    if vllm_weight_sharing is not None:
+        sharing_val = "none" if vllm_weight_sharing is False else str(vllm_weight_sharing)
+        argv += ["--vllm-weight-sharing", sharing_val]
+    if actgra_rank is not None:
+        argv += ["--actgra-rank", str(actgra_rank)]
+    if actgra_remainder_bits is not None:
+        argv += ["--actgra-remainder-bits", str(actgra_remainder_bits)]
     if goal is not None:
         argv += ["--goal", str(goal)]
     if method is not None:
@@ -784,6 +813,116 @@ def train(
     )
 
 
+def _deep_copy_mapping(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {k: _deep_copy_mapping(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_deep_copy_mapping(v) for v in obj]
+    return obj
+
+
+def _apply_recipe_overrides(
+    document: Mapping[str, Any], overrides: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Apply top-level and dotted overrides (e.g. ``training.learning_rate``) onto a recipe dict."""
+    merged: dict[str, Any] = _deep_copy_mapping(document)
+    for raw_key, val in overrides.items():
+        parts = [p for p in str(raw_key).split(".") if p]
+        if not parts:
+            continue
+        cursor: dict[str, Any] = merged
+        for part in parts[:-1]:
+            existing = cursor.get(part)
+            if not isinstance(existing, dict):
+                existing = {}
+                cursor[part] = existing
+            cursor = existing
+        leaf = parts[-1]
+        if isinstance(val, Mapping) and isinstance(cursor.get(leaf), dict):
+            cursor[leaf] = _apply_recipe_overrides(cursor[leaf], val)
+        else:
+            cursor[leaf] = _deep_copy_mapping(val)
+    # Budget length is mutually exclusive (steps vs. epochs): overriding one clears the other
+    # unless the caller explicitly passed both (which schema validation should still refuse).
+    if isinstance(merged.get("budget"), dict):
+        override_keys = {str(k) for k in overrides}
+        budget_override = overrides.get("budget")
+        nested_keys = (
+            set(budget_override.keys()) if isinstance(budget_override, Mapping) else set()
+        )
+        set_steps = "budget.steps" in override_keys or "steps" in nested_keys
+        set_epochs = "budget.epochs" in override_keys or "epochs" in nested_keys
+        if set_steps and not set_epochs:
+            merged["budget"].pop("epochs", None)
+        elif set_epochs and not set_steps:
+            merged["budget"].pop("steps", None)
+    return merged
+
+
+_RUN_CLI_BOOL_FLAGS: dict[str, str] = {
+    "allow_high_lr": "--allow-high-lr",
+    "early_stop": "--early-stop",
+    "agem": "--agem",
+    "export_anyway": "--export-anyway",
+    "no_cache": "--no-cache",
+}
+_RUN_CLI_VALUE_FLAGS: dict[str, str] = {
+    "preserve_kl": "--preserve-kl",
+    "replay_mix": "--replay-mix",
+    "adaptive_kl": "--adaptive-kl",
+    "adaptive_kl_ema": "--adaptive-kl-ema",
+    "adaptive_kl_factor": "--adaptive-kl-factor",
+    "safety_data": "--safety-data",
+    "new_run_id": "--new-run-id",
+    "gguf_file": "--gguf-file",
+}
+
+
+_INPROCESS_SUPPORTED_CLI_KEYS: frozenset[str] = frozenset(
+    {
+        "allow_high_lr",
+        "early_stop",
+        "preserve_kl",
+        "replay_mix",
+        "adaptive_kl",
+        "adaptive_kl_ema",
+        "adaptive_kl_factor",
+        "safety_data",
+        "agem",
+        "no_cache",
+        "new_run_id",
+        "gguf_file",
+    }
+)
+
+
+def _dump_recipe_doc(obj: Any) -> dict[str, Any]:
+    """Serialize a parsed recipe/pipeline object without auto-recorded ``source`` or unset
+    defaults so re-parsing after applying overrides never trips ``source`` or toggle checks."""
+    base_doc = obj.model_dump(
+        mode="python", exclude={"source"}, exclude_none=True, exclude_unset=True
+    )
+    budget = base_doc.get("budget")
+    if isinstance(budget, dict) and "epochs" in budget and "steps" in budget:
+        budget.pop("steps", None)
+    return base_doc
+
+
+def _split_run_overrides(
+    overrides: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Partition ``actuator.run(**overrides)`` into CLI flags vs. recipe document overrides."""
+    cli_overrides: dict[str, Any] = {}
+    doc_overrides: dict[str, Any] = {}
+    for key, val in overrides.items():
+        if key in _RUN_CLI_BOOL_FLAGS or key in _RUN_CLI_VALUE_FLAGS:
+            if val is not None:
+                cli_overrides[key] = val
+        else:
+            doc_overrides[key] = val
+    return cli_overrides, doc_overrides
+
+
 def run(
     recipe: str | Path | Mapping[str, Any] | Any,
     *,
@@ -797,29 +936,62 @@ def run(
     safety_canary: bool = False,
     preserve_safety: bool = False,
     judge: str | None = None,
+    reflection_model: str | None = None,
+    reflection_api_base: str | None = None,
     gpus: int = 1,
     fsdp_offload: bool = False,
     verbose: bool = False,
     **overrides: Any,
 ) -> RunResult:
-    """Execute a YAML recipe path, catalog ID, dict, or ``ApplianceRecipe`` end-to-end."""
+    """Execute a YAML recipe path, catalog ID, dict, or ``ApplianceRecipe`` end-to-end.
+
+    ``reflection_model`` and ``reflection_api_base`` override the reflection LM for
+    multi-step harness pipelines. Additional ``**overrides`` support both CLI execution
+    flags (such as ``early_stop``, ``allow_high_lr``, ``preserve_kl``) and recipe document
+    keys — including nested dotted paths like ``{"training.learning_rate": 5e-5}`` — across
+    local YAML/TOML paths, catalog IDs, mappings, and recipe objects.
+    """
     from actuator.cli import _main as cli_main
     from actuator.cli import launch
 
     resolved_eval, resolved_judge = (
         _split_eval_mode_and_judge(eval_mode, judge) if eval_mode is not None else (None, judge)
     )
+    cli_overrides, doc_overrides = _split_run_overrides(overrides)
 
     # Direct in-process fast path when passed a recipe/pipeline object and single-GPU non-strict run
     if not isinstance(recipe, (str, Path, Mapping)):
+        from types import SimpleNamespace
+
+        from actuator.errors import ActuatorRefusal
         from actuator.recipes import sequence
-        from actuator.recipes.stages import PipelineRecipe
+        from actuator.recipes.stages import PipelineRecipe, parse_pipeline_recipe
 
         if isinstance(recipe, sequence.PipelineRecipe):
-            target_out = Path(out) if out is not None else Path("runs") / (recipe.name or "pipeline")
+            unsupported_seq = [k for k in cli_overrides if k != "export_anyway"]
+            if export_mode is not None:
+                unsupported_seq.append("export_mode")
+            if reflection_model is not None:
+                unsupported_seq.append("reflection_model")
+            if reflection_api_base is not None:
+                unsupported_seq.append("reflection_api_base")
+            if unsupported_seq:
+                raise ActuatorRefusal(
+                    f"actuator.run() cannot apply {', '.join(unsupported_seq)} to a linear "
+                    "sequence PipelineRecipe (stages:). Remove those overrides or use a "
+                    "training recipe."
+                )
+            active_seq = recipe
+            if doc_overrides:
+                merged_seq = _apply_recipe_overrides(_dump_recipe_doc(active_seq), doc_overrides)
+                active_seq = sequence.load_pipeline_recipe(merged_seq)
+                active_seq._source = recipe._source
+                active_seq._source_sha256 = recipe._source_sha256
+            target_out = Path(out) if out is not None else Path("runs") / (active_seq.name or "pipeline")
             res = sequence.run_pipeline_recipe(
-                recipe,
+                active_seq,
                 out=target_out,
+                export_anyway=bool(cli_overrides.get("export_anyway", False)),
                 overwrite=overwrite,
                 dry_run=dry_run,
                 allow_hub=not dry_run,
@@ -835,28 +1007,88 @@ def run(
         if isinstance(recipe, PipelineRecipe):
             from actuator.recipes.pipeline import run_pipeline_recipe
 
-            target_out = Path(out) if out is not None else Path(recipe.report)
+            unsupported_pipe = [k for k in cli_overrides if k != "new_run_id"]
+            if unsupported_pipe:
+                raise ActuatorRefusal(
+                    f"actuator.run() cannot apply {', '.join(unsupported_pipe)} directly to a "
+                    "multi-step PipelineRecipe (steps:). Set step-level options inside the "
+                    "pipeline document or pass overrides via recipe fields."
+                )
+            active_pipe = recipe
+            if doc_overrides:
+                merged_pipe = _apply_recipe_overrides(_dump_recipe_doc(active_pipe), doc_overrides)
+                active_pipe = parse_pipeline_recipe(merged_pipe, source=active_pipe.source)
+            if reflection_model is not None or reflection_api_base is not None:
+                active_pipe = cli_main._apply_pipeline_reflection_overrides(
+                    active_pipe, reflection_model, reflection_api_base
+                )
+            target_out = Path(out) if out is not None else Path(active_pipe.report)
             res = run_pipeline_recipe(
-                recipe,
+                active_pipe,
                 out_dir=target_out,
                 overwrite=overwrite,
                 dry_run=dry_run,
                 verbose=verbose,
+                new_run_id=cli_overrides.get("new_run_id"),
+                reflection_model=reflection_model,
+                reflection_api_base=reflection_api_base,
+                strict_gate=bool(strict_gate) if strict_gate is not None else False,
+                gpus=gpus,
+                export_mode=export_mode,
             )
             return _result_from_pipeline(res, out_dir=target_out)
         runner = launch._pipeline_runner()
-        if runner is not None and gpus == 1 and resolved_eval != "strict":
+        can_run_inprocess = (
+            runner is not None
+            and gpus == 1
+            and resolved_eval != "strict"
+            and set(cli_overrides) <= _INPROCESS_SUPPORTED_CLI_KEYS
+            and reflection_model is None
+            and reflection_api_base is None
+        )
+        if can_run_inprocess:
             active_recipe = recipe
-            if preserve_safety:
-                from actuator.recipes.schema import merge_control
+            effective_doc_overrides = dict(doc_overrides)
+            if "gguf_file" in cli_overrides:
+                effective_doc_overrides["gguf_file"] = str(cli_overrides["gguf_file"])
+            if effective_doc_overrides:
+                from actuator.recipes.schema import parse_recipe
 
-                merged_ctrl = merge_control(
-                    getattr(active_recipe, "control", None),
-                    {"enabled": True, "preserve": {"safety_anchor": True}},
+                base_doc = _dump_recipe_doc(active_recipe)
+                merged_doc = _apply_recipe_overrides(base_doc, effective_doc_overrides)
+                active_recipe = parse_recipe(
+                    merged_doc, source=getattr(active_recipe, "source", "<recipe>")
                 )
-                active_recipe = active_recipe.model_copy(update={"control": merged_ctrl})
+            if cli_overrides.get("allow_high_lr"):
+                from actuator.recipes.schema import PreFlightSection
+
+                pf = getattr(active_recipe, "pre_flight", None)
+                new_pf = (
+                    pf.model_copy(update={"allow_high_lr": True})
+                    if pf is not None
+                    else PreFlightSection(allow_high_lr=True)
+                )
+                active_recipe = active_recipe.model_copy(update={"pre_flight": new_pf})
+            if cli_overrides.get("early_stop"):
+                from actuator.recipes.pipeline import early_stopped
+
+                active_recipe = early_stopped(active_recipe)
+            ctrl_args = SimpleNamespace(
+                preserve_kl=cli_overrides.get("preserve_kl"),
+                replay_mix=cli_overrides.get("replay_mix"),
+                adaptive_kl=cli_overrides.get("adaptive_kl"),
+                adaptive_kl_ema=cli_overrides.get("adaptive_kl_ema"),
+                adaptive_kl_factor=cli_overrides.get("adaptive_kl_factor"),
+                preserve_safety=bool(preserve_safety),
+                safety_data=cli_overrides.get("safety_data"),
+                agem=bool(cli_overrides.get("agem", False)),
+            )
+            ctrl_merged = cli_main.parse_control_flags(
+                ctrl_args, base=getattr(active_recipe, "control", None)
+            )
+            if ctrl_merged is not None:
+                active_recipe = active_recipe.model_copy(update={"control": ctrl_merged})
             if resolved_eval == "none" and (safety_canary or preserve_safety):
-                from actuator.errors import ActuatorRefusal
                 from actuator.eval.spec import eval_unscored
 
                 flag = "--safety-canary" if safety_canary else "--preserve-safety"
@@ -882,28 +1114,65 @@ def run(
                 canary=canary,
                 safety_audit=(True if (safety_canary or preserve_safety) else None),
                 judge=resolved_judge,
+                use_cache=not bool(cli_overrides.get("no_cache", False)),
+                new_run_id=cli_overrides.get("new_run_id"),
             )
             return _result_from_pipeline(res, out_dir=target_out)
 
-    # Resolve path, catalog ID, or mapping to a YAML file for unified CLI/pipeline execution
+    # Resolve path, catalog ID, mapping, or fallback recipe object to a YAML file for CLI execution
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
         if isinstance(recipe, Mapping):
             temp_dir = tempfile.TemporaryDirectory(prefix="actuator-sdk-recipe-")
             recipe_path = Path(temp_dir.name) / "recipe.yaml"
             # JSON is valid YAML 1.2 (keeps actuator/__init__.py stdlib-only!)
-            payload = {**dict(recipe), **overrides}
-            recipe_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            payload = _apply_recipe_overrides(recipe, doc_overrides) if doc_overrides else dict(recipe)
+            recipe_path.write_text(
+                json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8"
+            )
+        elif hasattr(recipe, "model_dump"):
+            temp_dir = tempfile.TemporaryDirectory(prefix="actuator-sdk-recipe-")
+            recipe_path = Path(temp_dir.name) / "recipe.yaml"
+            base_doc = _dump_recipe_doc(recipe)
+            payload = _apply_recipe_overrides(base_doc, doc_overrides) if doc_overrides else base_doc
+            recipe_path.write_text(
+                json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8"
+            )
         else:
             candidate = Path(str(recipe))
             if candidate.is_file():
-                recipe_path = candidate
+                if doc_overrides:
+                    import yaml
+
+                    from actuator.recipes.schema import _read_recipe_document
+
+                    base_doc, _, _ = _read_recipe_document(candidate)
+                    merged_doc = _apply_recipe_overrides(base_doc, doc_overrides)
+                    temp_dir = tempfile.TemporaryDirectory(prefix="actuator-sdk-override-")
+                    recipe_path = Path(temp_dir.name) / "recipe.yaml"
+                    recipe_path.write_text(
+                        yaml.safe_dump(merged_doc, sort_keys=False), encoding="utf-8"
+                    )
+                else:
+                    recipe_path = candidate
             else:
                 # Allow passing a catalog id like "sft/qwen3-4b-qlora"
                 _, catalog_yaml = cli_main._fetch_catalog_text(str(recipe))
                 temp_dir = tempfile.TemporaryDirectory(prefix="actuator-sdk-catalog-")
                 recipe_path = Path(temp_dir.name) / "recipe.yaml"
-                recipe_path.write_text(catalog_yaml, encoding="utf-8")
+                if doc_overrides:
+                    import yaml
+
+                    loaded_doc = yaml.safe_load(catalog_yaml)
+                    if isinstance(loaded_doc, Mapping):
+                        merged_doc = _apply_recipe_overrides(loaded_doc, doc_overrides)
+                        recipe_path.write_text(
+                            yaml.safe_dump(merged_doc, sort_keys=False), encoding="utf-8"
+                        )
+                    else:
+                        recipe_path.write_text(catalog_yaml, encoding="utf-8")
+                else:
+                    recipe_path.write_text(catalog_yaml, encoding="utf-8")
 
         argv: list[str] = ["run", str(recipe_path)]
         if out is not None:
@@ -932,6 +1201,16 @@ def run(
             argv.append("--safety-canary")
         if preserve_safety:
             argv.append("--preserve-safety")
+        if reflection_model is not None:
+            argv += ["--reflection-model", str(reflection_model)]
+        if reflection_api_base is not None:
+            argv += ["--reflection-api-base", str(reflection_api_base)]
+        for cli_key, cli_val in cli_overrides.items():
+            if cli_key in _RUN_CLI_BOOL_FLAGS:
+                if cli_val:
+                    argv.append(_RUN_CLI_BOOL_FLAGS[cli_key])
+            elif cli_key in _RUN_CLI_VALUE_FLAGS:
+                argv += [_RUN_CLI_VALUE_FLAGS[cli_key], str(cli_val)]
         if gpus != 1:
             argv += ["--gpus", str(gpus)]
         if fsdp_offload:
@@ -2422,6 +2701,74 @@ def __getattr__(name: str) -> Any:
         from actuator import company_brain
 
         return getattr(company_brain, name)
+    if name == "run_forge":
+        from actuator.harness.forge import run_forge
+
+        return run_forge
+    if name == "plan_recipe":
+        from actuator.recipes.plan import plan_recipe
+
+        return plan_recipe
+    if name == "export_kernel_kit":
+        from actuator.actuators.export import export_kernel_kit
+
+        return export_kernel_kit
+    if name in ("load_cartridge", "load_cartridge_prefix"):
+        from actuator.adapters.specialist.cartridge import load_cartridge_prefix
+
+        return load_cartridge_prefix
+    if name == "compose_soft_prompts":
+        from actuator.compress.soft_prompt import compose_soft_prompts
+
+        return compose_soft_prompts
+    if name == "open_reward_head":
+        from actuator.adapters.specialist.reward_head import open_reward_head
+
+        return open_reward_head
+    if name == "TrainerApiClient":
+        from actuator.trainer_api.client import TrainerApiClient
+
+        return TrainerApiClient
+    if name == "run_triaxis_coopt":
+        from actuator.harness.triaxis import run_triaxis_coopt
+
+        return run_triaxis_coopt
+    if name == "evaluate_multi_harness_generalization":
+        from actuator.eval.multi_harness import evaluate_multi_harness_generalization
+
+        return evaluate_multi_harness_generalization
+    if name == "verify_mlx_kernel":
+        from actuator.kernels.mlx_backend import verify_mlx_kernel
+
+        return verify_mlx_kernel
+    if name == "AllotropeKVSlab":
+        from actuator.adapters.mlx.allotrope import AllotropeKVSlab
+
+        return AllotropeKVSlab
+    if name == "SoloSpecDecoder":
+        from actuator.adapters.mlx.solospec import SoloSpecDecoder
+
+        return SoloSpecDecoder
+    if name in ("detect_doom_loop", "build_antidoom_pairs"):
+        from actuator.adapters.trl import antidoom
+
+        return getattr(antidoom, name)
+    if name == "GracefulRewardWrapper":
+        from actuator.probes.abstention import GracefulRewardWrapper
+
+        return GracefulRewardWrapper
+    if name == "recover_lm_head_self_distill_torch":
+        from actuator.compress.lm_head_recovery import recover_lm_head_self_distill_torch
+
+        return recover_lm_head_self_distill_torch
+    if name == "RalJudgeController":
+        from actuator.adapters.trl.ral_judge import RalJudgeController
+
+        return RalJudgeController
+    if name == "fit_boost_weights":
+        from actuator.data.boost_weighting import fit_boost_weights
+
+        return fit_boost_weights
     if name in ("decision", "router", "ContractMismatch", "IntegrityError"):
         from actuator.adapters.specialist import runtime as specialist_runtime
 

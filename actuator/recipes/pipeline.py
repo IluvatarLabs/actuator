@@ -146,6 +146,7 @@ __all__ = [
     "local_dataset_path",
     "looks_like_local_dataset_path",
     "mac_cannot",
+    "materialize_shared_state_dict",
     "measure_reference",
     "random_state_ranks",
     "reference_cache_dir",
@@ -1082,6 +1083,7 @@ def _check_compat_and_refuse(
     recipe: ApplianceRecipe | PipelineRecipe,
     *,
     has_reflection_lm: bool = False,
+    export_mode: str | None = None,
 ) -> CompatReport:
     """Run ``check_compatibility`` against detected hardware and refuse on incompatible findings.
 
@@ -1098,6 +1100,7 @@ def _check_compat_and_refuse(
         strict_unshipped=True,
         has_reflection_lm=has_reflection_lm,
         check_task_sets=True,
+        export_mode=export_mode,
     )
     if not report.ok:
         raise _compat_refusal_from_report(report)
@@ -1130,6 +1133,11 @@ def _compile_pipeline_step_recipe(
     for top_key in ("quantization", "lora", "lora_args", "control"):
         if step.config.get(top_key) is not None and top_key not in body:
             body[top_key] = step.config[top_key]
+    if step.kind == "cartridge":
+        if step.config.get("export") is not None and "export" not in body:
+            body["export"] = step.config["export"]
+        if step.config.get("export_mode") is not None and "export_mode" not in body:
+            body["export_mode"] = step.config["export_mode"]
     if "budget" not in body:
         cfg_steps = step.config.get("steps")
         if cfg_steps is None:
@@ -1186,6 +1194,9 @@ def _compile_pipeline_step_recipe(
         body["training"] = training_block
 
     trainer_args = dict(body.get("trainer_args") or {})
+    if isinstance(step.config.get("trainer_args"), Mapping):
+        for k_ta, v_ta in step.config["trainer_args"].items():
+            trainer_args.setdefault(k_ta, v_ta)
     if step.config.get("num_generations") is not None and "num_generations" not in trainer_args:
         trainer_args["num_generations"] = int(step.config["num_generations"])
     if step.config.get("loss_type") is not None and "loss_type" not in trainer_args:
@@ -1224,6 +1235,7 @@ def _compile_pipeline_step_recipe(
         transform.setdefault("kind", "sft")
     elif step.kind in TRAINING_RECIPE_KINDS:
         transform.setdefault("kind", step.kind)
+    _cartridge_owned_tf_keys = frozenset({"teacher_model", "temperature"})
     for tf_key in (
         "teacher_model",
         "teacher_models",
@@ -1238,16 +1250,79 @@ def _compile_pipeline_step_recipe(
         "skald_max_chars",
         "skald_tilt_init",
         "skald_advantage_gate",
+        "ssd_jsd_threshold",
+        "antidoom_enabled",
+        "graceful_abstention",
+        "boost_weighting_enabled",
         "uni_mopd_init_adapters",
         "uni_mopd_merge_method",
         "uni_mopd_target_rank",
     ):
+        if step.kind == "cartridge" and tf_key in _cartridge_owned_tf_keys:
+            continue
         if step.config.get(tf_key) is not None and tf_key not in transform:
             transform[tf_key] = step.config[tf_key]
     # Stage-1 `sdft` pipeline steps default to the frozen base anchor (`teacher_model_kind="base"`),
     # while standalone `transform.kind: self_distill` keeps TRL's `"ema"` default.
     if step.kind == "sdft":
         transform.setdefault("teacher_model_kind", "base")
+    if step.kind == "cartridge":
+        cart_cfg = dict(transform.get("cartridge") or {}) if isinstance(transform.get("cartridge"), Mapping) else {}
+        for c_key in (
+            "mode",
+            "context_text",
+            "context_file",
+            "num_prefix_tokens",
+            "insert_position",
+            "prefix_robust_prob",
+            "prefix_robust_max_tokens",
+            "teacher_model",
+            "teacher_completions_path",
+            "batch_size",
+            "grad_accum_steps",
+            "warmup_ratio",
+            "weight_decay",
+            "optimizer",
+            "max_completion_tokens",
+            "enable_thinking",
+            "system_prompt",
+            "top_k",
+            "temperature",
+            "lr",
+            "steps",
+            "max_seq_len",
+            "report_fraction",
+            "min_eval_items",
+            "strict_context",
+        ):
+            if step.config.get(c_key) is not None and c_key not in cart_cfg:
+                cart_cfg[c_key] = step.config[c_key]
+        if step.config.get("cartridge_context_path") is not None and "cartridge_context_path" not in transform:
+            transform["cartridge_context_path"] = str(step.config["cartridge_context_path"])
+        if step.config.get("cartridge_tokens") is not None and "cartridge_tokens" not in transform:
+            transform["cartridge_tokens"] = int(step.config["cartridge_tokens"])
+        if cart_cfg:
+            transform["cartridge"] = cart_cfg
+    elif step.kind == "reward_head":
+        rh_cfg = dict(transform.get("reward_head") or {}) if isinstance(transform.get("reward_head"), Mapping) else {}
+        for r_key in (
+            "rubric",
+            "max_seq_len",
+            "epochs",
+            "weight_decay",
+            "select_fraction",
+            "report_fraction",
+            "min_eval_items",
+            "min_pairwise_accuracy",
+            "min_auroc",
+            "max_ece",
+            "pairwise_weight",
+            "pointwise_weight",
+        ):
+            if step.config.get(r_key) is not None and r_key not in rh_cfg:
+                rh_cfg[r_key] = step.config[r_key]
+        if rh_cfg:
+            transform["reward_head"] = rh_cfg
     cfg_skills_dir = step.config.get("skald_skill_cards_dir") or step.config.get("skill_cards_dir")
     if cfg_skills_dir is not None and "skald_skill_cards_dir" not in transform:
         transform["skald_skill_cards_dir"] = str(cfg_skills_dir)
@@ -1407,19 +1482,37 @@ def _compile_pipeline_step_recipe(
             eff_patch = harness_patch_dir or step.config.get("harness_patch_dir")
             if eff_patch is not None:
                 transform["harness_patch_dir"] = str(eff_patch)
-            eff_init = (
-                init_adapter_path
-                or step.config.get("init_adapter_path")
-                or step.config.get("init_adapter")
-            )
-            if eff_init is not None:
-                transform["init_adapter_path"] = str(eff_init)
             if vllm_lora_name_override is not None and str(vllm_lora_name_override).strip():
                 transform["vllm_lora_name"] = str(vllm_lora_name_override).strip()
             if task_ids is not None:
                 cleaned_ids = [str(tid).strip() for tid in task_ids if str(tid).strip()]
                 if cleaned_ids:
                     transform["task_ids"] = cleaned_ids
+    # Forward zero-merge adapter chaining fields for ALL INIT_ADAPTER_ALLOWED_KINDS
+    # (not only harness GRPO).
+    from actuator.recipes.schema import INIT_ADAPTER_ALLOWED_KINDS
+
+    eff_kind = str(transform.get("kind") or "")
+    if eff_kind in INIT_ADAPTER_ALLOWED_KINDS or step.kind in INIT_ADAPTER_ALLOWED_KINDS:
+        eff_init = (
+            init_adapter_path
+            or step.config.get("init_adapter_path")
+            or step.config.get("init_adapter")
+        )
+        if eff_init is not None and (init_adapter_path is not None or "init_adapter_path" not in transform):
+            transform["init_adapter_path"] = str(eff_init)
+        if (
+            step.config.get("allow_init_adapter_mismatch") is not None
+            and "allow_init_adapter_mismatch" not in transform
+        ):
+            transform["allow_init_adapter_mismatch"] = bool(
+                step.config["allow_init_adapter_mismatch"]
+            )
+        if (
+            step.config.get("teacher_model_kind") == "init_adapter"
+            or transform.get("teacher_model_kind") == "init_adapter"
+        ):
+            transform["teacher_model_kind"] = "init_adapter"
     if step.kind == "harness_adapter":
         from actuator.recipes.stages import is_local_mlx_harness_step
 
@@ -1441,6 +1534,7 @@ def validate_document(
     *,
     processes: int | None = None,
     has_reflection_lm: bool = False,
+    export_mode: str | None = None,
 ) -> tuple[ApplianceRecipe | PipelineRecipe, ValidationReport]:
     """Validate *recipe* before spending compute. Returns ``(recipe, ValidationReport)``."""
     if isinstance(recipe, PipelineRecipe):
@@ -1448,6 +1542,7 @@ def validate_document(
             recipe,
             processes=processes,
             has_reflection_lm=has_reflection_lm,
+            export_mode=export_mode,
         )
         warnings = list(dict.fromkeys([*group_warnings, *_compat_advisory_lines(compat_report)]))
         return recipe, ValidationReport(ok=True, warnings=tuple(warnings))
@@ -1458,6 +1553,7 @@ def validate_document(
         recipe,
         processes=processes,
         has_reflection_lm=has_reflection_lm,
+        export_mode=export_mode,
     )
     plan_held_out(recipe, read_hub=False)
     for name in dict.fromkeys(recipe.probes):
@@ -1483,6 +1579,7 @@ def refuse_before_spending(
     processes: int | None = None,
     has_reflection_lm: bool = False,
     harness_versions: Mapping[str, str] | None = None,
+    export_mode: str | None = None,
 ) -> None:
     """Check every refusal knowable from *recipe* and local inputs before loading models.
 
@@ -1493,6 +1590,7 @@ def refuse_before_spending(
         processes=processes,
         has_reflection_lm=has_reflection_lm,
         harness_versions=harness_versions,
+        export_mode=export_mode,
     )
 
 
@@ -1728,6 +1826,7 @@ def _refuse_before_spending_with_compat(
     processes: int | None = None,
     has_reflection_lm: bool = False,
     harness_versions: Mapping[str, str] | None = None,
+    export_mode: str | None = None,
 ) -> tuple[list[str], CompatReport, Any]:
     """Run all pre-spend refusal checks once and return ``(recipe_compat_warnings, compat_report, rl_compat_report)``."""
     # Accept a wrapper with `.recipe` attribute if passed by older callers.
@@ -1754,7 +1853,11 @@ def _refuse_before_spending_with_compat(
         _refuse_unpinned_harnesses(recipe, list(recipe.enabled_steps()))
         group_judge_warnings = _check_group_judge_refusals(recipe)
         _validate_task_synth_placeholders(recipe)
-        compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
+        compat_report = _check_compat_and_refuse(
+            recipe,
+            has_reflection_lm=has_reflection_lm,
+            export_mode=export_mode,
+        )
         parent_out = Path(recipe.report)
         seen_task_synth = False
         seen_acl_filter = False
@@ -1818,6 +1921,42 @@ def _refuse_before_spending_with_compat(
                     has_reflection_lm=has_reflection_lm,
                     harness_versions=recipe.harness_versions,
                 )
+            elif not step.recipe and step.kind == "cartridge":
+                placeholder_synth_dir = (
+                    Path("__task_synth__")
+                    if (seen_task_synth and _step_uses_task_synth_placeholder(step))
+                    else None
+                )
+                placeholder_acl_path = (
+                    Path("__acl_filter__")
+                    if (seen_acl_filter and _step_uses_acl_filter_placeholder(step))
+                    else None
+                )
+                placeholder_cb_path = (
+                    Path("__company_brain__")
+                    if (seen_company_brain and _step_uses_company_brain_placeholder(step))
+                    else None
+                )
+                placeholder_cb_skills_dir = (
+                    Path("__company_brain_skills__")
+                    if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
+                    else None
+                )
+                step_recipe = _compile_pipeline_step_recipe(
+                    recipe,
+                    step,
+                    parent_out=parent_out,
+                    synthesized_tasks_dir=placeholder_synth_dir,
+                    acl_filtered_path=placeholder_acl_path,
+                    company_brain_dataset_path=placeholder_cb_path,
+                    company_brain_skill_cards_dir=placeholder_cb_skills_dir,
+                )
+                refuse_before_spending(
+                    step_recipe,
+                    processes=processes,
+                    has_reflection_lm=has_reflection_lm,
+                    harness_versions=recipe.harness_versions,
+                )
             elif step.kind == "trace_sft" and step.recipe:
                 has_upstream_traces = any(
                     isinstance(ref, StageArtifactRef) and ref.artifact == "traces"
@@ -1829,6 +1968,22 @@ def _refuse_before_spending_with_compat(
                 tr_copy.setdefault("kind", "sft")
                 if (has_upstream_traces or has_cfg_traces) and not tr_copy.get("dataset"):
                     tr_copy["dataset"] = "upstream-traces"
+                body_copy["transform"] = tr_copy
+                step_for_val = step.model_copy(update={"recipe": body_copy})
+                step_recipe = _compile_pipeline_step_recipe(
+                    recipe, step_for_val, parent_out=parent_out
+                )
+                refuse_before_spending(
+                    step_recipe,
+                    processes=processes,
+                    has_reflection_lm=has_reflection_lm,
+                    harness_versions=recipe.harness_versions,
+                )
+            elif step.kind in ("forge", "triaxis") and step.recipe:
+                body_copy = dict(step.recipe)
+                tr_copy = dict(body_copy.get("transform") or {})
+                if not tr_copy.get("dataset") and not tr_copy.get("environment"):
+                    tr_copy["dataset"] = "upstream-forge"
                 body_copy["transform"] = tr_copy
                 step_for_val = step.model_copy(update={"recipe": body_copy})
                 step_recipe = _compile_pipeline_step_recipe(
@@ -1928,7 +2083,9 @@ def _check_recipe_compat(recipe: ApplianceRecipe) -> list[str]:
             "packing": settings.packing,
             "distill_on_policy": settings.distill_on_policy,
             "route_flagged": settings.route_flagged,
+            "use_vllm": settings.use_vllm,
             "vllm": bool(settings.use_vllm),
+            "vllm_mode": settings.vllm_mode,
             "training": recipe.training.model_dump(exclude_none=True) if recipe.training is not None else {},
             "transform": recipe.transform.model_dump(exclude_none=True),
             "control": dict(recipe.control or {}),
@@ -2577,10 +2734,38 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
     on-policy distillation reads each example's prompt (``rows.prompted``), and its check scores
     the example's own answer where it has one, as ``actuator train`` judges it.
     ``read_hub=False`` (a dry run) leaves a Hub dataset unread (``deferred``)."""
-    from actuator.data.rows import DataRefusal, distinct_examples, prompted, with_system_prompt
+    from actuator.data.rows import (
+        DataRefusal,
+        clean_chat_template_kwargs,
+        distinct_examples,
+        prompted,
+        supports_per_row_chat_template_kwargs,
+        with_system_prompt,
+    )
     from actuator.data.rows import split as split_rows
 
-    if recipe.transform.kind in ("mopd", "decision", "router"):
+    def _refuse_unsupported_row_ctk(rows_seq: Sequence[Mapping[str, Any]]) -> None:
+        settings_local = recipe.trainer_settings
+        if supports_per_row_chat_template_kwargs(
+            recipe.transform.kind,
+            engine=_engine(recipe),
+            distill_on_policy=bool(settings_local.distill_on_policy),
+        ):
+            return
+        if any(
+            clean_chat_template_kwargs(r.get("chat_template_kwargs"))
+            for r in rows_seq
+            if isinstance(r, Mapping) and "chat_template_kwargs" in r
+        ):
+            raise DataRefusal(
+                f"Per-row chat_template_kwargs are not consumed during training by "
+                f"{recipe.transform.kind!r} on engine {_engine(recipe)!r}, so training and "
+                f"held-out evaluation would disagree. Remove the chat_template_kwargs column "
+                f"(or set a uniform training.enable_thinking instead).",
+                code="unsupported_chat_template_kwargs",
+            )
+
+    if recipe.transform.kind in ("mopd", "decision", "router", "cartridge", "reward_head"):
         return None
     dataset = recipe.transform.dataset
     if dataset is None:
@@ -2590,6 +2775,14 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
     select_best = bool(settings.select_best)
     parts = split_parts(dataset)
     if parts is not None:
+        from actuator.data.rows import validate as validate_rows
+
+        try:
+            train_part = validate_rows(Path(parts["train"]), prefer=recipe.transform.kind)
+            _refuse_unsupported_row_ctk(train_part.rows)
+        except DataRefusal as exc:
+            if exc.code in ("invalid_chat_template_kwargs", "unsupported_chat_template_kwargs"):
+                raise
         _refuse_unframed_split(recipe, Path(parts["train"]))
         if asked is not None and not parts["unseen"].read_text(encoding="utf-8").strip():
             raise FlowError(
@@ -2619,7 +2812,13 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
 
             try:
                 read = validate_rows(local, prefer=recipe.transform.kind)
-            except DataRefusal:
+                _refuse_unsupported_row_ctk(read.rows)
+            except DataRefusal as exc:
+                if exc.code in (
+                    "invalid_chat_template_kwargs",
+                    "unsupported_chat_template_kwargs",
+                ):
+                    raise
                 return None
             total = len(read.rows)
             return HeldOut(
@@ -2649,11 +2848,14 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
             if local is not None
             else hub_validated(dataset, prefer=kind)
         )
+        _refuse_unsupported_row_ctk(read.rows)
         if on_policy:
             read = prompted(read)
         if recipe.transform.system_prompt:
             read = with_system_prompt(read, recipe.transform.system_prompt)
     except DataRefusal as exc:
+        if exc.code in ("invalid_chat_template_kwargs", "unsupported_chat_template_kwargs"):
+            raise
         reason = str(exc).rstrip(".")
         if asked is not None:
             raise FlowError(
@@ -2794,7 +2996,12 @@ def _unjudged(recipe: ApplianceRecipe, shape: str, asked: str | None) -> str | N
     """Why the held-out check has nothing it may score on rows of ``shape``, or ``None``: prompts
     without answers judged by a reward the recipe does not name, and a reward that calls a judge
     outside this computer where nothing asked for a judged check (it is paid for by the call)."""
-    if shape in ("decision", "router-traces") or recipe.transform.kind in ("decision", "router"):
+    if shape in ("decision", "router-traces") or recipe.transform.kind in (
+        "decision",
+        "router",
+        "cartridge",
+        "reward_head",
+    ):
         return None
     metric = heldout_check.PAIRWISE if recipe.transform.kind == "reward" else heldout_check.METRICS[shape]
     if metric != "reward" or recipe.transform.environment:
@@ -2886,9 +3093,9 @@ def check_summary(recipe: ApplianceRecipe, held: HeldOut | None) -> list[str]:
         parts = split_parts(dataset)
         if parts is None:
             return [held.advisory] if held is not None and held.advisory else []
-        unseen = sum(
-            1 for line in parts["unseen"].read_text(encoding="utf-8").splitlines() if line.strip()
-        )
+        from actuator.data.jsonl import iter_jsonl_lines
+
+        unseen = sum(1 for _ in iter_jsonl_lines(parts["unseen"].read_text(encoding="utf-8")))
         total = None
     else:
         unseen, total = counts.get("unseen", 0), counts["rows"]
@@ -2954,6 +3161,8 @@ def outside_calls(
             else "once for each answer the model writes"
         )
         said.append(f"Training calls {', '.join(rewards)} to score answers, {how_many}.")
+    if getattr(recipe, "eval_mode", None) == "none":
+        return said
     counts = held.counts() if held is not None else None
     up_to = held is not None and held.deferred  # a Hub dataset not read yet: at most MAX_ROWS
     if counts is not None:
@@ -2962,10 +3171,12 @@ def outside_calls(
         unseen = heldout_check.MAX_ROWS
     else:  # the split the recipe names, or none
         parts = split_parts(recipe.transform.dataset) if recipe.transform.dataset else None
+        from actuator.data.jsonl import iter_jsonl_lines
+
         unseen = (
             0
             if parts is None
-            else sum(1 for line in parts["unseen"].read_text(encoding="utf-8").splitlines() if line.strip())
+            else sum(1 for _ in iter_jsonl_lines(parts["unseen"].read_text(encoding="utf-8")))
         )
     judged = min(unseen, heldout_check.MAX_ROWS) if judged is None else judged
     if rewards and judged and recipe.eval_mode != "none":
@@ -3106,7 +3317,9 @@ def pre_flight_notes(recipe: ApplianceRecipe, held: HeldOut | None = None) -> li
         prompts = counts.get("train") if counts else None
         parts = split_parts(recipe.transform.dataset) if recipe.transform.dataset else None
         if prompts is None and parts is not None:
-            prompts = sum(1 for line in parts["train"].read_text(encoding="utf-8").splitlines() if line.strip())
+            from actuator.data.jsonl import iter_jsonl_lines
+
+            prompts = sum(1 for _ in iter_jsonl_lines(parts["train"].read_text(encoding="utf-8")))
         which = f"each of the {prompts:,} training prompts" if prompts else "each training prompt"
         cost = f" (about {prompts * section.filter_samples:,} answers)" if prompts else ""
         said.append(
@@ -3129,9 +3342,9 @@ def _local_reward(spec: str | None) -> str | None:
 
 
 def _jsonl_rows(path: Path) -> list[Any]:
-    return [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
+    from actuator.data.jsonl import iter_jsonl_lines
+
+    return [json.loads(line) for line in iter_jsonl_lines(path.read_text(encoding="utf-8"))]
 
 
 def _file_sha256(path: Path) -> str:
@@ -3170,7 +3383,11 @@ def pre_flight(
         record["env_check"] = _check_environment(
             recipe,
             train_rows=_jsonl_rows(source) if source is not None else None,
-            eval_rows=_jsonl_rows(parts["unseen"]) if parts is not None else None,
+            eval_rows=(
+                _jsonl_rows(parts["unseen"])
+                if (parts is not None and getattr(recipe, "eval_mode", None) != "none")
+                else None
+            ),
             run_dir=run_dir,
             record=record,
         )
@@ -3458,14 +3675,16 @@ def with_split(
     if budget is not None and budget.epochs is not None:
         from actuator.recipes.schema import steps_for_epochs
 
+        from actuator.data.jsonl import iter_jsonl_lines
+
         settings = recipe.trainer_settings
-        lines = train.read_text(encoding="utf-8").splitlines()
+        lines = list(iter_jsonl_lines(train.read_text(encoding="utf-8")))
         try:
             shape = json.loads((train.parent / "split.json").read_text(encoding="utf-8"))["shape"]
         except (OSError, ValueError, KeyError, TypeError):
             shape = None
         steps, _ = steps_for_epochs(
-            sum(1 for line in lines if line.strip()),
+            len(lines),
             int(budget.epochs),
             kind=recipe.transform.kind,
             batch=int(settings.per_device_train_batch_size or 1),
@@ -4246,11 +4465,104 @@ def _scoring_numerics(
 # ---------------------------------------------------------------------------
 
 
+def _has_shared_storage_views(model: Any) -> bool:
+    """Return True when ``model`` holds zero-copy shared vLLM weights or narrowed storage views."""
+    if getattr(model, "_actuator_shared_vllm", None) is not None:
+        return True
+    params_fn = getattr(model, "parameters", None)
+    if not callable(params_fn):
+        return False
+    try:
+        for param in params_fn():
+            untyped = getattr(param, "untyped_storage", None)
+            if not callable(untyped):
+                continue
+            nbytes = int(untyped().nbytes())
+            exact = int(param.numel()) * int(param.element_size())
+            if nbytes != exact or int(param.storage_offset()) != 0:
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def materialize_shared_state_dict(model: Any) -> dict[str, Any]:
+    """Build a safetensors-safe ``state_dict`` for models aliasing fused vLLM storage.
+
+    Copies only tensors whose underlying storage is larger than ``numel * element_size``,
+    offset/non-contiguous, or aliased by another retained key via ``.detach().to("cpu", copy=True)``
+    (allocating zero GPU memory). Discards duplicate tied ``lm_head.weight`` cleanly so
+    ``safetensors`` never raises ``RuntimeError: Some tensors share memory``.
+    """
+    import torch
+
+    raw_state: dict[str, Any] = model.state_dict()
+    cfg = getattr(model, "config", None)
+    tied = bool(getattr(cfg, "tie_word_embeddings", False))
+
+    embed_tensor: Any = None
+    get_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_emb):
+        try:
+            emb_mod = get_emb()
+            embed_tensor = getattr(emb_mod, "weight", None)
+        except Exception:  # noqa: BLE001
+            embed_tensor = None
+    if not isinstance(embed_tensor, torch.Tensor):
+        for cand_key in ("model.embed_tokens.weight", "transformer.wte.weight", "embed_tokens.weight"):
+            cand = raw_state.get(cand_key)
+            if isinstance(cand, torch.Tensor):
+                embed_tensor = cand
+                break
+
+    embed_sig: tuple[int, int, Any] | None = None
+    if isinstance(embed_tensor, torch.Tensor):
+        embed_sig = (
+            int(embed_tensor.data_ptr()),
+            int(embed_tensor.numel()),
+            embed_tensor.dtype,
+        )
+
+    out: dict[str, Any] = {}
+    seen_ptrs: set[int] = set()
+    for key, value in raw_state.items():
+        if not isinstance(value, torch.Tensor):
+            out[key] = value
+            continue
+        if (
+            tied
+            and key == "lm_head.weight"
+            and embed_sig is not None
+            and (int(value.data_ptr()), int(value.numel()), value.dtype) == embed_sig
+        ):
+            continue
+        storage = value.untyped_storage()
+        storage_ptr = int(storage.data_ptr())
+        nbytes = int(storage.nbytes())
+        exact_bytes = int(value.numel()) * int(value.element_size())
+        needs_copy = (
+            nbytes != exact_bytes
+            or int(value.storage_offset()) != 0
+            or not value.is_contiguous()
+            or (storage_ptr != 0 and storage_ptr in seen_ptrs)
+        )
+        if needs_copy:
+            out[key] = value.detach().to("cpu", copy=True)
+        else:
+            out[key] = value.detach()
+            if storage_ptr != 0:
+                seen_ptrs.add(storage_ptr)
+    return out
+
+
 def save_model_and_tokenizer(source: tuple[Any, Any], path: Path) -> None:
     """Save model weights (sharded at 5 GB) and tokenizer/processor to *path*."""
     model, tokenizer = source
-    adapter = "save_embedding_layers" in inspect.signature(model.save_pretrained).parameters
-    chosen = {"save_embedding_layers": False} if adapter else {}
+    save_params = inspect.signature(model.save_pretrained).parameters
+    adapter = "save_embedding_layers" in save_params
+    chosen: dict[str, Any] = {"save_embedding_layers": False} if adapter else {}
+    if not adapter and _has_shared_storage_views(model) and "state_dict" in save_params:
+        chosen["state_dict"] = materialize_shared_state_dict(model)
     model.save_pretrained(path, max_shard_size="5GB", **chosen)
     tokenizer.save_pretrained(path)
 
@@ -4569,6 +4881,7 @@ def run_pipeline(
             dry_run=dry_run,
             verbose=verbose,
             new_run_id=new_run_id,
+            export_mode=export_mode,
         )
     active = _apply_overrides(
         loaded,
@@ -4579,6 +4892,9 @@ def run_pipeline(
         safety_audit=safety_audit,
         epistemic=epistemic,
         judge=judge,
+    )
+    active = _resolve_auto_lr_recipe(
+        active, gpus=max(1, int(os.environ.get("WORLD_SIZE", "1") or 1))
     )
     target_root = Path(out_dir) if out_dir is not None else Path(active.report)
     planned_dir = target_root / new_run_id if new_run_id else target_root
@@ -4598,6 +4914,10 @@ def run_pipeline(
             exit_code=EXIT_OK,
             receipt=None,
         )
+
+    from actuator.cli.launch import ensure_persistent_compile_caches
+
+    ensure_persistent_compile_caches()
 
     from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE, runs_agent_tasks
 
@@ -4625,7 +4945,7 @@ def run_pipeline(
         from actuator.adapters.embed import refuse_unavailable_embed
 
         refuse_unavailable_embed(active)
-    elif active.transform.kind in ("decision", "router"):
+    elif active.transform.kind in ("decision", "router", "cartridge", "reward_head"):
         from actuator.adapters.specialist import refuse_unavailable_specialist
 
         refuse_unavailable_specialist(active)
@@ -4650,7 +4970,7 @@ def run_pipeline(
                 "after training on query-grouped held-out splits. Use --eval fast or --no-eval. "
                 "Nothing was run."
             )
-        if active.transform.kind in ("decision", "router"):
+        if active.transform.kind in ("decision", "router", "cartridge", "reward_head"):
             raise ActuatorRefusal(
                 f"transform.kind: {active.transform.kind} does not support eval_mode: strict "
                 "(--verify-export); its fast Verdict already evaluates the trained specialist bundle "
@@ -4666,33 +4986,159 @@ def run_pipeline(
             gguf_strict_recipe = active
             if gguf_strict_recipe.export_mode != "lora-gguf" and gguf_strict_recipe.lora is not None:
                 gguf_strict_recipe = gguf_strict_recipe.model_copy(update={"export_mode": "lora-gguf"})
-            res = _run_fast_pipeline(gguf_strict_recipe, run_dir=run_dir, verbose=verbose)
-            _attach_strict_gguf_lora_verdict(gguf_strict_recipe, run_dir, res)
+            with _pipeline_spend_scope(gguf_strict_recipe, run_dir) as spend_ledger:
+                res = _run_fast_pipeline(gguf_strict_recipe, run_dir=run_dir, verbose=verbose)
+                _attach_strict_gguf_lora_verdict(gguf_strict_recipe, run_dir, res)
+            if spend_ledger is not None and isinstance(res.receipt, dict):
+                res.receipt["spend"] = spend_ledger.snapshot()
+                if res.receipt_path is not None and res.receipt_path.is_file():
+                    write_receipt(run_dir, res.receipt)
             return res
-        return _run_strict_pipeline(
-            active,
-            report_root=target_root,
-            new_run_id=new_run_id,
-            overwrite=overwrite,
-            verbose=verbose,
-            use_cache=use_cache,
-        )
+        with _pipeline_spend_scope(active, planned_dir) as spend_ledger:
+            res = _run_strict_pipeline(
+                active,
+                report_root=target_root,
+                new_run_id=new_run_id,
+                overwrite=overwrite,
+                verbose=verbose,
+                use_cache=use_cache,
+            )
+        if spend_ledger is not None and isinstance(res.receipt, dict):
+            res.receipt["spend"] = spend_ledger.snapshot()
+            if res.receipt_path is not None and res.receipt_path.is_file():
+                write_receipt(res.run_dir, res.receipt)
+        return res
 
     run_dir = claim_run_dir(target_root, new_run_id=new_run_id, overwrite=overwrite)
     (run_dir / PHASES_FILE).write_text("", encoding="utf-8")
 
-    if active.eval_mode == "none":
-        return _run_no_eval_pipeline(
-            active,
-            run_dir=run_dir,
-            verbose=verbose,
-        )
+    with _pipeline_spend_scope(active, run_dir) as spend_ledger:
+        if active.eval_mode == "none":
+            res = _run_no_eval_pipeline(
+                active,
+                run_dir=run_dir,
+                verbose=verbose,
+            )
+        else:
+            res = _run_fast_pipeline(
+                active,
+                run_dir=run_dir,
+                verbose=verbose,
+            )
+    if spend_ledger is not None and isinstance(res.receipt, dict):
+        res.receipt["spend"] = spend_ledger.snapshot()
+        if res.receipt_path is not None and res.receipt_path.is_file():
+            write_receipt(run_dir, res.receipt)
+    return res
 
-    return _run_fast_pipeline(
-        active,
-        run_dir=run_dir,
-        verbose=verbose,
+
+def _resolve_auto_lr_recipe(recipe: ApplianceRecipe, *, gpus: int = 1) -> ApplianceRecipe:
+    """Resolve ``training.learning_rate`` via :func:`actuator.recipes.plan.resolve_auto_lr_recipe`."""
+    from actuator.recipes.plan import resolve_auto_lr_recipe
+
+    return resolve_auto_lr_recipe(recipe, gpus=gpus)
+
+
+def _pipeline_budget_proxy(loaded: PipelineRecipe, enabled_steps: Sequence[StepSpec]) -> Any:
+    """Resolve a single shared budget target across a multi-step ``PipelineRecipe``."""
+    from types import SimpleNamespace
+
+    top_budget = getattr(loaded, "budget", None)
+    max_cost = getattr(top_budget, "max_cost_usd", None) if top_budget is not None else None
+    gpu_hourly = getattr(top_budget, "gpu_hourly_usd", None) if top_budget is not None else None
+    step_caps: list[float] = []
+    for s in enabled_steps:
+        cfg = s.config or {}
+        rec_budget = (s.recipe or {}).get("budget") if isinstance(s.recipe, Mapping) else None
+        raw_cap = cfg.get("max_cost_usd")
+        if raw_cap is None and isinstance(rec_budget, Mapping):
+            raw_cap = rec_budget.get("max_cost_usd")
+        if raw_cap is not None and not isinstance(raw_cap, bool):
+            step_caps.append(float(raw_cap))
+        if gpu_hourly is None:
+            raw_gpu = cfg.get("gpu_hourly_usd")
+            if raw_gpu is None and isinstance(rec_budget, Mapping):
+                raw_gpu = rec_budget.get("gpu_hourly_usd")
+            if raw_gpu is not None and not isinstance(raw_gpu, bool):
+                gpu_hourly = float(raw_gpu)
+    if max_cost is None and step_caps:
+        max_cost = min(step_caps)
+    if max_cost is None and gpu_hourly is None:
+        return None
+    return SimpleNamespace(
+        budget=SimpleNamespace(max_cost_usd=max_cost, gpu_hourly_usd=gpu_hourly)
     )
+
+
+@contextlib.contextmanager
+def _pipeline_spend_scope(recipe: Any, run_dir: Path | None) -> Any:
+    """Bind a :class:`SpendLedger` when ``budget.max_cost_usd`` or ``gpu_hourly_usd`` is configured.
+
+    Reuses an existing active ledger on nested ``run_pipeline`` calls (never resetting a shared
+    cap), persists via ``ACTUATOR_SPEND_LEDGER_PATH`` so child processes share ``spend.json``,
+    and records only un-metered GPU wall-time non-raising on exit (avoiding double-counting when
+    ``SpendLimitTrainerCallback`` already ticked) so ``spend.json`` always writes without masking
+    any in-flight exception.
+    """
+    from actuator.audit.spend import (
+        SPEND_LEDGER_PATH_ENV,
+        SpendLedger,
+        active_spend_ledger,
+        use_spend_ledger,
+    )
+
+    budget = getattr(recipe, "budget", None) if recipe is not None else None
+    max_cost = getattr(budget, "max_cost_usd", None) if budget is not None else None
+    gpu_hourly = getattr(budget, "gpu_hourly_usd", None) if budget is not None else None
+    existing = active_spend_ledger()
+    if existing is not None:
+        yield existing
+        return
+    env_spend_path = os.environ.get(SPEND_LEDGER_PATH_ENV, "").strip()
+    if max_cost is None and gpu_hourly is None and not env_spend_path:
+        yield None
+        return
+
+    target_spend_path: Path | None = (
+        Path(env_spend_path)
+        if env_spend_path
+        else ((run_dir / "spend.json") if run_dir is not None else None)
+    )
+    ledger = SpendLedger.from_env_or_create(
+        max_cost_usd=max_cost,
+        gpu_hourly_usd=gpu_hourly,
+        ledger_path=target_spend_path,
+    )
+
+    prev_spend_env = os.environ.get(SPEND_LEDGER_PATH_ENV)
+    if target_spend_path is not None:
+        os.environ[SPEND_LEDGER_PATH_ENV] = str(target_spend_path)
+    entry_gpu_seconds = ledger.gpu_seconds
+    t0 = time.perf_counter()
+    with use_spend_ledger(ledger):
+        try:
+            yield ledger
+        finally:
+            elapsed = max(0.0, time.perf_counter() - t0)
+            eff_gpu_hourly = gpu_hourly if gpu_hourly is not None else ledger.gpu_hourly_usd
+            if eff_gpu_hourly is not None and elapsed > 0.0:
+                already_metered = max(0.0, ledger.gpu_seconds - entry_gpu_seconds)
+                unmetered = max(0.0, elapsed - already_metered)
+                if unmetered > 0.0:
+                    ledger.record_gpu_seconds(
+                        unmetered, gpu_hourly_usd=eff_gpu_hourly, raise_on_exceed=False
+                    )
+            try:
+                if target_spend_path is not None and target_spend_path.parent.is_dir():
+                    ledger.write_json(target_spend_path)
+                if (
+                    run_dir is not None
+                    and run_dir.is_dir()
+                    and (target_spend_path is None or (run_dir / "spend.json") != target_spend_path)
+                ):
+                    ledger.write_json(run_dir / "spend.json")
+            finally:
+                _restore_env(SPEND_LEDGER_PATH_ENV, prev_spend_env)
 
 
 def _load_es_rows(
@@ -5437,7 +5883,12 @@ def _run_fast_es(
         if name != REFUSALS and name in baseline_scores and name in trained_scores:
             gate_pairs[name] = (baseline_scores[name], trained_scores[name])
 
-    gate = ship_gate(gate_pairs, strict_gate=recipe.strict_gate)
+    gate = ship_gate(
+        gate_pairs,
+        strict_gate=recipe.strict_gate,
+        decision_log_path=run_dir / "decision.tsv",
+        run_id=str(getattr(getattr(recipe, "run", None), "id", "") or run_dir.name),
+    )
     if canary_cmp is not None:
         gate = apply_canary(gate, canary_cmp)
     if science_canary_cmp is not None:
@@ -5809,7 +6260,12 @@ def _run_fast_embed(
     if res.baseline_heldout is not None and res.trained_heldout is not None and res.baseline_heldout.n > 0:
         gate_pairs[HELDOUT] = (res.baseline_heldout, res.trained_heldout)
 
-    gate = ship_gate(gate_pairs, strict_gate=recipe.strict_gate)
+    gate = ship_gate(
+        gate_pairs,
+        strict_gate=recipe.strict_gate,
+        decision_log_path=run_dir / "decision.tsv",
+        run_id=str(getattr(getattr(recipe, "run", None), "id", "") or run_dir.name),
+    )
 
     baseline_payload: dict[str, Any] = {
         "eval_mode": "fast",
@@ -5924,28 +6380,83 @@ def _run_fast_embed(
     )
 
 
-def _load_specialist_rows(recipe: ApplianceRecipe) -> list[dict[str, Any]]:
-    """Load dataset rows for ``decision`` or ``router`` specialist runs."""
+def _load_specialist_split_rows(
+    recipe: ApplianceRecipe,
+    *,
+    load_heldout: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Load specialist rows, preserving explicit pre-split ``unseen`` rows as disjoint held-out data.
+
+    When ``load_heldout=False`` (for example ``--no-eval`` / ``eval_mode == "none"``),
+    ``unseen.jsonl`` is never opened or parsed.
+    """
     from actuator.data.rows import hub_validated, rows_as_trained
 
     dataset = recipe.transform.dataset
     kind = recipe.transform.kind
     if dataset is None:
-        return []
+        return [], None
+
+    def _read_raw_jsonl_or_json(path: Path) -> list[dict[str, Any]] | None:
+        suffix = path.suffix.lower()
+        if suffix in (".jsonl", ".ndjson"):
+            from actuator.data.jsonl import iter_jsonl_lines
+
+            out: list[dict[str, Any]] = []
+            for raw_line in iter_jsonl_lines(path.read_text(encoding="utf-8")):
+                obj = json.loads(raw_line.strip())
+                if isinstance(obj, Mapping):
+                    out.append(dict(obj))
+            return out
+        if suffix == ".json":
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, list):
+                return [dict(r) for r in obj if isinstance(r, Mapping)]
+        return None
+
+    def _read_part(part_file: Path) -> list[dict[str, Any]]:
+        if not (part_file.is_file() and part_file.read_text(encoding="utf-8").strip()):
+            return []
+        if kind in ("cartridge", "reward_head"):
+            raw_rows = _read_raw_jsonl_or_json(part_file)
+            if raw_rows is not None:
+                return raw_rows
+        return [dict(r) for r in rows_as_trained(part_file, kind)[0] if isinstance(r, Mapping)]
+
     parts = split_parts(dataset)
     if parts is not None:
+        if kind == "cartridge":
+            # Keep train strictly separate from dev (checkpoint selection) and unseen (certification).
+            train_file = parts.get("train")
+            train_rows = _read_part(train_file) if train_file is not None else []
+            if not load_heldout:
+                return train_rows, None
+            unseen_file = parts.get("unseen")
+            heldout_rows = _read_part(unseen_file) if unseen_file is not None else []
+            return train_rows, heldout_rows
         combined: list[dict[str, Any]] = []
-        for part_name in ("train", "dev", "unseen"):
+        part_names = ("train", "dev", "unseen") if load_heldout else ("train", "dev")
+        for part_name in part_names:
             part_file = parts.get(part_name)
-            if part_file is not None and part_file.is_file() and part_file.read_text(encoding="utf-8").strip():
-                combined.extend(
-                    dict(r) for r in rows_as_trained(part_file, kind)[0] if isinstance(r, Mapping)
-                )
-        return combined
+            if part_file is not None:
+                combined.extend(_read_part(part_file))
+        return combined, None
     local = local_dataset_path(dataset)
     if local is not None and local.is_file():
-        return [dict(r) for r in rows_as_trained(local, kind)[0] if isinstance(r, Mapping)]
-    return [dict(r) for r in hub_validated(dataset, prefer=kind).rows if isinstance(r, Mapping)]
+        if kind in ("cartridge", "reward_head"):
+            raw_rows = _read_raw_jsonl_or_json(local)
+            if raw_rows is not None:
+                return raw_rows, None
+        return [dict(r) for r in rows_as_trained(local, kind)[0] if isinstance(r, Mapping)], None
+    return [dict(r) for r in hub_validated(dataset, prefer=kind).rows if isinstance(r, Mapping)], None
+
+
+def _load_specialist_rows(recipe: ApplianceRecipe) -> list[dict[str, Any]]:
+    """Load dataset rows for ``decision``, ``router``, ``cartridge``, or ``reward_head`` runs."""
+    rows, heldout = _load_specialist_split_rows(recipe)
+    if heldout is not None:
+        return [*rows, *heldout]
+    return rows
 
 
 def _export_specialist_artifact(
@@ -6020,24 +6531,26 @@ def _specialist_bundle_evidence(run_dir: Path, res: Any) -> list[EvidenceBundle]
 def _run_specialist_no_eval(
     recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
 ) -> PipelineResult:
-    """``eval_mode == 'none'`` for ``transform.kind: decision | router``."""
+    """``eval_mode == 'none'`` for ``transform.kind: decision | router | cartridge | reward_head``."""
     from actuator.adapters.specialist import run_specialist_recipe
 
     stages: list[StageRecord] = []
     download_phase(recipe, run_dir)
     kind = str(recipe.transform.kind)
     output_dir = run_dir / f"{kind}_bundle"
-    rows = _load_specialist_rows(recipe)
+    rows, heldout_rows = _load_specialist_split_rows(recipe, load_heldout=False)
     started = time.perf_counter()
     _phase(run_dir, "train", "started")
-    res = run_specialist_recipe(
-        recipe,
-        rows=rows,
-        run_dir=run_dir,
-        output_dir=output_dir,
-        eval_mode="none",
-        verbose=verbose,
-    )
+    spec_kwargs: dict[str, Any] = {
+        "rows": rows,
+        "run_dir": run_dir,
+        "output_dir": output_dir,
+        "eval_mode": "none",
+        "verbose": verbose,
+    }
+    if heldout_rows is not None:
+        spec_kwargs["heldout_rows"] = heldout_rows
+    res = run_specialist_recipe(recipe, **spec_kwargs)
     _phase(run_dir, "train", "done")
     stages.append(
         StageRecord(
@@ -6101,19 +6614,21 @@ def _run_fast_specialist(
     stages: list[StageRecord] = []
     kind = str(recipe.transform.kind)
     output_dir = run_dir / f"{kind}_bundle"
-    rows = _load_specialist_rows(recipe)
+    rows, heldout_rows = _load_specialist_split_rows(recipe)
 
     started = time.perf_counter()
     _phase(run_dir, "measure_original", "started")
     _phase(run_dir, "train", "started")
-    res = run_specialist_recipe(
-        recipe,
-        rows=rows,
-        run_dir=run_dir,
-        output_dir=output_dir,
-        eval_mode="fast",
-        verbose=verbose,
-    )
+    spec_kwargs_fast: dict[str, Any] = {
+        "rows": rows,
+        "run_dir": run_dir,
+        "output_dir": output_dir,
+        "eval_mode": "fast",
+        "verbose": verbose,
+    }
+    if heldout_rows is not None:
+        spec_kwargs_fast["heldout_rows"] = heldout_rows
+    res = run_specialist_recipe(recipe, **spec_kwargs_fast)
     _phase(run_dir, "measure_original", "done")
     _phase(run_dir, "train", "done")
     _phase(run_dir, "measure_trained", "done")
@@ -6138,7 +6653,12 @@ def _run_fast_specialist(
             and res.baseline_heldout.n > 0
         ):
             gate_pairs[HELDOUT] = (res.baseline_heldout, res.trained_heldout)
-        gate = ship_gate(gate_pairs, strict_gate=recipe.strict_gate)
+        gate = ship_gate(
+            gate_pairs,
+            strict_gate=recipe.strict_gate,
+            decision_log_path=run_dir / "decision.tsv",
+            run_id=str(getattr(getattr(recipe, "run", None), "id", "") or run_dir.name),
+        )
         if recipe.strict_gate and (
             gate.status in ("indeterminate", "not_applicable")
             or gate.verdict in ("inconclusive", "indeterminate")
@@ -6165,6 +6685,107 @@ def _run_fast_specialist(
             outcomes.append(
                 heldout_outcome(declared=declared, kind="no_regression", check=checks[HELDOUT])
             )
+    elif kind in ("cartridge", "reward_head"):
+        if (
+            not isinstance(res.ship_gate_summary, Mapping)
+            or not res.ship_gate_summary
+            or not res.ship_gate_summary.get("verdict")
+        ):
+            raise RuntimeError(
+                f"{kind} specialist run returned no ship_gate_summary; refusing to proceed with an unverified gate."
+            )
+        sg = dict(res.ship_gate_summary)
+        sg_verdict = str(sg["verdict"])
+        sg_status = str(sg.get("status") or "indeterminate")
+        blocks_export = bool(sg.get("blocks_export", False))
+        if recipe.strict_gate and (
+            sg_verdict in ("inconclusive", "indeterminate", "regressed")
+            or sg_status in ("indeterminate", "blocked", "regressed")
+        ):
+            blocks_export = True
+            if sg_status == "indeterminate":
+                sg_status = "blocked"
+        check_verdict = (
+            "regressed"
+            if sg_verdict == "regressed"
+            else ("held" if sg_verdict == "improved" else "indeterminate")
+        )
+        if kind == "cartridge":
+            raw_ref = sg.get("base_nll") if sg.get("base_nll") is not None else sg.get("base_kl")
+            raw_fin = (
+                sg.get("cartridge_nll")
+                if sg.get("cartridge_nll") is not None
+                else sg.get("cartridge_kl")
+            )
+            has_numeric = (
+                isinstance(raw_ref, (int, float))
+                and not isinstance(raw_ref, bool)
+                and math.isfinite(float(raw_ref))
+                and isinstance(raw_fin, (int, float))
+                and not isinstance(raw_fin, bool)
+                and math.isfinite(float(raw_fin))
+            )
+            spec_checks: tuple[GateCheck, ...] = (
+                (
+                    GateCheck(
+                        probe=f"{kind}_report_fold",
+                        reference=float(raw_ref),
+                        final=float(raw_fin),
+                        delta=(float(raw_fin) - float(raw_ref)),
+                        verdict=check_verdict,
+                        reason=str(sg.get("reason") or ""),
+                        improved=(sg_verdict == "improved"),
+                        statistics=dict(sg),
+                    ),
+                )
+                if has_numeric
+                else ()
+            )
+        else:
+            raw_fin = sg.get("pairwise_accuracy")
+            if raw_fin is None:
+                raw_fin = sg.get("auroc")
+            has_numeric = (
+                isinstance(raw_fin, (int, float))
+                and not isinstance(raw_fin, bool)
+                and math.isfinite(float(raw_fin))
+            )
+            spec_checks = (
+                (
+                    GateCheck(
+                        probe=f"{kind}_report_fold",
+                        reference=0.5,
+                        final=float(raw_fin),
+                        delta=(float(raw_fin) - 0.5),
+                        verdict=check_verdict,
+                        reason=str(sg.get("reason") or ""),
+                        improved=(sg_verdict == "improved"),
+                        statistics=dict(sg),
+                    ),
+                )
+                if has_numeric
+                else ()
+            )
+        gate = GateVerdict(
+            status=sg_status,
+            certified=bool(sg.get("certified", False)),
+            blocks_export=blocks_export,
+            reason=str(sg.get("reason") or ""),
+            checks=spec_checks,
+            tolerance=0.0,
+            strict_gate=recipe.strict_gate,
+            verdict=sg_verdict,
+        )
+        cart_metric_label = (
+            "cartridge_length_normalized_nll"
+            if sg.get("metric") == "length_normalized_nll"
+            else "cartridge_top_k_kl"
+        )
+        heldout_block = {
+            "metric": cart_metric_label if kind == "cartridge" else "reward_head_metrics",
+            "verdict": sg_verdict,
+            f"{kind}_metrics": res.eval_report,
+        }
     else:
         # Router specialist Ship-Gate enforced from untouched report_fold complete groups
         if (
@@ -6327,7 +6948,7 @@ def _run_no_eval_pipeline(
         return _run_es_no_eval(recipe, run_dir=run_dir, verbose=verbose)
     if recipe.transform.kind in ("embed", "rerank"):
         return _run_embed_no_eval(recipe, run_dir=run_dir, verbose=verbose)
-    if recipe.transform.kind in ("decision", "router"):
+    if recipe.transform.kind in ("decision", "router", "cartridge", "reward_head"):
         return _run_specialist_no_eval(recipe, run_dir=run_dir, verbose=verbose)
     stages: list[StageRecord] = []
     download_phase(recipe, run_dir)
@@ -6505,7 +7126,12 @@ def _run_fast_mlx(
             json.dumps(trained_raw, indent=1), encoding="utf-8"
         )
 
-    gate = ship_gate(pairs, strict_gate=recipe.strict_gate)
+    gate = ship_gate(
+        pairs,
+        strict_gate=recipe.strict_gate,
+        decision_log_path=run_dir / "decision.tsv",
+        run_id=str(getattr(getattr(recipe, "run", None), "id", "") or run_dir.name),
+    )
     checks = {check.probe: check for check in gate.checks}
     heldout_block = (
         None
@@ -6650,7 +7276,7 @@ def _run_fast_pipeline(
             verbose=verbose,
         )
 
-    if recipe.transform.kind in ("decision", "router"):
+    if recipe.transform.kind in ("decision", "router", "cartridge", "reward_head"):
         return _run_fast_specialist(
             recipe,
             run_dir=run_dir,
@@ -7190,6 +7816,7 @@ def run_recipe(args: Any) -> int:
         )
         if getattr(args, "early_stop", False):
             recipe = early_stopped(recipe)
+        recipe = _resolve_auto_lr_recipe(recipe, gpus=max(1, processes))
 
         # Inside a launched training stage (multi-GPU or strict launcher): run training stage only.
         if stage:
@@ -7247,7 +7874,7 @@ def _begin_stage(recipe: ApplianceRecipe, args: Any) -> Path | None:
         from actuator.adapters.embed import refuse_unavailable_embed
 
         refuse_unavailable_embed(recipe)
-    elif recipe.transform.kind in ("decision", "router"):
+    elif recipe.transform.kind in ("decision", "router", "cartridge", "reward_head"):
         from actuator.adapters.specialist import refuse_unavailable_specialist
 
         refuse_unavailable_specialist(recipe)
@@ -7477,10 +8104,15 @@ def _run_trl_training_only(
             model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper=False)
             if recipe.lora is not None:
                 save_model_and_tokenizer((model, tokenizer), run_dir / ADAPTER_DIR)
+                adapter_only = (
+                    recipe.eval_mode == "none"
+                    and recipe.export_mode == "adapter"
+                    and recipe.transform.merge_back is None
+                )
                 held4 = recipe.quantization is not None or getattr(
                     model, "is_loaded_in_4bit", False
                 )
-                if not held4:
+                if not held4 and not adapter_only:
                     if getattr(trainer, "optimizer", None) is not None:
                         trainer.optimizer.state.clear()
                     model = merge_lora(model, merged_dtype(recipe))
@@ -7575,7 +8207,12 @@ def _after_training(
         export_mode = getattr(args, "export_mode", None) or recipe.export_mode
         started = time.perf_counter()
         _phase(run_dir, "export", "started")
-        if staged_record is None and export_mode == "adapter" and recipe.transform.merge_back is None and (run_dir / ADAPTER_DIR).is_dir():
+        if (
+            export_mode == "adapter"
+            and recipe.transform.merge_back is None
+            and (run_dir / ADAPTER_DIR).is_dir()
+        ):
+            _discard_scored_export(run_dir)
             target = run_dir / EXPORT_ADAPTER_DIR
             if not target.exists():
                 shutil.copytree(run_dir / ADAPTER_DIR, target)
@@ -7770,7 +8407,12 @@ def _after_training(
         if entry.probe in reference.scores and entry.probe in final_scores:
             gate_pairs[entry.probe] = (reference.scores[entry.probe], final_scores[entry.probe])
 
-    gate = ship_gate(gate_pairs, strict_gate=strict_flag)
+    gate = ship_gate(
+        gate_pairs,
+        strict_gate=strict_flag,
+        decision_log_path=run_dir / "decision.tsv",
+        run_id=str(getattr(getattr(recipe, "run", None), "id", "") or run_dir.name),
+    )
     export = export_stage(recipe, gate, run_dir, None, staged)
     _phase(run_dir, "export", "done")
     stages.append(
@@ -8611,12 +9253,14 @@ def _execute_training_step(
     if step_executor is not None:
         return step_executor(compiled_recipe, out_dir=step_dir, overwrite=True, verbose=verbose)
 
+    from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+
     tr_settings = compiled_recipe.trainer_settings
     tr_transform = compiled_recipe.transform
     is_sleep_wake = tr_transform.execution_mode == "sleep_wake_1gpu"
     sleep_lvl = int(tr_transform.vllm_sleep_level or 1)
     needs_vllm_launch = (
-        tr_settings.vllm_mode in ("async", "server")
+        is_dedicated_vllm_server(tr_settings.vllm_mode, use_vllm=True)
         or tr_transform.execution_mode in ("shared_vllm_async", "sleep_wake_1gpu")
         or bool(tr_settings.use_vllm and (tr_transform.harness or tr_transform.harnesses))
     )
@@ -8806,7 +9450,12 @@ def _build_floor_guard_for_step(
 
 
 def _attach_receipt_to_bundle(bundle_dir: Path, receipt_path: Path) -> None:
-    """Copy sealed ``receipt.json`` into ``bundle_dir`` and re-seal ``bundle_manifest.json``."""
+    """Copy sealed ``receipt.json`` into ``bundle_dir`` and re-seal ``bundle_manifest.json``.
+
+    Preserves the flat ``files: {name: "<hex_sha256>"}`` manifest schema for specialist and
+    cartridge bundles (re-verifying cartridge bundles via ``verify_cartridge_bundle``), while
+    keeping ``{name: {sha256, bytes}}`` for generic pipeline delivery bundles.
+    """
     manifest_path = bundle_dir / "bundle_manifest.json"
     if not (bundle_dir.is_dir() and manifest_path.is_file() and receipt_path.is_file()):
         return
@@ -8814,6 +9463,41 @@ def _attach_receipt_to_bundle(bundle_dir: Path, receipt_path: Path) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         return
+
+    from actuator.adapters.specialist.policy import BUNDLE_MANIFEST_SCHEMA
+
+    existing_files = manifest.get("files")
+    is_specialist_manifest = (
+        manifest.get("schema") == BUNDLE_MANIFEST_SCHEMA
+        or manifest.get("kind") in ("cartridge", "decision", "router", "reward_head")
+        or (
+            isinstance(existing_files, Mapping)
+            and bool(existing_files)
+            and all(isinstance(v, str) for v in existing_files.values())
+        )
+    )
+
+    if is_specialist_manifest:
+        flat_digests: dict[str, str] = {}
+        for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
+            if path == manifest_path:
+                continue
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+            rel = path.relative_to(bundle_dir).as_posix()
+            flat_digests[rel] = digest.hexdigest()
+        manifest["has_receipt"] = True
+        manifest["receipt_file"] = "receipt.json"
+        manifest["files"] = flat_digests
+        _write_json_atomic(manifest_path, manifest)
+        if manifest.get("kind") == "cartridge":
+            from actuator.adapters.specialist.cartridge import verify_cartridge_bundle
+
+            verify_cartridge_bundle(bundle_dir)
+        return
+
     file_digests: dict[str, dict[str, Any]] = {}
     for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
         if path == manifest_path:
@@ -8846,6 +9530,17 @@ def _promote_pipeline_delivery(
     kind = str(result.artifact_kind or delivery.kind)
     if not src.exists():
         return None, kind
+
+    if kind == "cartridge_bundle" and src.is_dir():
+        from actuator.adapters.specialist.cartridge import verify_cartridge_bundle
+
+        dst = run_dir / "cartridge_bundle"
+        if src.resolve() != dst.resolve():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+        verify_cartridge_bundle(dst)
+        return dst, "cartridge_bundle"
 
     if kind == "bundle" and src.is_dir():
         dst = run_dir / "bundle"
@@ -9017,7 +9712,12 @@ def _build_pipeline_receipt(
             verdict="stopped",
         )
     elif verdict is not None:
-        gate = evaluate_harness_ship_gate(verdict, strict=strict_gate)
+        gate = evaluate_harness_ship_gate(
+            verdict,
+            strict=strict_gate,
+            decision_log_path=run_dir / "decision.tsv",
+            run_id=str(getattr(getattr(pipeline, "run", None), "id", "") or run_dir.name),
+        )
         extra_checks = list(gate.checks)
         revoke_reasons: list[str] = []
         if int(test_reads) > 1:
@@ -9088,6 +9788,28 @@ def _build_pipeline_receipt(
             )
         )
 
+    from actuator.adapters.specialist.cartridge import resolve_effective_cartridge_steps
+    from actuator.recipes.schema import ES_DEFAULT_STEPS
+
+    def _coerce_pos_int(raw: Any) -> int | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw if raw > 0 else None
+        if isinstance(raw, float):
+            return int(raw) if math.isfinite(raw) and raw.is_integer() and raw > 0 else None
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not s:
+                return None
+            try:
+                fval = float(s)
+            except ValueError:
+                return None
+            return int(fval) if math.isfinite(fval) and fval.is_integer() and fval > 0 else None
+        return None
+
+    results_by_step = {r.step_id: r for r in step_results}
     delivery = pipeline.delivery_step()
     total_budget_steps = 0
     dataset_label: str | None = None
@@ -9103,14 +9825,40 @@ def _build_pipeline_receipt(
                 env_label = env_label or raw_ds
             else:
                 dataset_label = raw_ds
+        rec_map = s.recipe if isinstance(s.recipe, Mapping) else {}
+        rec_tf = rec_map.get("transform") if isinstance(rec_map.get("transform"), Mapping) else {}
+        rec_budget = rec_map.get("budget") if isinstance(rec_map.get("budget"), Mapping) else {}
+        step_res = results_by_step.get(s.id)
+        step_metrics = step_res.metrics if (step_res is not None and isinstance(step_res.metrics, Mapping)) else {}
+        eff_tf_kind = str(rec_tf.get("kind") or s.kind).strip().lower()
+
         if s.kind == "coopt":
-            cycles = int(s.config.get("cycles", s.config.get("max_cycles", 2)))
-            w_steps = int(s.config.get("weight_steps_per_cycle", 50))
+            cycles = (
+                _coerce_pos_int(
+                    s.config.get("cycles")
+                    if s.config.get("cycles") is not None
+                    else s.config.get("max_cycles")
+                )
+                or 2
+            )
+            w_steps = _coerce_pos_int(s.config.get("weight_steps_per_cycle")) or 50
             total_budget_steps += max(0, cycles * w_steps)
-        elif s.recipe and isinstance(s.recipe.get("budget"), Mapping):
-            st = s.recipe["budget"].get("steps")
-            if isinstance(st, int) and st > 0:
-                total_budget_steps += st
+        elif eff_tf_kind == "cartridge":
+            step_budget = resolve_effective_cartridge_steps(
+                rec_map,
+                step_config=s.config,
+                steps_completed=step_metrics.get("steps_completed"),
+            )
+            total_budget_steps += step_budget
+        elif rec_budget.get("steps") is not None or s.kind in TRAINING_RECIPE_KINDS:
+            step_budget = (
+                _coerce_pos_int(rec_budget.get("steps"))
+                or _coerce_pos_int(s.config.get("steps"))
+                or _coerce_pos_int(s.config.get("max_steps"))
+                or _coerce_pos_int(step_metrics.get("steps_completed"))
+                or (ES_DEFAULT_STEPS if eff_tf_kind == "es" else 0)
+            )
+            total_budget_steps += step_budget
 
     recipe_proxy = types.SimpleNamespace(
         run=pipeline.run,
@@ -9182,6 +9930,88 @@ def _build_pipeline_receipt(
 
     exit_code = EXIT_BLOCKED if (failed_steps or gate.blocks_export) else EXIT_OK
     return document, exit_code
+
+
+def _parse_coopt_blocks_config(raw: Any) -> Any | None:
+    """Build a :class:`CooptBlocksConfig` from a mapping or pass an existing instance through."""
+    if raw is None:
+        return None
+    from actuator.harness.blocks import (
+        BrightendataGateConfig,
+        CoevoRouterConfig,
+        CooptBlocksConfig,
+        EdgConfig,
+        GuardChecklistConfig,
+        RrsiConfig,
+    )
+
+    if isinstance(raw, CooptBlocksConfig):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise FlowError(f"step.config.blocks must be a mapping, got {type(raw).__name__}.")
+    kwargs: dict[str, Any] = {}
+    section_map: dict[str, tuple[str, type[Any]]] = {
+        "guard": ("guard", GuardChecklistConfig),
+        "guard_checklist": ("guard", GuardChecklistConfig),
+        "rrsi": ("rrsi", RrsiConfig),
+        "rrsi_pruner": ("rrsi", RrsiConfig),
+        "brightendata": ("brightendata", BrightendataGateConfig),
+        "brightendata_gate": ("brightendata", BrightendataGateConfig),
+        "coevo": ("coevo", CoevoRouterConfig),
+        "coevo_router": ("coevo", CoevoRouterConfig),
+        "edg": ("edg", EdgConfig),
+    }
+    for key, val in raw.items():
+        spec = section_map.get(str(key).strip().lower())
+        if spec is None:
+            raise FlowError(
+                f"Unknown block section {key!r} under step.config.blocks; "
+                "expected guard, rrsi, brightendata, coevo, or edg."
+            )
+        field_name, cls = spec
+        if isinstance(val, cls):
+            kwargs[field_name] = val
+        elif isinstance(val, bool):
+            kwargs[field_name] = cls(enabled=val)
+        elif isinstance(val, Mapping):
+            kwargs[field_name] = cls(**dict(val))
+        else:
+            raise FlowError(
+                f"step.config.blocks.{key} must be a mapping or boolean, got {type(val).__name__}."
+            )
+    return CooptBlocksConfig(**kwargs)
+
+
+def _cfg_pos_int(config: Mapping[str, Any], key: str, default: int) -> int:
+    raw = config.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise FlowError(f"{key} must be a whole number of at least 1, got {raw!r}.")
+    return raw
+
+
+def _cfg_opt_pos_int(config: Mapping[str, Any], key: str) -> int | None:
+    raw = config.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise FlowError(f"{key} must be a whole number of at least 1, got {raw!r}.")
+    return raw
+
+
+def _cfg_pos_float(config: Mapping[str, Any], key: str, default: float) -> float:
+    raw = config.get(key)
+    if raw is None:
+        return default
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(float(raw))
+        or float(raw) <= 0.0
+    ):
+        raise FlowError(f"{key} must be a positive number, got {raw!r}.")
+    return float(raw)
 
 
 def _execute_coopt_step(
@@ -9404,24 +10234,26 @@ def _execute_coopt_step(
             readonly_floor_paths=floor_paths,
         )
         raw_billions = step.config.get("model_param_billions")
+        budget_key = next(
+            (
+                k
+                for k in ("harness_rollout_budget_per_cycle", "rollout_budget", "max_rollout_calls")
+                if step.config.get(k) is not None
+            ),
+            "harness_rollout_budget_per_cycle",
+        )
         r_cfg = RefineConfig(
             engine="skillopt" if engine == "skillopt" else "gepa",
             model_param_billions=float(raw_billions) if raw_billions is not None else None,
             enable_gepa_merge=step.config.get("enable_merge"),
-            max_rollout_calls=int(
-                step.config.get(
-                    "harness_rollout_budget_per_cycle",
-                    step.config.get(
-                        "rollout_budget", step.config.get("max_rollout_calls", 80)
-                    ),
-                )
-            ),
-            max_reflection_calls=int(step.config.get("max_reflection_calls", 20)),
-            max_wall_seconds=float(step.config.get("max_wall_seconds", 1800.0)),
-            max_iterations=int(step.config.get("max_iterations", 4)),
-            k_dev_attempts=int(step.config.get("k_dev_attempts", 3)),
-            k_train_attempts=int(step.config.get("k_train_attempts", 1)),
-            baseline_noise_repeats=int(step.config.get("baseline_noise_repeats", 2)),
+            max_rollout_calls=_cfg_pos_int(step.config, budget_key, 80),
+            max_reflection_calls=_cfg_pos_int(step.config, "max_reflection_calls", 20),
+            max_wall_seconds=_cfg_pos_float(step.config, "max_wall_seconds", 1800.0),
+            max_iterations=_cfg_pos_int(step.config, "max_iterations", 4),
+            k_dev_attempts=_cfg_pos_int(step.config, "k_dev_attempts", 3),
+            k_train_attempts=_cfg_pos_int(step.config, "k_train_attempts", 1),
+            baseline_noise_repeats=_cfg_pos_int(step.config, "baseline_noise_repeats", 2),
+            max_dev_tasks=_cfg_opt_pos_int(step.config, "max_dev_tasks"),
             min_noise_floor=float(step.config.get("min_noise_floor", 0.0)),
             skill_min_tokens=int(step.config.get("skill_min_tokens", DEFAULT_SKILL_MIN_TOKENS)),
             skill_max_tokens=int(step.config.get("skill_token_budget", DEFAULT_SKILL_MAX_TOKENS)),
@@ -9431,6 +10263,13 @@ def _execute_coopt_step(
             require_statistical_significance=bool(
                 step.config.get("require_statistical_significance", True)
             ),
+            require_execution_evidence=bool(step.config.get("require_execution_evidence", False)),
+            scheduler_mode=str(step.config.get("scheduler_mode") or "standard"),
+            fork_branches=int(step.config.get("fork_branches", 2)),
+            fork_checkpoints=tuple(
+                float(x) for x in (step.config.get("fork_checkpoints") or (0.33, 0.66))
+            ),
+            blocks=_parse_coopt_blocks_config(step.config.get("blocks")),
         )
         # Each harness leg keeps its own caps (harness_rollout_budget_per_cycle); its rollouts
         # are added to the co-optimization's ledger, which the matched-budget arm reads.
@@ -9564,6 +10403,7 @@ def _execute_coopt_step(
     else:
         patience_val = 2
 
+    parsed_blocks = _parse_coopt_blocks_config(step.config.get("blocks"))
     c_cfg = CooptConfig(
         schedule=step.config.get("schedule", "alternating"),
         max_cycles=int(step.config.get("cycles", step.config.get("max_cycles", 2))),
@@ -9576,7 +10416,122 @@ def _execute_coopt_step(
         run_matched_budget_arm=bool(step.config.get("run_matched_budget_arm", False)),
         min_train_improvement=float(step.config.get("min_train_improvement", 1e-4)),
         alpha=step_alpha,
+        blocks=parsed_blocks,
+        gate_weight_promotion=bool(step.config.get("gate_weight_promotion", False)),
+        weight_promotion_noise_floor=float(step.config.get("weight_promotion_noise_floor", 0.0)),
+        weight_promotion_require_improvement=bool(
+            step.config.get("weight_promotion_require_improvement", False)
+        ),
     )
+
+    k_dev_coopt = max(1, int(step.config.get("k_dev_attempts", 3)))
+    dev_eval_counter = 0
+
+    def _weight_dev_eval(
+        model_or_adapter: str,
+        harness_patch_dir: Path | None,
+        dev_ids: tuple[str, ...],
+    ) -> dict[str, float]:
+        nonlocal dev_eval_counter
+        dev_eval_counter += 1
+        if shared_vllm_url:
+            _wake_vllm_server(shared_vllm_url, sleep_level=step_sleep_level)
+        with _registered_model_name(
+            effective_url,
+            model_or_adapter,
+            register_live=register_live_loras,
+            prefix=f"coopt-wdev-{dev_eval_counter}",
+        ) as served_model:
+            reqs: list[RolloutRequest] = []
+            for t_idx, tid in enumerate(dev_ids):
+                for att in range(k_dev_coopt):
+                    reqs.append(
+                        RolloutRequest(
+                            task_id=tid,
+                            task_dir=tdirs[tid],
+                            harness=target,
+                            llm_url=effective_url,
+                            model_name=served_model,
+                            group_id=f"coopt_wdev:{dev_eval_counter}:{tid}",
+                            attempt_idx=att,
+                            harness_patch_dir=harness_patch_dir,
+                            guard_url=guard_url,
+                            seed=loaded.run.seed + dev_eval_counter * 10007 + t_idx * 101 + att,
+                            capture_tokens=False,
+                        )
+                    )
+            outcomes = list(runner.run_rollouts(reqs))
+        check_infra_failures(outcomes, what="evaluating co-opt weight candidate on tuning tasks")
+        per_task: dict[str, list[float]] = {}
+        for r in outcomes:
+            if is_scored_rollout(r):
+                per_task.setdefault(r.task_id, []).append(float(r.correctness))
+        return {tid: math.fsum(vals) / len(vals) for tid, vals in per_task.items()}
+
+    def _train_trace_collector(
+        *,
+        cycle: int,
+        model_or_adapter: str,
+        current_patch_dir: Path | None,
+        train_ids: tuple[str, ...],
+    ) -> list[Any]:
+        if shared_vllm_url:
+            _wake_vllm_server(shared_vllm_url, sleep_level=step_sleep_level)
+        batch_n = max(1, min(len(train_ids), int(step.config.get("minibatch_size", 4))))
+        batch_ids = tuple(train_ids[:batch_n])
+        with _registered_model_name(
+            effective_url,
+            model_or_adapter,
+            register_live=register_live_loras,
+            prefix=f"coopt-coevo-c{cycle}",
+        ) as served_model:
+            reqs = [
+                RolloutRequest(
+                    task_id=tid,
+                    task_dir=tdirs[tid],
+                    harness=target,
+                    llm_url=effective_url,
+                    model_name=served_model,
+                    group_id=f"coopt_coevo:{cycle}:{tid}",
+                    attempt_idx=0,
+                    harness_patch_dir=current_patch_dir,
+                    guard_url=guard_url,
+                    seed=loaded.run.seed + cycle * 20011 + t_idx * 97,
+                    capture_tokens=False,
+                )
+                for t_idx, tid in enumerate(batch_ids)
+            ]
+            return list(runner.run_rollouts(reqs))
+
+    edg_surface_obj: HarnessSurface | None = None
+    edg_dev_eval_fn: Any = None
+    if parsed_blocks is not None and parsed_blocks.edg.enabled:
+        from actuator.harness.refine import IsolatedCandidateWorkspace
+
+        edg_surface_obj = HarnessSurface(
+            editable_root=base_surface,
+            allowlisted_paths=allowlisted,
+            readonly_floor_paths=floor_paths,
+        )
+        edg_staging = step_dir / ".edg_staging"
+        edg_staging.mkdir(parents=True, exist_ok=True)
+        edg_eval_seq = 0
+
+        def _edg_dev_eval(
+            candidate_files: Mapping[str, str],
+            dev_ids: tuple[str, ...],
+            *,
+            model_or_adapter: str = base_model_name,
+        ) -> dict[str, float]:
+            nonlocal edg_eval_seq
+            edg_eval_seq += 1
+            with IsolatedCandidateWorkspace(
+                edg_surface_obj, candidate_files, staging_parent=edg_staging
+            ) as stage_dir:
+                return _weight_dev_eval(model_or_adapter, stage_dir, dev_ids)
+
+        edg_dev_eval_fn = _edg_dev_eval
+
     coopt_report = run_alternating_coopt(
         config=c_cfg,
         base_model=base_model_name,
@@ -9588,6 +10543,14 @@ def _execute_coopt_step(
         # Uncapped: counts every rollout of the run (harness legs and weight legs) for the
         # matched-budget arm; each harness leg keeps its own caps.
         ledger=BudgetLedger(),
+        weight_dev_evaluator=_weight_dev_eval if c_cfg.gate_weight_promotion else None,
+        train_trace_collector=(
+            _train_trace_collector
+            if (parsed_blocks is not None and parsed_blocks.coevo.enabled)
+            else None
+        ),
+        edg_surface=edg_surface_obj,
+        edg_dev_evaluator=edg_dev_eval_fn,
     )
     return coopt_report, captured_arm_rollouts, k_test
 
@@ -10437,6 +11400,7 @@ def run_pipeline_recipe(
     step_executor: Callable[..., PipelineResult] | None = None,
     strict_gate: bool = False,
     gpus: int | None = None,
+    export_mode: str | None = None,
 ) -> PipelineResult:
     """Execute a multi-step :class:`~actuator.recipes.stages.PipelineRecipe` in order.
 
@@ -10457,11 +11421,44 @@ def run_pipeline_recipe(
             dry_run=dry_run,
             verbose=verbose,
             new_run_id=new_run_id,
+            export_mode=export_mode,
         )
 
     target_root = Path(out_dir) if out_dir is not None else Path(loaded.report)
     planned_dir = target_root / new_run_id if new_run_id else target_root
     enabled_steps = list(loaded.enabled_steps())
+
+    # Preflight any triaxis step BEFORE Docker/Hub scans or earlier steps (hygiene/qualify/etc.)
+    # so unconfigured harness_enabled / enable_multi_harness_eval fails fast at zero spend.
+    if not dry_run:
+        from actuator.cli.launch import ensure_persistent_compile_caches
+
+        ensure_persistent_compile_caches()
+        for pre_step in enabled_steps:
+            if pre_step.kind != "triaxis":
+                continue
+            import shlex as _shlex
+
+            from actuator.harness.triaxis import (
+                SubprocessTriAxisRunner as _PreTriAxisRunner,
+                TriAxisConfig as _PreTriAxisConfig,
+            )
+
+            pre_cfg_dict: dict[str, Any] = {
+                k: v for k, v in pre_step.config.items() if k in _PreTriAxisConfig.model_fields
+            }
+            if "op_families" not in pre_cfg_dict and pre_step.config.get("target_families"):
+                pre_cfg_dict["op_families"] = tuple(pre_step.config["target_families"])
+            raw_pre_cmd = pre_step.config.get("eval_command")
+            if isinstance(raw_pre_cmd, str) and raw_pre_cmd.strip():
+                pre_cfg_dict["eval_command"] = tuple(_shlex.split(raw_pre_cmd))
+            elif isinstance(raw_pre_cmd, (list, tuple)) and raw_pre_cmd:
+                pre_cfg_dict["eval_command"] = tuple(str(x) for x in raw_pre_cmd)
+            pre_cfg_dict.setdefault("base_model", str(loaded.model or "placeholder"))
+            pre_cfg_dict.setdefault("output_dir", str(planned_dir / "steps" / pre_step.id))
+            pre_cfg_dict.setdefault("seed", int(loaded.run.seed))
+            pre_tri_cfg = _PreTriAxisConfig.from_dict(pre_cfg_dict)
+            _PreTriAxisRunner.from_config(pre_tri_cfg).preflight(pre_tri_cfg)
 
     # Pre-spend Docker runtime check on Linux BEFORE validate_document's Hub task scan,
     # credentials, dataset fetch, or vLLM boot (dry_run stays read-only).
@@ -10521,6 +11518,7 @@ def run_pipeline_recipe(
         loaded,
         processes=gpus,
         has_reflection_lm=has_refl_override,
+        export_mode=export_mode,
     )
     for warn in val_report.warnings:
         _say(verbose, f"advisory: {warn}")
@@ -10692,11 +11690,11 @@ def run_pipeline_recipe(
                             ),
                             default=64,
                         )
-                        vllm_gpu_idx = (
-                            (len(hw.gpu_memory_gib) - 1)
-                            if (has_shared_vllm_train and len(hw.gpu_memory_gib) >= 2)
-                            else None
-                        )
+                        # Leave gpu_index=None so managed_vllm_server selects the last visible
+                        # GPU by UUID (cards[-1][0]), guaranteeing exact parity with
+                        # run_training_step_with_launch's cards[:-1] partition even under a
+                        # pre-narrowed CUDA_VISIBLE_DEVICES or MIG/unknown-memory boards.
+                        vllm_gpu_idx: int | None = None
                         def _first_vllm_opt(key: str) -> Any:
                             for s in enabled_steps:
                                 if key in s.config and s.config[key] is not None:
@@ -10773,6 +11771,12 @@ def run_pipeline_recipe(
         run_dir = claim_run_dir(target_root, new_run_id=new_run_id, overwrite=overwrite)
         (run_dir / PHASES_FILE).write_text("", encoding="utf-8")
 
+        # Open ONE shared outer spend scope for the entire pipeline step loop so all nested
+        # training, harness, forge, and eval steps enforce a single unified cost cap.
+        pipeline_spend_ledger = stack.enter_context(
+            _pipeline_spend_scope(_pipeline_budget_proxy(loaded, enabled_steps), run_dir)
+        )
+
         started_all = time.perf_counter()
         step_results: list[StepExecutionResult] = []
         stage_records: list[StageRecord] = []
@@ -10843,6 +11847,8 @@ def run_pipeline_recipe(
         hygiene_report: Any | None = None
         split_obj: Any | None = None
         latest_adapter_path: Path | None = None
+        latest_model_artifact: tuple[Path, str] | None = None
+        latest_cartridge_path: Path | None = None
         latest_harness_patch: Any | None = None
         latest_verdict: Any | None = None
         latest_coopt_report: Any | None = None
@@ -12064,10 +13070,14 @@ def run_pipeline_recipe(
                     sft_body["training"] = sft_training
                 sft_body.setdefault("budget", {"epochs": 1})
                 sft_step = step.model_copy(update={"recipe": sft_body})
+                sft_init_adapter = _resolve_artifact_path(step, "adapter", "adapter")
                 compiled_sft = _compile_pipeline_step_recipe(
                     loaded,
                     sft_step,
                     parent_out=run_dir,
+                    init_adapter_path=(
+                        str(sft_init_adapter) if sft_init_adapter is not None else None
+                    ),
                 )
                 sub_res = _execute_training_step(
                     compiled_sft,
@@ -12086,6 +13096,9 @@ def run_pipeline_recipe(
                     artifacts[(step.id, art_kind)] = sub_res.artifact_path
                     if art_kind == "adapter":
                         latest_adapter_path = sub_res.artifact_path
+                        latest_model_artifact = (sub_res.artifact_path, "adapter")
+                    elif art_kind == "merged":
+                        latest_model_artifact = (sub_res.artifact_path, "merged")
                 elapsed = time.perf_counter() - step_t0
                 step_failed = sub_res.exit_code != EXIT_OK
                 _record_step_done(
@@ -12707,6 +13720,7 @@ def run_pipeline_recipe(
                     )
                     artifacts[(step.id, "adapter")] = adapter_out
                     latest_adapter_path = adapter_out
+                    latest_model_artifact = (adapter_out, "adapter")
                     trained_reasoning_by_step[step.id] = reasoning_setting(mlx_cfg.reasoning_effort)
                     elapsed = time.perf_counter() - step_t0
                     _record_step_done(
@@ -12802,17 +13816,34 @@ def run_pipeline_recipe(
                     gpus=gpus,
                     verbose=verbose,
                 )
-                art_kind: Any = (
-                    "adapter"
-                    if (compiled_recipe.lora is not None and compiled_recipe.export_mode == "adapter")
-                    else "merged"
-                )
+                if compiled_recipe.transform.kind == "cartridge":
+                    art_kind: Any = "cartridge_bundle"
+                elif compiled_recipe.lora is not None and compiled_recipe.export_mode == "adapter":
+                    art_kind = "adapter"
+                else:
+                    art_kind = "merged"
                 if sub_res.exit_code == EXIT_OK and sub_res.artifact_path is not None:
                     artifacts[(step.id, art_kind)] = sub_res.artifact_path
                     if art_kind == "adapter":
                         latest_adapter_path = sub_res.artifact_path
+                        latest_model_artifact = (sub_res.artifact_path, "adapter")
+                    elif art_kind == "merged":
+                        latest_model_artifact = (sub_res.artifact_path, "merged")
+                    elif art_kind == "cartridge_bundle":
+                        artifacts[(step.id, "bundle")] = sub_res.artifact_path
+                        latest_cartridge_path = sub_res.artifact_path
                 elapsed = time.perf_counter() - step_t0
                 step_failed = sub_res.exit_code != EXIT_OK
+                sub_training = (
+                    sub_res.receipt.get("training")
+                    if isinstance(sub_res.receipt, Mapping)
+                    else None
+                )
+                sub_steps_done = (
+                    sub_training.get("steps_completed")
+                    if isinstance(sub_training, Mapping)
+                    else None
+                )
                 _record_step_done(
                     step_idx,
                     StepExecutionResult(
@@ -12822,7 +13853,11 @@ def run_pipeline_recipe(
                         artifact_kind=art_kind,
                         artifact_path=sub_res.artifact_path,
                         receipt_path=sub_res.receipt_path,
-                        metrics={"verdict": sub_res.verdict, "exit_code": sub_res.exit_code},
+                        metrics={
+                            "verdict": sub_res.verdict,
+                            "exit_code": sub_res.exit_code,
+                            **({"steps_completed": sub_steps_done} if sub_steps_done is not None else {}),
+                        },
                         elapsed_s=elapsed,
                         error=(
                             f"Training step {step.id!r} exited with code {sub_res.exit_code}."
@@ -12931,19 +13966,23 @@ def run_pipeline_recipe(
                     reflection_api_base=reflection_api_base,
                 )
                 raw_billions = step.config.get("model_param_billions")
+                budget_key = (
+                    "rollout_budget"
+                    if step.config.get("rollout_budget") is not None
+                    else "max_rollout_calls"
+                )
                 r_cfg = RefineConfig(
                     engine=engine,
                     model_param_billions=float(raw_billions) if raw_billions is not None else None,
                     enable_gepa_merge=step.config.get("enable_merge"),
-                    max_rollout_calls=int(
-                        step.config.get("rollout_budget", step.config.get("max_rollout_calls", 120))
-                    ),
-                    max_reflection_calls=int(step.config.get("max_reflection_calls", 20)),
-                    max_wall_seconds=float(step.config.get("max_wall_seconds", 1800.0)),
-                    max_iterations=int(step.config.get("max_iterations", 6)),
-                    k_dev_attempts=int(step.config.get("k_dev_attempts", 3)),
-                    k_train_attempts=int(step.config.get("k_train_attempts", 1)),
-                    baseline_noise_repeats=int(step.config.get("baseline_noise_repeats", 2)),
+                    max_rollout_calls=_cfg_pos_int(step.config, budget_key, 120),
+                    max_reflection_calls=_cfg_pos_int(step.config, "max_reflection_calls", 20),
+                    max_wall_seconds=_cfg_pos_float(step.config, "max_wall_seconds", 1800.0),
+                    max_iterations=_cfg_pos_int(step.config, "max_iterations", 6),
+                    k_dev_attempts=_cfg_pos_int(step.config, "k_dev_attempts", 3),
+                    k_train_attempts=_cfg_pos_int(step.config, "k_train_attempts", 1),
+                    baseline_noise_repeats=_cfg_pos_int(step.config, "baseline_noise_repeats", 2),
+                    max_dev_tasks=_cfg_opt_pos_int(step.config, "max_dev_tasks"),
                     min_noise_floor=float(step.config.get("min_noise_floor", 0.0)),
                     skill_min_tokens=int(
                         step.config.get("skill_min_tokens", DEFAULT_SKILL_MIN_TOKENS)
@@ -12956,6 +13995,15 @@ def run_pipeline_recipe(
                     require_statistical_significance=bool(
                         step.config.get("require_statistical_significance", True)
                     ),
+                    require_execution_evidence=bool(
+                        step.config.get("require_execution_evidence", False)
+                    ),
+                    scheduler_mode=str(step.config.get("scheduler_mode") or "standard"),
+                    fork_branches=int(step.config.get("fork_branches", 2)),
+                    fork_checkpoints=tuple(
+                        float(x) for x in (step.config.get("fork_checkpoints") or (0.33, 0.66))
+                    ),
+                    blocks=_parse_coopt_blocks_config(step.config.get("blocks")),
                 )
                 target = _harness_targets_for(
                     step, split_in.dataset, reasoning_effort=pipeline_effort
@@ -13178,6 +14226,7 @@ def run_pipeline_recipe(
                 test_reads = max(test_reads, int(coopt_report.test_reads))
                 if coopt_report.adapter_path is not None:
                     latest_adapter_path = coopt_report.adapter_path
+                    latest_model_artifact = (coopt_report.adapter_path, "adapter")
                     artifacts[(step.id, "adapter")] = coopt_report.adapter_path
                 if coopt_report.harness_patch is not None:
                     latest_harness_patch = coopt_report.harness_patch
@@ -13208,6 +14257,100 @@ def run_pipeline_recipe(
                         "ok",
                         elapsed,
                         f"{coopt_report.cycles_completed} cycle(s), {coopt_report.stopped_reason}",
+                    )
+                )
+                continue
+
+            if step.kind == "soft_prompt_compose":
+                from actuator.compress.soft_prompt import (
+                    DEFAULT_MIN_REMAINING_CONTEXT,
+                    compose_soft_prompts,
+                )
+                from actuator.recipes.stages import parse_step_input_ref
+
+                preceding_step_ids = {s.id for s in enabled_steps[:step_idx]}
+                in_bundles: list[Path] = []
+                for key, ref in step.inputs.items():
+                    parsed_ref = parse_step_input_ref(ref, known_step_ids=preceding_step_ids)
+                    if parsed_ref is None:
+                        raise FlowError(
+                            f"Step {step.id!r} (soft_prompt_compose) has invalid input {key!r}: {ref!r}."
+                        )
+                    if parsed_ref[0] == "step":
+                        _, from_id, ref_art = parsed_ref
+                        norm_art = ref_art.lower().replace("-", "_") if ref_art else ""
+                        if norm_art and norm_art not in ("cartridge_bundle", "bundle"):
+                            raise FlowError(
+                                f"Step {step.id!r} (soft_prompt_compose) input {key!r} requests "
+                                f"artifact {ref_art!r} from step {from_id!r}, expected 'cartridge_bundle'."
+                            )
+                        resolved = (
+                            (artifacts.get((from_id, ref_art)) if ref_art else None)
+                            or artifacts.get((from_id, "cartridge_bundle"))
+                            or artifacts.get((from_id, "bundle"))
+                        )
+                        if resolved is None:
+                            raise FlowError(
+                                f"Step {step.id!r} (soft_prompt_compose) input {key!r} references "
+                                f"unresolved or non-cartridge step {from_id!r} "
+                                f"(artifact={ref_art or 'cartridge_bundle'!r})."
+                            )
+                        in_bundles.append(Path(resolved))
+                    else:
+                        in_bundles.append(Path(parsed_ref[1]))
+                raw_cfg_bundles = step.config.get("bundles")
+                if raw_cfg_bundles is not None:
+                    if isinstance(raw_cfg_bundles, (str, bytes)) or not isinstance(
+                        raw_cfg_bundles, Sequence
+                    ):
+                        raise FlowError(
+                            f"Step {step.id!r} (soft_prompt_compose) config.bundles must be a list of paths."
+                        )
+                    for p in raw_cfg_bundles:
+                        in_bundles.append(Path(str(p)).expanduser())
+                if len(in_bundles) < 2:
+                    raise FlowError(
+                        f"Step {step.id!r} (soft_prompt_compose) requires at least 2 input "
+                        f"cartridge bundles, got {len(in_bundles)}."
+                    )
+                out_bundle = step_dir / "cartridge_bundle"
+                summary = compose_soft_prompts(
+                    in_bundles,
+                    out_dir=out_bundle,
+                    max_model_len=step.config.get("max_model_len"),
+                    min_remaining_context=int(
+                        step.config.get("min_remaining_context", DEFAULT_MIN_REMAINING_CONTEXT)
+                    ),
+                    expected_base_model=step.config.get("expected_base_model"),
+                    expected_base_model_fingerprint=step.config.get(
+                        "expected_base_model_fingerprint"
+                    ),
+                    model_config=step.config.get("model_config"),
+                )
+                artifacts[(step.id, "cartridge_bundle")] = out_bundle
+                artifacts[(step.id, "bundle")] = out_bundle
+                latest_cartridge_path = out_bundle
+                objects[(step.id, "soft_prompt_compose")] = summary
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="cartridge_bundle",
+                        artifact_path=out_bundle,
+                        metrics=summary,
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"composed {len(in_bundles)} soft prompts ({summary['num_prefix_tokens']} tokens)",
                     )
                 )
                 continue
@@ -13382,6 +14525,7 @@ def run_pipeline_recipe(
                         allow_rslora_rescale=bool(step.config.get("allow_rslora_rescale", False)),
                     )
                 latest_adapter_path = out_adapter
+                latest_model_artifact = (out_adapter, "adapter")
                 artifacts[(step.id, "adapter")] = out_adapter
                 objects[(step.id, "composition_manifest")] = manifest
                 composed_reasoning = _adapter_inputs_reasoning(step)
@@ -13819,15 +14963,779 @@ def run_pipeline_recipe(
                 stage_records.append(StageRecord(step.id, "ok", elapsed, str(bundle_dir)))
                 continue
 
+            if step.kind == "forge":
+                action = str(step.config.get("action") or "run").strip().lower()
+                if action == "mine":
+                    from actuator.harness.pr_miner import (
+                        mine_git_history,
+                        mine_pr_export,
+                        mine_session_traces,
+                        write_mine_artifacts,
+                    )
+
+                    if step.config.get("pr_export"):
+                        mined = mine_pr_export(str(step.config["pr_export"]))
+                    elif step.config.get("traces"):
+                        mined = mine_session_traces(
+                            str(step.config["traces"]),
+                            trace_format=str(step.config.get("trace_format") or "auto"),
+                        )
+                    else:
+                        mined = mine_git_history(
+                            str(step.config.get("repo") or "."),
+                            max_commits=int(step.config.get("max_commits", 200)),
+                            branch=step.config.get("branch"),
+                            since=step.config.get("since"),
+                            include_all_commits=bool(step.config.get("include_all_commits", False)),
+                        )
+                    mine_out = step_dir / "mined"
+                    paths = write_mine_artifacts(mined, mine_out)
+                    artifacts[(step.id, "traces")] = paths.out_dir
+                    elapsed = time.perf_counter() - step_t0
+                    _record_step_done(
+                        step_idx,
+                        StepExecutionResult(
+                            step_id=step.id,
+                            kind=step.kind,
+                            status="ok",
+                            artifact_kind="traces",
+                            artifact_path=paths.out_dir,
+                            metrics=mined.to_summary_dict(),
+                            elapsed_s=elapsed,
+                        ),
+                        step_dir,
+                    )
+                    stage_records.append(StageRecord(step.id, "ok", elapsed, "forge:mine"))
+                    continue
+
+                import shlex
+
+                from actuator.harness.forge import (
+                    ForgeConfig,
+                    SubprocessForgeRunner,
+                    derive_splits_from_eval_env,
+                    run_forge,
+                )
+
+                raw_eval_cmd = step.config.get("eval_command")
+                eval_cmd: tuple[str, ...] | None = None
+                if isinstance(raw_eval_cmd, str) and raw_eval_cmd.strip():
+                    eval_cmd = tuple(shlex.split(raw_eval_cmd))
+                elif isinstance(raw_eval_cmd, (list, tuple)) and raw_eval_cmd:
+                    eval_cmd = tuple(str(x) for x in raw_eval_cmd)
+                raw_eval_env = step.config.get("eval_env")
+                eval_env: str | None = (
+                    str(raw_eval_env).strip()
+                    if isinstance(raw_eval_env, str) and raw_eval_env.strip()
+                    else None
+                )
+
+                forge_cfg_dict: dict[str, Any] = {
+                    k: v
+                    for k, v in step.config.items()
+                    if k in ForgeConfig.model_fields
+                }
+                if eval_cmd is not None and "eval_command" in ForgeConfig.model_fields:
+                    forge_cfg_dict["eval_command"] = list(eval_cmd)
+                if eval_env is not None and "eval_env" in ForgeConfig.model_fields:
+                    forge_cfg_dict["eval_env"] = eval_env
+                forge_cfg_dict.setdefault("base_model", str(loaded.model or ""))
+                forge_cfg_dict.setdefault("output_dir", str(step_dir))
+                forge_cfg_dict.setdefault("seed", int(loaded.run.seed))
+                split_in = _resolve_input(step, "qualified_split", "split")
+                use_upstream_split = split_in is not None
+                if use_upstream_split and eval_env and eval_env.startswith("env:"):
+                    from actuator.probes.envs import load_environment as _load_forge_env
+
+                    env_task_ids = {t.task_id for t in _load_forge_env(eval_env).tasks()}
+                    up_dev = list(getattr(split_in, "dev_ids", ()) or ())
+                    if not up_dev or not set(up_dev).issubset(env_task_ids):
+                        use_upstream_split = False
+                if use_upstream_split and split_in is not None:
+                    if hasattr(split_in, "train_ids") and not forge_cfg_dict.get("train_ids"):
+                        forge_cfg_dict["train_ids"] = list(split_in.train_ids)
+                    if hasattr(split_in, "dev_ids") and not forge_cfg_dict.get("confirmation_pool_ids"):
+                        forge_cfg_dict["confirmation_pool_ids"] = list(split_in.dev_ids)
+                    if hasattr(split_in, "test_ids") and not forge_cfg_dict.get("test_ids"):
+                        forge_cfg_dict["test_ids"] = list(split_in.test_ids)
+                if (
+                    not forge_cfg_dict.get("confirmation_pool_ids")
+                    and eval_env
+                    and eval_env.startswith("env:")
+                ):
+                    derived = derive_splits_from_eval_env(
+                        eval_env,
+                        max_generations=int(forge_cfg_dict.get("max_generations", 3)),
+                        requested_slice_size=int(forge_cfg_dict.get("confirmation_slice_size", 20)),
+                        gate_mode=str(forge_cfg_dict.get("gate_mode") or "disjoint_slices"),  # type: ignore[arg-type]
+                        alpha=float(forge_cfg_dict.get("alpha", 0.05)),
+                        outcome_type=str(forge_cfg_dict.get("outcome_type") or "binary"),  # type: ignore[arg-type]
+                        non_inferiority_margin=float(forge_cfg_dict.get("non_inferiority_margin", 0.0)),
+                        evaluate_final_test=bool(forge_cfg_dict.get("evaluate_final_test", True)),
+                    )
+                    forge_cfg_dict.setdefault("train_ids", list(derived["train_ids"]))
+                    forge_cfg_dict["confirmation_pool_ids"] = list(derived["confirmation_pool_ids"])
+                    forge_cfg_dict.setdefault("test_ids", list(derived["test_ids"]))
+                    merged_fmap = dict(derived["family_map"])
+                    merged_fmap.update(dict(forge_cfg_dict.get("family_map") or {}))
+                    forge_cfg_dict["family_map"] = merged_fmap
+                    forge_cfg_dict["confirmation_slice_size"] = int(derived["confirmation_slice_size"])
+                    forge_cfg_dict["max_generations"] = int(derived["max_generations"])
+
+                # Extract base recipe overrides cleanly whether step.recipe is a dict or Pydantic model.
+                recipe_overrides: dict[str, Any] = {}
+                if step.recipe is not None:
+                    if isinstance(step.recipe, Mapping):
+                        recipe_overrides = dict(step.recipe)
+                    elif hasattr(step.recipe, "model_dump"):
+                        recipe_overrides = dict(step.recipe.model_dump(mode="json", exclude_none=True))
+                if recipe_overrides and not forge_cfg_dict.get("base_recipe_overrides"):
+                    forge_cfg_dict["base_recipe_overrides"] = recipe_overrides
+                if "enable_thinking" not in forge_cfg_dict:
+                    raw_tr_settings = recipe_overrides.get("training")
+                    if isinstance(raw_tr_settings, Mapping) and raw_tr_settings.get("enable_thinking") is not None:
+                        forge_cfg_dict["enable_thinking"] = bool(raw_tr_settings["enable_thinking"])
+                harness_patch_in = (
+                    _resolve_artifact_path(step, "harness_patch", "harness_patch")
+                    or _resolve_artifact_path(step, "harness_patch")
+                )
+                if harness_patch_in is not None and not forge_cfg_dict.get("harness_patch_dir"):
+                    forge_cfg_dict["harness_patch_dir"] = str(harness_patch_in)
+
+                forge_cfg = ForgeConfig.from_dict(forge_cfg_dict)
+                mined_dir = (
+                    _resolve_artifact_path(step, "mined_data", "traces")
+                    or _resolve_artifact_path(step, "traces", "mined_data")
+                    or _resolve_artifact_path(step, "traces", "traces")
+                    or _resolve_artifact_path(step, "mined_data", "mined_data")
+                )
+                if mined_dir is None:
+                    for (_sid, art_kind), art_path in reversed(list(artifacts.items())):
+                        if art_kind in ("traces", "mined_data"):
+                            cand_dir = Path(art_path)
+                            if cand_dir.is_dir() and (
+                                (cand_dir / "sft.jsonl").is_file() or (cand_dir / "dpo.jsonl").is_file()
+                            ):
+                                mined_dir = cand_dir
+                                break
+                train_ds = step.config.get("train_dataset") or step.config.get("dataset")
+                dpo_ds = step.config.get("dpo_dataset")
+                if mined_dir is not None and mined_dir.is_dir():
+                    if not train_ds and (mined_dir / "sft.jsonl").is_file():
+                        train_ds = str(mined_dir / "sft.jsonl")
+                    if not dpo_ds and (mined_dir / "dpo.jsonl").is_file():
+                        dpo_ds = str(mined_dir / "dpo.jsonl")
+                if step.recipe is not None:
+                    tr_cfg = (
+                        step.recipe.get("transform")
+                        if isinstance(step.recipe, Mapping)
+                        else getattr(step.recipe, "transform", None)
+                    )
+                    raw_rds = (
+                        tr_cfg.get("dataset")
+                        if isinstance(tr_cfg, Mapping)
+                        else (getattr(tr_cfg, "dataset", None) if tr_cfg is not None else None)
+                    )
+                    tr_kind = (
+                        tr_cfg.get("kind")
+                        if isinstance(tr_cfg, Mapping)
+                        else (getattr(tr_cfg, "kind", None) if tr_cfg is not None else None)
+                    )
+                    if isinstance(raw_rds, str) and raw_rds.strip():
+                        if not train_ds:
+                            train_ds = raw_rds.strip()
+                        if not dpo_ds and tr_kind == "dpo":
+                            dpo_ds = raw_rds.strip()
+                runner_params = inspect.signature(SubprocessForgeRunner.__init__).parameters
+                runner_kwargs: dict[str, Any] = {
+                    "train_dataset": train_ds,
+                    "dpo_dataset": dpo_ds,
+                }
+                if eval_cmd is not None and "eval_command" in runner_params:
+                    runner_kwargs["eval_command"] = eval_cmd
+                if eval_env is not None and "eval_env" in runner_params:
+                    runner_kwargs["eval_env"] = eval_env
+                if "outcome_type" in runner_params:
+                    runner_kwargs["outcome_type"] = forge_cfg.outcome_type
+                if "seed" in runner_params:
+                    runner_kwargs["seed"] = forge_cfg.seed
+                if "enable_thinking" in runner_params:
+                    runner_kwargs["enable_thinking"] = forge_cfg.enable_thinking
+                if "base_recipe_overrides" in runner_params:
+                    runner_kwargs["base_recipe_overrides"] = forge_cfg.base_recipe_overrides
+                if "harness_patch_dir" in runner_params and forge_cfg.harness_patch_dir:
+                    runner_kwargs["harness_patch_dir"] = forge_cfg.harness_patch_dir
+                from types import SimpleNamespace as _ForgeNS
+
+                forge_budget_target = (
+                    _ForgeNS(
+                        budget=_ForgeNS(
+                            max_cost_usd=step.config.get("max_cost_usd"),
+                            gpu_hourly_usd=step.config.get("gpu_hourly_usd"),
+                        )
+                    )
+                    if (
+                        step.config.get("max_cost_usd") is not None
+                        or step.config.get("gpu_hourly_usd") is not None
+                    )
+                    else None
+                )
+                with _pipeline_spend_scope(forge_budget_target, step_dir):
+                    forge_res = run_forge(
+                        forge_cfg,
+                        runner=SubprocessForgeRunner(**runner_kwargs),
+                    )
+                forge_failed = not bool(getattr(forge_res, "overall_promoted", False))
+                champ_path = Path(forge_res.lineage.current_champion)
+                if not forge_failed and champ_path.exists():
+                    artifacts[(step.id, "adapter")] = champ_path
+                    latest_adapter_path = champ_path
+                    latest_model_artifact = (champ_path, "adapter")
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="failed" if forge_failed else "ok",
+                        artifact_kind="adapter",
+                        artifact_path=champ_path if champ_path.exists() else step_dir,
+                        metrics=forge_res.to_dict(),
+                        elapsed_s=elapsed,
+                        error=(
+                            f"Forge step {step.id!r} did not promote a verified champion "
+                            f"(overall_promoted=False, stopped_reason={forge_res.stopped_reason!r})."
+                            if forge_failed
+                            else None
+                        ),
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "failed" if forge_failed else "ok",
+                        elapsed,
+                        forge_res.stopped_reason,
+                    )
+                )
+                if forge_failed:
+                    for rem_idx in range(step_idx + 1, len(enabled_steps)):
+                        rem = enabled_steps[rem_idx]
+                        rem_dir = run_dir / "steps" / rem.id
+                        rem_dir.mkdir(parents=True, exist_ok=True)
+                        _record_step_done(
+                            rem_idx,
+                            StepExecutionResult(
+                                step_id=rem.id,
+                                kind=rem.kind,
+                                status="skipped",
+                                error=f"Skipped because prior step {step.id!r} failed.",
+                            ),
+                            rem_dir,
+                        )
+                        stage_records.append(
+                            StageRecord(rem.id, "skipped", 0.0, f"skipped after {step.id} failed")
+                        )
+                    break
+                continue
+
+            if step.kind == "kernel_opt":
+                import argparse
+
+                from actuator.kernels.cli import run_kernel_opt_cli
+
+                raw_k_action = str(step.config.get("action") or "").strip().lower()
+                cand = step.config.get("candidate")
+                op_fam = step.config.get("op_family") or (
+                    step.config["target_families"][0]
+                    if isinstance(step.config.get("target_families"), (list, tuple))
+                    and step.config["target_families"]
+                    else None
+                )
+                raw_families = step.config.get("families")
+                if raw_families is None and isinstance(step.config.get("target_families"), (list, tuple)):
+                    raw_families = ",".join(str(x) for x in step.config["target_families"] if str(x).strip())
+                elif isinstance(raw_families, (list, tuple)):
+                    raw_families = ",".join(str(x) for x in raw_families if str(x).strip())
+
+                if raw_k_action == "optimize" or (not raw_k_action and cand and op_fam):
+                    k_args = argparse.Namespace(
+                        kernel_opt_action="optimize",
+                        op_family=str(op_fam or ""),
+                        candidate=str(cand or ""),
+                        model_sha=str(step.config.get("model_sha") or "default"),
+                        gpu_arch=str(step.config.get("gpu_arch") or "sm_90"),
+                        driver_ver=str(step.config.get("driver_ver") or "unknown"),
+                        out=str(step_dir),
+                        max_seconds=float(step.config.get("max_seconds", 60.0)),
+                        isolation=str(step.config.get("isolation") or "subprocess_local"),
+                        backend=str(step.config.get("backend") or "python_array"),
+                        negative_control=bool(step.config.get("negative_control", False)),
+                        parity_receipt=step.config.get("parity_receipt"),
+                    )
+                elif raw_k_action == "bench" or (
+                    not raw_k_action
+                    and (step.config.get("candidates_dir") or step.config.get("list_tasks"))
+                ):
+                    k_args = argparse.Namespace(
+                        kernel_opt_action="bench",
+                        families=raw_families or None,
+                        list_tasks=bool(step.config.get("list_tasks", False)),
+                        candidates_dir=step.config.get("candidates_dir"),
+                        isolation=str(step.config.get("isolation") or "subprocess_local"),
+                        backend=str(step.config.get("backend") or "python_array"),
+                        quick=bool(step.config.get("quick", False)),
+                        out=str(step_dir / "bench.json"),
+                    )
+                else:
+                    raw_roof = step.config.get("roofline")
+                    k_args = argparse.Namespace(
+                        kernel_opt_action="profile",
+                        model=str(step.config.get("model") or loaded.model or ""),
+                        proxy_log=step.config.get("proxy_log"),
+                        events_json=step.config.get("events_json"),
+                        hidden_size=int(step.config.get("hidden_size", 4096)),
+                        num_heads=int(step.config.get("num_heads", 32)),
+                        head_dim=int(step.config.get("head_dim", 128)),
+                        roofline=(
+                            bool(raw_roof.get("measure_d2d", False))
+                            if isinstance(raw_roof, Mapping)
+                            else bool(raw_roof)
+                        ),
+                        device=int(step.config.get("device", 0)),
+                        out=str(step_dir / "profile.json"),
+                    )
+                rc = run_kernel_opt_cli(k_args)
+                elapsed = time.perf_counter() - step_t0
+                step_failed = rc != 0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="failed" if step_failed else "ok",
+                        artifact_path=step_dir,
+                        metrics={"exit_code": rc, "action": k_args.kernel_opt_action},
+                        elapsed_s=elapsed,
+                        error=(
+                            f"Kernel optimization step {step.id!r} exited with code {rc}."
+                            if step_failed
+                            else None
+                        ),
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(step.id, "failed" if step_failed else "ok", elapsed, "kernel_opt")
+                )
+                if step_failed:
+                    for rem_idx in range(step_idx + 1, len(enabled_steps)):
+                        rem = enabled_steps[rem_idx]
+                        rem_dir = run_dir / "steps" / rem.id
+                        rem_dir.mkdir(parents=True, exist_ok=True)
+                        _record_step_done(
+                            rem_idx,
+                            StepExecutionResult(
+                                step_id=rem.id,
+                                kind=rem.kind,
+                                status="skipped",
+                                error=f"Skipped because prior step {step.id!r} failed.",
+                            ),
+                            rem_dir,
+                            emit_phase=False,
+                        )
+                        stage_records.append(
+                            StageRecord(rem.id, "skipped", 0.0, f"skipped after {step.id} failed")
+                        )
+                    break
+                continue
+
+            if step.kind == "triaxis":
+                import shlex
+
+                from actuator.harness.forge import derive_splits_from_eval_env
+                from actuator.harness.triaxis import (
+                    SubprocessTriAxisRunner,
+                    TriAxisConfig,
+                    run_triaxis_coopt,
+                )
+
+                raw_eval_cmd = step.config.get("eval_command")
+                eval_cmd_t: tuple[str, ...] | None = None
+                if isinstance(raw_eval_cmd, str) and raw_eval_cmd.strip():
+                    eval_cmd_t = tuple(shlex.split(raw_eval_cmd))
+                elif isinstance(raw_eval_cmd, (list, tuple)) and raw_eval_cmd:
+                    eval_cmd_t = tuple(str(x) for x in raw_eval_cmd)
+                raw_eval_env_t = step.config.get("eval_env")
+                eval_env_t: str | None = (
+                    str(raw_eval_env_t).strip()
+                    if isinstance(raw_eval_env_t, str) and raw_eval_env_t.strip()
+                    else None
+                )
+
+                tri_cfg_dict: dict[str, Any] = {
+                    k: v for k, v in step.config.items() if k in TriAxisConfig.model_fields
+                }
+                if "op_families" not in tri_cfg_dict and step.config.get("target_families"):
+                    tri_cfg_dict["op_families"] = tuple(step.config["target_families"])
+                if eval_cmd_t is not None:
+                    tri_cfg_dict["eval_command"] = eval_cmd_t
+                if eval_env_t is not None:
+                    tri_cfg_dict["eval_env"] = eval_env_t
+                tri_cfg_dict.setdefault("base_model", str(loaded.model or ""))
+                tri_cfg_dict.setdefault("output_dir", str(step_dir))
+                tri_cfg_dict.setdefault("seed", int(loaded.run.seed))
+
+                split_in_t = _resolve_input(step, "qualified_split", "split")
+                use_up_split = split_in_t is not None
+                if use_up_split and eval_env_t and eval_env_t.startswith("env:"):
+                    from actuator.probes.envs import load_environment as _load_tri_env
+
+                    env_tids = {t.task_id for t in _load_tri_env(eval_env_t).tasks()}
+                    up_dev_t = list(getattr(split_in_t, "dev_ids", ()) or ())
+                    if not up_dev_t or not set(up_dev_t).issubset(env_tids):
+                        use_up_split = False
+                if use_up_split and split_in_t is not None:
+                    if hasattr(split_in_t, "train_ids") and not tri_cfg_dict.get("train_ids"):
+                        tri_cfg_dict["train_ids"] = list(split_in_t.train_ids)
+                    if hasattr(split_in_t, "dev_ids") and not tri_cfg_dict.get("confirmation_pool_ids"):
+                        tri_cfg_dict["confirmation_pool_ids"] = list(split_in_t.dev_ids)
+                    if hasattr(split_in_t, "test_ids") and not tri_cfg_dict.get("test_ids"):
+                        tri_cfg_dict["test_ids"] = list(split_in_t.test_ids)
+                if (
+                    not tri_cfg_dict.get("confirmation_pool_ids")
+                    and eval_env_t
+                    and eval_env_t.startswith("env:")
+                ):
+                    derived_t = derive_splits_from_eval_env(
+                        eval_env_t,
+                        max_generations=int(tri_cfg_dict.get("max_cycles", 2)),
+                        requested_slice_size=int(tri_cfg_dict.get("confirmation_slice_size", 10)),
+                        gate_mode=str(tri_cfg_dict.get("gate_mode") or "disjoint_slices"),  # type: ignore[arg-type]
+                        alpha=float(tri_cfg_dict.get("alpha", 0.05)),
+                        outcome_type=str(tri_cfg_dict.get("outcome_type") or "binary"),  # type: ignore[arg-type]
+                        evaluate_final_test=True,
+                    )
+                    tri_cfg_dict.setdefault("train_ids", list(derived_t["train_ids"]))
+                    tri_cfg_dict["confirmation_pool_ids"] = list(derived_t["confirmation_pool_ids"])
+                    tri_cfg_dict.setdefault("test_ids", list(derived_t["test_ids"]))
+                    merged_fmap_t = dict(derived_t["family_map"])
+                    merged_fmap_t.update(dict(tri_cfg_dict.get("family_map") or {}))
+                    tri_cfg_dict["family_map"] = merged_fmap_t
+                    tri_cfg_dict["confirmation_slice_size"] = int(derived_t["confirmation_slice_size"])
+                    tri_cfg_dict["max_cycles"] = int(derived_t["max_generations"])
+
+                tri_recipe_overrides: dict[str, Any] = {}
+                if step.recipe is not None:
+                    if isinstance(step.recipe, Mapping):
+                        tri_recipe_overrides = dict(step.recipe)
+                    elif hasattr(step.recipe, "model_dump"):
+                        tri_recipe_overrides = dict(
+                            step.recipe.model_dump(mode="json", exclude_none=True)
+                        )
+                if tri_recipe_overrides and not tri_cfg_dict.get("base_recipe_overrides"):
+                    tri_cfg_dict["base_recipe_overrides"] = tri_recipe_overrides
+                if "enable_thinking" not in tri_cfg_dict:
+                    raw_tri_tr = tri_recipe_overrides.get("training")
+                    if isinstance(raw_tri_tr, Mapping) and raw_tri_tr.get("enable_thinking") is not None:
+                        tri_cfg_dict["enable_thinking"] = bool(raw_tri_tr["enable_thinking"])
+                if not tri_cfg_dict.get("train_dataset") and step.config.get("dataset"):
+                    tri_cfg_dict["train_dataset"] = str(step.config["dataset"])
+                if tri_recipe_overrides:
+                    tr_sub = tri_recipe_overrides.get("transform")
+                    if isinstance(tr_sub, Mapping) and tr_sub.get("dataset"):
+                        tri_cfg_dict.setdefault("train_dataset", str(tr_sub["dataset"]))
+                        if tr_sub.get("kind") == "dpo":
+                            tri_cfg_dict.setdefault("dpo_dataset", str(tr_sub["dataset"]))
+
+                tri_cfg = TriAxisConfig.from_dict(tri_cfg_dict)
+                tri_runner = SubprocessTriAxisRunner.from_config(tri_cfg)
+                tri_res = run_triaxis_coopt(
+                    tri_cfg,
+                    runner=tri_runner,
+                    spend_ledger=pipeline_spend_ledger,
+                )
+                tri_failed = not bool(tri_res.certified)
+                tri_champ_path = Path(tri_res.champion_model)
+                if not tri_failed and tri_champ_path.exists():
+                    artifacts[(step.id, "adapter")] = tri_champ_path
+                    latest_adapter_path = tri_champ_path
+                    latest_model_artifact = (tri_champ_path, "adapter")
+                if tri_res.champion_harness:
+                    h_path = Path(tri_res.champion_harness)
+                    if h_path.exists():
+                        artifacts[(step.id, "harness_patch")] = h_path
+                test_reads = max(test_reads, int(tri_res.test_reads))
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="failed" if tri_failed else "ok",
+                        artifact_kind="adapter",
+                        artifact_path=tri_champ_path if tri_champ_path.exists() else step_dir,
+                        metrics=tri_res.to_dict(),
+                        elapsed_s=elapsed,
+                        error=(
+                            f"Tri-axis step {step.id!r} was not certified "
+                            f"(failures={list(tri_res.certification_failures)})."
+                            if tri_failed
+                            else None
+                        ),
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "failed" if tri_failed else "ok",
+                        elapsed,
+                        tri_res.stopped_reason,
+                    )
+                )
+                if tri_failed:
+                    for rem_idx in range(step_idx + 1, len(enabled_steps)):
+                        rem = enabled_steps[rem_idx]
+                        rem_dir = run_dir / "steps" / rem.id
+                        rem_dir.mkdir(parents=True, exist_ok=True)
+                        _record_step_done(
+                            rem_idx,
+                            StepExecutionResult(
+                                step_id=rem.id,
+                                kind=rem.kind,
+                                status="skipped",
+                                error=f"Skipped because prior step {step.id!r} failed.",
+                            ),
+                            rem_dir,
+                            emit_phase=False,
+                        )
+                        stage_records.append(
+                            StageRecord(rem.id, "skipped", 0.0, f"skipped after {step.id} failed")
+                        )
+                    break
+                continue
+
             if step.kind in ("export", "merge_base", "mergekit", "eval_heldout"):
                 elapsed = time.perf_counter() - step_t0
                 if step.kind == "export":
-                    src_art = latest_adapter_path
+                    from actuator.adapters.specialist.cartridge import (
+                        CARTRIDGE_CONFIG_FILENAME,
+                        CARTRIDGE_WEIGHTS_FILENAME,
+                        unsupported_cartridge_export_targets,
+                        verify_cartridge_bundle,
+                    )
+
+                    def _is_cartridge_dir(cand: Path) -> bool:
+                        return cand.is_dir() and (
+                            (cand / CARTRIDGE_CONFIG_FILENAME).is_file()
+                            or (cand / CARTRIDGE_WEIGHTS_FILENAME).is_file()
+                        )
+
+                    def _infer_literal_artifact_kind(cand: Path) -> str:
+                        if _is_cartridge_dir(cand):
+                            return "cartridge_bundle"
+                        if cand.is_dir():
+                            if (cand / "adapter_config.json").is_file():
+                                return "adapter"
+                            if (cand / "config.json").is_file():
+                                return "merged"
+                            if (cand / "bundle_manifest.json").is_file():
+                                return "bundle"
+                            return "adapter"
+                        if cand.suffix.lower() == ".gguf":
+                            return "gguf"
+                        return "merged"
+
+                    from actuator.recipes.stages import parse_step_input_ref
+
+                    preceding_export_ids = {s.id for s in enabled_steps[:step_idx]}
+                    cart_in: Path | None = None
+                    explicit_non_cart_path: Path | None = None
+                    resolved_kind: str | None = None
+                    had_explicit_input = False
+
+                    for in_key, ref in step.inputs.items():
+                        had_explicit_input = True
+                        parsed_exp = parse_step_input_ref(ref, known_step_ids=preceding_export_ids)
+                        if parsed_exp is None:
+                            raise FlowError(
+                                f"Step {step.id!r} (export) has invalid input {in_key!r}: {ref!r}."
+                            )
+                        if parsed_exp[0] == "step":
+                            _, from_id, ref_art = parsed_exp
+                            norm_art = ref_art.lower().replace("-", "_") if ref_art else ""
+                            resolved_c = artifacts.get((from_id, ref_art)) if ref_art else None
+                            ref_kind = ref_art
+                            if resolved_c is None and (not norm_art or norm_art in ("cartridge_bundle", "bundle")):
+                                resolved_c = artifacts.get(
+                                    (from_id, "cartridge_bundle")
+                                ) or artifacts.get((from_id, "bundle"))
+                                if resolved_c is not None:
+                                    ref_kind = "cartridge_bundle"
+                            if resolved_c is None and not norm_art:
+                                for cand_k in ("adapter", "merged", "gguf", "mlx", "bundle"):
+                                    if (from_id, cand_k) in artifacts:
+                                        resolved_c = artifacts[(from_id, cand_k)]
+                                        ref_kind = cand_k
+                                        break
+                            if resolved_c is None:
+                                raise FlowError(
+                                    f"Step {step.id!r} (export) input {in_key!r} references "
+                                    f"unresolved or disabled step {from_id!r} "
+                                    f"(artifact={ref_art!r})."
+                                )
+                            resolved_path = Path(resolved_c)
+                            if not resolved_path.exists():
+                                raise FlowError(
+                                    f"Step {step.id!r} (export) input {in_key!r} resolved to "
+                                    f"missing path {resolved_path}."
+                                )
+                            if (
+                                norm_art in ("cartridge_bundle", "bundle")
+                                or (from_id, "cartridge_bundle") in artifacts
+                                or _is_cartridge_dir(resolved_path)
+                            ):
+                                cart_in = resolved_path
+                                resolved_kind = "cartridge_bundle"
+                            else:
+                                explicit_non_cart_path = resolved_path
+                                resolved_kind = ref_kind
+                            break
+                        lit_path = Path(parsed_exp[1])
+                        if not lit_path.exists():
+                            raise FlowError(
+                                f"Step {step.id!r} (export) input {in_key!r} path does not "
+                                f"exist: {lit_path}."
+                            )
+                        if _is_cartridge_dir(lit_path) or in_key.strip().lower() in (
+                            "cartridge",
+                            "cartridge_bundle",
+                            "bundle",
+                        ):
+                            cart_in = lit_path
+                            resolved_kind = "cartridge_bundle"
+                        else:
+                            explicit_non_cart_path = lit_path
+                            resolved_kind = _infer_literal_artifact_kind(lit_path)
+                        break
+
+                    if not had_explicit_input:
+                        raw_cfg_in = step.config.get("bundle") or step.config.get("input")
+                        if raw_cfg_in is not None:
+                            had_explicit_input = True
+                            cfg_path = Path(str(raw_cfg_in)).expanduser()
+                            if not cfg_path.exists():
+                                raise FlowError(
+                                    f"Step {step.id!r} (export) configured input path does not "
+                                    f"exist: {cfg_path}."
+                                )
+                            if _is_cartridge_dir(cfg_path) or step.config.get("bundle") is not None:
+                                cart_in = cfg_path
+                                resolved_kind = "cartridge_bundle"
+                            else:
+                                explicit_non_cart_path = cfg_path
+                                resolved_kind = _infer_literal_artifact_kind(cfg_path)
+                        elif latest_model_artifact is None and latest_adapter_path is None and latest_cartridge_path is not None:
+                            cart_in = latest_cartridge_path
+                            resolved_kind = "cartridge_bundle"
+
+                    if cart_in is not None:
+                        rec_map_exp = step.recipe if isinstance(step.recipe, Mapping) else {}
+                        rec_exp = (
+                            rec_map_exp.get("export")
+                            if isinstance(rec_map_exp.get("export"), Mapping)
+                            else {}
+                        )
+                        cfg_exp = (
+                            step.config.get("export")
+                            if isinstance(step.config.get("export"), Mapping)
+                            else {}
+                        )
+                        exp_ollama = bool(
+                            step.config.get("ollama")
+                            or cfg_exp.get("ollama")
+                            or rec_exp.get("ollama")
+                        )
+                        bad_exp_targets = unsupported_cartridge_export_targets(
+                            step.config.get("format"),
+                            step.config.get("export_format"),
+                            step.config.get("export_mode"),
+                            cfg_exp.get("format"),
+                            cfg_exp.get("export_format"),
+                            cfg_exp.get("export_mode"),
+                            rec_exp.get("format"),
+                            rec_exp.get("export_format"),
+                            rec_map_exp.get("export_mode"),
+                            ollama=exp_ollama,
+                        )
+                        if bad_exp_targets:
+                            bad_tgt = bad_exp_targets[0]
+                            raise ActuatorRefusal(
+                                f"Step {step.id!r} (export) cannot export a soft-prompt cartridge "
+                                f"bundle to {bad_tgt!r}; soft-prompt cartridges support Hugging Face "
+                                "inputs_embeds serving only (`bundle` / `cartridge_bundle` / `passthrough`).",
+                                code="cartridge_unsupported_target",
+                                facts={"step_id": step.id, "format": bad_tgt, "formats": bad_exp_targets},
+                            )
+                        if not cart_in.is_dir():
+                            raise FlowError(
+                                f"Step {step.id!r} (export) cartridge input is not a directory: {cart_in}."
+                            )
+                        verify_cartridge_bundle(cart_in)
+                        dst = step_dir / "cartridge_bundle"
+                        if cart_in.resolve() != dst.resolve():
+                            if dst.exists():
+                                shutil.rmtree(dst)
+                            shutil.copytree(cart_in, dst)
+                        verify_cartridge_bundle(dst)
+                        artifacts[(step.id, "cartridge_bundle")] = dst
+                        artifacts[(step.id, "bundle")] = dst
+                        latest_cartridge_path = dst
+                        _record_step_done(
+                            step_idx,
+                            StepExecutionResult(
+                                step_id=step.id,
+                                kind=step.kind,
+                                status="ok",
+                                artifact_kind="cartridge_bundle",
+                                artifact_path=dst,
+                                elapsed_s=elapsed,
+                            ),
+                            step_dir,
+                        )
+                        stage_records.append(StageRecord(step.id, "ok", elapsed, step.kind))
+                        continue
+
+                    if explicit_non_cart_path is not None:
+                        src_art: Path | None = explicit_non_cart_path
+                        src_kind: str = resolved_kind or _infer_literal_artifact_kind(
+                            explicit_non_cart_path
+                        )
+                    elif latest_model_artifact is not None:
+                        src_art, src_kind = latest_model_artifact
+                    elif latest_adapter_path is not None:
+                        src_art, src_kind = latest_adapter_path, "adapter"
+                    else:
+                        src_art, src_kind = None, "adapter"
+                    if src_art is None or not src_art.exists():
+                        raise FlowError(
+                            f"Step {step.id!r} (export) has no resolved input artifact to export."
+                        )
                     dst = step_dir / "export"
-                    if src_art is not None and src_art.is_dir():
+                    if src_art.is_dir():
                         shutil.copytree(src_art, dst, dirs_exist_ok=True)
-                    art_k: Any = "adapter" if dst.is_dir() else "merged"
-                    artifacts[(step.id, art_k)] = dst if dst.exists() else None
+                    else:
+                        dst.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_art, dst / src_art.name)
+                    art_k: Any = src_kind
+                    artifacts[(step.id, art_k)] = dst
+                    if art_k == "adapter":
+                        latest_adapter_path = dst
+                        latest_model_artifact = (dst, "adapter")
+                    elif art_k == "merged":
+                        latest_model_artifact = (dst, "merged")
                     _record_step_done(
                         step_idx,
                         StepExecutionResult(
@@ -13835,7 +15743,7 @@ def run_pipeline_recipe(
                             kind=step.kind,
                             status="ok",
                             artifact_kind=art_k,
-                            artifact_path=dst if dst.exists() else None,
+                            artifact_path=dst,
                             elapsed_s=elapsed,
                         ),
                         step_dir,
@@ -13878,6 +15786,8 @@ def run_pipeline_recipe(
             harness_runtime=_harness_runtime_record(loaded, harnesses_used, bridges_used),
             company_brain=company_brain_provenance if has_company_brain_provenance else None,
         )
+        if pipeline_spend_ledger is not None:
+            receipt_doc["spend"] = pipeline_spend_ledger.snapshot()
         receipt_path = write_receipt(run_dir, receipt_doc)
         if promoted_artifact is not None and (promoted_artifact / "bundle_manifest.json").is_file():
             _attach_receipt_to_bundle(promoted_artifact, receipt_path)

@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import json
 import math
 import os
@@ -37,6 +38,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from actuator.audit.spend import (
+    SpendError,
+    SpendLedger,
+    active_spend_ledger,
+)
 from actuator.eval.providers import (
     ParsedProvider,
     complete_text_with_usage,
@@ -585,6 +591,27 @@ def _stdlib_post_json(
 TransportFn = Callable[[str, Mapping[str, Any], Mapping[str, str], float], dict[str, Any]]
 
 
+def _estimate_payload_input_tokens(payload: Mapping[str, Any]) -> int:
+    """Conservative upper-bound input token estimate for pre-call spend reservation."""
+    messages = payload.get("messages") or ()
+    total_chars = 0
+    for msg in messages:
+        if isinstance(msg, Mapping):
+            total_chars += len(str(msg.get("content") or ""))
+    return max(1, math.ceil(total_chars / 3.0)) + 32
+
+
+def _response_text_len(response: Mapping[str, Any]) -> int:
+    choices = response.get("choices") or ()
+    if choices and isinstance(choices[0], Mapping):
+        msg = choices[0].get("message")
+        if isinstance(msg, Mapping):
+            return len(str(msg.get("content") or ""))
+        if "text" in choices[0]:
+            return len(str(choices[0].get("text") or ""))
+    return 0
+
+
 class LLMJudge:
     """Async batched OpenAI-compatible LLM-as-a-judge grader with retries and accounting."""
 
@@ -593,17 +620,28 @@ class LLMJudge:
         config: JudgeConfig,
         *,
         transport: TransportFn | None = None,
+        spend_ledger: SpendLedger | None = None,
     ) -> None:
         require_capability(
             config.raw_spec or config.model, "rubric_facts", context="rubric/reward judging"
         )
         self.config = config
         self._transport: TransportFn = transport or _stdlib_post_json
+        self._spend_ledger = spend_ledger
         self.accounting = JudgeAccounting()
 
     @classmethod
-    def from_spec(cls, spec: str, *, transport: TransportFn | None = None) -> LLMJudge:
-        return cls(parse_judge_spec(spec), transport=transport)
+    def from_spec(
+        cls,
+        spec: str,
+        *,
+        transport: TransportFn | None = None,
+        spend_ledger: SpendLedger | None = None,
+    ) -> LLMJudge:
+        return cls(parse_judge_spec(spec), transport=transport, spend_ledger=spend_ledger)
+
+    def _resolve_spend_ledger(self) -> SpendLedger | None:
+        return self._spend_ledger if self._spend_ledger is not None else active_spend_ledger()
 
     def build_messages(
         self,
@@ -675,7 +713,67 @@ class LLMJudge:
             estimated_cost_usd=cost,
         )
 
-    def _call_with_retries_sync(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    def _call_with_retries_sync(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ledger: SpendLedger | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        active_ledger = ledger if ledger is not None else self._resolve_spend_ledger()
+        reservation = None
+        est_in = _estimate_payload_input_tokens(payload)
+        if active_ledger is not None:
+            est_out = max(1, int(payload.get("max_tokens") or self.config.max_tokens))
+            in_rate = (
+                self.config.prompt_cost_per_million
+                if self.config.prompt_cost_per_million > 0.0
+                else None
+            )
+            out_rate = (
+                self.config.completion_cost_per_million
+                if self.config.completion_cost_per_million > 0.0
+                else None
+            )
+            if in_rate is not None and out_rate is None:
+                out_rate = 0.0
+            elif out_rate is not None and in_rate is None:
+                in_rate = 0.0
+            reservation = active_ledger.reserve(
+                self.config.raw_spec or self.config.model,
+                max_input_tokens=est_in,
+                max_output_tokens=est_out,
+                is_local=self.config.provider_kind in ("ollama", "vllm", "cli"),
+                base_url=self.config.resolved_base_url(),
+                input_per_1m_usd=in_rate,
+                output_per_1m_usd=out_rate,
+            )
+
+        try:
+            response, retries = self._dispatch_call_sync(payload)
+        except Exception:
+            if active_ledger is not None and reservation is not None:
+                active_ledger.release(reservation)
+            raise
+
+        if active_ledger is not None and reservation is not None:
+            raw_usage = response.get("usage")
+            if isinstance(raw_usage, Mapping) and (
+                raw_usage.get("prompt_tokens") is not None
+                or raw_usage.get("completion_tokens") is not None
+            ):
+                act_in = int(raw_usage.get("prompt_tokens") or 0)
+                act_out = int(raw_usage.get("completion_tokens") or 0)
+            else:
+                act_in = est_in
+                act_out = max(1, math.ceil(_response_text_len(response) / 3.0))
+            active_ledger.settle(
+                reservation,
+                actual_input_tokens=act_in,
+                actual_output_tokens=act_out,
+            )
+        return response, retries
+
+    def _dispatch_call_sync(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
         if self.config.provider_kind in ("cli", "anthropic") and self._transport is _stdlib_post_json:
             messages = payload.get("messages") or ()
             system_parts = [
@@ -754,8 +852,13 @@ class LLMJudge:
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
+        ledger = self._resolve_spend_ledger()
         try:
-            response, retries = await asyncio.to_thread(self._call_with_retries_sync, payload)
+            response, retries = await asyncio.to_thread(
+                self._call_with_retries_sync, payload, ledger=ledger
+            )
+        except SpendError:
+            raise
         except Exception as exc:  # noqa: BLE001
             usage = JudgeUsage()
             self.accounting.record(usage=usage, ok=False, retries=self.config.max_retries)
@@ -834,8 +937,9 @@ class LLMJudge:
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(coro)
+        ctx = contextvars.copy_context()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
+            return pool.submit(ctx.run, asyncio.run, coro).result()
 
     def as_reward_func(self) -> Callable[..., list[float | None]]:
         """Build a TRL-compatible reward callable backed by this :class:`LLMJudge`."""
@@ -873,7 +977,12 @@ class LLMJudge:
         return reward
 
 
-def judge_reward(spec: str, *, transport: TransportFn | None = None) -> Callable[..., list[float | None]]:
+def judge_reward(
+    spec: str,
+    *,
+    transport: TransportFn | None = None,
+    spend_ledger: SpendLedger | None = None,
+) -> Callable[..., list[float | None]]:
     """Construct a TRL-compatible LLM-as-a-judge reward function from ``judge:<spec>``.
 
     Intercepts ``judge:group:<spec>`` and delegates to :func:`actuator.probes.group_judge.group_judge_reward`.
@@ -881,5 +990,7 @@ def judge_reward(spec: str, *, transport: TransportFn | None = None) -> Callable
     if spec.strip().startswith("judge:group:"):
         from actuator.probes.group_judge import group_judge_reward
 
-        return group_judge_reward(spec, transport=transport)
-    return LLMJudge.from_spec(spec, transport=transport).as_reward_func()
+        return group_judge_reward(spec, transport=transport, spend_ledger=spend_ledger)
+    return LLMJudge.from_spec(
+        spec, transport=transport, spend_ledger=spend_ledger
+    ).as_reward_func()

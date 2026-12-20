@@ -773,6 +773,12 @@ def _sink_flex() -> tuple[Any, Any]:
         import torch
         from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+        from actuator.adapters.trl.fastpath import compile_cache
+
+        compile_cache.load(
+            "sink_flex_attention",
+            {"region": "sink_flex_attention", "dynamic": True},
+        )
         _SINK_FLEX = torch.compile(flex_attention, dynamic=True)
         _SINK_MASK_BUILDER = torch.compile(create_block_mask, dynamic=True)
     return _SINK_FLEX, _SINK_MASK_BUILDER

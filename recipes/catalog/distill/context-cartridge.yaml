@@ -1,0 +1,45 @@
+# Input Soft-Prompt Prefix Context Cartridge Distillation (Frozen Backbone)
+# Compresses a long reusable context document into K trainable float32 master soft-prompt
+# prefix embeddings (cast to model precision at forward) via forward Top-K KL distillation
+# (top_k=20) from the same frozen causal LM conditioned on the full context.
+#
+# Supported outputs:
+#   - cartridge.safetensors (prefix_embeddings [K, hidden_size])
+#   - cartridge_config.json (architecture, context SHA-256, and tokenizer fingerprint)
+#   - eval_report.json (held-out base_kl vs cartridge_kl Ship-Gate verdict)
+#   - bundle_manifest.json (SHA-256 integrity manifest verified by load_cartridge_prefix)
+#
+# Run:
+#   actuator run recipes/catalog/distill/context-cartridge.yaml --data context-qa.jsonl
+
+run:
+  id: context-cartridge
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+
+transform:
+  kind: cartridge
+  dataset: context-qa.jsonl
+  cartridge:
+    context_file: context.md
+    num_prefix_tokens: 64
+    top_k: 20
+    temperature: 1.0
+    max_seq_len: 1024
+    report_fraction: 0.15
+
+budget:
+  steps: 100
+
+training:
+  learning_rate: 1.0e-2
+
+eval:
+  mode: fast
+  strict_gate: false
+
+export:
+  format: bundle
+
+report: runs/context-cartridge/

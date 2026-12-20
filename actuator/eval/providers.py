@@ -58,6 +58,7 @@ __all__ = [
     "detect_local_clis",
     "detect_model_capabilities",
     "emit_egress_notice",
+    "estimate_model_params_billions",
     "find_command",
     "is_known_local_hf_model",
     "is_qwen3guard_model",
@@ -68,6 +69,7 @@ __all__ = [
     "require_cli_isolation",
     "resolve_cli_binary",
     "unload_local_hf_models",
+    "validate_judge_against_policy",
     "validate_provider_url",
     "with_binary_path",
 ]
@@ -748,6 +750,273 @@ def require_capability(
             "capabilities": caps.as_dict(),
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Judge-vs-policy safety guards (anti-same-family & parameter-count floor)
+# ---------------------------------------------------------------------------
+
+_HF_CACHE_MODELS_RE = re.compile(r"models--([^/\\]+)--([^/\\]+)")
+_HF_CACHE_SINGLE_MODEL_RE = re.compile(r"(?:^|[/\\])models--([^/\\]+)(?:[/\\]|$)")
+_VENDOR_MODEL_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:meta|nvidia)[-_]+(?=(?:llama)(?:[-_.\d]|$))"
+    r"|google[-_]+(?=(?:gemma|gemini)(?:[-_.\d]|$))"
+    r"|alibaba[-_]+(?=(?:qwen|qwq)(?:[-_.\d]|$))"
+    r"|mistralai[-_]+(?=(?:mistral|mixtral|codestral|devstral|ministral|pixtral)(?:[-_.\d]|$))"
+    r"|openai[-_]+(?=(?:gpt|chatgpt|o[134])(?:[-_.\d]|$))"
+    r"|anthropic[-_]+(?=(?:claude)(?:[-_.\d]|$))"
+    r"|microsoft[-_]+(?=(?:phi)(?:[-_.\d]|$))"
+    r"|xai[-_]+(?=(?:grok)(?:[-_.\d]|$))"
+    r"|cohere[-_]+(?=(?:command)(?:[-_.\d]|$))"
+    r"|allenai[-_]+(?=(?:olmo)(?:[-_.\d]|$))"
+    r")",
+    re.IGNORECASE,
+)
+_MOE_PARAMS_RE = re.compile(r"(?<![A-Za-z0-9])(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[bB](?![A-Za-z0-9])")
+_BILLIONS_PARAMS_RE = re.compile(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*[bB](?![A-Za-z0-9])")
+_MILLIONS_PARAMS_RE = re.compile(r"(?<![A-Za-z0-9])(\d{2,3}(?:\.\d+)?)\s*[mM](?![A-Za-z0-9])")
+
+
+def _canonicalize_model_leaf(identifier: str) -> str:
+    """Strip redundant vendor prefixes on model leaves (e.g. ``Meta-Llama-*`` -> ``Llama-*``)
+    so family detection treats ``Meta-Llama`` and ``Llama`` identically."""
+    cleaned = str(identifier or "").strip().replace("\\", "/").rstrip("/")
+    if not cleaned:
+        return ""
+    org, sep, leaf = cleaned.rpartition("/")
+    canon_leaf = _VENDOR_MODEL_PREFIX_RE.sub("", leaf.strip())
+    return f"{org}{sep}{canon_leaf}" if sep else canon_leaf
+
+
+def _extract_hf_cache_repo(raw: str) -> str | None:
+    """Extract ``Org/ModelName`` (or ``ModelName``) from HF cache ``models--...`` paths."""
+    cache_match = _HF_CACHE_MODELS_RE.search(raw)
+    if cache_match:
+        return f"{cache_match.group(1)}/{cache_match.group(2)}"
+    single_match = _HF_CACHE_SINGLE_MODEL_RE.search(raw)
+    if single_match:
+        return single_match.group(1)
+    return None
+
+
+def _normalize_model_identifier(spec: str) -> str:
+    """Extract a clean model identifier from provider specs, URLs, or HF snapshot paths.
+
+    Pure stdlib; reads local ``config.json`` ``_name_or_path`` only when an existing local
+    directory carries no recognizable model token in its own path.
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        return ""
+    for prefix in ("judge:group:", "judge:"):
+        if raw.lower().startswith(prefix):
+            raw = raw[len(prefix) :].strip()
+    if "?" in raw:
+        raw = raw.split("?", 1)[0].strip()
+
+    # Handle URL-bearing specs: vllm://http://host:port/model, http://host:port/v1#model,
+    # or model@http://host:port/v1.
+    lower = raw.lower()
+    if "#" in raw and lower.startswith(("http://", "https://", "vllm://", "ollama://")):
+        raw = raw.split("#", 1)[1].strip()
+        lower = raw.lower()
+    if "@http://" in lower or "@https://" in lower:
+        at_idx = lower.find("@http")
+        raw = raw[:at_idx].strip()
+        lower = raw.lower()
+    elif lower.startswith(("vllm://http://", "vllm://https://", "ollama://http://", "ollama://https://")):
+        inner = raw.split("://", 1)[1]
+        parsed_url = urllib.parse.urlparse(inner)
+        path_tail = parsed_url.path.strip("/")
+        if path_tail.startswith("v1/"):
+            path_tail = path_tail[3:]
+        if path_tail and path_tail != "v1":
+            raw = path_tail
+            lower = raw.lower()
+
+    if lower.startswith("cli:"):
+        tail = raw[4:].strip().rstrip("/\\")
+        if "/" in tail:
+            cli_id, model_part = tail.split("/", 1)
+            cli_id = cli_id.strip().lower()
+            model_part = model_part.strip().rstrip("/\\")
+            if model_part:
+                # Preserve CLI family when shorthand model aliases (sonnet/opus/haiku) are used.
+                if cli_id == "claude" and "claude" not in model_part.lower():
+                    return _canonicalize_model_leaf(f"claude-{model_part}")
+                if cli_id == "gemini" and "gemini" not in model_part.lower():
+                    return _canonicalize_model_leaf(f"gemini-{model_part}")
+                return _canonicalize_model_leaf(model_part)
+            return cli_id
+        return _canonicalize_model_leaf(tail)
+
+    for prefix in ("local:", "hf:", "ollama:", "ollama/", "vllm/", "openai/", "anthropic/", "openrouter/"):
+        if lower.startswith(prefix):
+            raw = raw[len(prefix) :].strip()
+            lower = raw.lower()
+            break
+
+    raw = raw.rstrip("/\\")
+    if not raw:
+        return ""
+
+    # Strip @revision on Hub repo specs (not local filesystem paths).
+    if "@" in raw and not raw.startswith(("/", "./", "../", "~")):
+        raw = raw.rpartition("@")[0].strip().rstrip("/\\")
+
+    # Recognize Hugging Face cache layout: .../models--Org--ModelName/snapshots/<hash>
+    cached_repo = _extract_hf_cache_repo(raw)
+    if cached_repo:
+        return _canonicalize_model_leaf(cached_repo)
+
+    # If an existing local directory has a generic leaf (e.g. "checkpoint-100"), inspect config.json.
+    if _looks_like_local_path(raw):
+        p = Path(raw).expanduser()
+        cfg_path = p / "config.json" if p.is_dir() else (p.parent / "config.json" if p.is_file() else None)
+        if cfg_path is not None and cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg = None
+            if isinstance(cfg, Mapping):
+                name_or_path = str(cfg.get("_name_or_path") or "").strip()
+                if name_or_path:
+                    nested_cached = _extract_hf_cache_repo(name_or_path)
+                    if nested_cached:
+                        return _canonicalize_model_leaf(nested_cached)
+                    if not _looks_like_local_path(name_or_path):
+                        leaf = p.name.lower()
+                        if not _BILLIONS_PARAMS_RE.search(leaf) and not _MOE_PARAMS_RE.search(leaf):
+                            return _canonicalize_model_leaf(name_or_path)
+    return _canonicalize_model_leaf(raw)
+
+
+def estimate_model_params_billions(model_or_spec: str) -> float | None:
+    """Estimate a model's total parameter count in billions from its identifier (stdlib-only).
+
+    Handles MoE shorthand (``8x7B`` -> ``56.0``, ``35B-A3B`` -> ``35.0``), standard billion
+    tags (``1.5B`` -> ``1.5``, ``qwen3:8b`` -> ``8.0``), and sub-billion million tags
+    (``135M`` -> ``0.135``, ``500M`` -> ``0.5`` while ignoring ``1M``/``4M`` context lengths).
+    Returns ``None`` when no parameter count can be determined without loading weights.
+    """
+    cleaned = _normalize_model_identifier(model_or_spec).rstrip("/\\")
+    if not cleaned:
+        return None
+    # Focus on the model name segment (after org/) when present.
+    base = re.split(r"[/\\]", cleaned)[-1].strip() or cleaned
+
+    moe_match = _MOE_PARAMS_RE.search(base)
+    if moe_match:
+        count = float(moe_match.group(1))
+        per_expert = float(moe_match.group(2))
+        total = count * per_expert
+        if total > 0.0:
+            return round(total, 4)
+
+    # Strip active-parameter tags (e.g. "-A3B", "-A22B") so total parameters win on MoE names.
+    without_active = re.sub(r"(?<![A-Za-z0-9])[aA]\d+(?:\.\d+)?[bB](?![A-Za-z0-9])", "", base)
+    # Strip GGUF quantization suffixes such as Q4_K_M / IQ2_XS before matching M/B tags.
+    without_quant = re.sub(
+        r"(?<![A-Za-z0-9])(?:IQ|UD-Q|Q)\d+_[A-Za-z0-9_]+(?![A-Za-z0-9])",
+        "",
+        without_active,
+        flags=re.IGNORECASE,
+    )
+
+    b_matches = [float(m.group(1)) for m in _BILLIONS_PARAMS_RE.finditer(without_quant) if float(m.group(1)) > 0.0]
+    if b_matches:
+        return round(max(b_matches), 4)
+
+    m_matches = [
+        float(m.group(1)) / 1000.0
+        for m in _MILLIONS_PARAMS_RE.finditer(without_quant)
+        if 10.0 <= float(m.group(1)) < 1000.0
+    ]
+    if m_matches:
+        return round(max(m_matches), 4)
+
+    return None
+
+
+def validate_judge_against_policy(
+    judge_model: str,
+    policy_model: str,
+    *,
+    judge_params_b: float | None = None,
+    policy_params_b: float | None = None,
+    allow_smaller_judge: bool = False,
+    context: str = "",
+) -> None:
+    """Refuse unsafe judge/policy pairings before loading weights or making network calls.
+
+    Enforces two hard contracts:
+    1. **Anti-same-family refusal:** refuses judging a policy with a model from the same
+       model family (prevents self-judging reward bias and supervision collapse).
+    2. **Judge-smaller-than-policy refusal:** refuses a judge whose parameter count is smaller
+       than the policy being judged (e.g. a 1.5B judge grading a 35B policy), unless
+       ``allow_smaller_judge=True`` is explicitly passed.
+    """
+    judge_raw = str(judge_model or "").strip()
+    policy_raw = str(policy_model or "").strip()
+    if not judge_raw or not policy_raw:
+        return
+
+    where = f" for {context}" if context else ""
+    norm_judge = _normalize_model_identifier(judge_raw)
+    norm_policy = _normalize_model_identifier(policy_raw)
+
+    from actuator.probes.group_judge import _same_model_family
+
+    same_family, family = _same_model_family(norm_judge, norm_policy)
+    if same_family:
+        plain_msg = (
+            f"Refusing same-family judge {judge_raw!r} for policy {policy_raw!r}{where} "
+            f"(both belong to model family {family!r}). Pick a judge from a different model "
+            f"family than the policy being trained."
+        )
+        raise ActuatorRefusal(
+            plain_msg,
+            code="incompatible",
+            facts={
+                "reason": "judge_same_family_as_policy",
+                "judge_model": judge_raw,
+                "policy_model": policy_raw,
+                "family": family,
+                "plain": plain_msg,
+            },
+        )
+
+    if not allow_smaller_judge:
+        j_size = (
+            float(judge_params_b)
+            if judge_params_b is not None
+            else estimate_model_params_billions(judge_raw)
+        )
+        p_size = (
+            float(policy_params_b)
+            if policy_params_b is not None
+            else estimate_model_params_billions(policy_raw)
+        )
+        if j_size is not None and p_size is not None and j_size < p_size:
+            plain_msg = (
+                f"Refusing weaker judge {judge_raw!r} (~{j_size:g}B params) for larger policy "
+                f"{policy_raw!r} (~{p_size:g}B params){where}: a judge smaller than the policy "
+                f"causes weak-judge supervision inversion. Use a non-same-family judge at least "
+                f"as large as the policy (or a frontier API/CLI judge)."
+            )
+            raise ActuatorRefusal(
+                plain_msg,
+                code="incompatible",
+                facts={
+                    "reason": "judge_smaller_than_policy",
+                    "judge_model": judge_raw,
+                    "policy_model": policy_raw,
+                    "judge_params_b": j_size,
+                    "policy_params_b": p_size,
+                    "plain": plain_msg,
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1757,6 +2026,7 @@ def _complete_local_hf(
     system_prompt: str | None = None,
     temperature: float = 0.0,
     max_tokens: int = 512,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Run local Hugging Face inference lazily via ``transformers`` (never calls OpenAI API)."""
     try:
@@ -1816,11 +2086,25 @@ def _complete_local_hf(
         messages.append({"role": "user", "content": prompt})
 
         if getattr(tokenizer, "chat_template", None):
-            formatted = tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            template_kwargs: dict[str, Any] = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+            }
+            if reasoning_effort is not None and str(reasoning_effort).strip():
+                effort_str = str(reasoning_effort).strip()
+                effort_low = effort_str.lower()
+                if effort_low in ("off", "none"):
+                    template_kwargs["enable_thinking"] = False
+                elif effort_low == "on":
+                    template_kwargs["enable_thinking"] = True
+                else:
+                    template_kwargs["reasoning_effort"] = effort_str
+            try:
+                formatted = tokenizer.apply_chat_template(messages, **template_kwargs)
+            except TypeError:
+                template_kwargs.pop("reasoning_effort", None)
+                template_kwargs.pop("enable_thinking", None)
+                formatted = tokenizer.apply_chat_template(messages, **template_kwargs)
         else:
             formatted = (
                 f"{system_prompt.strip()}\n\n{prompt}"
@@ -1951,6 +2235,7 @@ def _complete_openai_compat(
     max_tokens: int = 512,
     timeout: float = 120.0,
     max_retries: int = 2,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     model_name = parsed.model or _discover_openai_model(parsed, timeout)
     base = parsed.base_url.rstrip("/")
@@ -1959,14 +2244,15 @@ def _complete_openai_compat(
     if system_prompt and system_prompt.strip():
         messages.append({"role": "system", "content": system_prompt.strip()})
     messages.append({"role": "user", "content": prompt})
-    body = json.dumps(
-        {
-            "model": model_name,
-            "messages": messages,
-            "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
-        }
-    ).encode("utf-8")
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+    }
+    if reasoning_effort is not None and str(reasoning_effort).strip():
+        payload["reasoning_effort"] = str(reasoning_effort).strip()
+    body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if parsed.api_key:
         headers["Authorization"] = f"Bearer {parsed.api_key}"
@@ -2022,6 +2308,7 @@ def complete_text_with_usage(
     max_retries: int = 2,
     required_capability: CapabilityName | None = None,
     allow_unisolated_cli: bool = False,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Complete ``prompt`` through any supported provider and return ``(text, usage)``."""
     parsed = spec if isinstance(spec, ParsedProvider) else parse_provider_spec(spec)
@@ -2039,41 +2326,81 @@ def complete_text_with_usage(
         if final_system:
             final_system, _ = mask_pii_and_secrets(final_system)
 
-    if parsed.kind == "local_hf":
-        return _complete_local_hf(
-            parsed,
-            final_prompt,
-            system_prompt=final_system,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-    if parsed.kind == "cli":
-        return _run_local_cli(
-            parsed,
-            final_prompt,
-            system_prompt=final_system,
-            timeout=timeout,
-            allow_unisolated_cli=allow_unisolated_cli,
-        )
-    if parsed.kind == "anthropic":
-        return _complete_anthropic(
-            parsed,
-            final_prompt,
-            system_prompt=final_system,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
-            max_retries=max_retries,
-        )
-    return _complete_openai_compat(
-        parsed,
-        final_prompt,
-        system_prompt=final_system,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        timeout=timeout,
-        max_retries=max_retries,
+    from actuator.audit.spend import active_spend_ledger, is_local_endpoint
+
+    ledger = active_spend_ledger()
+    reservation = None
+    est_input = max(1, (len(final_prompt) + len(final_system or "")) // 4 + 64)
+    is_local_call = (
+        parsed.kind in ("local_hf", "cli")
+        or (not parsed.is_remote)
+        or is_local_endpoint(parsed.raw_spec, base_url=parsed.base_url or None)
     )
+    if ledger is not None:
+        reservation = ledger.reserve(
+            parsed.model or parsed.raw_spec,
+            max_input_tokens=est_input,
+            max_output_tokens=max(1, int(max_tokens)),
+            is_local=is_local_call,
+            base_url=parsed.base_url or None,
+        )
+
+    try:
+        if parsed.kind == "local_hf":
+            text, usage = _complete_local_hf(
+                parsed,
+                final_prompt,
+                system_prompt=final_system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+        elif parsed.kind == "cli":
+            text, usage = _run_local_cli(
+                parsed,
+                final_prompt,
+                system_prompt=final_system,
+                timeout=timeout,
+                allow_unisolated_cli=allow_unisolated_cli,
+            )
+        elif parsed.kind == "anthropic":
+            text, usage = _complete_anthropic(
+                parsed,
+                final_prompt,
+                system_prompt=final_system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+        else:
+            text, usage = _complete_openai_compat(
+                parsed,
+                final_prompt,
+                system_prompt=final_system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                max_retries=max_retries,
+                reasoning_effort=reasoning_effort,
+            )
+    except BaseException:
+        if ledger is not None and reservation is not None:
+            ledger.release(reservation)
+        raise
+
+    if ledger is not None and reservation is not None:
+        in_tok = int(usage.get("prompt_tokens") or 0)
+        out_tok = int(usage.get("completion_tokens") or 0)
+        if not is_local_call and in_tok == 0 and out_tok == 0:
+            in_tok = est_input
+            out_tok = max(1, len(text) // 4)
+        ledger.settle(
+            reservation,
+            actual_input_tokens=in_tok,
+            actual_output_tokens=out_tok,
+        )
+    return text, usage
 
 
 def complete_text(
@@ -2089,6 +2416,7 @@ def complete_text(
     max_retries: int = 2,
     required_capability: CapabilityName | None = None,
     allow_unisolated_cli: bool = False,
+    reasoning_effort: str | None = None,
 ) -> str:
     """Unified text completion across local models, local CLIs, local servers, and BYO HTTP APIs."""
     text, _usage = complete_text_with_usage(
@@ -2103,5 +2431,6 @@ def complete_text(
         max_retries=max_retries,
         required_capability=required_capability,
         allow_unisolated_cli=allow_unisolated_cli,
+        reasoning_effort=reasoning_effort,
     )
     return text

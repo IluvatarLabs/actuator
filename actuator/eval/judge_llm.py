@@ -19,6 +19,7 @@ rates with explicit verbosity-bias warnings.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import re
@@ -117,6 +118,7 @@ class JudgeConfig:
     max_retries: int = 2
     temperature: float = 0.0
     max_tokens: int = 256
+    reasoning_effort: str | None = None
     criteria: str = DEFAULT_CRITERIA
     concurrency: int = 4
     provider_kind: str = "openai_compat"
@@ -134,6 +136,11 @@ class JudgeConfig:
             "max_retries": self.max_retries,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
+            **(
+                {"reasoning_effort": self.reasoning_effort}
+                if self.reasoning_effort is not None
+                else {}
+            ),
             "concurrency": self.concurrency,
             "mask_pii": self.mask_pii,
         }
@@ -175,6 +182,7 @@ def parse_judge_spec(
     criteria: str = DEFAULT_CRITERIA,
     allow_safety_only: bool = False,
     mask_pii: bool = False,
+    reasoning_effort: str | None = None,
 ) -> JudgeConfig:
     """Parse ``judge:<spec>`` (or bare target) into :class:`JudgeConfig`.
 
@@ -211,6 +219,7 @@ def parse_judge_spec(
         model=display_model,
         base_url=parsed.base_url,
         api_key=parsed.api_key,
+        reasoning_effort=reasoning_effort,
         criteria=resolved_criteria,
         concurrency=concurrency,
         provider_kind=parsed.kind,
@@ -440,53 +449,90 @@ def _http_complete(
             mask_pii=config.mask_pii,
             emit_notice=False,
             max_retries=config.max_retries,
+            reasoning_effort=config.reasoning_effort,
+        )
+
+    from actuator.audit.spend import active_spend_ledger, is_local_endpoint
+
+    ledger = active_spend_ledger()
+    reservation = None
+    is_local_call = is_local_endpoint(model_name, base_url=config.base_url or None)
+    est_input = max(
+        1,
+        sum(len(str(m.get("content") or "")) for m in messages) // 4 + 64,
+    )
+    if ledger is not None:
+        reservation = ledger.reserve(
+            model_name,
+            max_input_tokens=est_input,
+            max_output_tokens=max(1, int(config.max_tokens)),
+            is_local=is_local_call,
+            base_url=config.base_url or None,
         )
 
     url = f"{config.base_url}/chat/completions"
-    body = json.dumps(
-        {
-            "model": model_name,
-            "messages": list(messages),
-            "temperature": config.temperature,
-            "max_tokens": config.max_tokens,
-        }
-    ).encode("utf-8")
+    payload_dict: dict[str, Any] = {
+        "model": model_name,
+        "messages": list(messages),
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+    }
+    if config.reasoning_effort is not None and str(config.reasoning_effort).strip():
+        payload_dict["reasoning_effort"] = str(config.reasoning_effort).strip()
+    body = json.dumps(payload_dict).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
 
     last_exc: Exception | None = None
-    for attempt in range(config.max_retries + 1):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=config.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            choices = data.get("choices") or []
-            if not choices:
-                raise RuntimeError("judge endpoint returned empty choices")
-            message = choices[0].get("message") or {}
-            text = str(message.get("content") or "")
-            raw_usage = data.get("usage") or {}
-            usage = {
-                "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
-                "completion_tokens": int(raw_usage.get("completion_tokens") or 0),
-                "total_tokens": int(raw_usage.get("total_tokens") or 0),
-            }
-            return text, usage
-        except urllib.error.HTTPError as exc:
-            last_exc = exc
-            if exc.code in (429, 500, 502, 503, 504) and attempt < config.max_retries:
-                time.sleep(min(4.0, 0.5 * (2**attempt)))
-                continue
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"HTTP {exc.code} from judge endpoint {url}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            last_exc = exc
-            if attempt < config.max_retries:
-                time.sleep(min(4.0, 0.5 * (2**attempt)))
-                continue
-            raise RuntimeError(f"judge request to {url} failed: {exc}") from exc
-    raise RuntimeError(f"judge request failed: {last_exc}")
+    try:
+        for attempt in range(config.max_retries + 1):
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=config.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                choices = data.get("choices") or []
+                if not choices:
+                    raise RuntimeError("judge endpoint returned empty choices")
+                message = choices[0].get("message") or {}
+                text = str(message.get("content") or "")
+                raw_usage = data.get("usage") or {}
+                usage = {
+                    "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
+                    "completion_tokens": int(raw_usage.get("completion_tokens") or 0),
+                    "total_tokens": int(raw_usage.get("total_tokens") or 0),
+                }
+                if ledger is not None and reservation is not None:
+                    in_tok = usage["prompt_tokens"]
+                    out_tok = usage["completion_tokens"]
+                    if not is_local_call and in_tok == 0 and out_tok == 0:
+                        in_tok = est_input
+                        out_tok = max(1, len(text) // 4)
+                    ledger.settle(
+                        reservation,
+                        actual_input_tokens=in_tok,
+                        actual_output_tokens=out_tok,
+                    )
+                    reservation = None
+                return text, usage
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code in (429, 500, 502, 503, 504) and attempt < config.max_retries:
+                    time.sleep(min(4.0, 0.5 * (2**attempt)))
+                    continue
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"HTTP {exc.code} from judge endpoint {url}: {detail}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                last_exc = exc
+                if attempt < config.max_retries:
+                    time.sleep(min(4.0, 0.5 * (2**attempt)))
+                    continue
+                raise RuntimeError(f"judge request to {url} failed: {exc}") from exc
+        raise RuntimeError(f"judge request failed: {last_exc}")
+    except BaseException:
+        if ledger is not None and reservation is not None:
+            ledger.release(reservation)
+        raise
 
 
 def _map_forward(choice: str | None) -> str | None:
@@ -570,6 +616,7 @@ def evaluate_pairwise(
     criteria: str | None = None,
     max_items: int | None = None,
     mask_pii: bool = False,
+    reasoning_effort: str | None = None,
     complete_fn: Callable[[Sequence[Mapping[str, str]]], str | tuple[str, Mapping[str, int]]]
     | None = None,
 ) -> PairwiseJudgeVerdict:
@@ -585,10 +632,14 @@ def evaluate_pairwise(
             config,
             criteria=load_criteria(criteria) if criteria is not None else DEFAULT_CRITERIA,
             mask_pii=mask_pii,
+            reasoning_effort=reasoning_effort,
         )
     else:
         require_capability(
             config.raw_spec or config.model, "pairwise", context="pairwise/general judging"
+        )
+        eff_reasoning = (
+            reasoning_effort if reasoning_effort is not None else config.reasoning_effort
         )
         cfg = (
             JudgeConfig(
@@ -599,6 +650,7 @@ def evaluate_pairwise(
                 max_retries=config.max_retries,
                 temperature=config.temperature,
                 max_tokens=config.max_tokens,
+                reasoning_effort=eff_reasoning,
                 criteria=load_criteria(criteria) if criteria is not None else config.criteria,
                 concurrency=config.concurrency,
                 provider_kind=config.provider_kind,
@@ -606,7 +658,7 @@ def evaluate_pairwise(
                 raw_spec=config.raw_spec,
                 mask_pii=mask_pii or config.mask_pii,
             )
-            if (criteria is not None or mask_pii)
+            if (criteria is not None or mask_pii or reasoning_effort is not None)
             else config
         )
 
@@ -782,7 +834,8 @@ def evaluate_pairwise(
         results = [grade_one(pair) for pair in indexed]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(grade_one, indexed))
+            futures = [pool.submit(contextvars.copy_context().run, grade_one, pair) for pair in indexed]
+            results = [fut.result() for fut in futures]
 
     items = tuple(item for item, _ in results)
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}

@@ -13,4 +13,10 @@ install.
 example:agent-tasks``) and ``simple_agent.py`` the smallest real agent that plays them
 (``python -m actuator.examples.simple_agent``), so ``rl/grpo-external-agent-proxy.yaml`` runs as
 written.
+
+``tiny-kernel-sft.jsonl`` and ``tiny-kernel-dpo.jsonl`` hold byte-identical copies of
+``examples/tiny-kernel-sft.jsonl`` and ``examples/tiny-kernel-dpo.jsonl``: six Apache-2.0
+``env:kernel-bench`` kernel optimization SFT rows and six execution-outcome DPO pairs used by
+``recipes/catalog/rsi/selfforge-kernel-rsi.yaml`` (``example:tiny-kernel-sft`` and
+``example:tiny-kernel-dpo``).
 """

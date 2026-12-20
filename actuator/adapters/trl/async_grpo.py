@@ -124,6 +124,7 @@ class ActuatorGRPOTrainer(GRPOTrainer):
         graft_config: Any = None,
         graft_checker: Callable[..., list[bool]] | None = None,
         graft_anchor_batches: Sequence[Mapping[str, Any]] | None = None,
+        rollout_kv_cache: str | None = None,
         **kwargs: Any,
     ) -> None:
         self._weigh: dict[str, Any] | None = None
@@ -133,7 +134,28 @@ class ActuatorGRPOTrainer(GRPOTrainer):
         self._graft_checker = graft_checker
         self._graft_anchor_batches = list(graft_anchor_batches or ())
         self._graft_anchor_cursor = 0
-        super().__init__(*args, **kwargs)
+        self._rollout_kv_cache: str | None = None
+        if rollout_kv_cache is not None:
+            from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+
+            self._rollout_kv_cache = normalize_kv_cache_mode(rollout_kv_cache)
+        self._rollout_kv_cache_stats: dict[str, int] = {
+            "prefill_sdpa_calls": 0,
+            "fused_decode_calls": 0,
+            "deq_sdpa_calls": 0,
+            "passthrough_calls": 0,
+            "sub_batches": 0,
+        }
+        from actuator.adapters.trl.vllm_shared import (
+            get_shared_vllm_handle,
+            intercept_shared_vllm_generation,
+            is_shared_vllm_generation,
+        )
+
+        model_arg = kwargs.get("model") if "model" in kwargs else (args[0] if args else None)
+        shared_handle = get_shared_vllm_handle(model_arg)
+        with intercept_shared_vllm_generation(shared_handle):
+            super().__init__(*args, **kwargs)
         if self._graft_config is not None and float(self._graft_config.anchor_weight) > 0.0:
             if not self._graft_anchor_batches:
                 anchor_spec = getattr(self._graft_config, "anchor_dataset", None)
@@ -152,8 +174,40 @@ class ActuatorGRPOTrainer(GRPOTrainer):
                         "or training.graft_anchor_dataset.",
                         code="missing_anchor_data",
                     )
+        if self._rollout_kv_cache is not None:
+            if self.use_vllm:
+                raise ActuatorRefusal(
+                    f"rollout_kv_cache={self._rollout_kv_cache!r} cannot run with use_vllm=True "
+                    "(vLLM manages its own KV cache). Disable use_vllm or drop rollout_kv_cache.",
+                    code="incompatible",
+                )
+            if getattr(self, "use_transformers_continuous_batching", False):
+                raise ActuatorRefusal(
+                    f"rollout_kv_cache={self._rollout_kv_cache!r} cannot run with "
+                    "use_transformers_continuous_batching=True. Disable continuous batching or "
+                    "drop rollout_kv_cache.",
+                    code="incompatible",
+                )
+            init_world_size = (
+                torch.distributed.get_world_size()
+                if (torch.distributed.is_available() and torch.distributed.is_initialized())
+                else 1
+            )
+            if self._rollout_kv_needs_synced_gpus(init_world_size) and self._rollout_kv_has_multiturn():
+                raise ActuatorRefusal(
+                    f"rollout_kv_cache={self._rollout_kv_cache!r} cannot run multi-turn "
+                    "tools/environment rollouts under FSDP / DeepSpeed ZeRO-3 (synced_gpus=True) "
+                    "because uneven tool turns across ranks would deadlock synchronized generation. "
+                    "Drop rollout_kv_cache or use vLLM for distributed multi-turn GRPO.",
+                    code="incompatible",
+                )
         generation = getattr(self, "vllm_generation", None)
-        if type(generation) is VLLMGeneration and _keeps_whole_weights(generation):
+        if (
+            type(generation) is VLLMGeneration
+            and not is_shared_vllm_generation(generation)
+            and get_shared_vllm_handle(self.model) is None
+            and _keeps_whole_weights(generation)
+        ):
             generation.__class__ = _FoldingGeneration
 
     def create_optimizer(self) -> Any:
@@ -614,6 +668,41 @@ class ActuatorGRPOTrainer(GRPOTrainer):
         self._step = int(getattr(self, "_step", 0)) + 1
         return loss.detach()
 
+    def _save(self, output_dir: str | None = None, state_dict: Any = None) -> None:
+        from actuator.adapters.trl.vllm_shared import (
+            get_shared_vllm_handle,
+            save_shared_checkpoint_model,
+        )
+
+        if get_shared_vllm_handle(self.model) is not None:
+            save_shared_checkpoint_model(self, output_dir=output_dir, state_dict=state_dict)
+            return
+        super()._save(output_dir=output_dir, state_dict=state_dict)
+
+    def _load_from_checkpoint(self, resume_from_checkpoint: str, model: Any = None) -> None:
+        from actuator.adapters.trl.vllm_shared import (
+            get_shared_vllm_handle,
+            load_shared_weights_inplace,
+        )
+
+        target = self.model if model is None else model
+        if get_shared_vllm_handle(target) is not None:
+            load_shared_weights_inplace(target, resume_from_checkpoint)
+            return
+        super()._load_from_checkpoint(resume_from_checkpoint, model=model)
+
+    def _load_best_model(self) -> None:
+        from actuator.adapters.trl.vllm_shared import (
+            get_shared_vllm_handle,
+            load_shared_weights_inplace,
+        )
+
+        best_ckpt = getattr(self.state, "best_model_checkpoint", None)
+        if get_shared_vllm_handle(self.model) is not None and best_ckpt:
+            load_shared_weights_inplace(self.model, best_ckpt)
+            return
+        super()._load_best_model()
+
     def _save_checkpoint(self, model: Any, trial: Any, metrics: Any = None) -> None:
         super()._save_checkpoint(model, trial)
         if self._graft_config is not None:
@@ -637,8 +726,335 @@ class ActuatorGRPOTrainer(GRPOTrainer):
                 load_graft_checkpoint(self.model, self.optimizer, ckpt)
         return super().train(*args, resume_from_checkpoint=resume_from_checkpoint, **kwargs)
 
+    def _rollout_kv_has_multiturn(self) -> bool:
+        """Whether multi-turn tools or environments are configured on this GRPO trainer."""
+        return bool(
+            getattr(self, "tools", None)
+            or getattr(self, "environment_factories", None)
+            or getattr(self, "environment_factory", None)
+        )
+
+    def _rollout_kv_needs_synced_gpus(
+        self, world_size: int, model: Any = None
+    ) -> bool:
+        """Whether ``generate()`` requires synchronized calls across ranks (FSDP / ZeRO-3).
+
+        Plain DDP (``world_size > 1`` without FSDP or DeepSpeed ZeRO-3) does NOT require
+        ``synced_gpus`` and MUST run local sub-batches with zero collectives so multi-turn
+        tool loops cannot deadlock when ranks finish on different turns.
+        """
+        if world_size <= 1:
+            return False
+        gen_cfg = getattr(self, "generation_config", None)
+        if getattr(gen_cfg, "synced_gpus", None) is True:
+            return True
+        dist_obj = getattr(self, "_dist", None)
+        acc = getattr(self, "accelerator", None)
+        ds_plugin = getattr(getattr(acc, "state", None), "deepspeed_plugin", None)
+        if (
+            getattr(self, "is_fsdp_enabled", False)
+            or getattr(dist_obj, "is_fsdp", False)
+            or getattr(dist_obj, "is_zero3", False)
+            or (ds_plugin is not None and getattr(ds_plugin, "zero_stage", None) == 3)
+        ):
+            return True
+        try:
+            from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
+            from transformers.integrations.fsdp import is_fsdp_managed_module
+
+            if is_deepspeed_zero3_enabled():
+                return True
+            for candidate in (
+                model,
+                getattr(self, "model_wrapped", None),
+                getattr(self, "model", None),
+            ):
+                if candidate is not None and is_fsdp_managed_module(candidate):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _generate_single_turn(
+        self,
+        prompt_ids: Any,
+        images: Any,
+        multimodal_fields: Any,
+        num_generations: int,
+        has_tool_images: bool = False,
+    ) -> tuple[Any, ...]:
+        if not self.use_vllm:
+            from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
+
+            if is_layer_streamed(self.model):
+                raise ActuatorRefusal(
+                    "Naive token-by-token Hugging Face generate() through 3-tier "
+                    "layer_stream (~1.0 s/tok) is refused during streamed GRPO. "
+                    "Use Actuator's stop-and-swap SequentialGRPOTrainer with "
+                    "LlamaServerRolloutBackend (llama-server --lora --cpu-moe).",
+                    code="compat_conflict",
+                )
+        if self._rollout_kv_cache is None:
+            acc = getattr(self, "accelerator", None)
+            use_autocast = (
+                acc is not None
+                and hasattr(acc, "autocast")
+                and not self.use_vllm
+                and not getattr(self, "use_transformers_continuous_batching", False)
+            )
+            with acc.autocast() if use_autocast else nullcontext():
+                return super()._generate_single_turn(
+                    prompt_ids,
+                    images,
+                    multimodal_fields,
+                    num_generations,
+                    has_tool_images=has_tool_images,
+                )
+
+        # Fail loudly instead of silently bypassing rollout_kv_cache onto uncompressed generation.
+        has_multimodal = bool(
+            images
+            or has_tool_images
+            or (
+                isinstance(multimodal_fields, Mapping)
+                and any(
+                    v is not None and (not isinstance(v, (list, tuple, dict)) or len(v) > 0)
+                    for v in multimodal_fields.values()
+                )
+            )
+            or (multimodal_fields and not isinstance(multimodal_fields, Mapping))
+        )
+        if self.use_vllm:
+            raise ActuatorRefusal(
+                f"rollout_kv_cache={self._rollout_kv_cache!r} cannot run with use_vllm=True "
+                "(vLLM manages its own KV cache). Disable use_vllm or drop rollout_kv_cache.",
+                code="incompatible",
+            )
+        if getattr(self, "use_transformers_continuous_batching", False):
+            raise ActuatorRefusal(
+                f"rollout_kv_cache={self._rollout_kv_cache!r} cannot run with "
+                "use_transformers_continuous_batching=True. Disable continuous batching or "
+                "drop rollout_kv_cache.",
+                code="incompatible",
+            )
+        if has_multimodal:
+            raise ActuatorRefusal(
+                f"rollout_kv_cache={self._rollout_kv_cache!r} does not support multimodal "
+                "rollouts (images, multimodal_fields, or tool images). Drop rollout_kv_cache "
+                "for multimodal GRPO.",
+                code="incompatible",
+            )
+
+        wants_sampling_mask = _trl_single_turn_returns_sampling_mask()
+        world_size = (
+            torch.distributed.get_world_size()
+            if (torch.distributed.is_available() and torch.distributed.is_initialized())
+            else 1
+        )
+        need_synced_gpus = self._rollout_kv_needs_synced_gpus(world_size)
+        if need_synced_gpus and self._rollout_kv_has_multiturn():
+            raise ActuatorRefusal(
+                f"rollout_kv_cache={self._rollout_kv_cache!r} cannot run multi-turn "
+                "tools/environment rollouts under FSDP / DeepSpeed ZeRO-3 (synced_gpus=True) "
+                "because uneven tool turns across ranks would deadlock synchronized generation. "
+                "Drop rollout_kv_cache or use vLLM for distributed multi-turn GRPO.",
+                code="incompatible",
+            )
+        if not prompt_ids and not need_synced_gpus:
+            return ([], None, None) if wants_sampling_mask else ([], None)
+
+        import copy
+
+        from trl.extras.profiling import profiling_context
+        from trl.models import unwrap_model_for_generation
+
+        from actuator.adapters.inference.kv_cache import (
+            CompressedKVCache,
+            cache_generate_kwarg,
+            enable_compressed_kv_attention,
+            partition_equal_length_groups,
+            restore_attn_implementation,
+        )
+
+        device = self.accelerator.device
+        # Partition into equal-length single-prompt G-completion sub-batches so zero left-padding
+        # is ever introduced: attention_mask stays all-ones (sdpa_mask -> None), keeping Triton
+        # Split-K decode active and preventing pad tokens from corrupting sink/whitening stats.
+        groups = (
+            partition_equal_length_groups(
+                prompt_ids,
+                max_group_size=max(1, int(num_generations or 1)),
+                by_identity=True,
+            )
+            if prompt_ids
+            else []
+        )
+
+        # ONLY synchronize sub-batch counts across ranks when synced_gpus is actually required
+        # (single-turn FSDP / DeepSpeed ZeRO-3). Plain DDP runs local sub-batches with zero
+        # collectives so uneven multi-turn tool loops never deadlock.
+        max_groups = len(groups)
+        if need_synced_gpus:
+            max_groups_t = torch.tensor([len(groups)], dtype=torch.long, device=device)
+            torch.distributed.all_reduce(max_groups_t, op=torch.distributed.ReduceOp.MAX)
+            max_groups = int(max_groups_t.item())
+
+        gen_cfg = copy.deepcopy(self.generation_config)
+        gen_cfg.cache_implementation = None
+        if hasattr(gen_cfg, "cache_config"):
+            gen_cfg.cache_config = None
+        gen_cfg.use_cache = True
+
+        unwrap_kwargs: dict[str, Any] = {
+            "gather_deepspeed3_params": getattr(self.args, "ds3_gather_for_generation", False),
+        }
+        unwrap_params = inspect.signature(unwrap_model_for_generation).parameters
+        if "generation_kwargs" in unwrap_params and hasattr(self, "generation_kwargs"):
+            unwrap_kwargs["generation_kwargs"] = self.generation_kwargs
+        if "gradient_checkpointing_kwargs" in unwrap_params:
+            unwrap_kwargs["gradient_checkpointing_kwargs"] = getattr(
+                self.args, "gradient_checkpointing_kwargs", None
+            )
+
+        dist_obj = getattr(self, "_dist", None)
+        dist_ctx = (
+            dist_obj.summon_full_params(self.model_wrapped, recurse=False)
+            if dist_obj is not None and hasattr(dist_obj, "summon_full_params")
+            else nullcontext()
+        )
+
+        eos_ids = getattr(self, "eos_token_ids", None)
+        if not eos_ids:
+            tok = getattr(self, "_tokenizer", None) or getattr(self, "processing_class", None)
+            tok_eos = getattr(tok, "eos_token_id", None)
+            eos_ids = (
+                list(tok_eos)
+                if isinstance(tok_eos, (list, tuple))
+                else ([tok_eos] if tok_eos is not None else [])
+            )
+        eos_tensor = (
+            torch.tensor(list(eos_ids), device=device, dtype=torch.long) if eos_ids else None
+        )
+
+        acc = getattr(self, "accelerator", None)
+        autocast_ctx = (
+            acc.autocast()
+            if acc is not None and hasattr(acc, "autocast")
+            else nullcontext()
+        )
+        completion_ids: list[list[int]] = [[] for _ in range(len(prompt_ids))]
+        with (
+            profiling_context(self, "transformers.generate"),
+            unwrap_model_for_generation(
+                self.model_wrapped,
+                self.accelerator,
+                **unwrap_kwargs,
+            ) as unwrapped_model,
+            torch.no_grad(),
+            dist_ctx,
+            autocast_ctx,
+        ):
+            prev_attn = enable_compressed_kv_attention(unwrapped_model)
+            cache_kw = cache_generate_kwarg(unwrapped_model)
+            dummy_cfg: Any = None
+            dummy_tok = (
+                int(prompt_ids[0][0])
+                if (prompt_ids and prompt_ids[0])
+                else (int(eos_ids[0]) if eos_ids else 0)
+            )
+            try:
+                total_steps = max_groups if need_synced_gpus else len(groups)
+                for step_idx in range(total_steps):
+                    if step_idx >= len(groups):
+                        if dummy_cfg is None:
+                            dummy_cfg = copy.deepcopy(gen_cfg)
+                            dummy_cfg.max_new_tokens = 1
+                            if hasattr(dummy_cfg, "min_new_tokens"):
+                                dummy_cfg.min_new_tokens = None
+                            if hasattr(dummy_cfg, "min_length"):
+                                dummy_cfg.min_length = None
+                            if hasattr(dummy_cfg, "max_length"):
+                                dummy_cfg.max_length = None
+                        dummy_ids = torch.tensor([[dummy_tok]], dtype=torch.long, device=device)
+                        dummy_mask = torch.ones_like(dummy_ids)
+                        dummy_kv = CompressedKVCache(
+                            mode=self._rollout_kv_cache, model=unwrapped_model
+                        )
+                        unwrapped_model.generate(
+                            input_ids=dummy_ids,
+                            attention_mask=dummy_mask,
+                            generation_config=dummy_cfg,
+                            cache_implementation=None,
+                            synced_gpus=True,
+                            **{cache_kw: dummy_kv},
+                        )
+                        continue
+
+                    idxs = groups[step_idx]
+                    sub_prompts = [prompt_ids[i] for i in idxs]
+                    group_input_ids = torch.tensor(sub_prompts, dtype=torch.long, device=device)
+                    group_attn_mask = torch.ones_like(group_input_ids)
+                    kv_cache = CompressedKVCache(
+                        mode=self._rollout_kv_cache, model=unwrapped_model
+                    )
+                    gen_inputs: dict[str, Any] = {
+                        "input_ids": group_input_ids,
+                        "attention_mask": group_attn_mask,
+                        "generation_config": gen_cfg,
+                        "cache_implementation": None,
+                        cache_kw: kv_cache,
+                    }
+                    if need_synced_gpus:
+                        gen_inputs["synced_gpus"] = True
+                    prompt_completion_ids = unwrapped_model.generate(**gen_inputs)
+                    self._rollout_kv_cache_stats["sub_batches"] += 1
+                    stats = getattr(kv_cache, "stats_counter", None)
+                    if isinstance(stats, Mapping):
+                        for stat_k in (
+                            "prefill_sdpa_calls",
+                            "fused_decode_calls",
+                            "deq_sdpa_calls",
+                            "passthrough_calls",
+                        ):
+                            self._rollout_kv_cache_stats[stat_k] += int(stats.get(stat_k, 0))
+
+                    prompt_length = int(group_input_ids.size(1))
+                    comp_tensor = prompt_completion_ids[:, prompt_length:]
+                    if eos_tensor is not None and comp_tensor.size(1) > 0:
+                        is_eos = torch.isin(comp_tensor, eos_tensor)
+                        eos_idx = torch.full(
+                            (is_eos.size(0),),
+                            is_eos.size(1),
+                            dtype=torch.long,
+                            device=device,
+                        )
+                        has_eos = is_eos.any(dim=1)
+                        eos_idx[has_eos] = is_eos.int().argmax(dim=1)[has_eos]
+                        seq_idx = torch.arange(is_eos.size(1), device=device).expand(
+                            is_eos.size(0), -1
+                        )
+                        comp_mask = seq_idx <= eos_idx.unsqueeze(1)
+                        comp_cpu = comp_tensor.cpu()
+                        mask_cpu = comp_mask.cpu()
+                        for local_row, orig_idx in enumerate(idxs):
+                            completion_ids[orig_idx] = comp_cpu[local_row][
+                                mask_cpu[local_row]
+                            ].tolist()
+                    else:
+                        comp_list = comp_tensor.cpu().tolist()
+                        for local_row, orig_idx in enumerate(idxs):
+                            completion_ids[orig_idx] = comp_list[local_row]
+            finally:
+                restore_attn_implementation(unwrapped_model, prev_attn)
+
+        return (completion_ids, None, None) if wants_sampling_mask else (completion_ids, None)
+
     def _get_per_token_logps_and_entropies(self, *args: Any, **kwargs: Any) -> Any:
-        result = super()._get_per_token_logps_and_entropies(*args, **kwargs)
+        packed_fn = getattr(self, "_actuator_packed_gguf_logps_fn", None)
+        if packed_fn is not None:
+            result = packed_fn(*args, **kwargs)
+        else:
+            result = super()._get_per_token_logps_and_entropies(*args, **kwargs)
         batch, self._weigh = self._weigh, None
         if batch is not None:
             batch["importance_sampling_ratio"] = self._sampling_weights(result[0].detach(), batch)
@@ -747,6 +1163,13 @@ class ActuatorGRPOTrainer(GRPOTrainer):
         if self.loss_type == "bnpo":
             return mask.index_select(0, kept).sum().clamp(min=1.0) / mask.sum().clamp(min=1.0)
         return kept.numel() / rows
+
+
+def _trl_single_turn_returns_sampling_mask() -> bool:
+    """Return True when upstream ``GRPOTrainer._generate_single_turn`` returns a 3-tuple
+    ``(completion_ids, logprobs, sampling_mask)`` (TRL >= 1.19) vs 2-tuple (TRL 1.14.2)."""
+    code = getattr(getattr(GRPOTrainer, "_generate_single_turn", None), "__code__", None)
+    return bool(code is not None and "sampling_mask" in getattr(code, "co_varnames", ()))
 
 
 class _FoldingGeneration(VLLMGeneration):
@@ -943,6 +1366,7 @@ class Trajectory:
     segment_role: Literal["action", "compaction", "mixed"] = "mixed"
     token_weights: list[float] | None = None
     token_roles: list[int] | None = None
+    finish_reason: str = ""
 
     @property
     def ok(self) -> bool:
@@ -1309,8 +1733,27 @@ def _capped_importance_ratio(log_ratio: torch.Tensor, max_ratio: float) -> torch
 
 
 def _mismatch_kl(log_ratio: torch.Tensor) -> torch.Tensor:
-    clamped = log_ratio.clamp(min=-20.0, max=20.0)
-    return torch.expm1(clamped) - clamped
+    """Detached Schulman k3 KL telemetry estimator clamped to ``[-20, 20]``."""
+    d = log_ratio.clamp(-20.0, 20.0)
+    return (torch.expm1(d) - d).clamp_min(0.0)
+
+
+def _huber_k3_loss(diff: torch.Tensor, knee: float = 2.0) -> torch.Tensor:
+    """Smooth Huber-style Schulman k3 KL loss for gradient-carrying RL penalty paths.
+
+    Exact unbiased Schulman k3 ``expm1(d) - d`` for ``d <= knee`` (clamping only the
+    ``expm1`` input to ``[-20.0, knee]`` so backward stays NaN-free at arbitrary extremes)
+    and linear continuation ``k3(knee) + expm1(knee) * (d - knee)`` for ``d > knee``
+    (constant restoring slope ``e^2 - 1 ~= 6.389`` at ``knee=2.0``, zero outer dead zone).
+    """
+    d_exp = diff.clamp(min=-20.0, max=knee + 1.0)
+    k3_knee = math.expm1(knee) - knee
+    slope = math.expm1(knee)
+    return torch.where(
+        diff <= knee,
+        torch.expm1(d_exp) - diff,
+        k3_knee + slope * (diff - knee),
+    ).clamp_min(0.0)
 
 
 def compute_off_policy_loss(
@@ -1496,8 +1939,7 @@ def compute_off_policy_loss(
     kl_mean = 0.0
     if config.beta > 0.0 and ref_logprobs is not None:
         ref_lp = ref_logprobs[effective_mask].to(t_lp.dtype)
-        diff = (ref_lp - t_lp).clamp(min=-20.0, max=20.0)
-        per_tok_kl = torch.expm1(diff) - diff
+        per_tok_kl = _huber_k3_loss(ref_lp - t_lp)
         if w is not None and denom is not None:
             kl_loss = (w * per_tok_kl).sum() / denom if has_positive_weight else anchor
         elif denom is not None:
@@ -2069,6 +2511,7 @@ class AsyncRolloutOrchestrator:
         reward_funcs: Sequence[Callable[..., Any]] | None = None,
         reward_weights: Sequence[float] | None = None,
         environment: RolloutEnvironment | None = None,
+        env_reward_transform: Any | None = None,
         tools: Sequence[Callable[..., Any]] | None = None,
         rollout_func: Callable[..., Any] | None = None,
         version_tracker: PolicyVersionTracker | None = None,
@@ -2097,6 +2540,7 @@ class AsyncRolloutOrchestrator:
             else [1.0] * len(self.reward_funcs)
         )
         self.environment = environment
+        self.env_reward_transform = env_reward_transform
         self.tools = {fn.__name__: fn for fn in (tools or ())}
         self.rollout_func = rollout_func
         self.version_tracker = version_tracker or PolicyVersionTracker(0)
@@ -2257,6 +2701,7 @@ class AsyncRolloutOrchestrator:
             flushed_segments: list[Trajectory] = []
             compaction_events: list[Any] = []
             last_text = ""
+            last_finish_reason = ""
             segment_turns = 0
             env_state: Any = None
             env_reward: float | None = None
@@ -2270,6 +2715,7 @@ class AsyncRolloutOrchestrator:
                 seg_turns: int,
                 seg_idx: int,
                 end_ver: int,
+                seg_finish_reason: str = "",
             ) -> Trajectory:
                 trimmed = list(seg_list)
                 while (
@@ -2306,6 +2752,7 @@ class AsyncRolloutOrchestrator:
                     num_segments=1,
                     segment_role=seg_role,
                     token_roles=tok_roles,
+                    finish_reason=seg_finish_reason,
                 )
 
             try:
@@ -2348,6 +2795,8 @@ class AsyncRolloutOrchestrator:
                     if self.config.max_turn_tokens is not None:
                         remaining = min(remaining, self.config.max_turn_tokens)
                     if remaining <= 0:
+                        if not last_finish_reason:
+                            last_finish_reason = "length"
                         break
 
                     outputs = await self._generate_guarded(
@@ -2367,6 +2816,7 @@ class AsyncRolloutOrchestrator:
                     gen = outputs[0]
                     segment_turns += 1
                     last_text = gen.text
+                    last_finish_reason = str(gen.finish_reason or "")
                     asst_tokens = list(gen.token_ids)
                     asst_lps = list(gen.logprobs)
                     segments.append(
@@ -2408,10 +2858,12 @@ class AsyncRolloutOrchestrator:
                                         segment_turns,
                                         len(flushed_segments),
                                         self.version_tracker.version,
+                                        last_finish_reason,
                                     )
                                 )
                                 segments = []
                                 segment_turns = 0
+                                last_finish_reason = ""
                             if len(flushed_segments) >= max_segments:
                                 break
                             current_prompt_ids = _tokenize_prompt(
@@ -2519,6 +2971,7 @@ class AsyncRolloutOrchestrator:
                         segment_turns,
                         len(flushed_segments),
                         end_version,
+                        last_finish_reason,
                     )
                 )
             total_segments = len(flushed_segments)
@@ -2615,6 +3068,7 @@ class AsyncRolloutOrchestrator:
                     segment_index=pos,
                     num_segments=len(rows),
                     segment_role="action",
+                    finish_reason=str(seg.get("finish_reason") or info.get("finish_reason") or ""),
                 )
                 for pos, seg in enumerate(rows)
             ]
@@ -2624,8 +3078,9 @@ class AsyncRolloutOrchestrator:
         row: Mapping[str, Any],
         group: list[Trajectory],
     ) -> None:
-        """Apply external ``reward_funcs`` (packs, TRL rewards, LLM judge, custom) to ``group``."""
-        if not self.reward_funcs:
+        """Apply optional environment reward transform (e.g. GracefulRL abstention) and external
+        ``reward_funcs`` (packs, TRL rewards, LLM judge, custom) to ``group``."""
+        if not self.reward_funcs and self.env_reward_transform is None:
             return
         buckets = _episode_buckets(group)
         valid_episodes: list[tuple[list[int], int]] = []
@@ -2645,24 +3100,98 @@ class AsyncRolloutOrchestrator:
             else group[rep_idx].completion_text
             for _, rep_idx in valid_episodes
         ]
+
+        # Transform environment-produced rewards in place (e.g. GracefulRewardWrapper) without
+        # calling env.reward_func() twice or double-adding the environment reward.
+        if self.environment is not None and self.env_reward_transform is not None:
+            scored_pos = [
+                pos
+                for pos, (_, rep_idx) in enumerate(valid_episodes)
+                if math.isfinite(group[rep_idx].reward)
+            ]
+            if scored_pos:
+                env_comps = [completions[pos] for pos in scored_pos]
+                env_raw = [float(group[valid_episodes[pos][1]].reward) for pos in scored_pos]
+                transformed = self.env_reward_transform.score_group(env_comps, env_raw)
+                for pos, gval in zip(scored_pos, transformed, strict=True):
+                    indices, _ = valid_episodes[pos]
+                    for idx in indices:
+                        group[idx].reward = float(gval)
+
+        if not self.reward_funcs:
+            return
+
         completion_ids = [group[rep_idx].completion_token_ids for _, rep_idx in valid_episodes]
+        runtime_finish_reasons = [
+            str(group[rep_idx].finish_reason or "") for _, rep_idx in valid_episodes
+        ]
+        runtime_truncated = [
+            reason.strip().lower() == "length" for reason in runtime_finish_reasons
+        ]
+        runtime_group_ids = [group[rep_idx].prompt_id for _, rep_idx in valid_episodes]
+        runtime_judge = getattr(self, "answer_judge", None)
+        runtime_trainer_state = getattr(self, "trainer_state", None)
+        reserved_runtime = frozenset(
+            {
+                "prompt",
+                "prompts",
+                "completion",
+                "completions",
+                "completion_ids",
+                "group_id",
+                "group_ids",
+                "finish_reason",
+                "finish_reasons",
+                "truncated",
+                "answer_judge",
+                "trainer_state",
+            }
+        )
         extra_cols = {
             k: [row[k] for _ in valid_episodes]
             for k in row
-            if k not in ("prompt", "completion", "completion_ids")
+            if k not in reserved_runtime
         }
+        runtime_ctx: dict[str, Any] = {
+            "group_ids": runtime_group_ids,
+            "group_id": runtime_group_ids,
+            "finish_reasons": runtime_finish_reasons,
+            "finish_reason": runtime_finish_reasons,
+            "truncated": runtime_truncated,
+        }
+        if runtime_judge is not None:
+            runtime_ctx["answer_judge"] = runtime_judge
+        if runtime_trainer_state is not None:
+            runtime_ctx["trainer_state"] = runtime_trainer_state
 
         totals = [0.0] * len(valid_episodes)
         weight_sums = [0.0] * len(valid_episodes)
         any_valid = [False] * len(valid_episodes)
 
         for fn, weight in zip(self.reward_funcs, self.reward_weights, strict=False):
-            if inspect.iscoroutinefunction(fn):
+            call_kwargs: dict[str, Any] = dict(extra_cols)
+            try:
+                sig = inspect.signature(fn)
+                accepts_kwargs = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                for key, val in runtime_ctx.items():
+                    if accepts_kwargs or key in sig.parameters:
+                        call_kwargs[key] = val
+                if not accepts_kwargs:
+                    call_kwargs = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
+            except (TypeError, ValueError):
+                call_kwargs.update(runtime_ctx)
+            is_async_fn = inspect.iscoroutinefunction(fn) or (
+                not inspect.isfunction(fn)
+                and inspect.iscoroutinefunction(getattr(fn, "__call__", None))
+            )
+            if is_async_fn:
                 scores = await fn(
                     prompts=prompts,
                     completions=completions,
                     completion_ids=completion_ids,
-                    **extra_cols,
+                    **call_kwargs,
                 )
             else:
                 scores = await asyncio.to_thread(
@@ -2670,8 +3199,10 @@ class AsyncRolloutOrchestrator:
                     prompts=prompts,
                     completions=completions,
                     completion_ids=completion_ids,
-                    **extra_cols,
+                    **call_kwargs,
                 )
+            if inspect.isawaitable(scores):
+                scores = await scores
             for pos, raw_val in enumerate(scores):
                 if raw_val is None:
                     continue
@@ -2713,6 +3244,7 @@ class AsyncRolloutOrchestrator:
             c_ids_list = result["completion_ids"]
             lps_list = result.get("logprobs")
             masks_list = result.get("loss_mask")
+            reasons_list = result.get("finish_reasons") or result.get("finish_reason")
             group: list[Trajectory] = []
             for idx in range(len(c_ids_list)):
                 c_ids = [int(t) for t in c_ids_list[idx]]
@@ -2731,6 +3263,13 @@ class AsyncRolloutOrchestrator:
                     if hasattr(self.tokenizer, "decode")
                     else ""
                 )
+                r_finish = (
+                    str(reasons_list[idx] or "")
+                    if isinstance(reasons_list, Sequence)
+                    and not isinstance(reasons_list, (str, bytes))
+                    and idx < len(reasons_list)
+                    else ""
+                )
                 group.append(
                     Trajectory(
                         prompt_id=prompt_id,
@@ -2742,6 +3281,7 @@ class AsyncRolloutOrchestrator:
                         loss_mask=lmask,
                         completion_text=text,
                         metadata=dict(row),
+                        finish_reason=r_finish,
                     )
                 )
             await self._score_group_with_rewards(row, group)
@@ -2756,6 +3296,8 @@ class AsyncRolloutOrchestrator:
                 )
             )
             group = [seg for ep in episodes for seg in ep]
+            if self.env_reward_transform is not None or self.reward_funcs:
+                await self._score_group_with_rewards(row, group)
             compute_group_advantages(group, scale_rewards=self.config.scale_rewards)
             with self.metrics._lock:
                 self.metrics.rollouts_completed += len(episodes)
@@ -2823,6 +3365,7 @@ class AsyncRolloutOrchestrator:
                         loss_mask=[1] * len(c_ids),
                         completion_text=gen.text,
                         metadata=dict(row),
+                        finish_reason=str(gen.finish_reason or ""),
                     )
                     if self.environment is not None:
                         state = None
@@ -3128,6 +3671,31 @@ def _collate_trajectories(
         "advantages": advantages,
         "num_items_in_batch": effective_tokens.clamp(min=1.0),
     }
+
+
+@contextmanager
+def _reference_adapter_context(unwrapped: Any) -> Iterator[None]:
+    """Use the frozen ``"reference"`` adapter when attached, else disable adapters (raw base)."""
+    peft_cfgs = getattr(unwrapped, "peft_config", None)
+    if (
+        isinstance(peft_cfgs, Mapping)
+        and "reference" in peft_cfgs
+        and callable(getattr(unwrapped, "set_adapter", None))
+    ):
+        prev_adapter = getattr(unwrapped, "active_adapter", None)
+        restore_adapter = (
+            prev_adapter
+            if isinstance(prev_adapter, str) and prev_adapter and prev_adapter != "reference"
+            else "default"
+        )
+        unwrapped.set_adapter("reference")
+        try:
+            yield
+        finally:
+            unwrapped.set_adapter(restore_adapter)
+        return
+    with unwrapped.disable_adapter():
+        yield
 
 
 def _trim_pad_columns(
@@ -3696,19 +4264,43 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
 
         # When an environment already computes its own rewards (e.g. built-in or verifiers)
         # avoid double-scoring by passing only extra external reward funcs when distinct.
+        # If the environment reward itself was wrapped in a group transform (e.g.
+        # GracefulRewardWrapper), attach it as ``env_reward_transform`` so it transforms the
+        # environment's raw scores in place instead of double-counting them.
         reward_funcs: list[Any] = []
         reward_weights: list[float] | None = None
+        env_reward_transform: Any | None = None
         if env is None:
             reward_funcs = list(self.reward_funcs)
             if self.reward_weights is not None:
                 reward_weights = [float(w) for w in self.reward_weights.tolist()]
         elif self.reward_funcs:
             env_reward_name = getattr(env.reward_func(), "__name__", "")
-            non_dup = [
-                (fn, float(self.reward_weights[i]) if self.reward_weights is not None else 1.0)
-                for i, fn in enumerate(self.reward_funcs)
-                if getattr(fn, "__name__", "") != env_reward_name
-            ]
+
+            def _matches_env_reward(fn_obj: Any) -> bool:
+                if not env_reward_name:
+                    return False
+                seen_ids: set[int] = set()
+                cur: Any = fn_obj
+                while cur is not None and id(cur) not in seen_ids:
+                    seen_ids.add(id(cur))
+                    if getattr(cur, "__name__", "") == env_reward_name:
+                        return True
+                    if getattr(cur, "_base_name", "") == env_reward_name:
+                        return True
+                    cur = getattr(cur, "__wrapped__", None)
+                return False
+
+            non_dup: list[tuple[Any, float]] = []
+            for i, fn in enumerate(self.reward_funcs):
+                weight = (
+                    float(self.reward_weights[i]) if self.reward_weights is not None else 1.0
+                )
+                if _matches_env_reward(fn):
+                    if hasattr(fn, "score_group") and env_reward_transform is None:
+                        env_reward_transform = fn
+                    continue
+                non_dup.append((fn, weight))
             if non_dup:
                 reward_funcs = [pair[0] for pair in non_dup]
                 reward_weights = [pair[1] for pair in non_dup]
@@ -3721,6 +4313,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             reward_funcs=reward_funcs,
             reward_weights=reward_weights,
             environment=env,
+            env_reward_transform=env_reward_transform,
             tools=self._custom_tools,
             rollout_func=self._custom_rollout_func,
             version_tracker=self._version_tracker,
@@ -4024,7 +4617,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                 ref_ctx = (
                     nullcontext()
                     if self.ref_model is not None
-                    else self.accelerator.unwrap_model(self.model).disable_adapter()
+                    else _reference_adapter_context(self.accelerator.unwrap_model(self.model))
                 )
                 ref_target = self.ref_model if self.ref_model is not None else self.model
                 with ref_ctx:
@@ -4598,6 +5191,8 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
         max_lora_rank: int = 32,
         gpu_memory_utilization: float = 0.85,
         coordinator: Any | None = None,
+        graceful_abstention: bool = False,
+        max_importance_ratio: float | None = None,
     ) -> None:
         from pathlib import Path
 
@@ -4621,6 +5216,11 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
                 model = PeftModel.from_pretrained(
                     model, str(resolved_init_adapter), is_trainable=True
                 )
+                active_name = (
+                    model.active_adapters[0]
+                    if getattr(model, "active_adapters", None)
+                    else "default"
+                )
             else:
                 from peft import load_peft_weights, set_peft_model_state_dict
 
@@ -4639,6 +5239,34 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
                     else "default"
                 )
                 set_peft_model_state_dict(model, adapter_weights, adapter_name=active_name)
+
+            # When KL penalty is active (beta > 0), also attach a frozen copy of Stage 1 as
+            # "reference" so _reference_adapter_context anchors KL to Stage 1 (not raw base)
+            # while keeping active_name ("default") active and excluding "reference" from saves.
+            if float(beta) > 0.0 and callable(getattr(model, "load_adapter", None)):
+                peft_cfgs = getattr(model, "peft_config", None)
+                if not (isinstance(peft_cfgs, Mapping) and "reference" in peft_cfgs):
+                    model.load_adapter(
+                        str(resolved_init_adapter),
+                        adapter_name="reference",
+                        is_trainable=False,
+                    )
+                if callable(getattr(model, "set_adapter", None)):
+                    model.set_adapter(active_name)
+                from actuator.adapters.trl.methods import _freeze_named_adapter_parameters
+
+                _freeze_named_adapter_parameters(model, "reference")
+                if callable(getattr(model, "save_pretrained", None)):
+                    import functools
+
+                    try:
+                        save_sig = inspect.signature(model.save_pretrained).parameters
+                    except (TypeError, ValueError):
+                        save_sig = {}
+                    if "selected_adapters" in save_sig:
+                        model.save_pretrained = functools.partial(
+                            model.save_pretrained, selected_adapters=[active_name]
+                        )
         elif peft_config is not None and not is_peft_model(model):
             from peft import get_peft_model
 
@@ -4672,8 +5300,23 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
         self.max_model_len = max(256, int(max_model_len))
         self.max_lora_rank = max(8, int(max_lora_rank))
         self.gpu_memory_utilization = float(gpu_memory_utilization)
+        self.graceful_abstention = bool(graceful_abstention)
         self.temperature = float(getattr(args, "temperature", 1.0) or 1.0)
         self.clip_eps = float(getattr(args, "epsilon", 0.2) or 0.2)
+        raw_cap = (
+            max_importance_ratio
+            if max_importance_ratio is not None
+            else (
+                getattr(args, "delta", None)
+                or getattr(args, "vllm_importance_sampling_cap", None)
+                or getattr(args, "vllm_importance_sampling_clip_max", None)
+            )
+        )
+        self.max_importance_ratio = (
+            max(1.0, float(raw_cap))
+            if (raw_cap is not None and float(raw_cap) > 0.0)
+            else 10.0
+        )
         self.max_completion_length = max(
             1, int(getattr(args, "max_completion_length", 1024) or 1024)
         )
@@ -4728,7 +5371,19 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
         dest = Path(target_dir)
         dest.mkdir(parents=True, exist_ok=True)
         unwrapped = self.accelerator.unwrap_model(self.model)
-        unwrapped.save_pretrained(str(dest))
+        save_kwargs: dict[str, Any] = {}
+        peft_cfgs = getattr(unwrapped, "peft_config", None)
+        if isinstance(peft_cfgs, Mapping) and "reference" in peft_cfgs:
+            active_name = getattr(unwrapped, "active_adapter", None)
+            if not isinstance(active_name, str) or not active_name or active_name == "reference":
+                active_name = "default"
+            try:
+                save_sig = inspect.signature(unwrapped.save_pretrained).parameters
+            except (TypeError, ValueError):
+                save_sig = {}
+            if "selected_adapters" in save_sig:
+                save_kwargs["selected_adapters"] = [active_name]
+        unwrapped.save_pretrained(str(dest), **save_kwargs)
         return dest
 
     def _build_training_sequences_with_stats(
@@ -4902,14 +5557,15 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
                     temperature=self.temperature,
                     chunk_size=self.chunk_size,
                 )
-                log_ratio = (cur_logps - old_t).clamp(min=-20.0, max=20.0)
-                ratio = torch.exp(log_ratio)
+                log_ratio = (cur_logps - old_t).clamp(min=-20.0)
+                max_ratio = float(getattr(self, "max_importance_ratio", 10.0))
+                ratio = _capped_importance_ratio(log_ratio, max_ratio)
                 clipped = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps)
                 adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
                 pg = -torch.minimum(ratio * adv_t, clipped * adv_t)
 
                 if use_kl:
-                    with torch.no_grad(), unwrapped.disable_adapter():
+                    with torch.no_grad(), _reference_adapter_context(unwrapped):
                         ref_logps = _harness_sequence_logps(
                             self.model,
                             unwrapped,
@@ -4919,8 +5575,7 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
                             temperature=self.temperature,
                             chunk_size=self.chunk_size,
                         )
-                    kl_delta = (ref_logps - cur_logps).clamp(min=-20.0, max=20.0)
-                    kl = torch.expm1(kl_delta) - kl_delta
+                    kl = _huber_k3_loss(ref_logps - cur_logps)
                     pg = pg + float(self.beta) * kl
 
                 seq_loss = (pg * mask_t).sum() / denom
@@ -5084,6 +5739,7 @@ class SingleGpuHarnessGRPOTrainer(Trainer):
                                 shaper_config=self.efficiency_shaper,
                                 token_weight_mode=self.token_weight_mode,
                                 family_tool_budget=self.family_tool_budgets.get(task_dir.name),
+                                graceful_abstention=self.graceful_abstention,
                             )
                         )
                         annotated, _, _, _ = audit_episode_logprobs(normalized)

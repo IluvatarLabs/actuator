@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -50,7 +51,11 @@ from actuator.recipes.data import ColumnSpec, ConceptDataSpec, VarietyAxis
 __all__ = [
     "CORPUS_SCHEMA",
     "draft_vibe_concept_spec",
+    "estimate_tokens",
+    "extract_row_spans",
+    "format_row_previews",
     "inspect_corpus",
+    "preview_rows",
     "pull_trace_corpus",
 ]
 
@@ -487,8 +492,170 @@ def pull_trace_corpus(
     }
 
 
-def inspect_corpus(path: str | Path, *, verify: bool = True) -> dict[str, Any]:
+def estimate_tokens(text: str) -> int:
+    """Zero-weight character-based token estimate (~4 characters per token)."""
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 4.0))
+
+
+def _truncate_preview(text: str, max_chars: int) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max(0, max_chars - 3)].rstrip() + "..."
+
+
+def _flatten_content(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, Mapping):
+                if "role" in item and "content" in item:
+                    parts.append(f"{item['role']}: {_flatten_content(item['content'])}")
+                elif "text" in item:
+                    parts.append(str(item["text"]))
+                else:
+                    parts.append(json.dumps(dict(item), ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        return "\n".join(p for p in parts if p)
+    if isinstance(value, Mapping):
+        return json.dumps(dict(value), ensure_ascii=False, sort_keys=True)
+    return str(value)
+
+
+def extract_row_spans(
+    row: Mapping[str, Any],
+    *,
+    index: int = 0,
+    max_chars: int = 160,
+) -> dict[str, Any]:
+    """Split one dataset row into ``context`` vs ``train`` spans with zero model weights."""
+    context_parts: list[str] = []
+    train_parts: list[str] = []
+
+    if isinstance(row.get("messages"), list):
+        for turn in row["messages"]:
+            if not isinstance(turn, Mapping):
+                continue
+            role = str(turn.get("role") or "user").strip().lower()
+            text = _flatten_content(turn.get("content"))
+            if not text:
+                continue
+            if role == "assistant":
+                train_parts.append(text)
+            else:
+                context_parts.append(f"{role}: {text}")
+    elif "chosen" in row and "rejected" in row:
+        if row.get("prompt") is not None:
+            context_parts.append(_flatten_content(row.get("prompt")))
+        chosen_text = _flatten_content(row.get("chosen"))
+        rejected_text = _flatten_content(row.get("rejected"))
+        if chosen_text:
+            train_parts.append(f"[chosen] {chosen_text}")
+        if rejected_text:
+            train_parts.append(f"[rejected] {rejected_text}")
+    elif "prompt" in row or "instruction" in row:
+        prompt_val = row.get("prompt") if "prompt" in row else row.get("instruction")
+        if prompt_val is not None:
+            context_parts.append(_flatten_content(prompt_val))
+        if row.get("input"):
+            context_parts.append(_flatten_content(row.get("input")))
+        for key in ("completion", "output", "response", "answer"):
+            if row.get(key) is not None:
+                train_parts.append(_flatten_content(row.get(key)))
+                break
+    elif "state" in row and "expected_output" in row:
+        context_parts.append(_flatten_content(row.get("state")))
+        train_parts.append(_flatten_content(row.get("expected_output")))
+    elif "text" in row:
+        train_parts.append(_flatten_content(row.get("text")))
+    else:
+        train_parts.append(_flatten_content(row))
+
+    context_text = "\n".join(p for p in context_parts if p)
+    train_text = "\n".join(p for p in train_parts if p)
+    context_tokens = estimate_tokens(context_text)
+    train_tokens = estimate_tokens(train_text)
+    total_tokens = context_tokens + train_tokens
+    trained_ratio = (train_tokens / total_tokens) if total_tokens > 0 else 0.0
+
+    return {
+        "index": index,
+        "estimated_tokens": total_tokens,
+        "context_tokens": context_tokens,
+        "train_tokens": train_tokens,
+        "trained_ratio": round(trained_ratio, 4),
+        "trained_pct": round(trained_ratio * 100.0, 1),
+        "context_preview": _truncate_preview(context_text, max_chars),
+        "train_preview": _truncate_preview(train_text, max_chars),
+    }
+
+
+def preview_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = 5,
+    max_chars: int = 160,
+) -> list[dict[str, Any]]:
+    """Build zero-weight previews for up to ``limit`` rows."""
+    if isinstance(limit, bool) or limit < 0:
+        raise DataRefusal(f"preview limit must be >= 0, got {limit!r}")
+    if limit == 0:
+        return []
+    return [
+        extract_row_spans(row, index=idx, max_chars=max_chars)
+        for idx, row in enumerate(rows[:limit])
+        if isinstance(row, Mapping)
+    ]
+
+
+def format_row_previews(previews: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Render concise single-row summary lines for CLI preview output."""
+    lines: list[str] = []
+    for item in previews:
+        idx = int(item.get("index", 0)) + 1
+        est = int(item.get("estimated_tokens", 0))
+        pct = float(item.get("trained_pct", 0.0))
+        ctx = str(item.get("context_preview") or "")
+        trn = str(item.get("train_preview") or "")
+        lines.append(
+            f"  row {idx}: ~{est} est. tokens ({pct:.1f}% trained) | "
+            f"context: {json.dumps(ctx, ensure_ascii=False)} | "
+            f"train: {json.dumps(trn, ensure_ascii=False)}"
+        )
+    return lines
+
+
+def _load_preview_rows_from_file(path: Path, limit: int) -> list[dict[str, Any]]:
+    loaded: list[Mapping[str, Any]] = []
+    if limit <= 0 or not path.is_file():
+        return []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(obj, Mapping):
+                loaded.append(obj)
+                if len(loaded) >= limit:
+                    break
+    return preview_rows(loaded, limit=limit)
+
+
+def inspect_corpus(path: str | Path, *, verify: bool = True, preview: int = 0) -> dict[str, Any]:
     """Inspect a corpus directory or ``corpus.json`` manifest and verify all SHA-256 digests."""
+    if isinstance(preview, bool) or preview < 0:
+        raise DataRefusal(f"preview must be >= 0, got {preview!r}")
     target = Path(path).expanduser()
     if target.is_dir():
         if (target / "corpus.json").is_file():
@@ -552,8 +719,10 @@ def inspect_corpus(path: str | Path, *, verify: bool = True) -> dict[str, Any]:
         decode_error: str | None = None
         if candidate.suffix.lower() in (".jsonl", ".ndjson"):
             try:
+                from actuator.data.jsonl import iter_jsonl_lines
+
                 actual_rows = sum(
-                    1 for ln in candidate.read_text(encoding="utf-8").splitlines() if ln.strip()
+                    1 for _ in iter_jsonl_lines(candidate.read_text(encoding="utf-8"))
                 )
                 total_rows += actual_rows
             except UnicodeDecodeError as exc:
@@ -636,7 +805,7 @@ def inspect_corpus(path: str | Path, *, verify: bool = True) -> dict[str, Any]:
         else:
             row_count = total_rows
 
-    return {
+    report: dict[str, Any] = {
         "schema": str(manifest.get("schema") or CORPUS_SCHEMA),
         "manifest_path": str(manifest_path),
         "corpus_dir": str(corpus_dir),
@@ -651,3 +820,25 @@ def inspect_corpus(path: str | Path, *, verify: bool = True) -> dict[str, Any]:
         "created_at": manifest.get("created_at"),
         "notes": list(manifest.get("notes") or ()),
     }
+    if preview > 0:
+        preview_target: Path | None = None
+        for preferred in ("train.jsonl", "train"):
+            entry = verified_files.get(preferred)
+            if isinstance(entry, Mapping) and entry.get("ok") and entry.get("path"):
+                cand = Path(str(entry["path"]))
+                if cand.suffix.lower() in (".jsonl", ".ndjson"):
+                    preview_target = cand
+                    break
+        if preview_target is None:
+            for entry in verified_files.values():
+                if isinstance(entry, Mapping) and entry.get("ok") and entry.get("path"):
+                    cand = Path(str(entry["path"]))
+                    if cand.suffix.lower() in (".jsonl", ".ndjson"):
+                        preview_target = cand
+                        break
+        report["preview"] = (
+            _load_preview_rows_from_file(preview_target, preview)
+            if preview_target is not None
+            else []
+        )
+    return report

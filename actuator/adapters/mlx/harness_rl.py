@@ -1408,8 +1408,22 @@ class MLXHarnessGRPOTrainer:
             )
 
             if ref_logps is not None and kl_beta > 0.0:
-                kl_diff = mx.clip(ref_logps - logps, -20.0, 20.0)
-                kl_per_tok = mx.exp(kl_diff) - kl_diff - 1.0
+                # Exact unbiased Schulman k3 for x <= 2.5; smooth linear continuation above 2.5
+                # (slope = expm1(2.5) ~= 11.18) so outlier tokens keep a bounded, non-zero
+                # restoring gradient without exp(20) = 4.85e8 blowups.
+                c = 2.5
+                kl_diff = mx.clip(ref_logps - logps, -50.0, 50.0)
+                kl_lo = mx.clip(kl_diff, -50.0, c)
+                k3_c = math.expm1(c) - c
+                slope_c = math.expm1(c)
+                kl_per_tok = mx.maximum(
+                    mx.where(
+                        kl_diff <= c,
+                        mx.expm1(kl_lo) - kl_lo,
+                        k3_c + slope_c * (kl_diff - c),
+                    ),
+                    0.0,
+                )
                 per_tok_loss = pg_per_tok + kl_beta * kl_per_tok
                 mean_kl = (kl_per_tok * mask_f).sum() / mx.maximum(
                     active_toks, mx.array(1.0, dtype=mx.float32)

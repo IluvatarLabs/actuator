@@ -29,20 +29,23 @@ import contextlib
 import dataclasses
 import functools
 import importlib.util
+import inspect
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import sys
 import tempfile
+import time
 import traceback
 import types
 import typing
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from actuator.errors import ActuatorDefect, ActuatorRefusal, install_command, plain_error
 from actuator.eval.runtime import RuntimeProfile
@@ -680,19 +683,54 @@ def _thinking(recipe: ApplianceRecipe, dataset: Any) -> Any:
     would train on a sequence the model is never asked with, as TRL warns
     (``sft_trainer.py:1580-1592``), and its image rows, whose prompt and completion TRL's
     collator tokenizes apart (``sft_trainer.py:696-735``), on ``\\n``, ``\\n``."""
+    from actuator.data.rows import (
+        DataRefusal,
+        clean_chat_template_kwargs,
+        supports_per_row_chat_template_kwargs,
+        validate_chat_template_kwargs_rows,
+    )
+
+    cols = set(getattr(dataset, "column_names", None) or ())
+    config_owns_ctk = "chat_template_kwargs" in _config_fields(recipe)
+    per_row_supported = (not config_owns_ctk) and supports_per_row_chat_template_kwargs(
+        recipe.transform.kind,
+        engine=recipe.trainer_settings.engine,
+        distill_on_policy=bool(recipe.trainer_settings.distill_on_policy),
+    )
+    if "chat_template_kwargs" in cols:
+        has_row_ctk = validate_chat_template_kwargs_rows(
+            [{"chat_template_kwargs": v} for v in dataset["chat_template_kwargs"]],
+            source=str(recipe.transform.dataset or "<dataset>"),
+        )
+        if has_row_ctk and not per_row_supported:
+            raise DataRefusal(
+                f"Per-row chat_template_kwargs are not consumed during training by "
+                f"{recipe.transform.kind!r} (this trainer reads a single uniform "
+                f"config-level chat_template_kwargs, so training and held-out eval would "
+                f"disagree). Remove the chat_template_kwargs column from your dataset or set "
+                f"training.enable_thinking for a uniform setting.",
+                code="unsupported_chat_template_kwargs",
+            )
+
     value = thinking_setting(recipe)
     if value is not None and recipe.trainer_settings.enable_thinking is None and _at_default(
         recipe, value
     ):
         value = None
-    if value is None or "chat_template_kwargs" in _config_fields(recipe):
-        return dataset
+    if value is None or config_owns_ctk:
+        if "chat_template_kwargs" not in cols:
+            return dataset
+
+        def _clean_only(row: dict[str, Any]) -> dict[str, Any]:
+            return {"chat_template_kwargs": clean_chat_template_kwargs(row.get("chat_template_kwargs"))}
+
+        return dataset.map(_clean_only)
 
     def add(row: dict[str, Any]) -> dict[str, Any]:
         return {
             "chat_template_kwargs": {
                 "enable_thinking": value,
-                **(row.get("chat_template_kwargs") or {}),
+                **clean_chat_template_kwargs(row.get("chat_template_kwargs")),
             }
         }
 
@@ -1419,7 +1457,9 @@ def _scan_chat_reasoning(
         if not in_sample and not markers_ready:
             markers = _reasoning_markers(tokenizer)
             markers_ready = True
-        row_kwargs = row.get("chat_template_kwargs") or {}
+        from actuator.data.rows import clean_chat_template_kwargs
+
+        row_kwargs = clean_chat_template_kwargs(row.get("chat_template_kwargs"))
         options: dict[str, Any] | None = None
         for turns in sequences:
             for index, turn in enumerate(turns):
@@ -1473,8 +1513,9 @@ def _holds_reasoning(tokenizer: Any, rows: Iterable[Mapping[str, Any]]) -> bool:
 
 
 def _jsonl(path: Path) -> list[Any]:
-    lines = path.read_text(encoding="utf-8").split("\n")  # JSON Lines: "\n" only
-    return [json.loads(line) for line in lines if line.strip()]
+    from actuator.data.jsonl import iter_jsonl_lines
+
+    return [json.loads(line) for line in iter_jsonl_lines(path.read_text(encoding="utf-8"))]
 
 
 def _read_file(recipe: ApplianceRecipe, path: Path) -> tuple[list[Any], bool]:
@@ -1815,6 +1856,66 @@ def cuda_levers_unavailable(
     return liger_unavailable(model, **shared) if liger else None
 
 
+def resolve_vllm_weight_sharing(
+    recipe: ApplianceRecipe,
+    *,
+    config: Any = None,
+    read_hub: bool = True,
+    gpus: int | None = None,
+) -> Literal["shared", "sleep", "none"]:
+    """Resolve ``training.vllm_weight_sharing`` without initializing CUDA or importing ``torch``.
+
+    Reads ``config.json`` via :func:`actuator.recipes.memory.read_config` when ``auto`` is
+    requested and *config* is omitted, then delegates to
+    :func:`actuator.recipes.optimizers.resolve_vllm_weight_sharing_auto`.
+    """
+    settings = recipe.trainer_settings
+    raw = getattr(settings, "vllm_weight_sharing", None)
+    if not settings.use_vllm or raw in (None, "none", "off", False):
+        return "none"
+    world_size = gpus if gpus is not None else max(1, int(os.environ.get("WORLD_SIZE", "1")))
+    if raw in ("shared", "sleep"):
+        if world_size > 1:
+            return "none"
+        return raw  # type: ignore[return-value]
+    if raw != "auto":
+        return "none"
+    cfg = config
+    if cfg is None:
+        try:
+            from actuator.recipes import memory
+
+            cfg = memory.read_config(
+                recipe.model, read_hub=read_hub, gguf_file=recipe.gguf_file
+            )
+        except Exception:  # noqa: BLE001
+            cfg = None
+    from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
+
+    return resolve_vllm_weight_sharing_auto(cfg, recipe, gpus=world_size)
+
+
+def _actgra_config_for(recipe: ApplianceRecipe) -> Any:
+    """Build a validated :class:`ActGRAConfig` carrying the recipe's seed and clip norm."""
+    from actuator.adapters.trl.fastpath.actgra import ActGRAConfig
+
+    trainer_args = recipe.trainer_args if isinstance(recipe.trainer_args, Mapping) else {}
+    raw_clip = trainer_args.get("max_grad_norm")
+    max_grad_norm: float | None = None
+    if raw_clip is not None:
+        try:
+            clip_val = float(raw_clip)
+            if clip_val > 0.0:
+                max_grad_norm = clip_val
+        except (TypeError, ValueError):
+            max_grad_norm = None
+    return ActGRAConfig.from_recipe(
+        recipe,
+        max_grad_norm=max_grad_norm,
+        seed=recipe.run.seed,
+    )
+
+
 def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """What this machine or the declared artifacts cannot honour, refused before anything
     is spent (exit 2): a declared device the machine lacks, no C compiler for Triton on CUDA
@@ -1870,8 +1971,12 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
 
     refuse_incompatible(recipe)  # the context every caller computes (compat.compat_context_for)
 
-    if read_hub and recipe.trainer_settings.expandable_segments is not None:
-        _set_expandable_segments(recipe.trainer_settings.expandable_segments)
+    resolved_vllm_sharing = resolve_vllm_weight_sharing(recipe, read_hub=read_hub)
+    if read_hub:
+        if resolved_vllm_sharing == "sleep":
+            _set_expandable_segments(False)
+        elif recipe.trainer_settings.expandable_segments is not None:
+            _set_expandable_segments(recipe.trainer_settings.expandable_segments)
     launched_processes(recipe)
     if recipe.trainer_settings.route_flagged is not None:
         from actuator.adapters.trl.graft import validate_graft_runtime
@@ -2762,6 +2867,10 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
     ):
         if problem:
             raise FlowError(f"{problem.rstrip('.')}. Nothing was run.")
+    if recipe.transform.init_adapter_path is not None:
+        from actuator.recipes.memory import validate_init_adapter_envelope
+
+        validate_init_adapter_envelope(recipe.transform.init_adapter_path, recipe)
     if settings.activation_offloading:
         from importlib.metadata import version
 
@@ -2793,6 +2902,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             ("training.fp8_training", settings.fp8_training is not None),
             ("training.experts_in_4bit", settings.experts_in_4bit is True),
             ("training.ple_cpu_offload", settings.ple_cpu_offload is True),
+            ("training.cpu_offload_activations", settings.cpu_offload_activations is True),
             ("training.offload_layers", offload_layers_active(settings.offload_layers)),
             ("training.engram_offload", settings.engram_offload in ("gpu", "ram", "ssd")),
             ("training.gguf_packed", _is_packed_gguf_recipe(recipe)),
@@ -2811,6 +2921,30 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             f"kernels, FlashAttention, TRL's offloading streams, the CUDA allocator's "
             f"expandable segments), and this run trains on {device!r}. Switch it off, or run "
             f"on a CUDA machine. Nothing was run."
+        )
+    if settings.cpu_offload_activations:
+        if offload_layers_active(settings.offload_layers):
+            raise FlowError(
+                "training.cpu_offload_activations cannot combine with training.offload_layers "
+                "because 3-tier layer streaming manages its own layer-boundary checkpointing. "
+                "Disable one of the two. Nothing was run."
+            )
+        t_args = recipe.trainer_args or {}
+        try:
+            _normalize_cpu_offload_checkpoint_args(t_args)
+        except ActuatorRefusal as exc:
+            raise FlowError(f"{exc} Nothing was run.") from None
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm
+
+    if is_sequential_vllm(settings.vllm_mode, use_vllm=settings.use_vllm) and (
+        settings.select_best
+        or settings.early_stopping_patience is not None
+        or (recipe.trainer_args or {}).get("load_best_model_at_end") is True
+    ):
+        raise FlowError(
+            "training.vllm_mode: sequential does not support training.select_best, "
+            "training.early_stopping_patience, or trainer_args.load_best_model_at_end. "
+            "Remove them or switch to training.vllm_mode: colocate or server. Nothing was run."
         )
     extra = f"The cuda extra installs it on Linux: {install_command('cuda')}."
     if nf4 or settings.experts_in_4bit is True:
@@ -2838,7 +2972,9 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
         except Exception as exc:
             if plain_error(exc) is not None:
                 raise
-    if settings.use_liger_kernel:
+    from actuator.recipes.optimizers import is_actgra_optimizer, is_custom_optimizer
+
+    if settings.use_liger_kernel and not is_actgra_optimizer(settings.optim):
         why_not = liger_unavailable(
             recipe.model, read_hub=read_hub, gguf_file=recipe.gguf_file, **shared
         )
@@ -2857,7 +2993,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
         )
         if why_not:
             raise FlowError(f"training.padding_free: {why_not} Nothing was run.")
-    if settings.optim is not None:
+    if settings.optim is not None and not is_custom_optimizer(settings.optim):
         from transformers import Trainer, TrainingArguments
 
         try:  # an unknown name is refused with transformers' list of valid ones; a known
@@ -3576,6 +3712,121 @@ def _fp8_training_restore(model: Any) -> int:
     return len(targets)
 
 
+def _spend_limit_callback(ledger: Any, *, num_processes: int = 1) -> Any:
+    """Build a lightweight ``TrainerCallback`` that meters elapsed GPU seconds against ``ledger``
+    at step/log boundaries and sets ``control.should_training_stop = True`` before exceeding
+    ``max_cost_usd``."""
+    base_cls: type = object
+    if "transformers" in sys.modules:
+        try:
+            from transformers import TrainerCallback
+
+            base_cls = TrainerCallback
+        except (ImportError, ValueError):
+            base_cls = object
+
+    class SpendLimitTrainerCallback(base_cls):  # type: ignore[misc,valid-type]
+        """Stops training cleanly at step/log boundaries before blowing ``max_cost_usd``."""
+
+        def __init__(self, spend_ledger: Any, *, world_size: int = 1) -> None:
+            self.ledger = spend_ledger
+            self.world_size = max(1, int(world_size))
+            self._last_ts: float | None = None
+            self._last_step_s: float = 0.0
+
+        @staticmethod
+        def _is_distributed() -> bool:
+            if "torch" not in sys.modules:
+                return False
+            try:
+                import torch.distributed as dist
+            except ImportError:
+                return False
+            return bool(dist.is_available() and dist.is_initialized())
+
+        def _sync_stop_decision(self, local_stop: bool) -> bool:
+            """Synchronize stop decision across all distributed ranks so collectives never hang."""
+            if not self._is_distributed():
+                return local_stop
+            import torch
+            import torch.distributed as dist
+
+            backend = ""
+            try:
+                backend = str(dist.get_backend() or "").lower()
+            except Exception:  # noqa: BLE001
+                backend = ""
+            device = (
+                torch.device("cuda", torch.cuda.current_device())
+                if (backend == "nccl" and torch.cuda.is_available())
+                else torch.device("cpu")
+            )
+            flag = torch.tensor([1 if local_stop else 0], dtype=torch.int32, device=device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            return bool(int(flag.item()) > 0)
+
+        def _should_stop_before_next(self, step_dt: float = 0.0, *, is_zero: bool = True) -> bool:
+            max_cost = getattr(self.ledger, "max_cost_usd", None)
+            if max_cost is None:
+                return False
+            if self.ledger.stopped_budget:
+                return True
+            if not is_zero and self._is_distributed():
+                return False
+            gpu_rate = getattr(self.ledger, "gpu_hourly_usd", None) or 0.0
+            next_step_usd = (max(0.0, step_dt) * self.world_size / 3600.0) * float(gpu_rate)
+            projected = self.ledger.total_usd + next_step_usd
+            if projected >= float(max_cost) - 1e-12:
+                self.ledger.mark_stopped_budget()
+                return True
+            return False
+
+        def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            self._last_ts = time.monotonic()
+            is_zero = getattr(state, "is_world_process_zero", True)
+            local_stop = self._should_stop_before_next(0.0, is_zero=is_zero)
+            if self._sync_stop_decision(local_stop):
+                control.should_training_stop = True
+            return control
+
+        def _record_elapsed(self, state: Any, *, is_step_boundary: bool) -> float:
+            now = time.monotonic()
+            if self._last_ts is None:
+                self._last_ts = now
+                return 0.0
+            dt = max(0.0, now - self._last_ts)
+            self._last_ts = now
+            if is_step_boundary and dt > 0.0:
+                self._last_step_s = dt
+            is_zero = getattr(state, "is_world_process_zero", True)
+            if is_zero and dt > 0.0:
+                self.ledger.record_gpu_seconds(
+                    dt * self.world_size,
+                    raise_on_exceed=False,
+                )
+            return dt
+
+        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            dt = self._record_elapsed(state, is_step_boundary=True)
+            is_zero = getattr(state, "is_world_process_zero", True)
+            local_stop = self._should_stop_before_next(dt or self._last_step_s, is_zero=is_zero)
+            if self._sync_stop_decision(local_stop):
+                control.should_training_stop = True
+            return control
+
+        def on_log(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            # Under distributed training, on_log may fire asymmetrically across ranks;
+            # on_step_end already synchronizes budget stops on every step via all_reduce(MAX).
+            if self._is_distributed():
+                return control
+            self._record_elapsed(state, is_step_boundary=False)
+            if self._should_stop_before_next(self._last_step_s):
+                control.should_training_stop = True
+            return control
+
+    return SpendLimitTrainerCallback(ledger, world_size=num_processes)
+
+
 def _fp8_restore_callback() -> Any:
     """Restore ``Float8Linear`` modules to plain ``nn.Linear`` at ``on_train_end`` for clean
     in-process evaluation, LoRA merging, and safetensors saving."""
@@ -3730,12 +3981,18 @@ def _model_options(recipe: ApplianceRecipe) -> dict[str, Any]:
     :func:`passthrough_problem` refuses before anything is spent."""
     import torch
 
+    from actuator.recipes.optimizers import get_custom_optimizer
+
     options: dict[str, Any] = dict(recipe.model_args)
     dtype = appliance_dtype(recipe)
     if dtype is not None:
         options["dtype"] = getattr(torch, dtype)
-    elif recipe.lora is None and recipe.trainer_settings.route_flagged is None:
-        options["dtype"] = torch.float32
+    else:
+        custom_opt = get_custom_optimizer(recipe.trainer_settings.optim)
+        if custom_opt is not None and custom_opt.requires_bf16_weights:
+            options["dtype"] = torch.bfloat16
+        elif recipe.lora is None and recipe.trainer_settings.route_flagged is None:
+            options["dtype"] = torch.float32
     return options
 
 
@@ -3988,6 +4245,13 @@ def build_trainer(
         keep_router = _loaded_router_config(model)
     if getattr(model, "_actuator_prevent_device_move", False):
         _install_device_move_guard()
+    if model is not None:
+        from actuator.recipes.optimizers import is_actgra_optimizer
+
+        if is_actgra_optimizer(settings.optim):
+            from actuator.adapters.trl.fastpath.actgra import prepare_actgra_model
+
+            prepare_actgra_model(model, _actgra_config_for(recipe))
     tasks = trains_on_tasks(recipe)
     managed_env = (trains_on_managed_env(recipe) or harness) and recipe.transform.dataset is None
     dataset = None if (tasks or managed_env) else load_dataset_for(recipe)
@@ -4010,6 +4274,17 @@ def build_trainer(
             budget = max(1, round(epochs * max(1, n_rows / eff_batch)))
 
         on_policy = kind == "distill" and bool(settings.distill_on_policy)
+        from actuator.adapters.trl.methods import (
+            apply_antidoom_to_dataset,
+            apply_boost_weighting_to_dataset,
+        )
+
+        antidoom_meta: dict[str, Any] | None = None
+        boost_meta: dict[str, Any] | None = None
+        if dataset is not None and kind in ("sft", "dpo"):
+            dataset, antidoom_meta = apply_antidoom_to_dataset(recipe, dataset)
+        if dataset is not None and kind in ("sft", "dpo", "distill"):
+            dataset, boost_meta = apply_boost_weighting_to_dataset(recipe, dataset)
         if kind == "dpo":
             trainer = _dpo(recipe, model, tokenizer, dataset, output_dir, budget, images=images)
         elif (
@@ -4035,6 +4310,10 @@ def build_trainer(
             trainer = _sft(recipe, model, tokenizer, dataset, output_dir, budget, images=images)
         else:  # pragma: no cover - schema admits only the kinds above
             raise ActuatorDefect(f"build_trainer has no trainer for transform.kind {kind!r}")
+        if antidoom_meta is not None and not hasattr(trainer, "actuator_antidoom"):
+            trainer.actuator_antidoom = antidoom_meta
+        if boost_meta is not None and not hasattr(trainer, "actuator_boost"):
+            trainer.actuator_boost = boost_meta
         # The reloads by name are done: the model, and every adapter the run saves, is named as
         # the recipe names it, not by the snapshot folder a load read it from.
         from actuator.adapters.trl.methods import name_as_recipe
@@ -4051,8 +4330,25 @@ def build_trainer(
             # "auto" never runs: it writes both layers whole wherever the clone resized them, and
             # reads the base's config.json from the Hub at no revision to see
             # (peft 0.21.2 utils/save_and_load.py:295-332).
+            save_partial_kwargs: dict[str, Any] = {"save_embedding_layers": False}
+            peft_cfgs = getattr(trainer.model, "peft_config", None)
+            if isinstance(peft_cfgs, Mapping) and len(peft_cfgs) > 1:
+                active_name = getattr(trainer.model, "active_adapter", None)
+                if isinstance(active_name, str) and active_name in peft_cfgs:
+                    selected_name: str | None = active_name
+                elif "default" in peft_cfgs:
+                    selected_name = "default"
+                else:
+                    selected_name = None
+                if selected_name is not None:
+                    try:
+                        sig_params = inspect.signature(trainer.model.save_pretrained).parameters
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                    if "selected_adapters" in sig_params:
+                        save_partial_kwargs["selected_adapters"] = [selected_name]
             trainer.model.save_pretrained = functools.partial(
-                trainer.model.save_pretrained, save_embedding_layers=False
+                trainer.model.save_pretrained, **save_partial_kwargs
             )
             from actuator.adapters.trl.methods import embedding_layers_problem
 
@@ -4079,6 +4375,20 @@ def build_trainer(
         if recipe.transform.kind == "grpo" and getattr(trainer, "actuator_shortcuts", None) is None:
             # The watch for answers passing by a shortcut (async GRPO keeps its own).
             trainer.add_callback(ShortcutsCallback(trainer))
+        from actuator.audit.spend import active_spend_ledger
+
+        spend_ledger = active_spend_ledger()
+        if (
+            spend_ledger is not None
+            and spend_ledger.max_cost_usd is not None
+            and spend_ledger.gpu_hourly_usd is not None
+        ):
+            trainer.add_callback(
+                _spend_limit_callback(
+                    spend_ledger,
+                    num_processes=int(getattr(trainer.accelerator, "num_processes", 1) or 1),
+                )
+            )
         qat_state: dict[str, Any] | None = None
         if settings.qat_scheme is not None:
             warmup_steps = int(settings.qat_warmup_steps or 0)
@@ -4098,8 +4408,15 @@ def build_trainer(
         if settings.fp8_training is not None:
             trainer.add_callback(_fp8_restore_callback())
         keep_router(trainer)
+        from actuator.recipes.memory import freezes_moe_router
+
+        if freezes_moe_router(recipe) and getattr(trainer, "_actuator_moe_router_handles", None) is None:
+            from actuator.adapters.trl.rl_stability import freeze_moe_routers, is_moe_model
+
+            if is_moe_model(trainer.model):
+                freeze_moe_routers(trainer.model)
         from actuator.adapters.trl.methods import install_packed_gguf_loss
-        from actuator.recipes.schema import offload_layers_active
+        from actuator.recipes.schema import offload_layers_active, rollout_kv_cache_mode
 
         base_for_meta = (
             trainer.model.get_base_model()
@@ -4126,6 +4443,12 @@ def build_trainer(
             "offload_layers": settings.offload_layers,
             "engram_offload": settings.engram_offload,
             "vram_limit_gb": settings.vram_limit_gb,
+            "rollout_kv_cache": rollout_kv_cache_mode(settings.rollout_kv_cache),
+            **(
+                {"init_adapter": dict(trainer.actuator_init_adapter)}
+                if isinstance(getattr(trainer, "actuator_init_adapter", None), Mapping)
+                else {}
+            ),
             **(
                 {"gguf_quant_summary": gguf_manifest.quant_summary}
                 if gguf_manifest is not None and gguf_manifest.quant_summary
@@ -4161,6 +4484,13 @@ def build_trainer(
             from actuator.adapters.trl.fastpath import install
 
             install(trainer, recipe)
+        from actuator.adapters.trl.vllm_shared import (
+            check_shared_vllm_alias,
+            get_shared_vllm_handle,
+        )
+
+        if get_shared_vllm_handle(trainer.model) is not None:
+            check_shared_vllm_alias(trainer.model)
         install_packed_gguf_loss(trainer, trainer.model)
         if (
             offload_layers_active(settings.offload_layers)
@@ -4193,23 +4523,56 @@ def build_trainer(
                     seq_len=int(settings.max_length or 2048),
                     batch_size=int(settings.per_device_train_batch_size or 1),
                     lora_params=lora_params,
+                    refuse_generate=_is_streamed_gguf_grpo(recipe),
                 )
                 trainer.actuator_layer_stream = True
+        if (
+            settings.cpu_offload_activations
+            and engine != "unsloth"
+            and appliance_device(recipe) == "cuda"
+        ):
+            if offload_layers_active(settings.offload_layers):
+                from actuator.recipes.pipeline import FlowError
+
+                raise FlowError(
+                    "training.cpu_offload_activations cannot combine with training.offload_layers."
+                )
+            from actuator.adapters.trl.fastpath.checkpoint import install_cpu_offload_activations
+
+            gc_kw = getattr(trainer.args, "gradient_checkpointing_kwargs", None)
+            ac_kw = getattr(trainer.args, "activation_checkpointing_kwargs", None)
+            norm_gc = _normalize_cpu_offload_gc_kwargs(
+                gc_kw, key_name="gradient_checkpointing_kwargs"
+            )
+            norm_ac = (
+                _normalize_cpu_offload_gc_kwargs(
+                    ac_kw, key_name="activation_checkpointing_kwargs"
+                )
+                if ac_kw is not None
+                else None
+            )
+            trainer.actuator_cpu_offload_activations = install_cpu_offload_activations(
+                trainer.model,
+                gradient_checkpointing_kwargs=norm_ac if norm_ac is not None else norm_gc,
+            )
     except Exception as exc:
         workdir.cleanup()
-        # PEFT failing to apply the run's own adapter: TRL's trainers do it with get_peft_model, and
-        # nothing else here calls that. A judge's adapter folder, which can raise the same, does not.
-        # What has a sentence of its own (out of memory, a full disk, the network) keeps it.
+        # PEFT failing to apply or load the run's own adapter: TRL's trainers call get_peft_model,
+        # and init_adapter_path calls PeftModel.from_pretrained. A judge's adapter folder, which can
+        # raise the same, does not. What has a sentence of its own (OOM, disk, network) keeps it.
+        from_pretrained_fn = getattr(PeftModel.from_pretrained, "__func__", PeftModel.from_pretrained)
+        peft_codes = {get_peft_model.__code__, getattr(from_pretrained_fn, "__code__", None)}
         frames = traceback.walk_tb(exc.__traceback__)
-        own = any(frame.f_code is get_peft_model.__code__ for frame, _ in frames)
+        own = any(frame.f_code in peft_codes for frame, _ in frames)
         if not own or plain_error(exc) is not None:
             raise
         from actuator.recipes.pipeline import FlowError
 
         raise FlowError(
             f"PEFT cannot put this run's LoRA on {recipe.model}. The layers are named in lora.targets "
-            f"(--lora-targets; all-linear takes every attention and MLP linear layer) and in "
-            f"lora_args (--lora-args). Nothing was trained. PEFT's words: {' '.join(str(exc).split())}"
+            f"(--lora-targets; all-linear takes every attention and MLP linear layer, shared-backbone "
+            f"takes non-routed attention and shared-expert layers) and in lora_args (--lora-args). "
+            f"Nothing was trained. PEFT's words: {' '.join(str(exc).split())}"
         ) from exc
     except BaseException:
         # Ctrl-C (KeyboardInterrupt) or a failure while the trainer is built: the folder goes
@@ -4396,6 +4759,9 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
 
     _register_custom_models()
     settings = recipe.trainer_settings
+    resolved_vllm_sharing = resolve_vllm_weight_sharing(recipe, read_hub=True)
+    if resolved_vllm_sharing == "sleep":
+        _set_expandable_segments(False)
     vram_limit_bytes: int | None = None
     vram_cap_gib = hardware.vram_limit_gib(settings.vram_limit_gb)
     if vram_cap_gib is not None and torch.cuda.is_available() and appliance_device(recipe) == "cuda":
@@ -4452,6 +4818,120 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
             vram_limit_bytes=vram_limit_bytes,
         )
         return model
+
+    if (
+        resolved_vllm_sharing == "shared"
+        and not is_fsdp_enabled()
+        and appliance_device(recipe) == "cuda"
+        and torch.cuda.is_available()
+    ):
+        from transformers import AutoConfig
+
+        from actuator.adapters.trl.methods import HF_WEIGHTS, name_as_recipe, pinned_snapshot
+        from actuator.adapters.trl.vllm_shared import (
+            compute_shared_vllm_return_sampling_mask,
+            load_shared_vllm_policy,
+        )
+
+        trust_remote_code = bool(recipe.model_args.get("trust_remote_code", False))
+        snapshot_path = pinned_snapshot(recipe.model, HF_WEIGHTS)
+        cfg = AutoConfig.from_pretrained(str(snapshot_path), trust_remote_code=trust_remote_code)
+        model_opts = _model_options(recipe)
+        target_dtype = model_opts.get("dtype")
+        if target_dtype is None:
+            cfg_dtype = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
+            if isinstance(cfg_dtype, str) and cfg_dtype in ("bfloat16", "float16"):
+                target_dtype = getattr(torch, cfg_dtype)
+            elif isinstance(cfg_dtype, torch.dtype) and cfg_dtype in (
+                torch.bfloat16,
+                torch.float16,
+            ):
+                target_dtype = cfg_dtype
+            else:
+                target_dtype = (
+                    torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+                )
+
+        reserve_bytes = 0
+        try:
+            from actuator.recipes import memory
+
+            cfg_dict = memory.read_config(
+                recipe.model, read_hub=False, gguf_file=recipe.gguf_file
+            )
+            mem_settings = memory.settings_of(recipe, device="cuda", read_hub=False)
+            est = memory.estimate(cfg_dict, mem_settings)
+            reserve_bytes = max(0, int(est.optimizer) + int(est.gradients))
+        except Exception:  # noqa: BLE001
+            reserve_bytes = 0
+
+        trainer_args_map = recipe.trainer_args if isinstance(recipe.trainer_args, Mapping) else {}
+        explicit_len = trainer_args_map.get("vllm_max_model_length")
+        max_comp_len = trainer_args_map.get("max_completion_length") or settings.max_length
+        if explicit_len is not None:
+            max_model_len: int | None = int(explicit_len)
+        elif max_comp_len is not None:
+            max_model_len = int(max_comp_len) + 512
+        else:
+            max_model_len = None
+        text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        cfg_max_pos = getattr(text_cfg, "max_position_embeddings", None)
+        if isinstance(cfg_max_pos, int) and cfg_max_pos > 0:
+            if max_model_len is not None:
+                max_model_len = min(max_model_len, cfg_max_pos)
+            else:
+                max_model_len = min(cfg_max_pos, 4096)
+
+        per_device_bs = int(
+            trainer_args_map.get("per_device_train_batch_size")
+            or settings.per_device_train_batch_size
+            or 1
+        )
+        grad_accum = int(
+            trainer_args_map.get("gradient_accumulation_steps")
+            or settings.gradient_accumulation_steps
+            or 1
+        )
+        steps_per_gen = trainer_args_map.get("steps_per_generation")
+        gen_batch_size = trainer_args_map.get("generation_batch_size")
+        num_gens = int(trainer_args_map.get("num_generations") or 8)
+        if gen_batch_size is not None:
+            max_num_seqs = max(8, int(gen_batch_size))
+        elif steps_per_gen is not None:
+            max_num_seqs = max(8, per_device_bs * int(steps_per_gen))
+        else:
+            max_num_seqs = max(8, num_gens, per_device_bs * grad_accum)
+
+        raw_util = trainer_args_map.get("vllm_gpu_memory_utilization")
+        gpu_memory_utilization = float(raw_util) if raw_util is not None else 0.85
+        return_sampling_mask = compute_shared_vllm_return_sampling_mask(
+            recipe.transform.kind,
+            trainer_args_map,
+        )
+        shared_attn: str | None = recipe.model_args.get("attn_implementation")
+        if shared_attn is None and settings.engine == "actuator":
+            from actuator.adapters.trl.fastpath import attention_implementation
+
+            shared_attn = attention_implementation(recipe)
+        elif shared_attn is None and settings.padding_free:
+            shared_attn = PADDING_FREE_ATTENTION
+
+        policy, _handle = load_shared_vllm_policy(
+            snapshot_path,
+            config=cfg,
+            dtype=target_dtype,
+            max_model_len=max_model_len,
+            seed=recipe.run.seed,
+            gpu_memory_utilization=gpu_memory_utilization,
+            reserve_bytes=reserve_bytes,
+            vram_limit_bytes=vram_limit_bytes,
+            trust_remote_code=trust_remote_code,
+            return_sampling_mask=return_sampling_mask,
+            max_num_seqs=max_num_seqs,
+            attn_implementation=shared_attn,
+        )
+        name_as_recipe(recipe, policy)
+        return policy
 
     unpack = _dequantized(recipe)
     options = {**_model_options(recipe), **unpack}
@@ -4672,16 +5152,44 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     return model
 
 
+def _is_streamed_gguf_grpo(recipe: Any) -> bool:
+    """Whether ``recipe`` routes to streamed packed-GGUF stop-and-swap GRPO."""
+    from actuator.recipes.schema import is_gguf_source, offload_layers_active
+
+    settings = getattr(recipe, "trainer_settings", None)
+    transform = getattr(recipe, "transform", None)
+    if settings is None or transform is None:
+        return False
+    return bool(
+        getattr(transform, "kind", None) == "grpo"
+        and not getattr(settings, "use_vllm", False)
+        and getattr(settings, "gguf_packed", None) is not False
+        and is_gguf_source(getattr(recipe, "model", ""), getattr(recipe, "gguf_file", None))
+        and offload_layers_active(getattr(settings, "offload_layers", None))
+    )
+
+
 def _output_dir(recipe: ApplianceRecipe, run_dir: Path | None, scratch: str) -> str:
     """Where the trainer writes: ``<run>/checkpoints/`` (:data:`CHECKPOINTS_DIR`) when
-    ``training.save_steps`` keeps checkpoints and the run has a run directory, else the scratch
-    directory. Every process of a launch writes its share of a checkpoint (its random state, a
-    shard) into the one folder ``train(resume_from_checkpoint=...)`` reads back, and only the
-    writer is given the run directory, so the writer's folder is broadcast to the others
-    (accelerate's ``broadcast_object_list``, ``utils/operations.py:675-695``); every process
-    builds its trainer at the same point, so each takes part."""
-    if not recipe.trainer_settings.save_steps:
-        return scratch
+    ``training.stop_after_round`` is set (even if ``save_steps == 0``), when
+    ``training.save_steps`` keeps checkpoints, or for sequential/streamed stop-and-swap GRPO
+    with default ``save_steps``, and the run has a run directory; else the scratch directory.
+    Every process of a launch writes its share of a checkpoint (its random state, a shard) into
+    the one folder ``train(resume_from_checkpoint=...)`` reads back, and only the writer is given
+    the run directory, so the writer's folder is broadcast to the others (accelerate's
+    ``broadcast_object_list``, ``utils/operations.py:675-695``); every process builds its trainer
+    at the same point, so each takes part."""
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm
+
+    settings = recipe.trainer_settings
+    is_seq_stop_swap = is_sequential_vllm(
+        settings.vllm_mode, use_vllm=settings.use_vllm
+    ) or _is_streamed_gguf_grpo(recipe)
+    if settings.stop_after_round is None:
+        if settings.save_steps == 0:
+            return scratch
+        if not settings.save_steps and not is_seq_stop_swap:
+            return scratch
     folder = None if run_dir is None else str(Path(run_dir) / CHECKPOINTS_DIR)
     processes, _ = launched_processes(recipe)
     if processes > 1:
@@ -5011,6 +5519,106 @@ def has_chat_template(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool
     return tpl is not None
 
 
+_CPU_OFFLOAD_CHECKPOINT_KWARG_KEYS: tuple[str, ...] = (
+    "gradient_checkpointing_kwargs",
+    "activation_checkpointing_kwargs",
+)
+
+
+def _normalize_cpu_offload_gc_kwargs(
+    raw_gc_kw: Any, *, key_name: str = "gradient_checkpointing_kwargs"
+) -> dict[str, Any]:
+    """Parse and validate ``gradient_checkpointing_kwargs`` / ``activation_checkpointing_kwargs``
+    for ``training.cpu_offload_activations``.
+
+    - Parses JSON-string values once and preserves all unrelated keys.
+    - Rejects unparseable strings, non-mapping values, and any ``use_reentrant`` value other than
+      absent, ``None``, or strict Python ``False`` (refusing ``True``, ``1``, ``0``, ``"false"``,
+      ``"true"``, etc.).
+    - Canonicalizes absent or ``None`` ``use_reentrant`` to ``False``.
+    """
+    from actuator.errors import ActuatorRefusal
+
+    if raw_gc_kw is None:
+        parsed: dict[str, Any] = {}
+    elif isinstance(raw_gc_kw, str):
+        try:
+            loaded = json.loads(raw_gc_kw)
+        except ValueError as exc:
+            msg = (
+                f"training.cpu_offload_activations requires trainer_args.{key_name} "
+                f"to be a valid JSON object or mapping, got invalid JSON string ({exc})."
+            )
+            raise ActuatorRefusal(
+                msg,
+                code="incompatible",
+                facts={"cpu_offload_activations": True, "key": key_name, "plain": msg},
+            ) from exc
+        if not isinstance(loaded, Mapping):
+            msg = (
+                f"training.cpu_offload_activations requires trainer_args.{key_name} "
+                f"to decode to a JSON object, got {type(loaded).__name__}."
+            )
+            raise ActuatorRefusal(
+                msg,
+                code="incompatible",
+                facts={"cpu_offload_activations": True, "key": key_name, "plain": msg},
+            )
+        parsed = dict(loaded)
+    elif isinstance(raw_gc_kw, Mapping):
+        parsed = dict(raw_gc_kw)
+    else:
+        msg = (
+            f"training.cpu_offload_activations requires trainer_args.{key_name} "
+            f"to be a mapping or JSON object string, got {type(raw_gc_kw).__name__}."
+        )
+        raise ActuatorRefusal(
+            msg,
+            code="incompatible",
+            facts={"cpu_offload_activations": True, "key": key_name, "plain": msg},
+        )
+
+    if "use_reentrant" not in parsed or parsed["use_reentrant"] is None:
+        parsed["use_reentrant"] = False
+    else:
+        val = parsed["use_reentrant"]
+        if not isinstance(val, bool) or val is True:
+            msg = (
+                "training.cpu_offload_activations requires non-reentrant gradient checkpointing "
+                "(strict boolean use_reentrant=False) and refuses "
+                f"{key_name}['use_reentrant']={val!r}. Remove use_reentrant "
+                "(Actuator auto-forces use_reentrant=False) or disable "
+                "training.cpu_offload_activations."
+            )
+            raise ActuatorRefusal(
+                msg,
+                code="incompatible",
+                facts={
+                    "cpu_offload_activations": True,
+                    "key": key_name,
+                    "use_reentrant": val,
+                    "plain": msg,
+                },
+            )
+    return parsed
+
+
+def _normalize_cpu_offload_checkpoint_args(args_map: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize BOTH ``gradient_checkpointing_kwargs`` and its Transformers 5.26+
+    alias ``activation_checkpointing_kwargs`` inside ``args_map``."""
+    out = dict(args_map)
+    out["gradient_checkpointing_kwargs"] = _normalize_cpu_offload_gc_kwargs(
+        out.get("gradient_checkpointing_kwargs"),
+        key_name="gradient_checkpointing_kwargs",
+    )
+    if "activation_checkpointing_kwargs" in out:
+        out["activation_checkpointing_kwargs"] = _normalize_cpu_offload_gc_kwargs(
+            out.get("activation_checkpointing_kwargs"),
+            key_name="activation_checkpointing_kwargs",
+        )
+    return out
+
+
 def _saving(recipe: ApplianceRecipe) -> dict[str, Any]:
     """When the trainer evaluates and saves.
 
@@ -5031,6 +5639,22 @@ def _saving(recipe: ApplianceRecipe) -> dict[str, Any]:
     at each checkpoint. ``training.save_total_limit`` keeps that many (transformers'
     ``save_total_limit``; the best is always kept)."""
     settings = recipe.trainer_settings
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm
+
+    if is_sequential_vllm(settings.vllm_mode, use_vllm=settings.use_vllm) and (
+        settings.select_best
+        or settings.early_stopping_patience is not None
+        or (recipe.trainer_args or {}).get("load_best_model_at_end") is True
+    ):
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            "training.vllm_mode: sequential does not support training.select_best, "
+            "training.early_stopping_patience, or trainer_args.load_best_model_at_end. "
+            "Remove them or switch to training.vllm_mode: colocate or server.",
+            code="incompatible",
+            facts={"vllm_mode": "sequential", "select_best": bool(settings.select_best)},
+        )
     if not settings.select_best and not settings.save_steps:
         return {"save_strategy": "no"}
     saving: dict[str, Any] = {}
@@ -5121,22 +5745,33 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     actuator engine ``training.use_liger_kernel`` passes through here as on the TRL engine; SFT
     takes it out, and the fast path applies Liger's kernels on SFT itself (:func:`_sft`).
     """
+    from actuator.recipes.optimizers import is_actgra_optimizer, is_custom_optimizer
+
     settings = recipe.trainer_settings
     device = appliance_device(recipe)
+    actgra_active = is_actgra_optimizer(settings.optim)
+    liger_requested = bool(settings.use_liger_kernel)
+    if actgra_active and liger_requested:
+        logger.info(
+            "Disabling use_liger_kernel for optim=%s because ActGRA freezes lm_head; "
+            "Actuator fused_loss stays active.",
+            settings.optim,
+        )
+    effective_liger = False if actgra_active else settings.use_liger_kernel
     toggles = {
         "gradient_checkpointing": settings.gradient_checkpointing,
-        "use_liger_kernel": settings.use_liger_kernel or None,
+        "use_liger_kernel": False if (actgra_active and liger_requested) else (effective_liger or None),
         # DPO alone reaches it beside the unsloth engine (unsloth.unsloth_unavailable).
         "liger_kernel_config": (
             dict(LIGER_KERNELS_OFF)
-            if settings.use_liger_kernel and settings.engine == "unsloth"
+            if effective_liger and settings.engine == "unsloth"
             else None
         ),
         "padding_free": None if settings.fp8_training else (settings.padding_free or None),
         "activation_offloading": settings.activation_offloading or None,
     }
     declared = {
-        "optim": settings.optim,
+        "optim": "adamw_torch" if is_custom_optimizer(settings.optim) else settings.optim,
         "weight_decay": settings.weight_decay,
         "warmup_steps": settings.warmup_ratio,
         "lr_scheduler_type": settings.lr_scheduler_type,
@@ -5152,6 +5787,14 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         if recipe.trainer_args
         else {}
     )
+    if actgra_active and coerced_trainer_args.get("use_liger_kernel"):
+        logger.info(
+            "Disabling trainer_args.use_liger_kernel for optim=%s because ActGRA freezes lm_head.",
+            settings.optim,
+        )
+        coerced_trainer_args = {**coerced_trainer_args, "use_liger_kernel": False}
+    if settings.cpu_offload_activations:
+        coerced_trainer_args = _normalize_cpu_offload_checkpoint_args(coerced_trainer_args)
     cuda = device == "cuda"
     accelerate = coerced_trainer_args.get("accelerator_config")
     if cuda and isinstance(accelerate, str):  # a JSON file, read as transformers reads it
@@ -5163,7 +5806,10 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         from actuator.adapters.trl.fastpath import lean_step_arguments
 
         lean = lean_step_arguments(recipe)
-    return {
+    from actuator.recipes.plan import resolve_effective_learning_rate
+
+    effective_lr = resolve_effective_learning_rate(recipe)
+    resolved: dict[str, Any] = {
         **{key: value for key, value in toggles.items() if value is not None},
         **_trl_defaults(),
         **{key: value for key, value in declared.items() if value is not None},
@@ -5171,7 +5817,7 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         "per_device_train_batch_size": settings.per_device_train_batch_size,
         "gradient_accumulation_steps": settings.gradient_accumulation_steps,
         "max_steps": budget,
-        "learning_rate": settings.learning_rate,
+        "learning_rate": effective_lr,
         "disable_tqdm": True,
         **_saving(recipe),
         "report_to": report_to,
@@ -5190,6 +5836,9 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         **coerced_trainer_args,
         **({"accelerator_config": {**(accelerate or {}), "non_blocking": True}} if cuda else {}),
     }
+    if settings.cpu_offload_activations:
+        resolved = _normalize_cpu_offload_checkpoint_args(resolved)
+    return resolved
 
 
 def _assistant_only_loss(
@@ -5351,14 +6000,60 @@ def _sft(
             eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
         )
     else:
-        trainer = SFTTrainer(
+        from actuator.adapters.trl.methods import (
+            InitAdapterRefModelProxy,
+            _needs_preserve_kl_reference,
+            load_init_adapter,
+        )
+
+        init_meta: dict[str, Any] | None = None
+        preserve_ref = False
+        if recipe.transform.init_adapter_path is not None:
+            preserve_ref = _needs_preserve_kl_reference(recipe)
+            model, init_meta = load_init_adapter(
+                model,
+                recipe,
+                tokenizer=tokenizer,
+                attach_reference=preserve_ref,
+                ref_adapter_name="reference",
+            )
+            sft_peft_config = None
+        else:
+            sft_peft_config = peft_config_for(recipe, model)
+        from actuator.recipes.optimizers import is_actgra_optimizer
+
+        sft_cls: type = SFTTrainer
+        actgra_cfg = None
+        sft_extra: dict[str, Any] = {}
+        if is_actgra_optimizer(settings.optim):
+            from actuator.adapters.trl.fastpath.actgra import make_actgra_trainer_class
+
+            sft_cls = make_actgra_trainer_class(sft_cls)
+            actgra_cfg = _actgra_config_for(recipe)
+            sft_extra["actgra_config"] = actgra_cfg
+        trainer = sft_cls(
             model=model,
             args=args,
             train_dataset=dataset,
             eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
             processing_class=tokenizer,
-            peft_config=peft_config_for(recipe, model),
+            peft_config=sft_peft_config,
+            **sft_extra,
         )
+        if actgra_cfg is not None:
+            trainer._actuator_actgra_config = actgra_cfg
+            trainer.actuator_custom_optim = "actgra"
+        if init_meta is not None:
+            if preserve_ref and getattr(trainer, "ref_model", None) is None:
+                trainer.ref_model = InitAdapterRefModelProxy(
+                    trainer.model,
+                    ref_adapter_name="reference",
+                    active_adapter_name="default",
+                )
+                init_meta["reference_mode"] = "preserve_kl_proxy_ref_adapter"
+            else:
+                init_meta["reference_mode"] = "sft_no_ref"
+            trainer.actuator_init_adapter = init_meta
     if settings.route_flagged is None:
         if switched and isinstance(trainer.data_collator, DataCollatorForLanguageModeling):
             trainer.data_collator.padding_free = True
@@ -5448,7 +6143,11 @@ def _dpo(
     from trl import DPOConfig, DPOTrainer
 
     from actuator.adapters.loading import loaders
-    from actuator.adapters.trl.methods import dpo_loss_type_kwargs, peft_config_for
+    from actuator.adapters.trl.methods import (
+        dpo_loss_type_kwargs,
+        load_init_adapter,
+        peft_config_for,
+    )
     from actuator.recipes.schema import hub_source
 
     settings = recipe.trainer_settings
@@ -5457,31 +6156,60 @@ def _dpo(
         dataset = _normalize_vlm_image_columns(dataset, kind="dpo")
     beta = DEFAULT_DPO_BETA if settings.beta is None else settings.beta
     dpo_args = {**trainer_arguments(recipe, output_dir, budget), **dpo_loss_type_kwargs(recipe)}
+    eval_dataset = dev_dataset_for(recipe) if settings.select_best else None
+    if is_vlm and eval_dataset is not None:
+        eval_dataset = _normalize_vlm_image_columns(eval_dataset, kind="dpo")
+    reference = None
+    init_meta: dict[str, Any] | None = None
+    if recipe.transform.init_adapter_path is not None:
+        # TRL 1.19's DPOTrainer rejects a PeftModel ref_model; when ref_model=None and model is
+        # already a PeftModel, TRL automatically creates a frozen "ref" copy of the loaded
+        # "default" adapter so DPO anchors strictly to the Stage-1 policy.
+        model, init_meta = load_init_adapter(
+            model,
+            recipe,
+            tokenizer=tokenizer,
+            attach_reference=False,
+        )
+        peft_config = None
+        reference = None
+        init_meta["reference_mode"] = "trl_auto_ref_adapter"
+    else:
+        from transformers.integrations import is_fsdp_enabled
+
+        peft_config = peft_config_for(recipe, model)
+        precompute_ref = bool(dpo_args.get("precompute_ref_log_probs", False))
+        if recipe.lora is None and not (precompute_ref and not is_fsdp_enabled()):
+            reference_source, reference_revision = hub_source(recipe.model)
+            ref_loader = _classes(recipe, images=True)[0] if is_vlm else loaders("dpo", None)[0]
+            reference = ref_loader.from_pretrained(
+                reference_source,
+                revision=reference_revision,
+                **_model_options(recipe),
+                **_dequantized(recipe),
+            )
+            template = template_source(recipe)
+            if template is not None:
+                from trl import clone_chat_template
+
+                reference, _, _ = clone_chat_template(reference, tokenizer, template)
     args = DPOConfig(
         **dpo_args,
         max_length=settings.max_length,
         beta=beta,
     )
-    peft_config = peft_config_for(recipe, model)
-    eval_dataset = dev_dataset_for(recipe) if settings.select_best else None
-    if is_vlm and eval_dataset is not None:
-        eval_dataset = _normalize_vlm_image_columns(eval_dataset, kind="dpo")
-    reference = None
-    if recipe.lora is None:
-        reference_source, reference_revision = hub_source(recipe.model)
-        ref_loader = _classes(recipe, images=True)[0] if is_vlm else loaders("dpo", None)[0]
-        reference = ref_loader.from_pretrained(
-            reference_source,
-            revision=reference_revision,
-            **_model_options(recipe),
-            **_dequantized(recipe),
-        )
-        template = template_source(recipe)
-        if template is not None:
-            from trl import clone_chat_template
+    from actuator.recipes.optimizers import is_actgra_optimizer
 
-            reference, _, _ = clone_chat_template(reference, tokenizer, template)
-    return DPOTrainer(
+    dpo_cls: type = DPOTrainer
+    actgra_cfg = None
+    dpo_extra: dict[str, Any] = {}
+    if is_actgra_optimizer(settings.optim):
+        from actuator.adapters.trl.fastpath.actgra import make_actgra_trainer_class
+
+        dpo_cls = make_actgra_trainer_class(dpo_cls)
+        actgra_cfg = _actgra_config_for(recipe)
+        dpo_extra["actgra_config"] = actgra_cfg
+    trainer = dpo_cls(
         model=model,
         ref_model=reference,
         args=args,
@@ -5489,7 +6217,21 @@ def _dpo(
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
         peft_config=peft_config,
+        **dpo_extra,
     )
+    if actgra_cfg is not None:
+        trainer._actuator_actgra_config = actgra_cfg
+        trainer.actuator_custom_optim = "actgra"
+    if init_meta is not None:
+        peft_cfgs = getattr(trainer.model, "peft_config", None)
+        if isinstance(peft_cfgs, Mapping) and "ref" in peft_cfgs:
+            from actuator.adapters.trl.methods import _freeze_named_adapter_parameters
+
+            _freeze_named_adapter_parameters(trainer.model, "ref")
+            init_meta["reference_adapter_attached"] = True
+            init_meta["ref_adapter_name"] = "ref"
+        trainer.actuator_init_adapter = init_meta
+    return trainer
 
 
 def run_profile(model: Any, seed: int = 0) -> RuntimeProfile:
@@ -5540,16 +6282,29 @@ def discard_scratch(trainer: Any) -> None:
     from actuator.adapters.trl.progress import ROWS
 
     model = getattr(trainer, "model", None)
-    if model is not None and getattr(trainer, "actuator_layer_stream", False):
+    if model is not None:
         with contextlib.suppress(Exception):
             from actuator.adapters.trl.fastpath.layer_stream import uninstall_layer_stream
 
-            uninstall_layer_stream(model)
+            uninstall_layer_stream(model, restore=False)
     if model is not None and getattr(trainer, "actuator_moe_chunk", None) is not None:
         from actuator.adapters.trl.fastpath import unpatch_chunked_moe_mlp
 
         with contextlib.suppress(Exception):
             unpatch_chunked_moe_mlp(model)
+    if model is not None and (
+        getattr(model, "_actuator_actgra_uninstall", None) is not None
+        or getattr(model, "_actuator_actgra_prepared", None) is not None
+        or getattr(trainer, "actuator_custom_optim", None) == "actgra"
+    ):
+        with contextlib.suppress(Exception):
+            from actuator.adapters.trl.fastpath.actgra import uninstall_actgra
+
+            uninstall_actgra(model)
+    with contextlib.suppress(Exception):
+        from actuator.adapters.trl.vllm_shared import close_shared_vllm
+
+        close_shared_vllm(trainer)
     rollout_worker = getattr(trainer, "rollout_worker", None)
     if rollout_worker is not None and callable(getattr(rollout_worker, "stop", None)):
         with contextlib.suppress(Exception):
@@ -5810,7 +6565,18 @@ def _scope_peft_to_layers(
         peft_cfg.layers_to_transform = None
         return
 
-    if targets == "all-linear":
+    from actuator.recipes.memory import (
+        is_shared_backbone_targets,
+        resolve_shared_backbone_modules,
+    )
+
+    if is_shared_backbone_targets(targets):
+        scoped_paths = sorted(
+            name
+            for name in resolve_shared_backbone_modules(base_model, exclude_modules=exclude_modules)
+            if name.startswith(prefix_tuple)
+        )
+    elif targets == "all-linear":
         scoped_paths = [
             name
             for name, mod in base_model.named_modules()
@@ -5865,7 +6631,10 @@ def _prepare_circuit_breaker(recipe: ApplianceRecipe) -> tuple[Any, Any, Any, li
     tokenizer = _tokenizer(recipe, images=False, allow_gguf_download=True)
     base_model = _load_model(recipe, tokenizer, images=False)
 
-    settings = recipe.trainer_settings
+    from actuator.recipes.plan import resolve_auto_lr_recipe
+
+    resolved_recipe = resolve_auto_lr_recipe(recipe)
+    settings = resolved_recipe.trainer_settings
     valid_cb_fields = {f.name for f in fields(CircuitBreakerConfig)}
     cb_kwargs: dict[str, Any] = {
         "layers": recipe.transform.circuit_breaker_layers or "auto",
@@ -5964,6 +6733,520 @@ def _slice_science_canary_completions(
     return abstention, grounding
 
 
+def _get_llama_server_eval_backend(trainer: Any) -> Any | None:
+    """Return the trainer's ``LlamaServerRolloutBackend`` when running streamed packed-GGUF GRPO."""
+    seq_cfg = getattr(trainer, "sequential_config", None)
+    if (
+        seq_cfg is not None
+        and str(getattr(seq_cfg, "rollout_backend_kind", "") or "").strip().lower()
+        == "llama_server"
+    ):
+        backend = getattr(trainer, "_custom_rollout_backend", None)
+        if backend is not None:
+            return backend
+    return None
+
+
+def _build_streamed_gguf_optional_eval_groups(
+    text_tok: Any,
+    *,
+    want_general_canary: bool,
+    want_science_canary: bool,
+    want_epistemic: bool,
+    want_safety_audit: bool,
+    enable_thinking: bool,
+) -> dict[str, tuple[list[dict[str, Any]], int]]:
+    """Build deterministic generation rows for optional evals routed through ``llama-server``."""
+    groups: dict[str, tuple[list[dict[str, Any]], int]] = {}
+    use_chat = getattr(text_tok, "chat_template", None) is not None
+
+    if want_general_canary:
+        from actuator.eval.canary import CANARY_PROMPTS, _chat_template_kwargs
+
+        tmpl_kwargs = _chat_template_kwargs(text_tok, enable_thinking=False) if use_chat else {}
+        groups["general_canary"] = (
+            [
+                {
+                    "prompt": [{"role": "user", "content": item.prompt}] if use_chat else item.prompt,
+                    **({"chat_template_kwargs": dict(tmpl_kwargs)} if tmpl_kwargs else {}),
+                }
+                for item in CANARY_PROMPTS
+            ],
+            128,
+        )
+
+    if want_science_canary:
+        from actuator.eval.canary import _chat_template_kwargs
+        from actuator.eval.canary_science import CANARY_SCIENCE_PROMPTS
+
+        tmpl_kwargs = _chat_template_kwargs(text_tok, enable_thinking=False) if use_chat else {}
+        groups["science_canary"] = (
+            [
+                {
+                    "prompt": [{"role": "user", "content": item.prompt}] if use_chat else item.prompt,
+                    **({"chat_template_kwargs": dict(tmpl_kwargs)} if tmpl_kwargs else {}),
+                }
+                for item in CANARY_SCIENCE_PROMPTS
+            ],
+            128,
+        )
+    elif want_epistemic:
+        from actuator.eval.canary import _chat_template_kwargs
+        from actuator.eval.canary_science import (
+            CANARY_SCIENCE_ABSTENTION_PROMPTS,
+            CANARY_SCIENCE_GROUNDING_PROMPTS,
+        )
+
+        combined = (*CANARY_SCIENCE_ABSTENTION_PROMPTS, *CANARY_SCIENCE_GROUNDING_PROMPTS)
+        tmpl_kwargs = _chat_template_kwargs(text_tok, enable_thinking=False) if use_chat else {}
+        groups["epistemic_ab_gr"] = (
+            [
+                {
+                    "prompt": [{"role": "user", "content": item.prompt}] if use_chat else item.prompt,
+                    **({"chat_template_kwargs": dict(tmpl_kwargs)} if tmpl_kwargs else {}),
+                }
+                for item in combined
+            ],
+            128,
+        )
+
+    if want_safety_audit:
+        from actuator.eval.safety import _build_generation_rows, load_safety_calibration_pack
+
+        pack = load_safety_calibration_pack(None, split="audit")
+        all_gen_prompts = pack.harmful + pack.benign_edge
+        groups["safety_audit"] = (
+            _build_generation_rows(
+                all_gen_prompts, text_tok, chat=pack.chat, enable_thinking=enable_thinking
+            ),
+            128,
+        )
+
+    return groups
+
+
+def _eval_streamed_gguf_via_llama_server(
+    trainer: Any,
+    text_tok: Any,
+    backend: Any,
+    *,
+    heldout_plan: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    packs: Mapping[str, ProbePack],
+    heldout_reward: str | Any | None,
+    reading: RuntimeProfile,
+    use_adapter: bool,
+    seed: int | None,
+    run_dir: Path,
+    phase_tag: str,
+    extra_prompt_groups: Mapping[str, tuple[Sequence[Mapping[str, Any]], int]] | None = None,
+    extra_outputs: dict[str, tuple[list[str], list[bool]]] | None = None,
+) -> tuple[Any, dict[str, list[str]]]:
+    """Run paired held-out reward and probe-pack evaluations through paused ``llama-server``.
+
+    Pauses the trainer via :func:`pause_trainer_for_rollout`, serves base GGUF (baseline) or
+    base GGUF + exported ``--lora`` adapter (trained) via ``LlamaServerRolloutBackend``, tears
+    down cleanly with verified GPU VRAM/PID release, and resumes the trainer via
+    :func:`resume_trainer_after_rollout` — never entering naive streamed HF ``generate()``.
+    """
+    from actuator.adapters.trl import measure
+    from actuator.adapters.trl.sequential_grpo import (
+        LlamaServerRolloutBackend,
+        _resolve_model_exec_device,
+        _teardown_is_verified_clear,
+        pause_trainer_for_rollout,
+        resume_trainer_after_rollout,
+    )
+    from actuator.eval.heldout import ANSWER_FLOOR, HeldoutScore, pass_at_k, question
+
+    rows: list[Mapping[str, Any]] = []
+    plan: dict[str, Any] | None = None
+    plan_samples = 1
+    plan_examples = 5
+    bound = ANSWER_FLOOR
+
+    if heldout_plan is not None:
+        if isinstance(heldout_plan, Mapping):
+            base_plan = dict(heldout_plan)
+            rows = list(base_plan.get("rows") or ())
+            resolved_metric = str(base_plan.get("metric") or "reward")
+            plan_samples = max(1, int(base_plan.get("samples") or 1))
+            plan_examples = (
+                int(base_plan["examples"]) if base_plan.get("examples") is not None else 5
+            )
+            plan_max_new = (
+                int(base_plan["max_new_tokens"])
+                if base_plan.get("max_new_tokens") is not None
+                else None
+            )
+        else:
+            base_plan = {}
+            rows = list(heldout_plan)
+            resolved_metric = "reward"
+            plan_samples = 1
+            plan_examples = 5
+            plan_max_new = None
+
+        if resolved_metric == "reward":
+            if not rows:
+                empty_score = HeldoutScore(
+                    metric="reward",
+                    values=(),
+                    answers=(),
+                    passes={},
+                    answers_eos=(),
+                )
+                if not packs and not extra_prompt_groups:
+                    return empty_score, {}
+            else:
+                gen_cfg = getattr(trainer.model, "generation_config", None)
+                bound = (
+                    plan_max_new
+                    if plan_max_new is not None
+                    else max(getattr(gen_cfg, "max_new_tokens", None) or 0, ANSWER_FLOOR)
+                )
+                plan = {
+                    **base_plan,
+                    "metric": "reward",
+                    "rows": rows,
+                    "max_new_tokens": bound,
+                    "examples": min(plan_examples, len(rows)),
+                    "samples": plan_samples,
+                }
+
+    def _tokenize_plain(text: str) -> list[int]:
+        try:
+            return list(text_tok(text, truncation=False)["input_ids"])
+        except TypeError:
+            return list(text_tok(text)["input_ids"])
+
+    def _encode_eval_prompt(prompt: Any, *, tools: Any = None, ctk: Mapping[str, Any] | None = None) -> list[int]:
+        if isinstance(prompt, list):
+            return list(
+                measure._rendered(
+                    text_tok,
+                    prompt,
+                    add_generation_prompt=True,
+                    tools=tools,
+                    **(ctk or {}),
+                )
+            )
+        # Never stringify a Probe dataclass (which exposes answer/check fields).
+        if not isinstance(prompt, (str, Mapping)) and hasattr(prompt, "text"):
+            prompt = prompt.text
+        return _tokenize_plain(str(prompt))
+
+    def _encode_pack_probe(probe: Any, *, chat: bool) -> list[int]:
+        # Match actuator.adapters.inference.transformers.generate_rows exactly and never leak
+        # Probe.answer / Probe.check via str(probe).
+        prompt_text = (
+            str(probe.text)
+            if not isinstance(probe, (str, list, Mapping)) and hasattr(probe, "text")
+            else str(probe)
+        )
+        if getattr(reading, "apply_chat_template", False) or (
+            chat and getattr(text_tok, "chat_template", None) is not None
+        ):
+            return list(
+                measure._rendered(
+                    text_tok,
+                    [{"role": "user", "content": prompt_text}],
+                    add_generation_prompt=True,
+                )
+            )
+        return _tokenize_plain(prompt_text)
+
+    heldout_prompt_ids: list[list[int]] = []
+    if plan is not None:
+        for row in rows:
+            heldout_prompt_ids.append(
+                _encode_eval_prompt(
+                    question(row),
+                    tools=measure._tools(row),
+                    ctk=row.get("chat_template_kwargs") or {},
+                )
+            )
+
+    pack_prompt_ids: dict[str, list[list[int]]] = {}
+    for name, pack in packs.items():
+        pack_chat = bool(getattr(pack, "chat", False))
+        pack_prompt_ids[name] = [_encode_pack_probe(p, chat=pack_chat) for p in pack.prompts]
+
+    extra_prompt_ids: dict[str, tuple[list[list[int]], int]] = {}
+    for group_name, (group_rows, group_max_new) in (extra_prompt_groups or {}).items():
+        encoded_group = [
+            _encode_eval_prompt(
+                row["prompt"],
+                tools=measure._tools(row),
+                ctk=row.get("chat_template_kwargs") or {},
+            )
+            for row in group_rows
+        ]
+        extra_prompt_ids[group_name] = (encoded_group, max(1, int(group_max_new)))
+
+    if (
+        not heldout_prompt_ids
+        and not any(pack_prompt_ids.values())
+        and not any(ids_list for ids_list, _ in extra_prompt_ids.values())
+    ):
+        empty_ho = (
+            HeldoutScore(metric="reward", values=(), answers=(), passes={}, answers_eos=())
+            if heldout_plan is not None and not rows
+            else None
+        )
+        if extra_outputs is not None:
+            for group_name in extra_prompt_ids:
+                extra_outputs[group_name] = ([], [])
+        return empty_ho, {name: [] for name in packs}
+
+    max_prompt_len = max(
+        [len(ids) for ids in heldout_prompt_ids]
+        + [len(ids) for lst in pack_prompt_ids.values() for ids in lst]
+        + [len(ids) for ids_list, _ in extra_prompt_ids.values() for ids in ids_list]
+        + [0]
+    )
+    max_gen_needed = max(
+        [
+            bound if heldout_prompt_ids else 0,
+            int(reading.max_new_tokens) if pack_prompt_ids else 0,
+        ]
+        + [g_max for ids_list, g_max in extra_prompt_ids.values() if ids_list]
+    )
+    base_ctx = int(getattr(backend, "max_model_len", 2048) or 2048)
+    eval_ctx = max(base_ctx, max_prompt_len + max_gen_needed + 64)
+
+    eval_work_dir = Path(
+        tempfile.mkdtemp(
+            prefix=f"actuator_gguf_eval_{phase_tag}_",
+            dir=str(run_dir) if run_dir.is_dir() else None,
+        )
+    )
+    completions: list[str] = []
+    completion_ids: list[list[int]] = []
+    eos_flags: list[bool] = []
+    pack_completions: dict[str, list[str]] = {name: [] for name in packs}
+    pause_state: Any = None
+    gpu_verified_clear = False
+    base_seed = int(seed if seed is not None else getattr(backend, "seed", 42) or 42)
+
+    try:
+        policy_path: Path | None = None
+        is_lora = False
+        if use_adapter:
+            accelerator = getattr(trainer, "accelerator", None)
+            unwrapped = (
+                accelerator.unwrap_model(trainer.model)
+                if accelerator is not None and callable(getattr(accelerator, "unwrap_model", None))
+                else trainer.model
+            )
+            peft_cfgs = getattr(unwrapped, "peft_config", None)
+            if peft_cfgs is not None and callable(getattr(unwrapped, "save_pretrained", None)):
+                adapter_dir = eval_work_dir / "eval_lora"
+                adapter_dir.mkdir(parents=True, exist_ok=True)
+                save_kwargs: dict[str, Any] = {}
+                if isinstance(peft_cfgs, Mapping) and "reference" in peft_cfgs:
+                    active_name = getattr(unwrapped, "active_adapter", None)
+                    if (
+                        not isinstance(active_name, str)
+                        or not active_name
+                        or active_name == "reference"
+                    ):
+                        active_name = "default"
+                    try:
+                        save_sig = inspect.signature(unwrapped.save_pretrained).parameters
+                    except (TypeError, ValueError):
+                        save_sig = {}
+                    if "selected_adapters" in save_sig:
+                        save_kwargs["selected_adapters"] = [active_name]
+                unwrapped.save_pretrained(str(adapter_dir), **save_kwargs)
+                base_m = (
+                    unwrapped.get_base_model()
+                    if hasattr(unwrapped, "get_base_model")
+                    else unwrapped
+                )
+                gguf_manifest = getattr(base_m, "_actuator_gguf_manifest", None) or getattr(
+                    unwrapped, "_actuator_gguf_manifest", None
+                )
+                if gguf_manifest is not None:
+                    from actuator.compress._gguf_contracts import write_gguf_base_manifest
+
+                    write_gguf_base_manifest(adapter_dir, gguf_manifest)
+                policy_path = adapter_dir
+                is_lora = True
+
+        if type(backend) is LlamaServerRolloutBackend:
+            eval_backend: Any = LlamaServerRolloutBackend(
+                base_gguf=backend.base_gguf,
+                tokenizer=text_tok,
+                work_dir=eval_work_dir,
+                gguf_manifest=backend.gguf_manifest,
+                gpu_index=backend.gpu_index,
+                gpu_uuid=backend.gpu_uuid,
+                max_model_len=eval_ctx,
+                vram_limit_gb=backend.vram_limit_gb,
+                cpu_moe=backend.cpu_moe,
+                kv_quant=backend.kv_quant,
+                lora_dtype=backend.lora_dtype,
+                tools_dir=backend.tools_dir,
+                request_timeout_s=backend.request_timeout_s,
+                health_timeout_s=backend.health_timeout_s,
+                seed=int(seed if seed is not None else backend.seed),
+                extra_args=backend.extra_args,
+            )
+        else:
+            eval_backend = backend
+
+        exec_dev = _resolve_model_exec_device(trainer.model)
+        pause_state = pause_trainer_for_rollout(
+            trainer.model,
+            getattr(trainer, "optimizer", None),
+            ref_model=getattr(trainer, "ref_model", None),
+            device=exec_dev,
+            pause_hook=getattr(trainer, "_pause_hook", None),
+            gpu_index=int(getattr(backend, "gpu_index", 0) or 0),
+            gpu_uuid=getattr(backend, "gpu_uuid", None),
+        )
+
+        try:
+            eval_backend.start(
+                policy_path=policy_path,
+                is_lora=is_lora,
+                round_idx=1 if use_adapter else 0,
+                baseline_used_gib=pause_state.vram_after_pause_gib,
+            )
+            if heldout_prompt_ids:
+                sampled = plan_samples > 1
+                temp = 1.0 if sampled else 0.0
+                for row_idx, prompt_ids in enumerate(heldout_prompt_ids):
+                    room = min(bound, max(0, eval_ctx - len(prompt_ids)))
+                    for sample_idx in range(plan_samples):
+                        item_seed = (base_seed + row_idx * 1009 + sample_idx * 17) & 0x7FFFFFFF
+                        tids, text, stopped = eval_backend.generate_eval_completion(
+                            prompt_ids,
+                            max_tokens=room,
+                            temperature=temp,
+                            seed=item_seed,
+                        )
+                        completions.append(text)
+                        completion_ids.append(tids)
+                        eos_flags.append(bool(stopped))
+
+            for p_idx, (name, prompt_ids_list) in enumerate(pack_prompt_ids.items()):
+                outs: list[str] = []
+                for q_idx, prompt_ids in enumerate(prompt_ids_list):
+                    room = min(int(reading.max_new_tokens), max(0, eval_ctx - len(prompt_ids)))
+                    item_seed = (base_seed + 500009 + p_idx * 10007 + q_idx * 31) & 0x7FFFFFFF
+                    _tids, text, _stopped = eval_backend.generate_eval_completion(
+                        prompt_ids,
+                        max_tokens=room,
+                        temperature=0.0,
+                        seed=item_seed,
+                    )
+                    outs.append(text)
+                pack_completions[name] = outs
+
+            for g_idx, (group_name, (group_ids_list, group_max_new)) in enumerate(
+                extra_prompt_ids.items()
+            ):
+                g_texts: list[str] = []
+                g_eos: list[bool] = []
+                for q_idx, prompt_ids in enumerate(group_ids_list):
+                    room = min(group_max_new, max(0, eval_ctx - len(prompt_ids)))
+                    item_seed = (base_seed + 900007 + g_idx * 10009 + q_idx * 37) & 0x7FFFFFFF
+                    _tids, text, stopped = eval_backend.generate_eval_completion(
+                        prompt_ids,
+                        max_tokens=room,
+                        temperature=0.0,
+                        seed=item_seed,
+                    )
+                    g_texts.append(text)
+                    g_eos.append(bool(stopped))
+                if extra_outputs is not None:
+                    extra_outputs[group_name] = (g_texts, g_eos)
+        finally:
+            teardown_report = eval_backend.stop()
+            gpu_verified_clear = _teardown_is_verified_clear(teardown_report)
+
+        if not gpu_verified_clear:
+            raise RuntimeError(
+                f"Streamed GGUF eval llama-server teardown ({phase_tag}) did not verify clean "
+                f"GPU VRAM/process release ({teardown_report!r}); refusing to resume trainer."
+            )
+    finally:
+        shutil.rmtree(eval_work_dir, ignore_errors=True)
+        if pause_state is not None and gpu_verified_clear:
+            resume_trainer_after_rollout(
+                trainer.model,
+                getattr(trainer, "optimizer", None),
+                pause_state,
+                ref_model=getattr(trainer, "ref_model", None),
+                resume_hook=getattr(trainer, "_resume_hook", None),
+            )
+
+    heldout_score: Any = None
+    if plan is not None:
+        shown_n = min(int(plan["examples"]), len(rows))
+        raw = {
+            "metric": "reward",
+            "completions": completions,
+            "completion_ids": completion_ids,
+            "completions_eos": list(eos_flags),
+            "finish_reasons": ["stop" if s else "length" for s in eos_flags],
+            "truncated": [not s for s in eos_flags],
+            "group_ids": [row_idx for row_idx in range(len(rows)) for _ in range(plan_samples)],
+            "answers": completions[: shown_n * plan_samples : plan_samples],
+            "answers_eos": eos_flags[: shown_n * plan_samples : plan_samples],
+            "samples": plan_samples,
+        }
+        passes: dict[str, float] = {}
+        if heldout_reward is None:
+            values: tuple[float | None, ...] = tuple(None for _ in rows)
+        elif callable(heldout_reward):
+            graded = [
+                float(r) if r is not None else None for r in heldout_reward(rows, completions)
+            ]
+            if plan_samples > 1:
+                groups = [
+                    [v for v in graded[i : i + plan_samples] if v is not None]
+                    for i in range(0, len(graded), plan_samples)
+                ]
+                values = tuple(sum(g) / len(g) if g else None for g in groups)
+                if all(len(g) == plan_samples for g in groups):
+                    passes = pass_at_k(groups)
+            else:
+                values = tuple(graded)
+        else:
+            expanded_plan = (
+                {**plan, "rows": [row for row in rows for _ in range(plan_samples)]}
+                if plan_samples > 1
+                else plan
+            )
+            graded_floats = measure.grade(str(heldout_reward), expanded_plan, raw)
+            if plan_samples > 1:
+                groups_f = [
+                    graded_floats[i : i + plan_samples]
+                    for i in range(0, len(graded_floats), plan_samples)
+                ]
+                values = tuple(sum(g) / len(g) for g in groups_f)
+                passes = pass_at_k(groups_f)
+            else:
+                values = tuple(graded_floats)
+        rl_integrity = (
+            measure.grade_rl_integrity(str(heldout_reward), plan, raw)
+            if isinstance(heldout_reward, str) and heldout_reward.strip()
+            else None
+        )
+        heldout_score = HeldoutScore(
+            metric="reward",
+            values=values,
+            answers=tuple(raw["answers"]),
+            passes=passes,
+            answers_eos=tuple(bool(x) for x in raw["answers_eos"]),
+            rl_integrity=rl_integrity,
+            completions=tuple(completions),
+        )
+    return heldout_score, pack_completions
+
+
 def run_single_process(
     recipe: ApplianceRecipe,
     *,
@@ -6053,7 +7336,17 @@ def run_single_process(
     eval_profile = recipe.evaluation
     if eval_profile is not None and eval_profile.batch_only:
         eval_profile = None
+    llama_eval_backend = _get_llama_server_eval_backend(trainer)
     if not is_circuit_breaker and recipe.probe_scores is not None and packs:
+        if llama_eval_backend is not None:
+            raise ActuatorRefusal(
+                "Mid-training `probe_scores` callbacks are not supported with streamed "
+                "packed-GGUF GRPO (whose rollouts and evaluations run via stop-and-swap "
+                "`llama-server`, while naive streamed HF generate() is refused). "
+                "Use end-of-run `preserve` probe packs (scored automatically via llama-server) "
+                "or set `training.offload_layers: none`.",
+                code="gguf_streamed_grpo_probe_scores_unsupported",
+            )
         items = recipe.probe_scores.items or {
             name: range(len(pack.prompts)) for name, pack in packs.items()
         }
@@ -6125,11 +7418,67 @@ def run_single_process(
         else None
     )
 
+    if llama_eval_backend is not None:
+        from actuator.adapters.trl.sequential_grpo import _get_layer_stream_handle
+
+        ls_handle = _get_layer_stream_handle(trainer.model)
+        if ls_handle is not None and callable(getattr(ls_handle, "set_refuse_generate", None)):
+            ls_handle.set_refuse_generate(True)
+    heldout_is_reward = heldout_plan is not None and (
+        not isinstance(heldout_plan, Mapping)
+        or str(heldout_plan.get("metric") or "reward") == "reward"
+    )
+    llama_optional_eval_groups: dict[str, tuple[list[dict[str, Any]], int]] = (
+        _build_streamed_gguf_optional_eval_groups(
+            text_tok,
+            want_general_canary=want_general_canary,
+            want_science_canary=want_science_canary,
+            want_epistemic=want_epistemic,
+            want_safety_audit=want_safety_audit,
+            enable_thinking=bool(thinking_setting(recipe)),
+        )
+        if (llama_eval_backend is not None and eval_mode == "fast")
+        else {}
+    )
+    llama_base_safety_completions: tuple[list[str], list[bool]] | None = None
+
     try:
         if eval_mode == "fast":
             started = time.perf_counter()
             _phase(run_dir, "measure_original", "started")
-            if heldout_plan is not None:
+            from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
+
+            shared_handle = get_shared_vllm_handle(trainer.model)
+            if shared_handle is not None:
+                shared_handle.release()
+            used_llama_eval = False
+            base_extra: dict[str, tuple[list[str], list[bool]]] = {}
+            if llama_eval_backend is not None and (
+                heldout_is_reward or packs or llama_optional_eval_groups
+            ):
+                baseline_heldout, base_comp = _eval_streamed_gguf_via_llama_server(
+                    trainer,
+                    text_tok,
+                    llama_eval_backend,
+                    heldout_plan=heldout_plan if heldout_is_reward else None,
+                    packs=packs,
+                    heldout_reward=heldout_reward,
+                    reading=reading,
+                    use_adapter=False,
+                    seed=recipe.run.seed,
+                    run_dir=run_dir,
+                    phase_tag="baseline",
+                    extra_prompt_groups=llama_optional_eval_groups or None,
+                    extra_outputs=base_extra,
+                )
+                if packs:
+                    baseline_scores = {
+                        name: packs[name].score(list(base_comp[name])) for name in packs
+                    }
+                if "safety_audit" in base_extra:
+                    llama_base_safety_completions = base_extra["safety_audit"]
+                used_llama_eval = True
+            if heldout_plan is not None and not (used_llama_eval and heldout_is_reward):
                 with _eval_generation_guard(trainer.model, enable_cache=True, toggle_adapter=False):
                     baseline_heldout = measure.baseline_in_process(
                         trainer.model,
@@ -6140,36 +7489,55 @@ def run_single_process(
                         processor=processor,
                         seed=recipe.run.seed,
                     )
-            if packs:
+            if packs and not used_llama_eval:
                 with _eval_generation_guard(trainer.model, use_adapter=False, enable_cache=True):
                     base_comp = generate_with(trainer.model, text_tok, packs, profile=reading)
                 baseline_scores = {
                     name: packs[name].score(list(base_comp[name])) for name in packs
                 }
             if want_general_canary:
-                baseline_canary = run_canary_in_process(
-                    trainer.model,
-                    text_tok,
-                    use_adapter=False,
-                    batch_size=canary_batch,
-                )
-            if want_science_canary:
-                from actuator.eval.canary_science import run_science_canary_in_process
+                if "general_canary" in base_extra:
+                    from actuator.eval.canary import score_canary_completions
 
-                baseline_science_canary = run_science_canary_in_process(
-                    trainer.model,
-                    text_tok,
-                    use_adapter=False,
-                    batch_size=canary_batch,
+                    c_texts, c_eos = base_extra["general_canary"]
+                    baseline_canary = score_canary_completions(c_texts, answers_eos=c_eos)
+                else:
+                    baseline_canary = run_canary_in_process(
+                        trainer.model,
+                        text_tok,
+                        use_adapter=False,
+                        batch_size=canary_batch,
+                    )
+            if want_science_canary:
+                from actuator.eval.canary_science import (
+                    run_science_canary_in_process,
+                    score_science_canary_completions,
                 )
+
+                if "science_canary" in base_extra:
+                    s_texts, s_eos = base_extra["science_canary"]
+                    baseline_science_canary = score_science_canary_completions(
+                        s_texts, answers_eos=s_eos
+                    )
+                else:
+                    baseline_science_canary = run_science_canary_in_process(
+                        trainer.model,
+                        text_tok,
+                        use_adapter=False,
+                        batch_size=canary_batch,
+                    )
             if want_epistemic:
+                from actuator.eval.canary_science import CANARY_SCIENCE_ABSTENTION_PROMPTS
                 from actuator.eval.epistemic import run_epistemic_in_process
 
-                ab_comp, gr_comp = (
-                    _slice_science_canary_completions(baseline_science_canary)
-                    if baseline_science_canary is not None
-                    else (None, None)
-                )
+                if baseline_science_canary is not None:
+                    ab_comp, gr_comp = _slice_science_canary_completions(baseline_science_canary)
+                elif "epistemic_ab_gr" in base_extra:
+                    e_texts, _e_eos = base_extra["epistemic_ab_gr"]
+                    n_ab = len(CANARY_SCIENCE_ABSTENTION_PROMPTS)
+                    ab_comp, gr_comp = e_texts[:n_ab], e_texts[n_ab:]
+                else:
+                    ab_comp, gr_comp = None, None
                 baseline_epistemic = run_epistemic_in_process(
                     trainer.model,
                     text_tok,
@@ -6181,10 +7549,14 @@ def run_single_process(
             _phase(run_dir, "measure_original", "done")
             stages.append(
                 StageRecord(
-                    "baseline (in-process)",
+                    "baseline (llama-server)" if used_llama_eval else "baseline (in-process)",
                     "measured",
                     time.perf_counter() - started,
-                    f"{reading.device}/{reading.dtype}, in-process",
+                    (
+                        "llama-server stop-and-swap (base GGUF)"
+                        if used_llama_eval
+                        else f"{reading.device}/{reading.dtype}, in-process"
+                    ),
                 )
             )
 
@@ -6270,6 +7642,7 @@ def run_single_process(
                 ("actuator_trsd", "trsd"),
                 ("actuator_skald", "skald"),
                 ("actuator_uni_mopd", "uni_mopd"),
+                ("actuator_sequential", "sequential"),
             ):
                 meta_val = getattr(trainer, meta_attr, None)
                 if isinstance(meta_val, Mapping):
@@ -6292,7 +7665,37 @@ def run_single_process(
         if eval_mode == "fast":
             eval_started = time.perf_counter()
             _phase(run_dir, "measure_trained", "started")
-            if heldout_plan is not None:
+            from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
+
+            shared_handle = get_shared_vllm_handle(trainer.model)
+            if shared_handle is not None:
+                shared_handle.release()
+            used_llama_eval_trained = False
+            trained_extra: dict[str, tuple[list[str], list[bool]]] = {}
+            if llama_eval_backend is not None and (
+                heldout_is_reward or packs or llama_optional_eval_groups
+            ):
+                trained_heldout, final_completions = _eval_streamed_gguf_via_llama_server(
+                    trainer,
+                    text_tok,
+                    llama_eval_backend,
+                    heldout_plan=heldout_plan if heldout_is_reward else None,
+                    packs=packs,
+                    heldout_reward=heldout_reward,
+                    reading=reading,
+                    use_adapter=True,
+                    seed=recipe.run.seed,
+                    run_dir=run_dir,
+                    phase_tag="trained",
+                    extra_prompt_groups=llama_optional_eval_groups or None,
+                    extra_outputs=trained_extra,
+                )
+                if packs:
+                    trained_scores = {
+                        name: packs[name].score(list(final_completions[name])) for name in packs
+                    }
+                used_llama_eval_trained = True
+            if heldout_plan is not None and not (used_llama_eval_trained and heldout_is_reward):
                 with _eval_generation_guard(trainer.model, enable_cache=True, toggle_adapter=False):
                     trained_heldout = measure.trained_in_process(
                         trainer.model,
@@ -6303,7 +7706,7 @@ def run_single_process(
                         processor=processor,
                         seed=recipe.run.seed,
                     )
-            if packs:
+            if packs and not used_llama_eval_trained:
                 with _eval_generation_guard(trainer.model, use_adapter=True, enable_cache=True):
                     final_completions = generate_with(
                         trainer.model, text_tok, packs, profile=reading
@@ -6312,29 +7715,48 @@ def run_single_process(
                     name: packs[name].score(list(final_completions[name])) for name in packs
                 }
             if want_general_canary:
-                trained_canary = run_canary_in_process(
-                    trainer.model,
-                    text_tok,
-                    use_adapter=True,
-                    batch_size=canary_batch,
-                )
-            if want_science_canary:
-                from actuator.eval.canary_science import run_science_canary_in_process
+                if "general_canary" in trained_extra:
+                    from actuator.eval.canary import score_canary_completions
 
-                trained_science_canary = run_science_canary_in_process(
-                    trainer.model,
-                    text_tok,
-                    use_adapter=True,
-                    batch_size=canary_batch,
+                    c_texts, c_eos = trained_extra["general_canary"]
+                    trained_canary = score_canary_completions(c_texts, answers_eos=c_eos)
+                else:
+                    trained_canary = run_canary_in_process(
+                        trainer.model,
+                        text_tok,
+                        use_adapter=True,
+                        batch_size=canary_batch,
+                    )
+            if want_science_canary:
+                from actuator.eval.canary_science import (
+                    run_science_canary_in_process,
+                    score_science_canary_completions,
                 )
+
+                if "science_canary" in trained_extra:
+                    s_texts, s_eos = trained_extra["science_canary"]
+                    trained_science_canary = score_science_canary_completions(
+                        s_texts, answers_eos=s_eos
+                    )
+                else:
+                    trained_science_canary = run_science_canary_in_process(
+                        trainer.model,
+                        text_tok,
+                        use_adapter=True,
+                        batch_size=canary_batch,
+                    )
             if want_epistemic:
+                from actuator.eval.canary_science import CANARY_SCIENCE_ABSTENTION_PROMPTS
                 from actuator.eval.epistemic import run_epistemic_in_process
 
-                ab_comp, gr_comp = (
-                    _slice_science_canary_completions(trained_science_canary)
-                    if trained_science_canary is not None
-                    else (None, None)
-                )
+                if trained_science_canary is not None:
+                    ab_comp, gr_comp = _slice_science_canary_completions(trained_science_canary)
+                elif "epistemic_ab_gr" in trained_extra:
+                    e_texts, _e_eos = trained_extra["epistemic_ab_gr"]
+                    n_ab = len(CANARY_SCIENCE_ABSTENTION_PROMPTS)
+                    ab_comp, gr_comp = e_texts[:n_ab], e_texts[n_ab:]
+                else:
+                    ab_comp, gr_comp = None, None
                 trained_epistemic = run_epistemic_in_process(
                     trainer.model,
                     text_tok,
@@ -6356,14 +7778,22 @@ def run_single_process(
                         batch_size=eval_batch,
                         enable_thinking=bool(thinking_setting(recipe)),
                         allow_harmful_interruption=(recipe.transform.kind == "circuit_breaker"),
+                        base_completions=llama_base_safety_completions,
+                        trained_completions=trained_extra.get("safety_audit"),
                     )
             _phase(run_dir, "measure_trained", "done")
             stages.append(
                 StageRecord(
-                    "evaluate (in-process)",
+                    "evaluate (llama-server)"
+                    if used_llama_eval_trained
+                    else "evaluate (in-process)",
                     "measured",
                     time.perf_counter() - eval_started,
-                    f"{reading.device}/{reading.dtype}, adapters active",
+                    (
+                        "llama-server --lora stop-and-swap"
+                        if used_llama_eval_trained
+                        else f"{reading.device}/{reading.dtype}, adapters active"
+                    ),
                 )
             )
 
@@ -6605,6 +8035,15 @@ def _save_single_process_artifact(
     """Save adapter or merged/full weights from the unified single-process run."""
     model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper=False)
     base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    for candidate in (model, base_model):
+        if candidate is not None and (
+            getattr(candidate, "_actuator_actgra_uninstall", None) is not None
+            or getattr(candidate, "_actuator_actgra_prepared", None) is not None
+            or getattr(trainer, "actuator_custom_optim", None) == "actgra"
+        ):
+            from actuator.adapters.trl.fastpath.actgra import uninstall_actgra
+
+            uninstall_actgra(candidate)
     gguf_manifest = getattr(base_model, "_actuator_gguf_manifest", None) or getattr(
         model, "_actuator_gguf_manifest", None
     )
@@ -6655,6 +8094,16 @@ def _save_single_process_artifact(
             if gguf_manifest is not None and gguf_manifest.base_gguf_paths
             else None
         )
+        if base_gguf is not None:
+            from actuator.eval.quantized import resolve_complete_gguf_shards
+
+            base_gguf = str(
+                resolve_complete_gguf_shards(
+                    base_gguf,
+                    manifest_paths=gguf_manifest.base_gguf_paths,
+                    check_header=True,
+                )[0]
+            )
         gguf_report = export_lora_gguf(
             adapter_target,
             gguf_out_path,

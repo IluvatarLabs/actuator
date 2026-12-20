@@ -51,6 +51,11 @@ nav:
           - Migrate from OpenAI Fine-Tuning: docs/university/general/g8-migrate-from-openai-finetuning.md
           - Which Method Fits My Data: docs/university/general/g9-which-method-fits-my-data.md
           - What My Computer Can Train: docs/university/general/g10-what-my-computer-can-train.md
+          - Failure Modes & Cluster Reliability: docs/university/general/g11-failure-modes-and-cluster-reliability.md
+          - Vibe-Corpus & Decision/Router Specialists: docs/university/general/g12-vibe-corpus-and-specialist-routers.md
+          - On-Policy Distillation (SDFT/SDPO/MOPD): docs/university/general/g13-on-policy-distillation.md
+          - Visual Lego Pipelines: docs/university/general/g14-visual-lego-pipelines.md
+          - Tri-Axis RSI, Forge & Kernel-Opt: docs/university/general/g15-triaxis-forge-and-kernel-opt.md
       - Scientific AI & Life Sciences:
           - Overview: docs/university/life-sciences/index.md
           - Lab Protocols Assistant: docs/university/life-sciences/l1-lab-protocols-assistant.md
@@ -76,6 +81,7 @@ nav:
           - Dynamic GGUF & Tool Calling: docs/university/compression/c1-dynamic-gguf-tool-calling.md
           - Apple Silicon MLX DWQ: docs/university/compression/c2-apple-silicon-mlx-dwq.md
           - Prune & Recover vs. Train Smaller: docs/university/compression/c3-prune-recover-vs-train-smaller.md
+          - Packed-GGUF LoRA on 8-16 GB GPUs: docs/university/compression/c4-packed-gguf-lora-8gb.md
       - Model Showcases: docs/university/showcases/index.md
   - Desktop & Web UI: docs/desktop.md
   - Cloud & Docker: docs/cloud.md
@@ -113,6 +119,11 @@ exclude_docs: |
   !/docs/university/general/g8-migrate-from-openai-finetuning.md
   !/docs/university/general/g9-which-method-fits-my-data.md
   !/docs/university/general/g10-what-my-computer-can-train.md
+  !/docs/university/general/g11-failure-modes-and-cluster-reliability.md
+  !/docs/university/general/g12-vibe-corpus-and-specialist-routers.md
+  !/docs/university/general/g13-on-policy-distillation.md
+  !/docs/university/general/g14-visual-lego-pipelines.md
+  !/docs/university/general/g15-triaxis-forge-and-kernel-opt.md
   !/docs/university/life-sciences/index.md
   !/docs/university/life-sciences/l1-lab-protocols-assistant.md
   !/docs/university/life-sciences/l2-literature-qa-citations.md
@@ -135,6 +146,7 @@ exclude_docs: |
   !/docs/university/compression/c1-dynamic-gguf-tool-calling.md
   !/docs/university/compression/c2-apple-silicon-mlx-dwq.md
   !/docs/university/compression/c3-prune-recover-vs-train-smaller.md
+  !/docs/university/compression/c4-packed-gguf-lora-8gb.md
   !/docs/university/showcases/index.md
   !/docs/desktop.md
   !/docs/cloud.md

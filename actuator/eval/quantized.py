@@ -40,7 +40,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,7 @@ __all__ = [
     "SCHEMA",
     "TORCHAO_KV_TYPES",
     "VLLM_KV_TYPES",
+    "build_llama_server_rollout_cmd",
     "check_calibration_eval_overlap",
     "compute_kld_metrics",
     "compute_rollout_divergence",
@@ -72,6 +73,10 @@ __all__ = [
     "judge_artifact",
     "judge_export",
     "judge_lora_gguf",
+    "parse_llama_server_completion_logprobs",
+    "plan_llama_server_offload",
+    "resolve_complete_gguf_shards",
+    "resolve_llama_server_bin",
 ]
 
 SCHEMA = "actuator.quantized/v1"
@@ -1195,6 +1200,1077 @@ def _gguf_rollouts(
 
 
 _run_llama_server_rollouts = _gguf_rollouts
+
+_LLAMA_SERVER_FLAGS_CACHE: dict[str, frozenset[str]] = {}
+_MOE_TENSOR_RE = re.compile(r"(?:_exps\.|ffn_(?:gate|up|down|gate_up)\.\d+\.)")
+_BLK_LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
+_CPU_FROZEN_TABLE_TOKENS: tuple[str, ...] = (
+    "per_layer_token_embd",
+    "embed_tokens_per_layer",
+    "engram_embedding",
+    "ngram_embedding",
+    "ple_embedding",
+)
+
+
+def resolve_llama_server_bin(
+    *,
+    tools_dir: Path | None = None,
+    auto_install: bool = True,
+) -> Path:
+    """Resolve Actuator's pinned ``llama-server`` binary (honoring ``ACTUATOR_LLAMA_SERVER_BIN``
+    and auto-bootstrapping via :func:`actuator.actuators._gguf_tools.ensure_tools` when missing)."""
+    try:
+        return _tool("llama-server", tools_dir=tools_dir)
+    except ActuatorRefusal as exc:
+        if (
+            not auto_install
+            or exc.code != "export_tools_missing"
+            or os.environ.get("ACTUATOR_LLAMA_SERVER_BIN", "").strip()
+        ):
+            raise
+    from actuator.actuators._gguf_tools import ensure_tools
+
+    bootstrapped = ensure_tools(need_perplexity=True)
+    return _tool("llama-server", tools_dir=bootstrapped)
+
+
+def _llama_server_supported_flags(server_bin: Path) -> frozenset[str]:
+    """Probe ``llama-server --help`` once per binary path for optional CLI flag support."""
+    key = str(server_bin)
+    cached = _LLAMA_SERVER_FLAGS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    found: set[str] = set()
+    try:
+        done = subprocess.run(
+            [str(server_bin), "--help"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=15.0,
+            check=False,
+            cwd=str(server_bin.parent),
+        )
+        text = (done.stdout or "") + "\n" + (done.stderr or "")
+        for flag in (
+            "--fit",
+            "--load-mode",
+            "--no-mmap",
+            "--cpu-moe",
+            "--n-cpu-moe",
+            "--no-webui",
+            "-sm",
+            "--split-mode",
+            "--main-gpu",
+        ):
+            if flag in text:
+                found.add(flag)
+    except Exception:  # noqa: BLE001
+        pass
+    res = frozenset(found)
+    _LLAMA_SERVER_FLAGS_CACHE[key] = res
+    return res
+
+
+def _default_llama_cpu_threads() -> int:
+    """Choose a contention-safe CPU thread count for ``llama-server`` CPU-offloaded MoE decode.
+
+    Spawning one thread per physical core on high-core hosts (e.g. 56 cores) causes severe
+    ``ggml`` threadpool barrier stalls whenever another process preempts any core, while CPU MoE
+    matvec is memory-bandwidth bound and saturates by ~16 threads.
+    """
+    physical = 0
+    try:
+        cpu_root = Path("/sys/devices/system/cpu")
+        if cpu_root.is_dir():
+            seen_cores: set[tuple[str, str]] = set()
+            for entry in cpu_root.iterdir():
+                name = entry.name
+                if not name.startswith("cpu") or not name[3:].isdigit():
+                    continue
+                topo = entry / "topology"
+                core_p = topo / "core_id"
+                pkg_p = topo / "physical_package_id"
+                if core_p.is_file():
+                    cid = core_p.read_text(encoding="utf-8", errors="replace").strip()
+                    pid = pkg_p.read_text(encoding="utf-8", errors="replace").strip() if pkg_p.is_file() else "0"
+                    seen_cores.add((pid, cid))
+            physical = len(seen_cores)
+    except OSError:
+        physical = 0
+    if physical <= 0:
+        logical = os.cpu_count() or 8
+        physical = max(1, logical // 2 if logical >= 4 else logical)
+    return min(16, max(1, physical - 1 if physical > 4 else physical))
+
+
+_GGUF_KV_BYTES_PER_ELEM: dict[str, float] = {
+    "f32": 4.0,
+    "f16": 2.0,
+    "bf16": 2.0,
+    "q8_0": 34.0 / 32.0,
+    "q5_0": 22.0 / 32.0,
+    "q5_1": 24.0 / 32.0,
+    "q4_0": 18.0 / 32.0,
+    "q4_1": 20.0 / 32.0,
+    "iq4_nl": 18.0 / 32.0,
+}
+
+
+def resolve_complete_gguf_shards(
+    model_file: str | Path,
+    *,
+    manifest_paths: Sequence[str | Path] = (),
+    check_header: bool = True,
+) -> tuple[Path, ...]:
+    """Resolve ``model_file`` to a verified complete tuple of logical GGUF shard paths.
+
+    Preserves logical snapshot symlink filenames (uses ``os.path.abspath``, NEVER ``.resolve()``)
+    so Hub multi-shard checkpoints retain their ``*-00001-of-0000N.gguf`` sibling names.
+    Fails loudly with :class:`ActuatorRefusal` if any numbered sibling shard is missing or if a
+    multi-shard GGUF (via header ``split.count`` or ``manifest_paths``) is passed as a
+    non-numbered / dereferenced blob path.
+    """
+    from actuator.compress._gguf_contracts import GGUF_SHARD_RE
+    from actuator.compress._gguf_io import kv_get, read_gguf_header
+
+    raw_path = Path(os.path.abspath(os.path.expanduser(str(model_file))))
+    shards: tuple[Path, ...] | None = None
+
+    if raw_path.is_dir():
+        ggufs = sorted(
+            p for p in raw_path.iterdir() if p.is_file() and p.suffix.lower() == ".gguf"
+        )
+        if not ggufs:
+            raise ActuatorRefusal(
+                f"Base GGUF model not found at {raw_path}.",
+                code="incompatible_block",
+                facts={"model_file": str(raw_path)},
+            )
+        numbered = [p for p in ggufs if GGUF_SHARD_RE.match(p.name) is not None]
+        if numbered:
+            raw_path = numbered[0]
+        else:
+            shards = tuple(ggufs)
+
+    if shards is None:
+        match = GGUF_SHARD_RE.match(raw_path.name)
+        if match is not None:
+            total = int(match.group("total"))
+            prefix = match.group("prefix")
+            width = len(match.group("index"))
+            if total <= 0:
+                raise ActuatorRefusal(
+                    f"Malformed multi-shard GGUF filename {raw_path.name!r} (total shards={total}).",
+                    code="incompatible_block",
+                    facts={"model_file": str(raw_path)},
+                )
+            expected: list[Path] = []
+            missing: list[str] = []
+            for idx in range(1, total + 1):
+                sib = raw_path.parent / f"{prefix}-{idx:0{width}d}-of-{total:0{width}d}.gguf"
+                if sib.is_file():
+                    expected.append(sib)
+                else:
+                    missing.append(sib.name)
+            if missing:
+                raise ActuatorRefusal(
+                    f"Multi-shard GGUF {raw_path.name} is incomplete: missing shard(s) "
+                    f"{', '.join(missing)} in {raw_path.parent}.",
+                    code="incompatible_block",
+                    facts={
+                        "model_file": str(raw_path),
+                        "expected_shards": total,
+                        "missing_shards": missing,
+                    },
+                )
+            shards = tuple(expected)
+        else:
+            if not raw_path.is_file():
+                raise ActuatorRefusal(
+                    f"Base GGUF model not found at {raw_path}.",
+                    code="incompatible_block",
+                    facts={"model_file": str(raw_path)},
+                )
+            shards = (raw_path,)
+
+    manifest_count = len(manifest_paths)
+    if manifest_count > 1:
+        if GGUF_SHARD_RE.match(shards[0].name) is None:
+            raise ActuatorRefusal(
+                f"Multi-shard GGUF ({manifest_count} shards in manifest) cannot be served from "
+                f"non-numbered filename {shards[0].name!r} (e.g. a dereferenced Hub cache blob). "
+                "Use the logical numbered snapshot shard path (*-00001-of-0000N.gguf).",
+                code="incompatible_block",
+                facts={
+                    "model_file": str(shards[0]),
+                    "manifest_shards": manifest_count,
+                },
+            )
+        if len(shards) < manifest_count:
+            raise ActuatorRefusal(
+                f"Multi-shard GGUF {shards[0].name} resolved only {len(shards)} shard(s), "
+                f"fewer than the {manifest_count} shard(s) recorded in manifest.",
+                code="incompatible_block",
+                facts={
+                    "model_file": str(shards[0]),
+                    "resolved_shards": len(shards),
+                    "manifest_shards": manifest_count,
+                },
+            )
+
+    if check_header:
+        hdr0 = read_gguf_header(shards[0])
+        split_count = kv_get(hdr0, "split.count")
+        if (
+            isinstance(split_count, int)
+            and not isinstance(split_count, bool)
+            and split_count > 1
+        ):
+            if GGUF_SHARD_RE.match(shards[0].name) is None:
+                raise ActuatorRefusal(
+                    f"GGUF file {shards[0].name!r} declares split.count={split_count} in its "
+                    "header but lacks a numbered shard filename (*-00001-of-0000N.gguf). "
+                    "Pass the logical snapshot shard path so llama-server and LoRA GGUF export "
+                    "can discover all sibling shards.",
+                    code="incompatible_block",
+                    facts={
+                        "model_file": str(shards[0]),
+                        "split_count": split_count,
+                    },
+                )
+            if len(shards) < split_count:
+                raise ActuatorRefusal(
+                    f"Multi-shard GGUF {shards[0].name} declares split.count={split_count} "
+                    f"but only {len(shards)} shard(s) were found.",
+                    code="incompatible_block",
+                    facts={
+                        "model_file": str(shards[0]),
+                        "split_count": split_count,
+                        "resolved_shards": len(shards),
+                    },
+                )
+    return shards
+
+
+_ATTN_KV_TENSOR_RE = re.compile(
+    r"(?:^|\.)(?:attn_k|attn_v|attn_kv|attn_kv_a|attn_k_b|attn_v_b|k_proj|v_proj)\b",
+    re.IGNORECASE,
+)
+_SSM_RECURRENT_TENSOR_RE = re.compile(
+    r"(?:^|\.)(?:ssm_|shortconv|linear_attn|delta_net|rwkv_|wkv_|mamba_)",
+    re.IGNORECASE,
+)
+
+
+def _estimate_gguf_kv_cache_bytes_by_layer(
+    *,
+    n_layers: int,
+    context: int,
+    parallel: int,
+    kv_quant: str | None,
+    head_count: Any,
+    head_count_kv: Any,
+    key_length: Any,
+    value_length: Any,
+    embedding_length: Any,
+    full_attention_interval: Any = None,
+    sliding_window: Any = None,
+    sliding_window_pattern: Any = None,
+    has_ssm_meta: bool = False,
+    attn_layers: Collection[int] = (),
+    ssm_only_layers: Collection[int] = (),
+) -> dict[int, int]:
+    """Estimate exact per-layer KV cache bytes from GGUF header and per-layer tensor metadata.
+
+    Excludes recurrent/SSM/linear-attention layers (``head_count_kv[i] == 0``, SSM-only layer
+    tensors, or non-full layers under ``full_attention_interval`` without sliding-window
+    attention) and bounds sliding-window layers by ``min(context, sliding_window)``.
+    """
+    if int(n_layers) <= 0:
+        return {}
+    norm_kv = str(_normalize_kv_quant("gguf", kv_quant)) if kv_quant is not None else "f16"
+    elem_bytes = _GGUF_KV_BYTES_PER_ELEM.get(norm_kv, 2.0)
+    eff_ctx = max(1, int(context))
+    eff_par = max(1, int(parallel))
+    eff_layers = int(n_layers)
+
+    def _int_at(val: Any, idx: int, default: int) -> int:
+        if isinstance(val, (list, tuple)):
+            if 0 <= idx < len(val):
+                item = val[idx]
+                if isinstance(item, int) and not isinstance(item, bool):
+                    return int(item)
+            pos = [int(x) for x in val if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+            return max(pos) if pos else default
+        if isinstance(val, int) and not isinstance(val, bool):
+            return int(val)
+        return default
+
+    embd = (
+        int(embedding_length)
+        if isinstance(embedding_length, int) and not isinstance(embedding_length, bool) and embedding_length > 0
+        else 0
+    )
+    full_attn_int = (
+        int(full_attention_interval)
+        if isinstance(full_attention_interval, int)
+        and not isinstance(full_attention_interval, bool)
+        and full_attention_interval > 1
+        else None
+    )
+    sw_bool_mask: tuple[bool, ...] | None = None
+    if (
+        isinstance(sliding_window_pattern, (list, tuple))
+        and len(sliding_window_pattern) >= eff_layers
+        and all(isinstance(x, bool) for x in sliding_window_pattern[:eff_layers])
+    ):
+        sw_bool_mask = tuple(bool(x) for x in sliding_window_pattern[:eff_layers])
+    sw_pattern = (
+        int(sliding_window_pattern)
+        if isinstance(sliding_window_pattern, int)
+        and not isinstance(sliding_window_pattern, bool)
+        and sliding_window_pattern > 1
+        else None
+    )
+    attn_set = set(attn_layers)
+    ssm_set = set(ssm_only_layers)
+    has_kv_list = isinstance(head_count_kv, (list, tuple)) and len(head_count_kv) > 0
+    has_hybrid_kv = has_kv_list and any(
+        isinstance(x, int) and not isinstance(x, bool) and x <= 0 for x in head_count_kv
+    )
+    has_sw_list = isinstance(sliding_window, (list, tuple)) and len(sliding_window) > 0
+    scalar_sw = (
+        int(sliding_window)
+        if isinstance(sliding_window, int)
+        and not isinstance(sliding_window, bool)
+        and sliding_window > 0
+        else None
+    )
+
+    kv_by_layer: dict[int, int] = {}
+    for lidx in range(eff_layers):
+        # 1. Explicit per-layer head_count_kv == 0 marks a recurrent / non-KV layer.
+        if has_kv_list:
+            h_kv_raw = _int_at(head_count_kv, lidx, 0)
+            if h_kv_raw <= 0:
+                kv_by_layer[lidx] = 0
+                continue
+        else:
+            h_kv_raw = _int_at(head_count_kv, lidx, 0)
+
+        # 2. Layer tensor evidence (SSM/DeltaNet/Mamba tensors without K/V attention projections).
+        if lidx in ssm_set and lidx not in attn_set:
+            kv_by_layer[lidx] = 0
+            continue
+
+        # 3. Hybrid full_attention_interval header without sliding-window attention (e.g. Qwen3.5/DeltaNet).
+        if (
+            not has_kv_list
+            and full_attn_int is not None
+            and lidx not in attn_set
+            and (has_ssm_meta or (scalar_sw is None and not has_sw_list))
+            and ((lidx + 1) % full_attn_int != 0)
+        ):
+            kv_by_layer[lidx] = 0
+            continue
+
+        hc = _int_at(head_count, lidx, 0)
+        default_hd = (embd // hc) if (embd > 0 and hc > 0) else 128
+        key_len = _int_at(key_length, lidx, default_hd)
+        if key_len <= 0:
+            key_len = default_hd
+        val_len = _int_at(value_length, lidx, key_len)
+        if val_len <= 0:
+            val_len = key_len
+
+        if h_kv_raw > 0:
+            kv_elems = h_kv_raw * (key_len + val_len)
+        elif embd > 0 and hc > 0:
+            kv_elems = hc * (key_len + val_len)
+        elif embd > 0:
+            kv_elems = 2 * embd
+        else:
+            kv_elems = 2048
+
+        # Per-layer sliding window cap ONLY when per-layer sliding membership is explicitly
+        # established (per-layer sliding_window list, full boolean sliding_window_pattern array,
+        # or integer stride > 1). Never cap all layers from a bare scalar sliding_window alone
+        # (for example Gemma2 emits only scalar sliding_window while alternating full and sliding
+        # attention layers).
+        layer_ctx = eff_ctx
+        if has_sw_list:
+            if 0 <= lidx < len(sliding_window):
+                raw_lsw = sliding_window[lidx]
+                if isinstance(raw_lsw, int) and not isinstance(raw_lsw, bool) and raw_lsw > 0:
+                    layer_ctx = min(eff_ctx, int(raw_lsw))
+        elif scalar_sw is not None:
+            if sw_bool_mask is not None:
+                if sw_bool_mask[lidx]:
+                    layer_ctx = min(eff_ctx, scalar_sw)
+            elif sw_pattern is not None:
+                if (lidx + 1) % sw_pattern != 0:
+                    layer_ctx = min(eff_ctx, scalar_sw)
+            elif (
+                sliding_window_pattern is None
+                and full_attn_int is not None
+                and not (has_ssm_meta or bool(ssm_set) or has_hybrid_kv)
+            ):
+                if (lidx + 1) % full_attn_int != 0:
+                    layer_ctx = min(eff_ctx, scalar_sw)
+
+        kv_by_layer[lidx] = math.ceil(layer_ctx * eff_par * kv_elems * elem_bytes)
+
+    return kv_by_layer
+
+
+def _estimate_gguf_kv_cache_bytes(
+    *,
+    n_layers: int,
+    context: int,
+    parallel: int,
+    kv_quant: str | None,
+    head_count: Any,
+    head_count_kv: Any,
+    key_length: Any,
+    value_length: Any,
+    embedding_length: Any,
+) -> int:
+    """Estimate exact total KV cache bytes across all attention layers from GGUF header dimensions."""
+    by_layer = _estimate_gguf_kv_cache_bytes_by_layer(
+        n_layers=max(1, int(n_layers)),
+        context=context,
+        parallel=parallel,
+        kv_quant=kv_quant,
+        head_count=head_count,
+        head_count_kv=head_count_kv,
+        key_length=key_length,
+        value_length=value_length,
+        embedding_length=embedding_length,
+    )
+    est_bytes = sum(by_layer.values())
+    return max(256 * 1024 * 1024, est_bytes)
+
+
+def plan_llama_server_offload(
+    model_file: str | Path,
+    *,
+    vram_limit_gb: float | None = None,
+    baseline_used_gib: float | None = None,
+    context: int = 2048,
+    parallel: int = 1,
+    gpu_free_bytes: int | None = None,
+    cpu_moe: int | bool | None = None,
+    kv_quant: str | None = None,
+    manifest_paths: Sequence[str | Path] = (),
+    server_bin: Path | None = None,
+) -> dict[str, Any]:
+    """Compute model-agnostic ``llama-server`` offload flags from GGUF headers alone (<5 ms).
+
+    Reads only the GGUF shard headers (zero weight I/O) to classify non-layer tensors, dense
+    per-layer weights, MoE expert weights, and attention vs. recurrent/SSM layers; budgets
+    per-layer GPU KV cache **jointly** with candidate ``-ngl`` / ``--n-cpu-moe`` layer
+    placement (matching llama.cpp's per-device KV allocation so partial offload is never
+    falsely rejected); honors measured ``gpu_free_bytes`` (including ``0``); and fails loudly
+    when available VRAM cannot fit the requested placement or CUDA workspace.
+    """
+    from actuator.compress._gguf_io import kv_get, read_gguf_header
+    from actuator.recipes.hardware import vram_limit_gib
+
+    shards = resolve_complete_gguf_shards(
+        model_file, manifest_paths=manifest_paths, check_header=True
+    )
+
+    arch: str | None = None
+    block_count: int | None = None
+    head_count: Any = None
+    head_count_kv: Any = None
+    key_length: Any = None
+    value_length: Any = None
+    embedding_length: Any = None
+    full_attention_interval: Any = None
+    sliding_window: Any = None
+    sliding_window_pattern: Any = None
+    has_ssm_meta = False
+    non_layer_bytes = 0
+    cpu_table_bytes = 0
+    dense_by_layer: dict[int, int] = {}
+    moe_by_layer: dict[int, int] = {}
+    attn_layers: set[int] = set()
+    ssm_layers: set[int] = set()
+    mtp_layers: set[int] = set()
+    seen_tensors: set[str] = set()
+
+    for shard in shards:
+        hdr = read_gguf_header(shard)
+        if arch is None:
+            raw_arch = kv_get(hdr, "general.architecture")
+            if isinstance(raw_arch, str) and raw_arch.strip():
+                arch = raw_arch.strip()
+        if arch is not None:
+            if block_count is None:
+                bc = kv_get(hdr, f"{arch}.block_count")
+                if isinstance(bc, int) and not isinstance(bc, bool) and bc > 0:
+                    block_count = int(bc)
+            if head_count is None:
+                head_count = kv_get(hdr, f"{arch}.attention.head_count")
+            if head_count_kv is None:
+                head_count_kv = kv_get(hdr, f"{arch}.attention.head_count_kv")
+            if key_length is None:
+                key_length = kv_get(hdr, f"{arch}.attention.key_length")
+            if value_length is None:
+                value_length = kv_get(hdr, f"{arch}.attention.value_length")
+            if embedding_length is None:
+                embedding_length = kv_get(hdr, f"{arch}.embedding_length")
+            if full_attention_interval is None:
+                full_attention_interval = kv_get(hdr, f"{arch}.full_attention_interval")
+            if sliding_window is None:
+                sliding_window = kv_get(hdr, f"{arch}.attention.sliding_window")
+            if sliding_window_pattern is None:
+                sliding_window_pattern = kv_get(hdr, f"{arch}.attention.sliding_window_pattern")
+            if not has_ssm_meta:
+                for ssm_key in (
+                    f"{arch}.ssm.inner_size",
+                    f"{arch}.ssm.state_size",
+                    f"{arch}.ssm.conv_kernel",
+                    f"{arch}.ssm.group_count",
+                    f"{arch}.ssm.time_step_rank",
+                ):
+                    if kv_get(hdr, ssm_key) is not None:
+                        has_ssm_meta = True
+                        break
+        for tinfo in hdr.tensors:
+            if tinfo.name in seen_tensors:
+                continue
+            seen_tensors.add(tinfo.name)
+            low_name = tinfo.name.lower()
+            # Massive per-layer token/engram lookup tables are held in host RAM by llama.cpp.
+            if any(tok in low_name for tok in _CPU_FROZEN_TABLE_TOKENS):
+                cpu_table_bytes += int(tinfo.nbytes)
+                continue
+            m = _BLK_LAYER_RE.match(tinfo.name)
+            if m is None:
+                non_layer_bytes += int(tinfo.nbytes)
+                continue
+            lidx = int(m.group(1))
+            rest = m.group(2)
+            if "nextn." in rest:
+                mtp_layers.add(lidx)
+                continue
+            if _ATTN_KV_TENSOR_RE.search(rest):
+                attn_layers.add(lidx)
+            elif _SSM_RECURRENT_TENSOR_RE.search(rest):
+                ssm_layers.add(lidx)
+            if _MOE_TENSOR_RE.search(rest):
+                moe_by_layer[lidx] = moe_by_layer.get(lidx, 0) + int(tinfo.nbytes)
+            else:
+                dense_by_layer[lidx] = dense_by_layer.get(lidx, 0) + int(tinfo.nbytes)
+
+    # Exclude unused MTP/nextn layers that llama.cpp ignores at load time.
+    for mtp_idx in mtp_layers:
+        dense_by_layer.pop(mtp_idx, None)
+        moe_by_layer.pop(mtp_idx, None)
+        attn_layers.discard(mtp_idx)
+        ssm_layers.discard(mtp_idx)
+
+    ssm_only_layers = ssm_layers - attn_layers
+    all_layer_ids = sorted(set(dense_by_layer) | set(moe_by_layer))
+    n_layers = (
+        int(block_count)
+        if (block_count is not None and block_count > 0)
+        else ((max(all_layer_ids) + 1) if all_layer_ids else 0)
+    )
+    total_dense_bytes = sum(dense_by_layer.values())
+    total_moe_bytes = sum(moe_by_layer.values())
+    total_weight_bytes = non_layer_bytes + total_dense_bytes + total_moe_bytes
+    is_moe = total_moe_bytes > 0
+
+    eff_limit_gb = vram_limit_gib(vram_limit_gb)
+    if gpu_free_bytes is not None and int(gpu_free_bytes) < 0:
+        raise ValueError(f"gpu_free_bytes must be >= 0, got {gpu_free_bytes!r}.")
+
+    # Per-layer KV cache bytes (zero for recurrent/SSM layers; bounded by sliding_window when present).
+    kv_by_layer = _estimate_gguf_kv_cache_bytes_by_layer(
+        n_layers=n_layers,
+        context=context,
+        parallel=parallel,
+        kv_quant=kv_quant,
+        head_count=head_count,
+        head_count_kv=head_count_kv,
+        key_length=key_length,
+        value_length=value_length,
+        embedding_length=embedding_length,
+        full_attention_interval=full_attention_interval,
+        sliding_window=sliding_window,
+        sliding_window_pattern=sliding_window_pattern,
+        has_ssm_meta=has_ssm_meta,
+        attn_layers=attn_layers,
+        ssm_only_layers=ssm_only_layers,
+    )
+    all_kv_bytes = sum(kv_by_layer.values())
+
+    # Reserve headroom for paused trainer CUDA context + CUDA scratch workspace; KV cache is
+    # charged jointly ONLY for attention layers placed on GPU by the chosen `-ngl`.
+    paused_bytes = int(max(0.6, float(baseline_used_gib or 0.6)) * (1024**3))
+    cuda_scratch_bytes = (
+        int(1.75 * (1024**3))
+        if (eff_limit_gb is None or eff_limit_gb >= 12.0)
+        else int(1.25 * (1024**3))
+    )
+
+    budget_candidates: list[int] = []
+    if eff_limit_gb is not None:
+        cap_bytes = int(float(eff_limit_gb) * (1024**3))
+        budget_candidates.append(cap_bytes - paused_bytes - cuda_scratch_bytes)
+    if gpu_free_bytes is not None:
+        budget_candidates.append(int(gpu_free_bytes) - cuda_scratch_bytes)
+
+    has_budget = bool(budget_candidates)
+    if has_budget:
+        gpu_total_budget = min(budget_candidates)
+        if gpu_total_budget < 0:
+            scratch_gib = cuda_scratch_bytes / float(1024**3)
+            free_desc = (
+                f"{int(gpu_free_bytes) / float(1024**3):.2f} GiB free"
+                if gpu_free_bytes is not None
+                else "free VRAM unreported"
+            )
+            limit_desc = (
+                f"vram_limit_gb={eff_limit_gb:.2f} GiB (paused={paused_bytes / float(1024**3):.2f} GiB)"
+                if eff_limit_gb is not None
+                else "no explicit vram_limit_gb"
+            )
+            raise ActuatorRefusal(
+                f"Insufficient GPU VRAM for llama-server rollout at context={int(context)} "
+                f"(CUDA workspace {scratch_gib:.2f} GiB exceeds available budget: "
+                f"{limit_desc}, {free_desc}). "
+                "Free GPU memory or increase vram_limit_gb.",
+                code="oom",
+                facts={
+                    "context": int(context),
+                    "parallel": int(parallel),
+                    "cuda_scratch_gib": round(scratch_gib, 3),
+                    "total_kv_est_gib": round(all_kv_bytes / float(1024**3), 3),
+                    "vram_limit_gb": eff_limit_gb,
+                    "gpu_free_bytes": gpu_free_bytes,
+                },
+            )
+    else:
+        gpu_total_budget = total_weight_bytes + all_kv_bytes
+
+    supported = (
+        _llama_server_supported_flags(server_bin)
+        if server_bin is not None
+        else frozenset(
+            {
+                "--fit",
+                "--load-mode",
+                "--cpu-moe",
+                "--n-cpu-moe",
+                "--no-webui",
+                "-sm",
+                "--split-mode",
+                "--main-gpu",
+            }
+        )
+    )
+
+    def _fit_trailing_layers(layer_sizes: Mapping[int, int]) -> tuple[int, int, int]:
+        """Jointly fit trailing layers' weights + per-layer KV cache into ``gpu_total_budget``."""
+        if gpu_total_budget < non_layer_bytes:
+            return 0, 0, 0
+        avail = gpu_total_budget - non_layer_bytes
+        acc_w = 0
+        acc_kv = 0
+        fit = 0
+        for lidx in range(n_layers - 1, -1, -1):
+            lw = layer_sizes.get(lidx, 0)
+            lkv = kv_by_layer.get(lidx, 0)
+            if acc_w + acc_kv + lw + lkv <= avail:
+                acc_w += lw
+                acc_kv += lkv
+                fit += 1
+            else:
+                break
+        if fit == 0:
+            return 0, 0, 0
+        return fit, non_layer_bytes + acc_w, acc_kv
+
+    flags: list[str] = []
+    chosen_cpu_moe: int | bool | None = None
+    chosen_ngl = 999
+    est_gpu_weight_bytes = total_weight_bytes
+    gpu_kv_bytes = all_kv_bytes
+    uses_cpu_offload = False
+
+    if isinstance(cpu_moe, bool):
+        if cpu_moe and is_moe:
+            if "--cpu-moe" not in supported:
+                raise ActuatorRefusal(
+                    f"llama-server binary ({server_bin}) does not support --cpu-moe required "
+                    "for cpu_moe=True. Upgrade llama.cpp tools.",
+                    code="incompatible_block",
+                )
+            chosen_cpu_moe = True
+            uses_cpu_offload = True
+            base_gpu = non_layer_bytes + total_dense_bytes
+            if not has_budget or (base_gpu + all_kv_bytes <= gpu_total_budget):
+                chosen_ngl = 999
+                est_gpu_weight_bytes = base_gpu
+                gpu_kv_bytes = all_kv_bytes
+            else:
+                chosen_ngl, est_gpu_weight_bytes, gpu_kv_bytes = _fit_trailing_layers(
+                    dense_by_layer
+                )
+            flags.extend(["--cpu-moe", "-ngl", str(chosen_ngl)])
+        else:
+            if has_budget and (total_weight_bytes + all_kv_bytes) > gpu_total_budget:
+                raise ActuatorRefusal(
+                    f"Insufficient GPU VRAM: explicit cpu_moe=False requires "
+                    f"{total_weight_bytes / float(1024**3):.2f} GiB weights + "
+                    f"{all_kv_bytes / float(1024**3):.2f} GiB KV cache = "
+                    f"{(total_weight_bytes + all_kv_bytes) / float(1024**3):.2f} GiB, "
+                    f"exceeding available GPU budget {gpu_total_budget / float(1024**3):.2f} GiB.",
+                    code="oom",
+                    facts={
+                        "total_weight_gib": round(total_weight_bytes / float(1024**3), 3),
+                        "kv_est_gib": round(all_kv_bytes / float(1024**3), 3),
+                        "gpu_total_budget_gib": round(gpu_total_budget / float(1024**3), 3),
+                    },
+                )
+            chosen_ngl = 999
+            est_gpu_weight_bytes = total_weight_bytes
+            gpu_kv_bytes = all_kv_bytes
+            flags.extend(["-ngl", "999"])
+    elif isinstance(cpu_moe, int) and cpu_moe > 0 and is_moe:
+        n_off = min(n_layers, int(cpu_moe))
+        chosen_cpu_moe = n_off
+        uses_cpu_offload = True
+        if n_off >= n_layers:
+            if "--cpu-moe" not in supported:
+                raise ActuatorRefusal(
+                    f"llama-server binary ({server_bin}) does not support --cpu-moe required "
+                    f"for cpu_moe={cpu_moe}. Upgrade llama.cpp tools.",
+                    code="incompatible_block",
+                )
+            base_gpu = non_layer_bytes + total_dense_bytes
+            if has_budget and (base_gpu + all_kv_bytes) > gpu_total_budget:
+                chosen_ngl, est_gpu_weight_bytes, gpu_kv_bytes = _fit_trailing_layers(
+                    dense_by_layer
+                )
+            else:
+                chosen_ngl = 999
+                est_gpu_weight_bytes = base_gpu
+                gpu_kv_bytes = all_kv_bytes
+            flags.extend(["--cpu-moe", "-ngl", str(chosen_ngl)])
+        else:
+            if "--n-cpu-moe" not in supported:
+                raise ActuatorRefusal(
+                    f"llama-server binary ({server_bin}) does not support --n-cpu-moe required "
+                    f"for explicit cpu_moe={cpu_moe} (< {n_layers} layers). Upgrade llama.cpp "
+                    "tools or set cpu_moe=True to offload all MoE experts.",
+                    code="incompatible_block",
+                )
+            gpu_moe = sum(moe_by_layer.get(i, 0) for i in range(n_off, n_layers))
+            est_gpu_weight_bytes = non_layer_bytes + total_dense_bytes + gpu_moe
+            gpu_kv_bytes = all_kv_bytes
+            if has_budget and (est_gpu_weight_bytes + all_kv_bytes) > gpu_total_budget:
+                raise ActuatorRefusal(
+                    f"Insufficient GPU VRAM: explicit cpu_moe={cpu_moe} places "
+                    f"{est_gpu_weight_bytes / float(1024**3):.2f} GiB weights + "
+                    f"{all_kv_bytes / float(1024**3):.2f} GiB KV cache on GPU, exceeding "
+                    f"available GPU budget {gpu_total_budget / float(1024**3):.2f} GiB.",
+                    code="oom",
+                    facts={
+                        "cpu_moe": cpu_moe,
+                        "est_gpu_weight_gib": round(est_gpu_weight_bytes / float(1024**3), 3),
+                        "kv_est_gib": round(all_kv_bytes / float(1024**3), 3),
+                        "gpu_total_budget_gib": round(gpu_total_budget / float(1024**3), 3),
+                    },
+                )
+            chosen_ngl = 999
+            flags.extend(["--n-cpu-moe", str(n_off), "-ngl", "999"])
+    elif (not has_budget) or (total_weight_bytes + all_kv_bytes <= gpu_total_budget):
+        chosen_ngl = 999
+        est_gpu_weight_bytes = total_weight_bytes
+        gpu_kv_bytes = all_kv_bytes
+        flags.extend(["-ngl", "999"])
+    elif is_moe and "--cpu-moe" in supported:
+        uses_cpu_offload = True
+        base_dense = non_layer_bytes + total_dense_bytes
+        if base_dense + all_kv_bytes <= gpu_total_budget:
+            # Place as many trailing MoE layers on GPU as fit cleanly inside remaining budget.
+            # llama-server's `--n-cpu-moe N` keeps layers 0..N-1 MoE on CPU and N..n_layers-1 on GPU.
+            rem = gpu_total_budget - base_dense - all_kv_bytes
+            gpu_moe_layers = 0
+            gpu_moe_bytes = 0
+            for lidx in range(n_layers - 1, -1, -1):
+                mb = moe_by_layer.get(lidx, 0)
+                if gpu_moe_bytes + mb <= rem:
+                    gpu_moe_bytes += mb
+                    gpu_moe_layers += 1
+                else:
+                    break
+            n_cpu_moe = max(0, n_layers - gpu_moe_layers)
+            chosen_ngl = 999
+            gpu_kv_bytes = all_kv_bytes
+            if n_cpu_moe >= n_layers or "--n-cpu-moe" not in supported:
+                chosen_cpu_moe = True
+                est_gpu_weight_bytes = base_dense
+                flags.extend(["--cpu-moe", "-ngl", "999"])
+            elif n_cpu_moe == 0:
+                chosen_cpu_moe = 0
+                uses_cpu_offload = False
+                est_gpu_weight_bytes = total_weight_bytes
+                flags.extend(["-ngl", "999"])
+            else:
+                chosen_cpu_moe = n_cpu_moe
+                est_gpu_weight_bytes = base_dense + gpu_moe_bytes
+                flags.extend(["--n-cpu-moe", str(n_cpu_moe), "-ngl", "999"])
+        else:
+            chosen_cpu_moe = True
+            chosen_ngl, est_gpu_weight_bytes, gpu_kv_bytes = _fit_trailing_layers(dense_by_layer)
+            flags.extend(["--cpu-moe", "-ngl", str(chosen_ngl)])
+    else:
+        uses_cpu_offload = True
+        combined_by_layer = {
+            lidx: dense_by_layer.get(lidx, 0) + moe_by_layer.get(lidx, 0)
+            for lidx in range(n_layers)
+        }
+        chosen_ngl, est_gpu_weight_bytes, gpu_kv_bytes = _fit_trailing_layers(combined_by_layer)
+        flags.extend(["-ngl", str(chosen_ngl)])
+
+    if "--fit" in supported and (eff_limit_gb is not None or uses_cpu_offload):
+        flags.extend(["--fit", "off"])
+    if uses_cpu_offload:
+        if "--load-mode" in supported:
+            flags.extend(["--load-mode", "none"])
+        elif "--no-mmap" in supported:
+            flags.append("--no-mmap")
+
+    cpu_threads = _default_llama_cpu_threads() if uses_cpu_offload else None
+    runtime_overhead_bytes = cuda_scratch_bytes + gpu_kv_bytes
+    target_weight_bytes = (
+        max(0, gpu_total_budget - gpu_kv_bytes) if has_budget else total_weight_bytes
+    )
+    gpu_layer_count = n_layers if chosen_ngl >= n_layers else max(0, chosen_ngl)
+    gpu_attn_layers = sum(
+        1 for lidx in range(n_layers - gpu_layer_count, n_layers) if kv_by_layer.get(lidx, 0) > 0
+    )
+
+    return {
+        "flags": flags,
+        "architecture": arch,
+        "is_moe": is_moe,
+        "n_layers": n_layers,
+        "gpu_attn_layers": gpu_attn_layers,
+        "total_attn_layers": sum(1 for v in kv_by_layer.values() if v > 0),
+        "shard_count": len(shards),
+        "cpu_moe": chosen_cpu_moe,
+        "ngl": chosen_ngl,
+        "uses_cpu_offload": uses_cpu_offload,
+        "cpu_threads": cpu_threads,
+        "kv_est_gib": round(gpu_kv_bytes / float(1024**3), 3),
+        "total_kv_est_gib": round(all_kv_bytes / float(1024**3), 3),
+        "runtime_overhead_gib": round(runtime_overhead_bytes / float(1024**3), 3),
+        "est_gpu_weight_gib": round(est_gpu_weight_bytes / float(1024**3), 3),
+        "total_weight_gib": round(total_weight_bytes / float(1024**3), 3),
+        "target_weight_gib": round(target_weight_bytes / float(1024**3), 3),
+    }
+
+
+def build_llama_server_rollout_cmd(
+    server_bin: Path,
+    model_file: str | Path,
+    *,
+    port: int,
+    context: int,
+    parallel: int = 1,
+    lora_gguf: str | Path | None = None,
+    kv_quant: str | None = None,
+    offload_flags: Sequence[str] = (),
+    threads: int | None = None,
+    extra_args: Sequence[str] = (),
+) -> list[str]:
+    """Build a loopback-only single-GPU ``llama-server`` launch command for GRPO rollouts."""
+    shards = resolve_complete_gguf_shards(model_file, check_header=True)
+    supported = _llama_server_supported_flags(server_bin)
+    cmd = [
+        str(server_bin),
+        "-m",
+        str(shards[0]),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(int(port)),
+        "-c",
+        str(max(256, int(context))),
+        "-np",
+        str(max(1, int(parallel))),
+    ]
+    if "--no-webui" in supported:
+        cmd.append("--no-webui")
+    user_flag_names = {str(a).split("=", 1)[0] for a in (*offload_flags, *extra_args)}
+    if not ({"-sm", "--split-mode"} & user_flag_names):
+        if "-sm" in supported:
+            cmd.extend(["-sm", "none"])
+        elif "--split-mode" in supported:
+            cmd.extend(["--split-mode", "none"])
+    if not ({"-mg", "--main-gpu"} & user_flag_names) and "--main-gpu" in supported:
+        cmd.extend(["--main-gpu", "0"])
+    if offload_flags:
+        cmd.extend(str(f) for f in offload_flags)
+    if (
+        threads is not None
+        and int(threads) > 0
+        and "-t" not in user_flag_names
+        and "--threads" not in user_flag_names
+    ):
+        cmd.extend(["-t", str(int(threads))])
+    if kv_quant is not None:
+        norm_kv = str(_normalize_kv_quant("gguf", kv_quant))
+        cmd.extend(["-ctk", norm_kv, "-ctv", norm_kv, "-fa", "on"])
+    if lora_gguf is not None:
+        lora_path = Path(os.path.abspath(os.path.expanduser(str(lora_gguf))))
+        if not lora_path.is_file():
+            raise ActuatorRefusal(
+                f"LoRA GGUF adapter not found at {lora_path}.",
+                code="incompatible_block",
+                facts={"lora_gguf": str(lora_path)},
+            )
+        cmd.extend(["--lora", str(lora_path)])
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args)
+    return cmd
+
+
+def parse_llama_server_completion_logprobs(
+    resp: Mapping[str, Any],
+) -> tuple[list[int], list[float], str, str]:
+    """Strictly parse sampled token IDs and post-sampling log-probabilities from ``llama-server``.
+
+    Designed for ``/completion`` requests carrying ``"return_tokens": true, "n_probs": 1,
+    "post_sampling_probs": true, "samplers": ["temperature"]``:
+    - Reads the **sampled token's** own entry ``completion_probabilities[i]`` (NEVER
+      ``top_probs[0]`` / ``top_logprobs[0]``, which is the argmax token rather than the sampled
+      token).
+    - Strictly rejects impossible probabilities (``prob <= 0``, ``prob > 1 + 1e-5``, non-finite)
+      instead of fabricating finite fallback values.
+    - Enforces exact 1:1 token-ID, length, empty-payload consistency, and finiteness alignment,
+      keeping the sampled EOS token and its logprob intact for off-policy GRPO IS.
+    """
+    raw_tokens = resp.get("tokens")
+    if not isinstance(raw_tokens, list):
+        raise RuntimeError(
+            "llama-server /completion response omitted 'tokens'; refusing to re-encode text for "
+            "off-policy GRPO importance sampling."
+        )
+    token_ids: list[int] = []
+    for idx, tid in enumerate(raw_tokens):
+        if isinstance(tid, bool) or not isinstance(tid, int):
+            raise RuntimeError(
+                f"llama-server returned non-integer token ID at index {idx}: {tid!r}."
+            )
+        token_ids.append(int(tid))
+
+    raw_cprobs = resp.get("completion_probabilities")
+    if not token_ids:
+        if not isinstance(raw_cprobs, list):
+            raise RuntimeError(
+                "llama-server /completion response omitted 'completion_probabilities' for 0 "
+                "tokens; refusing unverified empty rollout."
+            )
+        if raw_cprobs:
+            raise RuntimeError(
+                f"llama-server returned {len(raw_cprobs)} completion_probabilities for 0 tokens."
+            )
+        raw_content = resp.get("content")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise RuntimeError(
+                f"llama-server returned non-string 'content' for 0 tokens: {raw_content!r}."
+            )
+        if raw_content:
+            raise RuntimeError(
+                "llama-server returned non-empty 'content' for 0 sampled tokens; "
+                "refusing misaligned rollout."
+            )
+        stop_raw = str(resp.get("stop_type") or "").strip().lower()
+        finish = "length" if stop_raw == "limit" else ("stop" if stop_raw in ("eos", "word") else stop_raw)
+        return [], [], "", finish
+
+    if not isinstance(raw_cprobs, list):
+        raise RuntimeError(
+            "llama-server /completion response omitted 'completion_probabilities'; refusing to "
+            "train GRPO without exact sampling_per_token_logps."
+        )
+    if len(raw_cprobs) != len(token_ids):
+        raise RuntimeError(
+            f"llama-server returned {len(raw_cprobs)} completion_probabilities for "
+            f"{len(token_ids)} sampled tokens; refusing misaligned off-policy rollout."
+        )
+
+    logprobs: list[float] = []
+    for idx, (tid, entry) in enumerate(zip(token_ids, raw_cprobs, strict=True)):
+        if not isinstance(entry, Mapping):
+            raise RuntimeError(
+                f"llama-server completion_probabilities[{idx}] is not a JSON object: {entry!r}."
+            )
+        entry_id = entry.get("id")
+        if isinstance(entry_id, bool) or not isinstance(entry_id, int):
+            raise RuntimeError(
+                f"llama-server completion_probabilities[{idx}] missing integer 'id': {entry!r}."
+            )
+        if int(entry_id) != tid:
+            raise RuntimeError(
+                f"llama-server completion_probabilities[{idx}].id ({entry_id}) disagrees with "
+                f"tokens[{idx}] ({tid}); refusing misaligned sampling_per_token_logps."
+            )
+        if "prob" in entry and entry["prob"] is not None:
+            raw_prob = entry["prob"]
+            if isinstance(raw_prob, bool) or not isinstance(raw_prob, (int, float)):
+                raise RuntimeError(
+                    f"llama-server completion_probabilities[{idx}].prob is non-numeric: {raw_prob!r}."
+                )
+            p_val = float(raw_prob)
+            if not math.isfinite(p_val) or p_val <= 0.0 or p_val > 1.0 + 1e-5:
+                raise RuntimeError(
+                    f"llama-server completion_probabilities[{idx}].prob out of valid range "
+                    f"(0, 1]: {p_val!r}."
+                )
+            lp = math.log(min(p_val, 1.0))
+        elif "logprob" in entry and entry["logprob"] is not None:
+            raw_lp = entry["logprob"]
+            if isinstance(raw_lp, bool) or not isinstance(raw_lp, (int, float)):
+                raise RuntimeError(
+                    f"llama-server completion_probabilities[{idx}].logprob is non-numeric: {raw_lp!r}."
+                )
+            lp = float(raw_lp)
+            if not math.isfinite(lp) or lp > 1e-5:
+                raise RuntimeError(
+                    f"llama-server completion_probabilities[{idx}].logprob invalid: {lp!r}."
+                )
+            lp = min(0.0, lp)
+        else:
+            raise RuntimeError(
+                f"llama-server completion_probabilities[{idx}] missing sampled 'prob'/'logprob' "
+                f"(refusing to read top_probs[0]/top_logprobs[0]): {entry!r}."
+            )
+        if not math.isfinite(lp):
+            raise RuntimeError(
+                f"llama-server produced non-finite logprob at index {idx}: {lp!r}."
+            )
+        logprobs.append(lp)
+
+    content = str(resp.get("content") or "")
+    stop_raw = str(resp.get("stop_type") or "").strip().lower()
+    if stop_raw == "limit":
+        finish_reason = "length"
+    elif stop_raw in ("eos", "word"):
+        finish_reason = "stop"
+    else:
+        finish_reason = stop_raw
+    return token_ids, logprobs, content, finish_reason
 
 
 def _tokenize_ids(

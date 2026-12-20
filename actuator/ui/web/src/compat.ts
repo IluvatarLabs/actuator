@@ -81,6 +81,52 @@ const FINDINGS: Record<string, { says: string; remedies?: RemedyItem[] }> = {
     says: "Layer offloading streams layers on a single GPU and cannot be combined with multi-GPU FSDP2 sharding.",
     remedies: [{ set: { offload_layers: "none" } }],
   },
+  vllm_weight_sharing_scope_incompatible: {
+    says: "Single-GPU vLLM weight sharing applies only to single-GPU colocated GRPO, SDPO, or on-policy distillation. Turn it off for this run.",
+    remedies: [{ set: { vllm_weight_sharing: "none" } }],
+  },
+  vllm_weight_sharing_shared_incompatible: {
+    says: "Zero-copy vLLM weight sharing works on single-GPU full-weight dense text models in 16-bit precision without LoRA, quantization, custom chat templates, Engram offload, QAT, or FP8. Switch to sleep mode or turn it off.",
+    remedies: [{ set: { vllm_weight_sharing: "sleep" } }, { set: { vllm_weight_sharing: "none" } }],
+  },
+  vllm_weight_sharing_sleep_disables_expandable_segments: {
+    says: "Sleep mode for fast rollouts conflicts with expandable GPU memory segments, so Actuator turns expandable segments off automatically for this run.",
+    remedies: [{ set: { expandable_segments: false } }],
+  },
+  custom_optim_weights_or_hardware_incompatible: {
+    says: "This low-memory full-weight optimizer requires full 16-bit (bfloat16) weights on an NVIDIA Ampere or newer GPU without LoRA or 4-bit quantization. Switch to the standard optimizer or remove LoRA and quantization.",
+    remedies: [{ set: { optim: "adamw_torch" } }],
+  },
+  custom_optim_distributed_or_offload_incompatible: {
+    says: "This low-memory full-weight optimizer runs on a single NVIDIA GPU without multi-GPU sharding, layer streaming, or activation offloading. Train on one GPU or switch to the standard optimizer.",
+    remedies: [{ set: { gpus: 1 } }, { set: { optim: "adamw_torch" } }],
+  },
+  custom_optim_wrapper_or_control_incompatible: {
+    says: "This low-memory full-weight optimizer cannot combine with GRAFT, QAT, FP8, A-GEM, or adapter-toggling forgetting hooks. Turn those off or use the standard optimizer.",
+    remedies: [{ set: { optim: "adamw_torch" } }],
+  },
+  custom_optim_method_unsupported: {
+    says: "This low-memory full-weight optimizer supports SFT, GRPO, ORPO, and DPO runs only. Switch to the standard optimizer for this training method.",
+    remedies: [{ set: { optim: "adamw_torch" } }],
+  },
+  custom_optim_harness_unsupported: {
+    says: "This low-memory full-weight optimizer does not support external agent-harness runs. Switch to the standard optimizer for harness GRPO.",
+    remedies: [{ set: { optim: "adamw_torch" } }],
+  },
+  custom_optim_moe_unsupported: {
+    says: "This low-memory full-weight optimizer works on dense models and does not support mixture-of-experts models. Use LoRA or the standard optimizer instead.",
+    remedies: [{ set: { optim: "adamw_torch" } }],
+  },
+  actgra_ref_model_double_vram_warning: {
+    says: "Without LoRA, a live reference model keeps a second full copy of the model in GPU memory (about 2x weight VRAM). Set beta to 0 for GRPO, or precompute reference scores for DPO, to fit on a 24-32 GB GPU.",
+  },
+  custom_optim_disables_compile_layers: {
+    says: "To keep ActGRA's low-memory hooks safe, Actuator turns off layer compilation while keeping attention, norm, and fused loss speed-ups active.",
+  },
+  custom_optim_guards_liger_kernel: {
+    says: "Actuator guards Liger's loss kernel when using ActGRA so the frozen output layer never errors.",
+    remedies: [{ set: { use_liger_kernel: false } }],
+  },
 };
 
 /** A finding in the screens' words; the check's own sentence where its code has none. */

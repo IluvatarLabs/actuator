@@ -35,10 +35,22 @@ try:
         BUILTIN_VERIFIER_NAMES as BUILTIN_VERIFIER_NAMES,
     )
     from actuator.probes.verifiers import (
+        AnswerEquivalenceJudge as AnswerEquivalenceJudge,
+    )
+    from actuator.probes.verifiers import (
+        CompetenceAbstentionReward as CompetenceAbstentionReward,
+    )
+    from actuator.probes.verifiers import (
+        connect_answer_judge as connect_answer_judge,
+    )
+    from actuator.probes.verifiers import (
         extract_committed_answer as extract_committed_answer,
     )
     from actuator.probes.verifiers import (
         load_verifier as load_verifier,
+    )
+    from actuator.probes.verifiers import (
+        long_context_rlvr_reward_fn as long_context_rlvr_reward_fn,
     )
     from actuator.probes.verifiers import (
         multidoc_reward_fn as multidoc_reward_fn,
@@ -78,8 +90,12 @@ __all__ = [
 if _HAS_VERIFIERS:
     __all__.extend(
         (
+            "AnswerEquivalenceJudge",
+            "CompetenceAbstentionReward",
+            "connect_answer_judge",
             "extract_committed_answer",
             "load_verifier",
+            "long_context_rlvr_reward_fn",
             "multidoc_reward_fn",
             "score_multidoc_response",
         )

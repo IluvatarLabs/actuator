@@ -1315,6 +1315,10 @@ _PIPELINE_BLOCK_ORDER: dict[str, int] = {
     "trace_repair": 23,
     "trace_sft": 24,
     "skillopt_sleep": 25,
+    "cartridge": 26,
+    "reward_head": 27,
+    "forge": 28,
+    "kernel_opt": 29,
     "abliterate": 30,
     "lora_soup": 40,
     "super_adapter": 41,
@@ -1474,6 +1478,38 @@ _PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
         "inputs_hint": ["dataset"],
         "outputs_hint": ["router_model"],
     },
+    "cartridge": {
+        "label": "Context Cartridge",
+        "description": "Distill a long reusable context document into trainable soft-prompt prefix embeddings.",
+        "default_config": {"num_prefix_tokens": 64, "top_k": 20},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset", "context_file"],
+        "outputs_hint": ["cartridge_bundle"],
+    },
+    "reward_head": {
+        "label": "Reward Head Specialist",
+        "description": "Train a calibrated frozen-backbone scalar reward head from pairwise and rubric rows.",
+        "default_config": {"epochs": 60},
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["dataset"],
+        "outputs_hint": ["reward_head_bundle"],
+    },
+    "forge": {
+        "label": "Generational RSI Forge",
+        "description": "Run gated multi-generation recursive self-improvement with disjoint confirmation slices and rollback.",
+        "default_config": {"max_generations": 3, "training_mode": "sft_then_dpo", "strict_gate": True},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["qualified_split or traces"],
+        "outputs_hint": ["adapter"],
+    },
+    "kernel_opt": {
+        "label": "GPU Kernel Optimization",
+        "description": "Profile hotspots, verify custom Triton/CUDA kernels with 5-stage anti-cheat checks, and synthesize serving-kits.",
+        "default_config": {"isolation": "auto"},
+        "requires_cuda_gpus": 1,
+        "inputs_hint": ["model", "candidate (optional)"],
+        "outputs_hint": ["serving_kit"],
+    },
     "harness_adapter": {
         "label": "Harness Adapter RL",
         "description": "Train a LoRA adapter inside a pinned agent harness (or locally on Apple Silicon MLX).",
@@ -1489,6 +1525,11 @@ _PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
             "engine": "gepa",
             "harness": "pi",
             "weights_frozen": True,
+            "rollout_budget": 280,
+            "k_dev_attempts": 2,
+            "baseline_noise_repeats": 2,
+            "max_dev_tasks": 20,
+            "max_wall_seconds": 3600,
             "sandbox": "docker",
             "semantic_floor": True,
         },
@@ -1504,6 +1545,11 @@ _PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
             "harness_engine": "gepa",
             "harness": "pi",
             "cycles": 2,
+            "harness_rollout_budget_per_cycle": 280,
+            "k_dev_attempts": 2,
+            "baseline_noise_repeats": 2,
+            "max_dev_tasks": 20,
+            "max_wall_seconds": 3600,
             "sandbox": "docker",
             "run_matched_budget_arm": True,
             "semantic_floor": True,
@@ -1864,12 +1910,12 @@ def _load_dataset_rows(file_path: Path) -> list[dict[str, Any]]:
     suffix = file_path.suffix.lower()
     rows: list[dict[str, Any]] = []
     if suffix == ".jsonl":
-        for line_no, raw_line in enumerate(
-            file_path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+        for line_no, raw_line in iter_jsonl_lines_numbered(
+            file_path.read_text(encoding="utf-8-sig", errors="replace")
         ):
             stripped = raw_line.strip()
-            if not stripped:
-                continue
             try:
                 parsed = json.loads(stripped)
             except ValueError as exc:
@@ -6131,6 +6177,16 @@ def create_app(
                     )
                 except TimeoutError:
                     result = _empty_preview(command, compatibility=_preview_compatibility(body))
+            if result.get("recipe") is None:
+                display_src = str(
+                    body.get("source_hub")
+                    or body.get("source_path")
+                    or body.get("source_name")
+                    or "<source>"
+                )
+                synth = _synthesize_agent_tasks_preview_recipe(body, display_src)
+                if synth is not None:
+                    result["recipe"] = synth
             result["readiness"] = await _run_daemon(_request_readiness, body, stopping=stopping)
         except Stopping:
             return _finite_response(_error("refused", "the server is stopping"), status_code=503)

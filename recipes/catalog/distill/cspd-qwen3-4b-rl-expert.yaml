@@ -1,0 +1,56 @@
+# Composable Soft-Prompt Distillation (CSPD) RL Expert on Qwen3-4B (Frozen Backbone)
+# Distills verified responses from a domain RL teacher into a compact 256-token float32
+# soft-prompt cartridge on the frozen Qwen/Qwen3-4B backbone using length-normalized NLL
+# over assistant response tokens and 50% randomized same-domain Prefix-Robust Training
+# (arXiv:2611.27376), inserted at the start of the system message (`insert_position: system_start`).
+#
+# Independently distilled experts compose plug-and-play without joint retraining:
+#   actuator compress compose-prompts runs/cspd-math/cartridge_bundle runs/cspd-format/cartridge_bundle --out runs/cspd-composed
+#
+# Supported outputs (HF inputs_embeds serving only — GGUF / Ollama / MLX / vLLM unsupported):
+#   - cartridge.safetensors (prefix_embeddings [256, hidden_size], float32 master weights)
+#   - cartridge_config.json (base_model_fingerprint, insert_position, tokenizer fingerprint)
+#   - eval_report.json (held-out paired length-normalized NLL Ship-Gate verdict)
+#   - bundle_manifest.json (SHA-256 integrity manifest verified by actuator.load_cartridge)
+#
+# Run (replace transform.dataset with your own verified RL teacher completions JSONL):
+#   actuator run recipes/catalog/distill/cspd-qwen3-4b-rl-expert.yaml --dry-run
+#   actuator run recipes/catalog/distill/cspd-qwen3-4b-rl-expert.yaml
+
+run:
+  id: cspd-qwen3-4b-rl-expert
+  seed: 42
+
+model: Qwen/Qwen3-4B
+
+transform:
+  kind: cartridge
+  dataset: example:tiny-sft  # Replace with your own verified RL teacher completions JSONL
+  cartridge:
+    mode: rl_expert
+    num_prefix_tokens: 256
+    insert_position: system_start
+    prefix_robust_prob: 0.5
+    prefix_robust_max_tokens: 256
+    optimizer: muon
+    lr: 2.0e-2
+    batch_size: 4
+    grad_accum_steps: 2
+    max_seq_len: 2048
+    report_fraction: 0.15
+    enable_thinking: false
+
+budget:
+  steps: 200
+
+training:
+  learning_rate: 2.0e-2
+
+eval:
+  mode: fast
+  strict_gate: false
+
+export:
+  format: bundle
+
+report: runs/cspd-qwen3-4b-rl-expert/

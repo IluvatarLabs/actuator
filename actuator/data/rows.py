@@ -146,6 +146,8 @@ __all__ = [
     "CONTAMINATION_NGRAM",
     "CONTAMINATION_THRESHOLD",
     "GOAL_KINDS",
+    "PER_ROW_CHAT_TEMPLATE_KWARGS_KINDS",
+    "RESERVED_CHAT_TEMPLATE_KWARGS",
     "SHAPES",
     "SPLIT_SCHEMA",
     "SUFFIXES",
@@ -153,6 +155,7 @@ __all__ = [
     "DataRefusal",
     "Validated",
     "auto_map_columns",
+    "clean_chat_template_kwargs",
     "contamination",
     "conversational",
     "dataset_parts",
@@ -173,7 +176,9 @@ __all__ = [
     "rows_as_trained",
     "split",
     "split_parts",
+    "supports_per_row_chat_template_kwargs",
     "validate",
+    "validate_chat_template_kwargs_rows",
     "with_system_prompt",
     "write_split",
 ]
@@ -323,11 +328,12 @@ is kept as the loss's labels (``:1642``; collator ``:480``), ``completion_mask``
 ``images`` choose the vision path (``sft_trainer.py:1054``,
 ``dpo_trainer.py:727``, ``kto_trainer.py:770``, ``grpo_trainer.py:2462-2465``);
 ``chat_template_kwargs`` goes into every chat-template call (``sft_trainer.py:1550``,
-``dpo_trainer.py:1064``, ``kto_trainer.py:1075``); ``ref_chosen_logps``, ``ref_rejected_logps``
-(``dpo_trainer.py:183-186``), ``ref_logps`` and ``ref_KL_logps`` (``kto_trainer.py:206-209``)
-replace the reference model's log-probabilities. No form of the data step uses one of the
-prepared-row keys, so none is ever kept; ``image`` and ``images`` are read apart, as the row's
-images (:func:`_image_entries`). Every other column rides along."""
+``dpo_trainer.py:1064``, ``kto_trainer.py:1075``) and is validated and preserved per row
+(:func:`_parse_chat_template_kwargs`, :func:`clean_chat_template_kwargs`); ``ref_chosen_logps``,
+``ref_rejected_logps`` (``dpo_trainer.py:183-186``), ``ref_logps`` and ``ref_KL_logps``
+(``kto_trainer.py:206-209``) replace the reference model's log-probabilities. None of the other
+prepared-row keys is ever kept; ``image`` and ``images`` are read apart, as the row's images
+(:func:`_image_entries`). Every other column rides along."""
 
 _TRAINED = {
     "text": frozenset({"text"}),
@@ -354,6 +360,7 @@ _TOOL_CALL = "function_call"
 TARGETS = (
     "prompt", "completion", "messages", "chosen", "rejected", "label", "text", "input",
     "instruction", "output", "system", "history", "context", "response", "conversations", "tools",
+    "chat_template_kwargs",
     "answer", "check", "solution", "hint", "reference", "demonstration", "image", "images",
     "query", "positive", "negative", "negatives", "document", "score", "anchor", "sentence1", "sentence2",
     "state", "expected_output", "questions", "scores", "metadata", "metrics", "group_id", "session_id",
@@ -370,8 +377,8 @@ itself; a field of another form is still left out (:data:`_TRL_KEYS`)."""
 
 _NOT_JOINED = frozenset(
     {
-        "messages", "conversations", "tools", "history", "label", "image", "images",
-        "expected_output", "questions", "scores", "metadata", "metrics",
+        "messages", "conversations", "tools", "chat_template_kwargs", "history", "label",
+        "image", "images", "expected_output", "questions", "scores", "metadata", "metrics",
     }
 )
 """The fields a mapping cannot join several columns into: they hold turns, tools, images or a
@@ -788,7 +795,9 @@ def _rows_as_trained(
     path = Path(file)
     try:
         read = validate(path, prefer=kind)
-    except DataRefusal:
+    except DataRefusal as exc:
+        if exc.code == "invalid_chat_template_kwargs":
+            raise
         raw = _read(path, frozenset())[1]
         if not raw:  # no rows, or a split's part written empty: no dataset, as validate says
             raise
@@ -1051,9 +1060,13 @@ def _validated(
                 origin[target] = key
         else:
             read, origin = row, {key: key for key in row}
-        blank = {origin["tools"]} if "tools" in read and not read["tools"] else set()
-        if blank:  # an empty tools (an empty CSV cell, a null) is no tools, never put back
+        blank: set[str] = set()
+        if "tools" in read and not read["tools"]:
+            blank.add(origin["tools"])
             read = {key: value for key, value in read.items() if key != "tools"}
+        if "chat_template_kwargs" in read and read["chat_template_kwargs"] in (None, "", {}):
+            blank.add(origin["chat_template_kwargs"])
+            read = {key: value for key, value in read.items() if key != "chat_template_kwargs"}
         source = row if rename else None
         row_shape, mapped, used = _map(read, path, number, prefer or kind, origin, source)
         fields.update((target, origin[target]) for target in read if target in used)
@@ -1075,6 +1088,7 @@ def _validated(
             mapped["images"] = [file for file, _ in files]
         digests.append(tuple(sha for _, sha in files) if entries else ())
         rows.append(mapped)
+    validate_chat_template_kwargs_rows(rows, source=path)
     pictures = sum(1 for row in digests if row)
     if pictures and shape == "text" and not _marked(rows, digests, path):
         shape = "prompt-completion"  # no text says where its images go: image -> text pairs
@@ -2050,9 +2064,9 @@ def _read(path: Path, keys: Collection[str]) -> tuple[str, list[Any]]:
         except ValueError as exc:
             raise DataRefusal(f"{path}: is not a JSON array of records: {exc}") from None
         return digest, rows
-    # JSON Lines ends a row at "\n" only: U+2028, U+2029 and U+0085 may stand unescaped in
-    # a JSON string, and str.splitlines() would cut the row there.
-    lines = [line for line in text.split("\n") if line.strip()]
+    from actuator.data.jsonl import iter_jsonl_lines
+
+    lines = list(iter_jsonl_lines(text))
     rows = []
     for number, line in enumerate(lines, start=1):
         try:
@@ -2230,12 +2244,175 @@ def _map(
         read.discard("input")  # TRL's shapes join `input` only after a text prompt they read
     if "tools" in read and "tools" not in out:
         out["tools"] = row["tools"]
+    if "chat_template_kwargs" in row:
+        read.add("chat_template_kwargs")
+        parsed_ctk = _parse_chat_template_kwargs(row["chat_template_kwargs"], path, number)
+        if parsed_ctk:
+            out["chat_template_kwargs"] = parsed_ctk
     rides = {
         key: value
         for key, value in row.items()
         if key not in read and key not in out and key not in _TRL_KEYS
     }
     return shape, {**out, **rides}, read
+
+
+RESERVED_CHAT_TEMPLATE_KWARGS: frozenset[str] = frozenset(
+    {
+        "tokenize",
+        "add_generation_prompt",
+        "tools",
+        "return_tensors",
+        "return_dict",
+        "chat_template",
+        "continue_final_message",
+        "return_assistant_tokens_mask",
+    }
+)
+"""Template keyword arguments owned by Actuator/TRL that dataset rows may never override."""
+
+PER_ROW_CHAT_TEMPLATE_KWARGS_KINDS: frozenset[str] = frozenset(
+    {"sft", "dpo", "kto", "orpo", "simpo", "reward", "distill"}
+)
+"""TRL training methods whose row collators/formatters consume per-row ``chat_template_kwargs``."""
+
+
+def supports_per_row_chat_template_kwargs(
+    kind: str,
+    *,
+    engine: str | None = None,
+    distill_on_policy: bool = False,
+) -> bool:
+    """Whether training consumes per-row ``chat_template_kwargs`` for ``(kind, engine)``.
+
+    Returns ``False`` for the MLX engine (all methods), GRPO, on-policy distillation, SDFT,
+    SDPO, MOPD, circuit breakers, ES, and specialist heads — which either ignore per-row
+    ``chat_template_kwargs`` or take only a single uniform config-level ``chat_template_kwargs``.
+    """
+    if str(engine or "").strip().lower() == "mlx":
+        return False
+    norm = str(kind or "").strip().lower().replace("-", "_")
+    if norm == "distill" and distill_on_policy:
+        return False
+    return norm in PER_ROW_CHAT_TEMPLATE_KWARGS_KINDS
+
+
+def clean_chat_template_kwargs(raw: Any) -> dict[str, Any]:
+    """Normalize a row's ``chat_template_kwargs`` into a plain dict with ``None`` values and
+    reserved Actuator/TRL keys stripped.
+
+    Accepts a mapping, a JSON-object string (as CSV/Parquet or ``datasets``
+    ``on_mixed_types="use_json"`` emits), or ``None``/empty string.
+    """
+    if raw is None or raw == "":
+        return {}
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+    if isinstance(parsed, Mapping):
+        return {
+            str(k): v
+            for k, v in parsed.items()
+            if v is not None and str(k) not in RESERVED_CHAT_TEMPLATE_KWARGS
+        }
+    return {}
+
+
+def _parse_chat_template_kwargs(raw: Any, path: Path, number: int) -> dict[str, Any] | None:
+    """Validate and normalize a row's ``chat_template_kwargs`` during data ingestion."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise DataRefusal(
+                f"{path}: row {number}'s chat_template_kwargs is not valid JSON: {exc}",
+                code="invalid_chat_template_kwargs",
+            ) from None
+        if not isinstance(parsed, Mapping):
+            raise DataRefusal(
+                f"{path}: row {number}'s chat_template_kwargs must be a JSON object, "
+                f"got {type(parsed).__name__}",
+                code="invalid_chat_template_kwargs",
+            )
+    elif isinstance(raw, Mapping):
+        parsed = raw
+    else:
+        raise DataRefusal(
+            f"{path}: row {number}'s chat_template_kwargs must be an object/mapping, "
+            f"got {type(raw).__name__}",
+            code="invalid_chat_template_kwargs",
+        )
+    reserved = sorted({str(k) for k in parsed} & RESERVED_CHAT_TEMPLATE_KWARGS)
+    if reserved:
+        raise DataRefusal(
+            f"{path}: row {number}'s chat_template_kwargs sets reserved template argument(s) "
+            f"{', '.join(repr(k) for k in reserved)}, which Actuator/TRL owns "
+            f"(reserved: {', '.join(sorted(RESERVED_CHAT_TEMPLATE_KWARGS))})",
+            code="invalid_chat_template_kwargs",
+        )
+    cleaned = {str(k): v for k, v in parsed.items() if v is not None}
+    return cleaned or None
+
+
+def validate_chat_template_kwargs_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    source: Path | str = "<dataset>",
+) -> bool:
+    """Validate per-row ``chat_template_kwargs`` across an entire dataset.
+
+    Returns ``True`` iff the dataset carries per-row ``chat_template_kwargs``.
+    Raises :class:`DataRefusal` (``code="invalid_chat_template_kwargs"``) if:
+    - Any row specifies a reserved keyword in :data:`RESERVED_CHAT_TEMPLATE_KWARGS`, OR
+    - Some rows specify ``chat_template_kwargs`` and other rows omit it or declare a different
+      set of keys (preventing PyArrow Struct null-padding from injecting ``None`` onto other rows).
+    """
+    src_path = Path(str(source))
+    present: list[tuple[int, frozenset[str]]] = []
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, Mapping) or "chat_template_kwargs" not in row:
+            continue
+        raw_val = row.get("chat_template_kwargs")
+        if raw_val in (None, "", {}):
+            continue
+        parsed = _parse_chat_template_kwargs(raw_val, src_path, idx)
+        if parsed:
+            present.append((idx, frozenset(parsed.keys())))
+    if not present:
+        return False
+    first_idx, expected_keys = present[0]
+    if len(present) < len(rows):
+        present_indices = {idx for idx, _ in present}
+        missing_idx = next(idx for idx in range(1, len(rows) + 1) if idx not in present_indices)
+        raise DataRefusal(
+            f"{source}: row {first_idx} sets chat_template_kwargs keys {sorted(expected_keys)}, "
+            f"but row {missing_idx} omits chat_template_kwargs — every row in a dataset using "
+            f"chat_template_kwargs must declare the exact same set of keys so PyArrow struct "
+            f"null-padding cannot inject None values into chat templates",
+            code="invalid_chat_template_kwargs",
+        )
+    for idx, row_keys in present[1:]:
+        if row_keys != expected_keys:
+            missing_keys = sorted(expected_keys - row_keys)
+            extra_keys = sorted(row_keys - expected_keys)
+            details: list[str] = []
+            if missing_keys:
+                details.append(f"missing {missing_keys}")
+            if extra_keys:
+                details.append(f"extra {extra_keys}")
+            raise DataRefusal(
+                f"{source}: row {idx}'s chat_template_kwargs keys {sorted(row_keys)} do not match "
+                f"row {first_idx}'s keys {sorted(expected_keys)} ({', '.join(details)}) — every "
+                f"row must declare the exact same set of chat_template_kwargs keys so PyArrow "
+                f"struct null-padding cannot inject None values into chat templates",
+                code="invalid_chat_template_kwargs",
+            )
+    return True
 
 
 def _looks_like_router_trace_row(row: Mapping[str, Any]) -> bool:

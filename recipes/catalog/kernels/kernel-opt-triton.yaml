@@ -1,0 +1,26 @@
+# Custom Triton GPU Kernel Optimization & Verified Receipt Recipe
+# Optimizes and runs parent-graded 5-stage verification + deterministic knob autotuning
+# across 5 LLM-inference hotspot families (rmsnorm, silu_mul, softmax, gemv, dequantize_g64),
+# emitting SHA-256 kernel-bound receipts and verified kernels ready for serving-kit export.
+#
+# Run:
+#   actuator run recipes/catalog/kernels/kernel-opt-triton.yaml --out runs/kernel-opt-triton
+#
+# After measuring full-model prompt parity on your target model, package a SHA-256 sealed vLLM serving-kit:
+#   actuator export runs/kernel-opt-triton/01-kernel_opt --kernel-kit \
+#     --parity-receipt parity.json --out runs/kernel-opt-triton/export
+
+name: kernel-opt-triton
+model: Qwen/Qwen3-8B
+stages:
+  - kind: kernel_opt
+    backend: auto
+    candidate: builtin:auto
+    target_families:
+      - rmsnorm
+      - silu_mul
+      - softmax
+      - gemv
+      - dequantize_g64
+    roofline:
+      measure_d2d: true

@@ -1,7 +1,7 @@
 # 1-GPU QLoRA GRPO on Math Reasoning (DeepMath-103K)
 # Uses ActuatorGRPOTrainer with zero-advantage group filtering and math-verify accuracy
 # rewards on a single 15-24 GB card. (4-bit NF4 QLoRA uses native transformers generation;
-# for colocated vLLM on a 24 GB+ card, drop `quantization: nf4` and set `use_vllm: true`.)
+# for colocated vLLM on a 24 GB+ card, set `use_vllm: true` with `vllm_weight_sharing: auto` or `sleep`.)
 #
 # Install RL extra:
 #   pip install "actuator-train[cuda,rl]"

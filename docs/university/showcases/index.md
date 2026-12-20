@@ -19,12 +19,9 @@ We do not publish reconstructed recipes for models trained outside Actuator, and
 
 ---
 
-## Upcoming Showcases (Reproducibility Status)
+## What Belongs in a Showcase
 
-| Model Release | Focus | Actuator Reproduction Status | Planned Guide Scope |
-| --- | --- | --- | --- |
-| **Iluvatar Life-Sciences Specialist Release** | Biomedical & scientific post-training (capstone of the [Life Sciences Track](../life-sciences/index.md)) | **Pending Actuator reproduction** — earlier internal research checkpoints were trained outside Actuator; this showcase publishes once reproduced end-to-end inside Actuator with a sealed Verdict | Full data curation & grouped-split recipe, multi-stage SFT + RL/preference pipeline, `--canary science` + `--eval epistemic` calibration receipt, and quantized deployment guide |
-| **Compact Local Specialist Showcase** | High-efficiency small local model outperforming hosted baselines on verified tasks | **Pending end-to-end verification run** | Full recipe from curated dataset → QLoRA/GRPO → Dynamic GGUF / MLX compression → paired Quantized Verdict |
+When an open-weight release reproduces end-to-end inside shipped Actuator code with a sealed Verdict receipt, its full recipe, pinned datasets, hardware receipt, and failure analysis are published directly on this page so any user can rerun the exact pipeline on their own hardware.
 
 ---
 

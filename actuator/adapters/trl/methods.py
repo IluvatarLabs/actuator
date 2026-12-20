@@ -89,6 +89,7 @@ import logging
 import math
 import os
 import re
+import sys
 import urllib.parse
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -96,14 +97,25 @@ from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorDefect, ActuatorRefusal, install_command
+from actuator.recipes.memory import (
+    _is_linear_like_module,
+    _matches_exclude_modules,
+    is_shared_backbone_targets,
+    resolve_shared_backbone_modules,
+    validate_init_adapter_envelope,
+)
 from actuator.recipes.schema import ApplianceRecipe, hub_source
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "HF_WEIGHTS",
+    "InitAdapterRefModelProxy",
     "LOADER_FILES",
     "abort_fetch",
+    "apply_antidoom_to_dataset",
+    "apply_boost_weighting_to_dataset",
+    "apply_graceful_abstention_to_rewards",
     "best_metric",
     "build_graft_sft_trainer",
     "build_method_trainer",
@@ -112,6 +124,7 @@ __all__ = [
     "embedding_layers_problem",
     "group_size_problem",
     "install_packed_gguf_loss",
+    "load_init_adapter",
     "lora_args_problem",
     "lora_kwargs",
     "merge_lora",
@@ -130,6 +143,7 @@ __all__ = [
     "trained_config",
     "trl_reward",
     "uses_harness_sleep_wake",
+    "validate_init_adapter_envelope",
     "vllm_unavailable",
     "vllm_weights_unavailable",
 ]
@@ -648,12 +662,16 @@ def _expert_parameters(model: Any, targets: Any, *, packed: bool = True) -> set[
     generates with vLLM, which holds such a checkpoint in MXFP4 and cannot take a merged 16-bit
     expert weight from the sync, keeps its adapter on the attention, as before."""
     from actuator.compress._gguf_contracts import is_packed_expert_param
-    from actuator.recipes.memory import MLP_NAMES
+    from actuator.recipes.memory import MLP_NAMES, is_excluded_lora_target_name
 
+    if is_shared_backbone_targets(targets):
+        return set()
     wanted = set(MLP_NAMES) if targets == "all-linear" else MLP_NAMES & set(targets)
     names = set()
     for path, module in model.named_modules():
         if path.rpartition(".")[2] != "experts":
+            continue
+        if is_excluded_lora_target_name(path, freeze_moe_router=False):
             continue
         own = {
             name
@@ -700,6 +718,8 @@ def names_embeddings(model: Any, recipe: ApplianceRecipe) -> bool:
        trains every row."""
     if any(key in recipe.lora_args for key in _OWN_SETUP):
         return True
+    if recipe.lora is not None and is_shared_backbone_targets(recipe.lora.targets):
+        return False
     from peft.tuners.tuners_utils import check_target_module_exists
 
     config = _lora_config(recipe)
@@ -762,7 +782,7 @@ def template_tokens_problem(
         return None
     if any(key in recipe.lora_args for key in _OWN_SETUP):
         return None
-    if model is None and recipe.lora.targets != "all-linear":
+    if model is None and recipe.lora.targets not in ("all-linear", "shared-backbone"):
         return None  # the loaded model's to say
     if model is not None and names_embeddings(model, recipe):
         return None
@@ -981,7 +1001,22 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
     takes it, a list of names as :func:`_inner_linear` does, and the expert weights
     :func:`_expert_parameters` finds where ``memory.experts_adapted`` says the adapter takes them
     (never where ``lora_args`` names its own ``target_parameters``)."""
-    if recipe.lora is None or recipe.trainer_settings.engine == "unsloth":
+    if recipe.trainer_settings.engine == "unsloth":
+        if recipe.transform.init_adapter_path is not None:
+            raise ActuatorRefusal(
+                "transform.init_adapter_path is not supported on training.engine: unsloth; "
+                "use training.engine: actuator or trl.",
+                code="compat_conflict",
+            )
+        if recipe.lora is not None and is_shared_backbone_targets(recipe.lora.targets):
+            raise ActuatorRefusal(
+                "lora.targets: 'shared-backbone' is not supported on training.engine: unsloth "
+                "(Unsloth adapts routed MoE experts via leaf matching); use training.engine: "
+                "actuator or trl.",
+                code="compat_conflict",
+            )
+        return None
+    if recipe.lora is None:
         return None
     config = _lora_config(recipe)
     if model is None:
@@ -1003,7 +1038,21 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
         getattr(module, "parametrizations", None) for module in model.modules()
     ):
         config.exclude_modules = _merge_exclude_modules(config.exclude_modules, PARAMETRIZED)
-    if recipe.lora.targets == "all-linear":
+    if is_shared_backbone_targets(recipe.lora.targets):
+        # Single canonical resolver: exact full module paths, never bare leaf names,
+        # excluding routed MoE experts, MoE routers, and always-excluded leaves.
+        resolved = resolve_shared_backbone_modules(model, exclude_modules=config.exclude_modules)
+        if not resolved:
+            from actuator.recipes.pipeline import FlowError
+
+            raise FlowError(
+                f"lora.targets: 'shared-backbone' matched zero non-routed linear modules on "
+                f"{recipe.model}. Nothing was trained."
+            )
+        config.target_modules = sorted(resolved)
+        if "target_parameters" not in recipe.lora_args:
+            config.target_parameters = None
+    elif recipe.lora.targets == "all-linear":
         # An RL run keeps an MoE model's routers frozen (rl_stability.freeze_moe_routers), so
         # out of its adapter, unless training.moe_router: train (memory.freezes_moe_router).
         config.target_modules = _all_linear(
@@ -1018,6 +1067,213 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
         if found:
             _packed_param_wrapper()
     return config
+
+
+class InitAdapterRefModelProxy:
+    """Zero-duplication reference-model proxy backed by a frozen PEFT adapter on ``model``.
+
+    Used when a Stage-2 run (GRPO with ``beta > 0``, or ``control.preserve`` KL anchoring)
+    continues from ``transform.init_adapter_path`` and the installed TRL trainer lacks a native
+    ``ref_adapter_name`` switch: calling the proxy switches the shared ``PeftModel`` to the
+    frozen ``ref_adapter_name`` (Stage-1 weights), executes forward under ``no_grad``, and
+    unconditionally restores ``active_adapter_name`` in ``finally``.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        ref_adapter_name: str = "reference",
+        active_adapter_name: str = "default",
+    ) -> None:
+        self._model = model
+        self._ref_adapter_name = ref_adapter_name
+        self._active_adapter_name = active_adapter_name
+
+    def _peft_target(self) -> Any:
+        return getattr(self._model, "module", self._model)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        peft_mod = self._peft_target()
+        prev = getattr(peft_mod, "active_adapter", self._active_adapter_name)
+        peft_mod.set_adapter(self._ref_adapter_name)
+        try:
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                with torch_mod.no_grad():
+                    return self._model(*args, **kwargs)
+            return self._model(*args, **kwargs)
+        finally:
+            restore = prev if isinstance(prev, str) and prev else self._active_adapter_name
+            peft_mod.set_adapter(restore)
+
+    def modules(self) -> Any:
+        return self._model.modules()
+
+    def eval(self) -> InitAdapterRefModelProxy:
+        if hasattr(self._model, "eval"):
+            self._model.eval()
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+
+def _freeze_named_adapter_parameters(peft_model: Any, adapter_name: str) -> int:
+    """Force ``requires_grad = False`` on every parameter belonging to ``adapter_name``."""
+    token = f".{adapter_name}."
+    suffix = f".{adapter_name}"
+    frozen = 0
+    for pname, param in peft_model.named_parameters():
+        if token in pname or pname.endswith(suffix):
+            if getattr(param, "requires_grad", False):
+                param.requires_grad = False
+            frozen += 1
+    return frozen
+
+
+def load_init_adapter(
+    model: Any,
+    recipe: ApplianceRecipe,
+    *,
+    tokenizer: Any = None,
+    attach_reference: bool = False,
+    ref_adapter_name: str = "reference",
+) -> tuple[Any, dict[str, Any]]:
+    """Load ``recipe.transform.init_adapter_path`` onto ``model`` for zero-merge continuation.
+
+    Validates Stage-1/Stage-2 envelope parity (:func:`validate_init_adapter_envelope`),
+    preserves packed-GGUF PEFT dispatch, packed 3D MoE ``ParamWrapper`` dispatch, and 4-bit
+    expert ``PARAMETRIZED`` exclusions, then loads via ``PeftModel.from_pretrained(..., is_trainable=True)``.
+    When ``attach_reference=True``, also loads a frozen copy under ``ref_adapter_name`` so DPO,
+    KTO, GRPO (``beta > 0``), and preserve-KL anchor to the Stage-1 policy rather than raw base weights.
+    """
+    init_raw = getattr(recipe.transform, "init_adapter_path", None)
+    if not init_raw:
+        raise ActuatorDefect("load_init_adapter called without transform.init_adapter_path")
+    if recipe.trainer_settings.engine == "unsloth":
+        raise ActuatorRefusal(
+            "transform.init_adapter_path is not supported on training.engine: unsloth; "
+            "use training.engine: actuator or trl.",
+            code="compat_conflict",
+        )
+
+    cfg = getattr(model, "config", None)
+    model_meta: dict[str, Any] = {
+        "model_id": recipe.model,
+        "revision": hub_source(recipe.model)[1],
+    }
+    if hasattr(model, "_actuator_gguf_manifest"):
+        model_meta["quantization"] = "gguf_packed"
+    elif getattr(model, "is_loaded_in_4bit", False):
+        model_meta["quantization"] = "nf4"
+    elif recipe.quantization is not None:
+        model_meta["quantization"] = recipe.quantization
+    else:
+        model_meta["quantization"] = "none"
+    vocab_size = getattr(cfg, "vocab_size", None)
+    if isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size > 0:
+        model_meta["vocab_size"] = vocab_size
+    elif tokenizer is not None:
+        try:
+            tok_len = len(tokenizer)
+            if isinstance(tok_len, int) and tok_len > 0:
+                model_meta["vocab_size"] = tok_len
+        except TypeError:
+            pass
+    if recipe.trainer_settings.enable_thinking is not None:
+        model_meta["enable_thinking"] = recipe.trainer_settings.enable_thinking
+    if recipe.trainer_settings.chat_template is not None:
+        model_meta["chat_template"] = recipe.trainer_settings.chat_template
+    if recipe.trainer_settings.assistant_only_loss is not None:
+        model_meta["assistant_only_loss"] = recipe.trainer_settings.assistant_only_loss
+    from actuator.adapters.trl.appliance import experts_held
+
+    has_4bit_param_experts = bool(
+        experts_held(model)[0]
+        and any(getattr(module, "parametrizations", None) for module in model.modules())
+    )
+    exclude_modules: Any = (
+        recipe.lora_args.get("exclude_modules") if isinstance(recipe.lora_args, Mapping) else None
+    )
+    if has_4bit_param_experts:
+        exclude_modules = _merge_exclude_modules(exclude_modules, PARAMETRIZED)
+
+    if recipe.lora is not None and is_shared_backbone_targets(recipe.lora.targets):
+        model_meta["resolved_targets"] = sorted(
+            resolve_shared_backbone_modules(model, exclude_modules=exclude_modules)
+        )
+        model_meta["resolved_target_parameters"] = []
+        out_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+        model_meta["model_module_names"] = sorted(
+            name
+            for name, mod in model.named_modules()
+            if name
+            and mod is not out_emb
+            and not _matches_exclude_modules(exclude_modules, name)
+            and _is_linear_like_module(mod)
+        )
+
+    envelope = validate_init_adapter_envelope(init_raw, recipe, model_meta=model_meta)
+    if envelope.get("overridden"):
+        logger.warning(
+            "Continuing from init_adapter_path=%s with allow_init_adapter_mismatch=True (%d mismatch(es)).",
+            envelope["path"],
+            len(envelope.get("mismatches") or ()),
+        )
+    init_path = Path(envelope["path"])
+    adapter_cfg = envelope["adapter_config"]
+
+    # Preserve packed-GGUF linear dispatch before PEFT attaches layers.
+    try:
+        from actuator.adapters.trl.fastpath.gguf_packed import (
+            is_gguf_linear,
+            register_peft_gguf_dispatch,
+        )
+
+        if any(is_gguf_linear(m) for m in model.modules()):
+            register_peft_gguf_dispatch()
+    except ImportError:
+        pass
+
+    # Preserve packed 3D MoE expert ParamWrapper when adapter targets parameters.
+    if adapter_cfg.get("target_parameters"):
+        _packed_param_wrapper()
+
+    # Preserve 4-bit expert PARAMETRIZED exclusion when base experts are held in 4-bit.
+    from peft import LoraConfig, PeftModel
+
+    loaded_cfg: Any = None
+    if has_4bit_param_experts:
+        loaded_cfg = LoraConfig.from_pretrained(str(init_path))
+        loaded_cfg.exclude_modules = _merge_exclude_modules(
+            getattr(loaded_cfg, "exclude_modules", None), PARAMETRIZED
+        )
+
+    from_pretrained_kwargs: dict[str, Any] = {"is_trainable": True}
+    if loaded_cfg is not None:
+        from_pretrained_kwargs["config"] = loaded_cfg
+    peft_model = PeftModel.from_pretrained(model, str(init_path), **from_pretrained_kwargs)
+
+    frozen_ref_params = 0
+    if attach_reference:
+        peft_model.load_adapter(
+            str(init_path),
+            adapter_name=ref_adapter_name,
+            is_trainable=False,
+        )
+        peft_model.set_adapter("default")
+        frozen_ref_params = _freeze_named_adapter_parameters(peft_model, ref_adapter_name)
+
+    meta: dict[str, Any] = {
+        "init_adapter_path": str(init_path),
+        "envelope_overridden": bool(envelope.get("overridden")),
+        "envelope_mismatches": list(envelope.get("mismatches") or ()),
+        "reference_adapter_attached": bool(attach_reference),
+        "ref_adapter_name": ref_adapter_name if attach_reference else None,
+        "frozen_ref_params": frozen_ref_params,
+    }
+    return peft_model, meta
 
 
 def _packed_param_wrapper() -> None:
@@ -1204,6 +1460,7 @@ def install_packed_gguf_loss(
         from actuator.adapters.trl.fastpath.loss import (
             _divisor,
             _has_fused_forward,
+            _logit_scale_of,
             _moe_aux_loss,
             _softcap_of,
             packed_chunked_causal_lm_loss,
@@ -1244,7 +1501,9 @@ def install_packed_gguf_loss(
         causal_head: Any,
         *,
         compact_dpo: bool = False,
+        compact_grpo: bool = False,
         ref_only: bool = False,
+        trainer_ref: Any = None,
     ) -> bool:
         backbone = getattr(causal, "base_model", None)
         if backbone is None or backbone is causal:
@@ -1312,6 +1571,7 @@ def install_packed_gguf_loss(
             else config
         )
         softcap = _softcap_of(causal)
+        logit_scale = _logit_scale_of(causal)
 
         _TRL_ONLY_KWARGS = (
             "fused_lm_head",
@@ -1345,8 +1605,11 @@ def install_packed_gguf_loss(
                 (labels is None and shift_labels is None)
                 or kwargs.get("output_logits", False)
                 or past_key_values is not None
+                or kwargs.get("cache") is not None
             ):
                 call_kwargs = {k: v for k, v in kwargs.items() if k not in _TRL_ONLY_KWARGS}
+                if past_key_values is not None:
+                    call_kwargs["past_key_values"] = past_key_values
                 if output_router_logits is not None:
                     call_kwargs["output_router_logits"] = output_router_logits
                 if num_items_in_batch is not None:
@@ -1357,7 +1620,6 @@ def install_packed_gguf_loss(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_values=past_key_values,
                     inputs_embeds=inputs_embeds,
                     labels=labels,
                     use_cache=use_cache,
@@ -1411,7 +1673,80 @@ def install_packed_gguf_loss(
                 targets_2d = targets_2d.to(device=h_shift.device, dtype=torch.long)
                 mask = targets_2d != -100
 
-                if compact_dpo:
+                if compact_grpo:
+                    if kwargs.get("support_ids") is not None:
+                        raise ActuatorRefusal(
+                            "Packed-GGUF GRPO does not support truncated support_ids "
+                            "normalization.",
+                            code="compat_conflict",
+                        )
+                    t_owner = trainer_ref() if trainer_ref is not None else None
+                    eff_temp = float(getattr(t_owner, "temperature", 1.0) or 1.0)
+                    # Pre-projection slicing via mask selects ONLY valid completion hidden states
+                    # (a strict subset of hidden_states[:, -logits_to_keep-1:-1, :]): prompt and
+                    # padding tokens are never projected through the packed lm_head.
+                    if (not ref_only) and (torch.is_grad_enabled() or not self.training):
+                        hidden_kept = h_shift[mask]
+                        targets_kept = targets_2d[mask]
+                        if hidden_kept.size(0) == 0:
+                            zero_anchor = (h_shift.sum() * 0.0).to(torch.float32)
+                            log_probs = h_shift.new_zeros(mask.shape, dtype=torch.float32) + zero_anchor
+                            entropy = h_shift.new_zeros(mask.shape, dtype=torch.float32) + zero_anchor
+                        else:
+                            lp_k, ent_k, _, _ = packed_chunked_fused_outputs(
+                                causal_head,
+                                hidden_kept,
+                                targets_kept,
+                                softcap=softcap or None,
+                                temperature=eff_temp,
+                                logit_scale=logit_scale,
+                                chunk_size=chunk_size,
+                                compute_entropy=True,
+                                compute_top1=False,
+                                compute_mean_logits=False,
+                                differentiable_entropy=True,
+                            )
+                            log_probs = lp_k.new_zeros(mask.shape).masked_scatter(mask, lp_k)
+                            entropy = (
+                                None
+                                if ent_k is None
+                                else ent_k.new_zeros(mask.shape).masked_scatter(mask, ent_k)
+                            )
+                    else:
+                        flat_kept = mask.reshape(-1)
+                        idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+                        if idx.numel() == 0:
+                            log_probs = h_shift.new_zeros(mask.shape, dtype=torch.float32)
+                            entropy = h_shift.new_zeros(mask.shape, dtype=torch.float32)
+                        else:
+                            hidden_kept = h_shift.reshape(-1, h_shift.size(-1)).index_select(0, idx)
+                            targets_kept = targets_2d.reshape(-1).index_select(0, idx)
+                            lp_k, ent_k, _, _ = packed_chunked_fused_outputs(
+                                causal_head,
+                                hidden_kept,
+                                targets_kept,
+                                softcap=softcap or None,
+                                temperature=eff_temp,
+                                logit_scale=logit_scale,
+                                chunk_size=chunk_size,
+                                compute_entropy=True,
+                                compute_top1=False,
+                                compute_mean_logits=False,
+                                differentiable_entropy=False,
+                            )
+                            log_probs = (
+                                lp_k.new_zeros(flat_kept.shape).index_copy_(0, idx, lp_k).view(mask.shape)
+                            )
+                            entropy = (
+                                None
+                                if ent_k is None
+                                else ent_k.new_zeros(flat_kept.shape)
+                                .index_copy_(0, idx, ent_k)
+                                .view(mask.shape)
+                            )
+                    is_top1 = None
+                    mean_logits = None
+                elif compact_dpo:
                     if (not ref_only) and (torch.is_grad_enabled() or not self.training):
                         hidden_kept = h_shift[mask]
                         targets_kept = targets_2d[mask]
@@ -1427,6 +1762,7 @@ def install_packed_gguf_loss(
                                 hidden_kept,
                                 targets_kept,
                                 softcap=softcap or None,
+                                logit_scale=logit_scale,
                                 chunk_size=chunk_size,
                                 compute_entropy=True,
                                 compute_top1=True,
@@ -1463,6 +1799,7 @@ def install_packed_gguf_loss(
                                 hidden_kept,
                                 targets_kept,
                                 softcap=softcap or None,
+                                logit_scale=logit_scale,
                                 chunk_size=chunk_size,
                                 compute_entropy=False,
                                 compute_top1=False,
@@ -1480,6 +1817,7 @@ def install_packed_gguf_loss(
                         h_shift,
                         targets_2d,
                         softcap=softcap or None,
+                        logit_scale=logit_scale,
                         chunk_size=chunk_size,
                         compute_entropy=True,
                         compute_top1=True,
@@ -1629,6 +1967,7 @@ def install_packed_gguf_loss(
                 else getattr(causal, "lm_head", None)
             )
             softcap = _softcap_of(causal)
+            dpo_scale = _logit_scale_of(causal)
             if torch.is_grad_enabled():
                 hidden = outputs.last_hidden_state[:, :-1][kept]
                 targets = input_ids[:, 1:][kept]
@@ -1641,6 +1980,7 @@ def install_packed_gguf_loss(
                         hidden,
                         targets,
                         softcap=softcap or None,
+                        logit_scale=dpo_scale,
                         chunk_size=chunk_size,
                         compute_entropy=compute_entropy,
                     )
@@ -1666,6 +2006,7 @@ def install_packed_gguf_loss(
                     hidden,
                     targets,
                     softcap=softcap or None,
+                    logit_scale=dpo_scale,
                     chunk_size=chunk_size,
                     compute_entropy=compute_entropy,
                 )
@@ -1690,6 +2031,181 @@ def install_packed_gguf_loss(
         trainer._get_per_token_logps_and_entropies = types.MethodType(
             _packed_gguf_dpo_logps, trainer
         )
+        return True
+
+    try:
+        from trl import GRPOTrainer
+    except ImportError:
+        GRPOTrainer = None  # type: ignore[assignment,misc]
+
+    if GRPOTrainer is not None and isinstance(trainer, GRPOTrainer):
+        if getattr(getattr(trainer, "args", None), "cast_lm_head_to_fp32", False):
+            raise ActuatorRefusal(
+                "trainer_args.cast_lm_head_to_fp32: true is incompatible with packed GGUF output "
+                "heads (TRL replaces ActuatorGGUFOutputHead.forward with dense F.linear on packed "
+                "bytes). Remove trainer_args.cast_lm_head_to_fp32 (packed-GGUF chunked loss "
+                "already computes logits and log-probs in FP32).",
+                code="compat_conflict",
+            )
+        if getattr(trainer, "_actuator_packed_gguf_grpo", False):
+            return True
+
+        # TRL 1.19+ GRPOTrainer uses add_fused_lm_head (_fused_forward -> FusedCausalLMOutput),
+        # invoked by GRPOTrainer._get_per_token_logps_and_entropies (keeping ActuatorGRPOTrainer's
+        # _sampling_weights() and use_adapter/disable_adapter() ref-logprob hooks 100% intact).
+        if FusedCausalLMOutput is not None and _is_trl_fused_forward(target):
+            ref_model = getattr(trainer, "ref_model", None)
+            grpo_models: list[tuple[Any, Any, bool]] = [(target, head, False)]
+            if ref_model is not None:
+                ref_target = _unwrap_causal(ref_model)
+                ref_head = (
+                    ref_target.get_output_embeddings()
+                    if hasattr(ref_target, "get_output_embeddings")
+                    else None
+                )
+                if ref_head is not None and is_gguf_output_head(ref_head):
+                    grpo_models.append((ref_target, ref_head, True))
+            installed_any = False
+            trainer_wref = weakref.ref(trainer)
+            for causal_m, head_m, is_ref in grpo_models:
+                if _attach_packed_forward(
+                    causal_m,
+                    head_m,
+                    compact_grpo=True,
+                    ref_only=is_ref,
+                    trainer_ref=trainer_wref,
+                ):
+                    installed_any = True
+            if installed_any:
+                trainer._actuator_packed_gguf_grpo = True
+            return installed_any
+
+        # Pre-1.19 TRL GRPOTrainer fallback without add_fused_lm_head: slice hidden_states to
+        # [:, -logits_to_keep-1:-1, :] before packed lm_head projection and chain with
+        # ActuatorGRPOTrainer._get_per_token_logps_and_entropies so _sampling_weights() stays intact.
+        import torch
+
+        from actuator.adapters.trl.fastpath.loss import packed_chunked_per_token_logps
+
+        base_sig_params = set()
+        with contextlib.suppress(TypeError, ValueError):
+            base_sig_params = set(
+                inspect.signature(GRPOTrainer._get_per_token_logps_and_entropies).parameters
+            )
+        returns_aux = "compute_aux_loss" in base_sig_params
+
+        def _packed_gguf_grpo_logps(
+            self: Any,
+            grpo_model: Any,
+            input_ids: Any,
+            attention_mask: Any,
+            logits_to_keep: int,
+            batch_size: int | None = None,
+            compute_entropy: bool = False,
+            compute_aux_loss: bool = False,
+            **extra_inputs: Any,
+        ) -> Any:
+            if extra_inputs.get("sampling_mask") is not None:
+                raise ActuatorRefusal(
+                    "Packed-GGUF GRPO does not support truncated sampling_mask normalization.",
+                    code="compat_conflict",
+                )
+            bs = int(batch_size or input_ids.size(0))
+            eff_temp = float(getattr(self, "temperature", 1.0) or 1.0)
+            unwrapped = self.accelerator.unwrap_model(grpo_model)
+            causal = (
+                unwrapped.get_base_model() if hasattr(unwrapped, "get_base_model") else unwrapped
+            )
+            grpo_backbone = getattr(causal, "base_model", None)
+            if grpo_backbone is None or grpo_backbone is causal:
+                grpo_backbone = getattr(causal, "model", None)
+            grpo_head = (
+                causal.get_output_embeddings()
+                if hasattr(causal, "get_output_embeddings")
+                else getattr(causal, "lm_head", None)
+            )
+            grpo_softcap = _softcap_of(causal)
+            grpo_scale = _logit_scale_of(causal)
+            cfg = getattr(causal, "config", None)
+            t_cfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+
+            all_logps: list[torch.Tensor] = []
+            all_entropies: list[torch.Tensor] = []
+            all_aux: list[torch.Tensor] = []
+            for start in range(0, input_ids.size(0), bs):
+                end = min(start + bs, input_ids.size(0))
+                ids_b = input_ids[start:end]
+                mask_b = attention_mask[start:end]
+                bb_in: dict[str, Any] = {
+                    "input_ids": ids_b,
+                    "attention_mask": mask_b,
+                    "use_cache": False,
+                    "return_dict": True,
+                }
+                if compute_aux_loss:
+                    bb_in["output_router_logits"] = True
+                with self.accelerator.autocast():
+                    outputs = grpo_backbone(**bb_in)
+                last_hidden = (
+                    outputs[0] if isinstance(outputs, tuple) else outputs.last_hidden_state
+                )
+                # Pre-projection slice: never project prompt tokens through packed lm_head.
+                keep = int(logits_to_keep)
+                if keep <= 0:
+                    zero_anchor = (last_hidden.sum() * 0.0).to(torch.float32)
+                    empty_shape = (ids_b.size(0), 0)
+                    lp = last_hidden.new_zeros(empty_shape, dtype=torch.float32) + zero_anchor
+                    ent = (
+                        (last_hidden.new_zeros(empty_shape, dtype=torch.float32) + zero_anchor)
+                        if compute_entropy
+                        else None
+                    )
+                else:
+                    h_slice = last_hidden[:, -keep - 1 : -1, :].contiguous()
+                    target_slice = ids_b[:, -keep:].contiguous()
+                    mask_slice = mask_b[:, -keep:]
+                    labels_slice = target_slice.masked_fill(mask_slice == 0, -100)
+                    with self.accelerator.autocast():
+                        lp, ent = packed_chunked_per_token_logps(
+                            grpo_head,
+                            h_slice,
+                            labels_slice,
+                            softcap=grpo_softcap or None,
+                            temperature=eff_temp,
+                            logit_scale=grpo_scale,
+                            chunk_size=chunk_size,
+                            compute_entropy=bool(compute_entropy),
+                            differentiable_entropy=True,
+                        )
+                all_logps.append(lp)
+                if compute_entropy and ent is not None:
+                    all_entropies.append(ent)
+                if compute_aux_loss:
+                    _, aux_val = _moe_aux_loss(
+                        outputs,
+                        t_cfg,
+                        mask_b,
+                        None,
+                        lp.new_zeros(()),
+                    )
+                    all_aux.append(lp.new_zeros(()) if aux_val is None else aux_val)
+
+            logps_cat = torch.cat(all_logps, dim=0)
+            ent_cat = torch.cat(all_entropies, dim=0) if compute_entropy else None
+            if returns_aux:
+                aux_out = torch.stack(all_aux).mean() if compute_aux_loss and all_aux else None
+                return logps_cat, ent_cat, aux_out
+            return logps_cat, ent_cat
+
+        trainer._actuator_packed_gguf_grpo = True
+        if hasattr(trainer, "_sampling_weights"):
+            trainer._actuator_packed_gguf_logps_fn = types.MethodType(
+                _packed_gguf_grpo_logps, trainer
+            )
+        else:
+            trainer._get_per_token_logps_and_entropies = types.MethodType(
+                _packed_gguf_grpo_logps, trainer
+            )
         return True
 
     try:
@@ -2247,6 +2763,52 @@ def uses_harness_sleep_wake(recipe: ApplianceRecipe) -> bool:
     return (not torch.cuda.is_available()) or torch.cuda.device_count() <= 1
 
 
+def _resolve_async_grpo_dtype(
+    recipe: ApplianceRecipe,
+    common: Mapping[str, Any],
+    *,
+    cuda_available: bool | None = None,
+    bf16_supported: bool | None = None,
+) -> str:
+    """Resolve ``AsyncGRPOConfig.dtype`` without falling into TRL's ``'float32'`` default on CUDA.
+
+    TRL's ``AsyncGRPOConfig.dtype`` defaults to ``'float32'``, which ``AsyncGRPOTrainer.__init__``
+    propagates into ``model_init_kwargs.setdefault('dtype', args.dtype)``. On recipes that omit
+    ``training.dtype``, ``trainer_arguments`` leaves ``bf16``/``fp16`` unset so TRL enables bf16
+    autocast, while ``AsyncGRPOConfig.dtype`` would otherwise stay ``'float32'`` (2x VRAM and
+    FlashAttention/tree_fa3 dtype assertion failure).
+    """
+    settings = recipe.trainer_settings
+    explicit_dtype = (recipe.trainer_args or {}).get("dtype") or settings.dtype
+    if explicit_dtype is not None:
+        return str(explicit_dtype)
+    if common.get("bf16") is True:
+        return "bfloat16"
+    if common.get("fp16") is True:
+        return "float16"
+    if common.get("bf16") is False or common.get("use_cpu") is True:
+        return "float32"
+    if cuda_available is None:
+        try:
+            import torch
+
+            cuda_available = bool(torch.cuda.is_available())
+            if bf16_supported is None and cuda_available:
+                bf16_supported = bool(torch.cuda.is_bf16_supported())
+        except ImportError:
+            cuda_available = False
+    if cuda_available:
+        if bf16_supported is None:
+            try:
+                import torch
+
+                bf16_supported = bool(torch.cuda.is_bf16_supported())
+            except ImportError:
+                bf16_supported = False
+        return "bfloat16" if bf16_supported else "float16"
+    return "float32"
+
+
 def _build_harness_grpo_trainer(
     recipe: ApplianceRecipe,
     model: Any,
@@ -2298,6 +2860,7 @@ def _build_harness_grpo_trainer(
         "ACTUATOR_VLLM_SERVER"
     )
     init_adapter_path = opts["init_adapter_path"]
+    graceful_abstention = bool(getattr(recipe.transform, "graceful_abstention", False))
 
     if uses_harness_sleep_wake(recipe):
         from trl import GRPOConfig
@@ -2305,7 +2868,7 @@ def _build_harness_grpo_trainer(
         raw_grpo = {
             **common,
             "max_completion_length": settings.max_length,
-            **_vllm_arguments(recipe),
+            **_vllm_arguments(recipe, model=model),
         }
         valid_grpo = {f.name for f in dataclasses.fields(GRPOConfig)}
         filtered_grpo = {k: v for k, v in raw_grpo.items() if k in valid_grpo}
@@ -2333,7 +2896,7 @@ def _build_harness_grpo_trainer(
             init_rank,
             int(getattr(recipe.lora, "r", 16) or 16) if recipe.lora is not None else 32,
         )
-        return SingleGpuHarnessGRPOTrainer(
+        trainer = SingleGpuHarnessGRPOTrainer(
             model=model,
             args=grpo_cfg,
             processing_class=tokenizer,
@@ -2362,7 +2925,10 @@ def _build_harness_grpo_trainer(
             gpu_memory_utilization=float(
                 recipe.trainer_args.get("vllm_gpu_memory_utilization") or 0.85
             ),
+            graceful_abstention=graceful_abstention,
         )
+        trainer.actuator_graceful_abstention = graceful_abstention
+        return trainer
 
     from datasets import Dataset
 
@@ -2377,6 +2943,8 @@ def _build_harness_grpo_trainer(
 
     source, revision = hub_source(recipe.model)
     model_init_kwargs = dict(recipe.model_args or {})
+    if model_init_kwargs.get("dtype") is None:
+        model_init_kwargs.pop("dtype", None)
     if revision is not None:
         model_init_kwargs.setdefault("revision", revision)
     if (
@@ -2412,8 +2980,7 @@ def _build_harness_grpo_trainer(
         "rollout_worker_timeout": heartbeat_stale_after_s,
         "score_centering": False,
     }
-    if settings.dtype is not None:
-        raw_async["dtype"] = settings.dtype
+    raw_async["dtype"] = _resolve_async_grpo_dtype(recipe, common)
     valid_async = {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
     async_cfg = AsyncGRPOConfig(**{k: v for k, v in raw_async.items() if k in valid_async})
 
@@ -2441,6 +3008,7 @@ def _build_harness_grpo_trainer(
         max_concurrent_containers=concurrency,
         queue_maxsize=int(getattr(async_cfg, "queue_maxsize", 64)),
         fork_threshold_tokens=int(getattr(async_cfg, "fork_threshold_tokens", 8)),
+        graceful_abstention=graceful_abstention,
     )
     trainer = build_harness_async_grpo_trainer(
         model=model_ref,
@@ -2455,7 +3023,555 @@ def _build_harness_grpo_trainer(
     )
     trainer.add_callback(HarnessHealthCallback(health_monitor, rollout_worker=worker))
     trainer.guard_proxy_stats = worker.guard_stats
+    trainer.actuator_graceful_abstention = graceful_abstention
     return trainer
+
+
+def _needs_preserve_kl_reference(recipe: ApplianceRecipe) -> bool:
+    """Whether ``control.preserve`` or ``control.adaptive_kl`` requires a KL reference policy."""
+    ctrl = recipe.control_config()
+    if not ctrl.enabled:
+        return False
+    if ctrl.adaptive_kl is not None:
+        return True
+    return ctrl.preserve is not None and float(ctrl.preserve.kl_coef or 0.0) > 0.0
+
+
+def _prepare_self_distill_init_adapter(
+    recipe: ApplianceRecipe,
+    common: dict[str, Any],
+) -> tuple[ApplianceRecipe, dict[str, Any], str, str]:
+    """Resolve ``teacher_model_kind`` semantics for SDFT/SDPO when ``init_adapter_path`` is set.
+
+    Returns ``(effective_recipe, effective_common, declared_teacher_kind, reference_mode)``.
+    - ``"ema"`` (default): TRL initializes the EMA teacher adapter from the loaded ``init_adapter_path``
+      weights and tracks an exponential moving average of the student.
+    - ``"init_adapter"``: maps to TRL ``teacher_model_kind="ema"`` with ``teacher_update_rate=0.0``
+      so the teacher remains strictly frozen at the Stage-1 ``init_adapter_path`` weights.
+    - ``"base"``: TRL disables the adapter to score with raw base weights (explicitly logged).
+    - ``"live"``: live student policy acts as its own teacher.
+    """
+    declared = getattr(recipe.transform, "teacher_model_kind", None) or "ema"
+    if declared == "init_adapter":
+        explicit_rate = recipe.trainer_args.get("teacher_update_rate")
+        if explicit_rate is not None and float(explicit_rate) != 0.0:
+            raise ActuatorRefusal(
+                "transform.teacher_model_kind: 'init_adapter' freezes the Stage-1 adapter as "
+                f"teacher (teacher_update_rate=0.0) and conflicts with trainer_args.teacher_update_rate={explicit_rate}.",
+                code="compat_conflict",
+            )
+        new_transform = recipe.transform.model_copy(update={"teacher_model_kind": "ema"})
+        eff_recipe = recipe.model_copy(update={"transform": new_transform})
+        eff_common = {**common, "teacher_update_rate": 0.0}
+        return eff_recipe, eff_common, declared, "frozen_init_adapter_ema"
+    if declared == "ema":
+        return recipe, common, declared, "ema_initialized_from_init_adapter"
+    if declared == "base":
+        logger.info(
+            "init_adapter_path active on %s with teacher_model_kind='base': teacher will score "
+            "with raw adapter-disabled base weights (use teacher_model_kind='init_adapter' to "
+            "anchor to the frozen Stage-1 adapter or 'ema' for an EMA starting from it).",
+            recipe.transform.kind,
+        )
+        return recipe, common, declared, "raw_base_via_disable_adapter"
+    return recipe, common, declared, "live_student"
+
+
+def _seed_init_adapter_ema_teacher(trainer: Any, recipe: ApplianceRecipe) -> Any | None:
+    """Register a callback AFTER TRL's ``PEFTAdapterEMACallback`` that seeds both
+    ``shadow_weights`` and the ``"teacher"`` adapter from the loaded Stage-1 student adapter.
+
+    TRL 1.19's ``PEFTAdapterEMACallback._initialize_teacher_adapter`` zero-initializes the
+    ``"teacher"`` adapter and ``shadow_weights`` in ``on_train_begin``. Without seeding from the
+    loaded student adapter, ``teacher_model_kind='init_adapter'`` (``teacher_update_rate=0.0``)
+    would score against raw base weights and ``teacher_model_kind='ema'`` would start at zero
+    rather than the Stage-1 adapter.
+    """
+    from actuator.adapters.trl.self_distill import EMA_FILE, _find_peft_ema_callback
+
+    callbacks = getattr(getattr(trainer, "callback_handler", None), "callbacks", None) or ()
+    ema = _find_peft_ema_callback(callbacks)
+    if ema is None:
+        return None
+
+    base_cls: type = object
+    if "transformers" in sys.modules:
+        try:
+            from transformers import TrainerCallback
+
+            base_cls = TrainerCallback
+        except (ImportError, ValueError):
+            base_cls = object
+
+    resume_path = recipe.trainer_settings.resume_from_checkpoint
+
+    class _SeedInitAdapterTeacherCallback(base_cls):  # type: ignore[misc,valid-type]
+        """Copies the loaded Stage-1 student adapter weights into TRL's EMA teacher on train begin."""
+
+        def __init__(self, ema_cb: Any, resume: str | None) -> None:
+            self.ema = ema_cb
+            self.resume = resume
+            self.seeded = False
+
+        def _unwrap(self) -> Any:
+            model = self.ema.model
+            acc = getattr(self.ema, "accelerator", None)
+            return model if acc is None else acc.unwrap_model(model)
+
+        def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+            # Do not overwrite an EMA teacher already restored from a resumed checkpoint.
+            if self.resume is not None and (Path(self.resume) / EMA_FILE).is_file():
+                return
+            if not getattr(self.ema, "_initialized", False) and callable(
+                getattr(self.ema, "_initialize_teacher_adapter", None)
+            ):
+                self.ema._initialize_teacher_adapter()
+
+            from peft import get_peft_model_state_dict, set_peft_model_state_dict
+
+            model = self._unwrap()
+            student_adapter = getattr(model, "active_adapter", None) or "default"
+            teacher_adapter = getattr(self.ema, "teacher_adapter_name", "teacher")
+            if callable(getattr(self.ema, "_get_student_state_dict", None)):
+                student_state = self.ema._get_student_state_dict()
+            else:
+                student_state = get_peft_model_state_dict(model, adapter_name=student_adapter)
+
+            shadow = getattr(self.ema, "shadow_weights", None)
+            if shadow is None:
+                self.ema.shadow_weights = {
+                    k: (v.detach().clone() if hasattr(v, "detach") else v)
+                    for k, v in student_state.items()
+                }
+            else:
+                for key, val in student_state.items():
+                    if key in shadow and hasattr(shadow[key], "copy_"):
+                        src = val.detach() if hasattr(val, "detach") else val
+                        if hasattr(src, "to") and hasattr(shadow[key], "device"):
+                            src = src.to(device=shadow[key].device, dtype=shadow[key].dtype)
+                        shadow[key].copy_(src)
+                    else:
+                        shadow[key] = val.detach().clone() if hasattr(val, "detach") else val
+
+            model.set_adapter(teacher_adapter)
+            try:
+                set_peft_model_state_dict(
+                    model, self.ema.shadow_weights, adapter_name=teacher_adapter
+                )
+            finally:
+                model.set_adapter(student_adapter)
+            if hasattr(model, "named_parameters"):
+                _freeze_named_adapter_parameters(model, teacher_adapter)
+            self.seeded = True
+
+    cb = _SeedInitAdapterTeacherCallback(ema, resume_path)
+    trainer.add_callback(cb)
+    return cb
+
+
+def _extract_row_field_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list) and val and isinstance(val[-1], Mapping):
+        for msg in reversed(val):
+            if isinstance(msg, Mapping) and msg.get("role") == "assistant":
+                return str(msg.get("content", ""))
+        return str(val[-1].get("content", ""))
+    if isinstance(val, Mapping) and "content" in val:
+        return str(val.get("content", ""))
+    return str(val or "")
+
+
+def _replace_completion_text(val: Any, new_text: str) -> Any:
+    """Return ``val`` with its completion text replaced by ``new_text``, preserving chat-message structure."""
+    if isinstance(val, str):
+        return new_text
+    if isinstance(val, list):
+        copied = [dict(m) if isinstance(m, Mapping) else m for m in val]
+        for msg in reversed(copied):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                msg["content"] = new_text
+                return copied
+        if copied and isinstance(copied[-1], dict):
+            copied[-1]["content"] = new_text
+            return copied
+        return [{"role": "assistant", "content": new_text}]
+    if isinstance(val, Mapping) and "content" in val:
+        copied_m = dict(val)
+        copied_m["content"] = new_text
+        return copied_m
+    return new_text
+
+
+def _format_mined_field(val: Any, *, as_chat: bool, role: str) -> Any:
+    """Format a mined prompt/completion to match the dataset's string-vs-chat Arrow schema."""
+    if as_chat:
+        if isinstance(val, list) and all(isinstance(m, Mapping) for m in val):
+            return [dict(m) for m in val]
+        return [{"role": role, "content": _extract_row_field_text(val)}]
+    return _extract_row_field_text(val)
+
+
+def _rebuild_dataset_like(original: Any, rows: list[dict[str, Any]]) -> Any:
+    if hasattr(original, "column_names"):
+        from datasets import Dataset
+
+        return Dataset.from_list(rows)
+    return rows
+
+
+def apply_antidoom_to_dataset(
+    recipe: ApplianceRecipe,
+    dataset: Any,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Apply opt-in Antidoom / FTPO doom-loop filtering or preference-pair augmentation.
+
+    - For paired preference kinds (``dpo``, ``simpo``, ``orpo``, paired ``kto``): runs
+      :func:`actuator.adapters.trl.antidoom.build_antidoom_pairs` and
+      :func:`actuator.adapters.trl.antidoom.detect_doom_loop` to mine clean-vs-looping pairs
+      and sanitize looping ``chosen`` completions in both string-form and chat-form schemas.
+    - For unpaired ``kto`` rows (``{prompt, completion, label}``): sanitizes/filters looping
+      desirable completions and emits mined pairs as valid ``(label=True, label=False)`` rows
+      matching the input dataset's string-vs-chat schema.
+    - For ``sft`` (including lowered ``trace_sft``): runs :func:`detect_doom_loop` to filter
+      doom-looping completions out of the training set (refusing if every row loops).
+    """
+    if not getattr(recipe.transform, "antidoom_enabled", False) or dataset is None:
+        return dataset, None
+
+    from actuator.adapters.trl.antidoom import build_antidoom_pairs, detect_doom_loop
+
+    kind = recipe.transform.kind
+    rows = [dict(r) for r in dataset]
+    rows_before = len(rows)
+
+    if kind in ("dpo", "simpo", "orpo", "kto"):
+        is_unpaired_kto = bool(rows) and (
+            any("completion" in r and "label" in r for r in rows)
+            and not any("chosen" in r and "rejected" in r for r in rows)
+        )
+        if is_unpaired_kto:
+            prompt_is_chat = any(isinstance(r.get("prompt"), list) for r in rows)
+            completion_is_chat = any(isinstance(r.get("completion"), list) for r in rows)
+            traj_views: list[dict[str, Any]] = []
+            loops_detected = 0
+            out_rows: list[dict[str, Any]] = []
+            seen_kto: set[tuple[str, str, bool]] = set()
+
+            for row in rows:
+                prompt = row.get("prompt", "")
+                comp_raw = row.get("completion")
+                label = bool(row.get("label"))
+                row_copy = dict(row)
+                keep_row = True
+
+                if comp_raw is not None:
+                    comp_text = _extract_row_field_text(comp_raw)
+                    det = detect_doom_loop(comp_text)
+                    if det.detected:
+                        loops_detected += 1
+                        if label:
+                            # Mine anti-loop pairs ONLY from desirable (label=True) completions so
+                            # an undesirable (label=False) answer prefix is never promoted to label=True.
+                            traj_views.append({"prompt": prompt, "completion": comp_text})
+                            clean_prefix = (
+                                comp_text[: det.onset_char_index].rstrip()
+                                if det.onset_char_index is not None
+                                else ""
+                            )
+                            if clean_prefix:
+                                row_copy["completion"] = _replace_completion_text(
+                                    comp_raw, clean_prefix
+                                )
+                            else:
+                                keep_row = False
+                    elif label:
+                        traj_views.append({"prompt": prompt, "completion": comp_text})
+
+                if keep_row:
+                    out_rows.append(row_copy)
+                    seen_kto.add(
+                        (
+                            repr(row_copy.get("prompt")),
+                            repr(row_copy.get("completion")),
+                            bool(row_copy.get("label")),
+                        )
+                    )
+
+            mined_pairs = build_antidoom_pairs(traj_views) if traj_views else []
+            pairs_added = 0
+            for pair in mined_pairs:
+                if not str(pair.chosen or "").strip():
+                    continue
+                mined_prompt = _format_mined_field(
+                    pair.prompt, as_chat=prompt_is_chat, role="user"
+                )
+                mined_chosen = _format_mined_field(
+                    pair.chosen, as_chat=completion_is_chat, role="assistant"
+                )
+                mined_rejected = _format_mined_field(
+                    pair.rejected, as_chat=completion_is_chat, role="assistant"
+                )
+                added_any = False
+                for comp_val, lbl_val in ((mined_chosen, True), (mined_rejected, False)):
+                    kto_key = (repr(mined_prompt), repr(comp_val), lbl_val)
+                    if kto_key in seen_kto:
+                        continue
+                    seen_kto.add(kto_key)
+                    out_rows.append(
+                        {
+                            "prompt": mined_prompt,
+                            "completion": comp_val,
+                            "label": lbl_val,
+                        }
+                    )
+                    added_any = True
+                if added_any:
+                    pairs_added += 1
+
+            if rows_before > 0 and not out_rows:
+                raise ActuatorRefusal(
+                    "transform.antidoom_enabled=True filtered every KTO training row as a doom loop; "
+                    "provide clean non-looping training examples.",
+                    code="refused",
+                    facts={"rows_before": rows_before, "loops_detected": loops_detected},
+                )
+
+            meta = {
+                "enabled": True,
+                "kind": kind,
+                "schema": "unpaired_kto",
+                "rows_before": rows_before,
+                "rows_after": len(out_rows),
+                "loops_detected": loops_detected,
+                "pairs_mined": len(mined_pairs),
+                "pairs_added": pairs_added,
+            }
+            return _rebuild_dataset_like(dataset, out_rows), meta
+
+        prompt_is_chat = any(isinstance(r.get("prompt"), list) for r in rows)
+        completion_is_chat = any(
+            isinstance(r.get("chosen"), list) or isinstance(r.get("rejected"), list) for r in rows
+        )
+        traj_views = []
+        loops_detected = 0
+        out_rows = []
+        seen_pairs: set[tuple[str, str, str]] = set()
+
+        for row in rows:
+            prompt = row.get("prompt", "")
+            chosen_raw = row.get("chosen")
+            rejected_raw = row.get("rejected")
+            row_copy = dict(row)
+
+            if chosen_raw is not None:
+                chosen_text = _extract_row_field_text(chosen_raw)
+                det_c = detect_doom_loop(chosen_text)
+                if det_c.detected and det_c.onset_char_index is not None:
+                    loops_detected += 1
+                    traj_views.append({"prompt": prompt, "completion": chosen_text})
+                    clean_prefix = chosen_text[: det_c.onset_char_index].rstrip()
+                    if clean_prefix:
+                        row_copy["chosen"] = _replace_completion_text(chosen_raw, clean_prefix)
+
+            if rejected_raw is not None:
+                rej_text = _extract_row_field_text(rejected_raw)
+                det_r = detect_doom_loop(rej_text)
+                if det_r.detected:
+                    loops_detected += 1
+                    traj_views.append(
+                        {
+                            "prompt": prompt,
+                            "completion": rej_text,
+                            "chosen": _extract_row_field_text(row_copy.get("chosen"))
+                            if row_copy.get("chosen") is not None
+                            else None,
+                        }
+                    )
+
+            for key in ("completion", "response", "text", "output"):
+                if key in row and row[key] is not None:
+                    txt = _extract_row_field_text(row[key])
+                    det_k = detect_doom_loop(txt)
+                    if det_k.detected:
+                        loops_detected += 1
+                    traj_views.append(
+                        {
+                            "prompt": prompt,
+                            "completion": txt,
+                            "chosen": _extract_row_field_text(row_copy.get("chosen"))
+                            if row_copy.get("chosen") is not None
+                            else None,
+                        }
+                    )
+                    break
+
+            out_rows.append(row_copy)
+            seen_pairs.add(
+                (
+                    repr(prompt),
+                    repr(row_copy.get("chosen")),
+                    repr(row_copy.get("rejected")),
+                )
+            )
+
+        mined_pairs = build_antidoom_pairs(traj_views) if traj_views else []
+        pairs_added = 0
+        for pair in mined_pairs:
+            mined_prompt = _format_mined_field(
+                pair.prompt, as_chat=prompt_is_chat, role="user"
+            )
+            mined_chosen = _format_mined_field(
+                pair.chosen, as_chat=completion_is_chat, role="assistant"
+            )
+            mined_rejected = _format_mined_field(
+                pair.rejected, as_chat=completion_is_chat, role="assistant"
+            )
+            key_t = (repr(mined_prompt), repr(mined_chosen), repr(mined_rejected))
+            if key_t in seen_pairs:
+                continue
+            seen_pairs.add(key_t)
+            out_rows.append(
+                {
+                    "prompt": mined_prompt,
+                    "chosen": mined_chosen,
+                    "rejected": mined_rejected,
+                }
+            )
+            pairs_added += 1
+
+        meta = {
+            "enabled": True,
+            "kind": kind,
+            "schema": "paired",
+            "rows_before": rows_before,
+            "rows_after": len(out_rows),
+            "loops_detected": loops_detected,
+            "pairs_mined": len(mined_pairs),
+            "pairs_added": pairs_added,
+        }
+        return _rebuild_dataset_like(dataset, out_rows), meta
+
+    if kind == "sft":
+        kept_rows: list[dict[str, Any]] = []
+        loops_filtered = 0
+        for row in rows:
+            text = _extract_sft_row_text(row)
+            det = detect_doom_loop(text)
+            if det.detected:
+                loops_filtered += 1
+                continue
+            kept_rows.append(row)
+        if rows_before > 0 and not kept_rows:
+            raise ActuatorRefusal(
+                "transform.antidoom_enabled=True filtered every SFT training row as a doom loop; "
+                "provide clean non-looping training examples.",
+                code="refused",
+                facts={"rows_before": rows_before, "loops_filtered": loops_filtered},
+            )
+        meta = {
+            "enabled": True,
+            "kind": kind,
+            "rows_before": rows_before,
+            "rows_after": len(kept_rows),
+            "loops_filtered": loops_filtered,
+        }
+        return _rebuild_dataset_like(dataset, kept_rows), meta
+
+    raise ActuatorRefusal(
+        f"transform.antidoom_enabled=True is not supported on transform.kind: {kind!r}.",
+        code="refused",
+        facts={"kind": kind},
+    )
+
+
+def apply_boost_weighting_to_dataset(
+    recipe: ApplianceRecipe,
+    dataset: Any,
+    *,
+    eval_dataset: Any = None,
+    skip_if_weighted: bool = False,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Apply opt-in BOOST validation-guided weighting via ``fit_boost_weights`` + ``apply_boost_weights``.
+
+    Refuses cleanly via :class:`ActuatorRefusal` if no validation rows are available.
+    """
+    if not getattr(recipe.transform, "boost_weighting_enabled", False):
+        return dataset, None
+    if dataset is None or len(dataset) == 0:
+        raise ActuatorRefusal(
+            "transform.boost_weighting_enabled=True requires a non-empty training dataset.",
+            code="refused",
+        )
+
+    train_rows = [dict(r) for r in dataset]
+    if skip_if_weighted and all("sample_weight" in r for r in train_rows):
+        return dataset, {"enabled": True, "already_weighted": True, "num_synthetic": len(train_rows)}
+
+    val_rows: list[dict[str, Any]] = []
+    if eval_dataset is not None:
+        val_rows = [dict(r) for r in eval_dataset]
+    elif recipe.transform.dataset:
+        from actuator.data.rows import split_parts
+
+        parts = split_parts(recipe.transform.dataset)
+        dev_path = parts.get("dev") if parts else None
+        if dev_path is not None and Path(dev_path).is_file():
+            from actuator.data.jsonl import iter_jsonl_lines
+
+            for line in iter_jsonl_lines(Path(dev_path).read_text(encoding="utf-8")):
+                parsed = json.loads(line.strip())
+                if isinstance(parsed, Mapping):
+                    val_rows.append(dict(parsed))
+
+    if not val_rows:
+        raise ActuatorRefusal(
+            "transform.boost_weighting_enabled=True requires validation rows "
+            "(eval_dataset or a dev split beside transform.dataset); refusing to run "
+            "BOOST weighting without validation alignment targets.",
+            code="refused",
+            facts={"dataset": recipe.transform.dataset},
+        )
+
+    from actuator.data.boost_weighting import (
+        fit_boost_weights,
+        resample_boost_weighted_rows,
+    )
+
+    boost_res = fit_boost_weights(train_rows, val_rows)
+    resampled_rows, resample_stats = resample_boost_weighted_rows(
+        train_rows,
+        boost_res.weights,
+        seed=int(recipe.run.seed),
+    )
+    meta = {**boost_res.to_dict(), **resample_stats}
+    return _rebuild_dataset_like(dataset, resampled_rows), meta
+
+
+def apply_graceful_abstention_to_rewards(
+    recipe: ApplianceRecipe,
+    funcs: Sequence[Any],
+) -> list[Any]:
+    """Wrap GRPO reward callables in :class:`GracefulRewardWrapper` when ``graceful_abstention=True``."""
+    if not getattr(recipe.transform, "graceful_abstention", False):
+        return list(funcs)
+    if recipe.transform.kind != "grpo":
+        raise ActuatorRefusal(
+            f"transform.graceful_abstention applies only to grpo, not {recipe.transform.kind!r}.",
+            code="refused",
+        )
+
+    from actuator.probes.abstention import GracefulRewardWrapper
+
+    raw_num_gen = (recipe.trainer_args or {}).get("num_generations")
+    group_size = int(raw_num_gen) if isinstance(raw_num_gen, int) and raw_num_gen > 0 else None
+    wrapped: list[Any] = []
+    for fn in funcs:
+        if isinstance(fn, GracefulRewardWrapper):
+            wrapped.append(fn)
+        else:
+            wrapped.append(GracefulRewardWrapper(fn, group_size=group_size))
+    return wrapped
 
 
 def build_method_trainer(
@@ -2492,9 +3608,27 @@ def build_method_trainer(
         **trainer_arguments(recipe, output_dir, budget),
         **({"beta": settings.beta} if settings.beta is not None else {}),
     }
-    peft_config = peft_config_for(recipe, model)
     kind = recipe.transform.kind
+    has_init_adapter = getattr(recipe.transform, "init_adapter_path", None) is not None
+    is_harness_grpo = False
+    if kind == "grpo":
+        from actuator.adapters.trl.environments import trains_on_harness
+
+        is_harness_grpo = trains_on_harness(recipe)
+    peft_config = (
+        None
+        if (has_init_adapter and not is_harness_grpo)
+        else peft_config_for(recipe, model)
+    )
     is_vlm = bool(images or has_image_columns(dataset) or hasattr(tokenizer, "image_processor"))
+    antidoom_meta: dict[str, Any] | None = None
+    boost_meta: dict[str, Any] | None = None
+    if dataset is not None and kind in ("kto", "orpo", "simpo"):
+        dataset, antidoom_meta = apply_antidoom_to_dataset(recipe, dataset)
+    if dataset is not None and kind != "grpo":
+        dataset, boost_meta = apply_boost_weighting_to_dataset(
+            recipe, dataset, eval_dataset=eval_dataset, skip_if_weighted=True
+        )
     if kind == "kto":
         from trl import KTOConfig, KTOTrainer
 
@@ -2512,10 +3646,20 @@ def build_method_trainer(
             # two labels. Unpaired here, TRL skips its own pass.
             dataset = unpair_preference_dataset(dataset).shuffle(seed=recipe.run.seed)
         reference = None
-        # Full fine-tuning only: under LoRA TRL references the adapter-disabled policy, or on the
-        # unsloth engine (no peft_config) a frozen copy of its fresh adapter, and loads nothing
-        # (kto_trainer.py:705-733, :922-928), as _dpo decides (appliance._dpo).
-        if recipe.lora is None:
+        kto_common = dict(common)
+        init_meta: dict[str, Any] | None = None
+        if has_init_adapter:
+            # TRL 1.19's KTOTrainer rejects a PeftModel ref_model; when ref_model=None and model
+            # is already a PeftModel, TRL automatically adds a frozen "ref" copy of "default".
+            model, init_meta = load_init_adapter(
+                model,
+                recipe,
+                tokenizer=tokenizer,
+                attach_reference=False,
+            )
+            init_meta["reference_mode"] = "trl_auto_ref_adapter"
+        elif recipe.lora is None:
+            # Full fine-tuning only: under fresh LoRA TRL references the adapter-disabled policy.
             from actuator.adapters.trl.appliance import (
                 _dequantized,
                 _model_options,
@@ -2532,18 +3676,40 @@ def build_method_trainer(
                 from trl import clone_chat_template
 
                 reference, _, _ = clone_chat_template(reference, tokenizer, template)
-        return KTOTrainer(
+        trainer = KTOTrainer(
             model=model,
             ref_model=reference,
-            args=KTOConfig(max_length=settings.max_length, **common),
+            args=KTOConfig(max_length=settings.max_length, **kto_common),
             train_dataset=dataset,
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
             peft_config=peft_config,
         )
+        if init_meta is not None:
+            peft_cfgs = getattr(trainer.model, "peft_config", None)
+            if isinstance(peft_cfgs, Mapping) and "ref" in peft_cfgs:
+                _freeze_named_adapter_parameters(trainer.model, "ref")
+                init_meta["reference_adapter_attached"] = True
+                init_meta["ref_adapter_name"] = "ref"
+            trainer.actuator_init_adapter = init_meta
+        if antidoom_meta is not None:
+            trainer.actuator_antidoom = antidoom_meta
+        if boost_meta is not None:
+            trainer.actuator_boost = boost_meta
+        return trainer
     if kind == "orpo":
         from trl.experimental.orpo import ORPOConfig, ORPOTrainer
 
+        init_meta = None
+        preserve_ref = has_init_adapter and _needs_preserve_kl_reference(recipe)
+        if has_init_adapter:
+            model, init_meta = load_init_adapter(
+                model,
+                recipe,
+                tokenizer=tokenizer,
+                attach_reference=preserve_ref,
+                ref_adapter_name="reference",
+            )
         config = ORPOConfig(max_length=settings.max_length, **common)
         # TRL 1.14.2's own length when none is set (orpo_trainer.py:297-304).
         limit = 512 if config.max_length is None else config.max_length
@@ -2554,15 +3720,44 @@ def build_method_trainer(
         )
         if eval_dataset is not None:
             eval_dataset = pairs_within(eval_dataset, tokenizer, limit, config.dataset_num_proc)[0]
-        trainer = ORPOTrainer(
+        from actuator.recipes.optimizers import is_actgra_optimizer
+
+        orpo_cls: type = ORPOTrainer
+        actgra_cfg = None
+        orpo_extra: dict[str, Any] = {}
+        if is_actgra_optimizer(settings.optim):
+            from actuator.adapters.trl.appliance import _actgra_config_for
+            from actuator.adapters.trl.fastpath.actgra import make_actgra_trainer_class
+
+            orpo_cls = make_actgra_trainer_class(orpo_cls)
+            actgra_cfg = _actgra_config_for(recipe)
+            orpo_extra["actgra_config"] = actgra_cfg
+        trainer = orpo_cls(
             model=model,
             args=config,
             train_dataset=dataset,
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
             peft_config=peft_config,
+            **orpo_extra,
         )
+        if actgra_cfg is not None:
+            trainer._actuator_actgra_config = actgra_cfg
+            trainer.actuator_custom_optim = "actgra"
+        if init_meta is not None:
+            if preserve_ref and getattr(trainer, "ref_model", None) is None:
+                trainer.ref_model = InitAdapterRefModelProxy(
+                    trainer.model, ref_adapter_name="reference", active_adapter_name="default"
+                )
+                init_meta["reference_mode"] = "preserve_kl_proxy_ref_adapter"
+            else:
+                init_meta["reference_mode"] = "reference_free"
+            trainer.actuator_init_adapter = init_meta
         trainer.actuator_pairs = {"pairs_shortened": shortened, "pairs_dropped": dropped}
+        if antidoom_meta is not None:
+            trainer.actuator_antidoom = antidoom_meta
+        if boost_meta is not None:
+            trainer.actuator_boost = boost_meta
         if (shortened or dropped) and trainer.accelerator.is_main_process:
             print(
                 f"ORPO trains on pairs that fit training.max_length ({limit} tokens): {shortened} "
@@ -2587,6 +3782,16 @@ def build_method_trainer(
             except ImportError:
                 from trl import CPOConfig, CPOTrainer  # type: ignore[attr-defined]
 
+        init_meta = None
+        preserve_ref = has_init_adapter and _needs_preserve_kl_reference(recipe)
+        if has_init_adapter:
+            model, init_meta = load_init_adapter(
+                model,
+                recipe,
+                tokenizer=tokenizer,
+                attach_reference=preserve_ref,
+                ref_adapter_name="reference",
+            )
         simpo_args = dict(common)
         simpo_args["beta"] = (
             float(settings.beta) if settings.beta is not None else DEFAULT_SIMPO_BETA
@@ -2603,7 +3808,7 @@ def build_method_trainer(
             else DEFAULT_SIMPO_CPO_ALPHA
         )
         config = CPOConfig(max_length=settings.max_length, **simpo_args)
-        return CPOTrainer(
+        trainer = CPOTrainer(
             model=model,
             args=config,
             train_dataset=dataset,
@@ -2611,10 +3816,22 @@ def build_method_trainer(
             processing_class=tokenizer,
             peft_config=peft_config,
         )
+        if init_meta is not None:
+            if preserve_ref and getattr(trainer, "ref_model", None) is None:
+                trainer.ref_model = InitAdapterRefModelProxy(
+                    trainer.model, ref_adapter_name="reference", active_adapter_name="default"
+                )
+                init_meta["reference_mode"] = "preserve_kl_proxy_ref_adapter"
+            else:
+                init_meta["reference_mode"] = "reference_free"
+            trainer.actuator_init_adapter = init_meta
+        if antidoom_meta is not None:
+            trainer.actuator_antidoom = antidoom_meta
+        if boost_meta is not None:
+            trainer.actuator_boost = boost_meta
+        return trainer
     if kind == "grpo":
-        from actuator.adapters.trl.environments import trains_on_harness
-
-        if trains_on_harness(recipe):
+        if is_harness_grpo:
             return _build_harness_grpo_trainer(
                 recipe,
                 model,
@@ -2647,7 +3864,7 @@ def build_method_trainer(
         arguments = {
             **common,
             "max_completion_length": settings.max_length,
-            **_vllm_arguments(recipe),
+            **_vllm_arguments(recipe, model=model),
         }
         ctrl_cfg = recipe.control_config()
         if ctrl_cfg.enabled and ctrl_cfg.preserve is not None and ctrl_cfg.preserve.project_conflicts:
@@ -2702,7 +3919,19 @@ def build_method_trainer(
                     disable_thinking=(settings.enable_thinking is False),
                 )
             if dataset is None or len(dataset) == 0:
-                dataset = _env_dataset(rollout_env.dataset_rows())
+                env_rows = rollout_env.dataset_rows()
+                raw_task_ids = getattr(recipe.transform, "task_ids", None)
+                if raw_task_ids:
+                    allowed_ids = {str(t).strip() for t in raw_task_ids if str(t).strip()}
+                    env_rows = [
+                        row for row in env_rows
+                        if str(row.get("task_id") or "").strip() in allowed_ids
+                    ]
+                    if not env_rows:
+                        raise ActuatorRefusal(
+                            f"transform.task_ids matched zero tasks in {recipe.transform.environment!r}."
+                        )
+                dataset = _env_dataset(env_rows)
             funcs = [rollout_env.reward_func()]
             if recipe.transform.reward:
                 extra_funcs, extra_weights = reward_functions(
@@ -2722,6 +3951,11 @@ def build_method_trainer(
             if weights is not None:
                 arguments["reward_weights"] = weights
         funcs, comb_weights = _apply_reward_combinator(recipe, funcs, dataset)
+        funcs = apply_graceful_abstention_to_rewards(recipe, funcs)
+        if getattr(recipe.transform, "boost_weighting_enabled", False):
+            dataset, boost_meta = apply_boost_weighting_to_dataset(
+                recipe, dataset, eval_dataset=eval_dataset, skip_if_weighted=True
+            )
         if comb_weights is not None:
             arguments["reward_weights"] = comb_weights
         elif "reward_weights" in arguments and len(arguments["reward_weights"]) != len(funcs):
@@ -2742,14 +3976,64 @@ def build_method_trainer(
             if "reward_weights" in arguments and arguments["reward_weights"] is not None:
                 arguments["reward_weights"] = [*list(arguments["reward_weights"]), 1.0]
             funcs = [*funcs, teacher_fn]
-        colocated = settings.use_vllm and settings.vllm_mode not in ("server", "async")
+        from actuator.adapters.trl.vllm_placement import is_colocated_vllm, is_sequential_vllm
+
+        colocated = is_colocated_vllm(settings.use_vllm, settings.vllm_mode)
         effective_beta = float(arguments.get("beta") or settings.beta or 0.0)
         reference = recipe.lora is None and effective_beta > 0.0
+        if reference:
+            from actuator.adapters.trl.appliance import _model_options
+
+            ref_opts = _model_options(recipe)
+            if ref_opts:
+                existing_init = arguments.get("model_init_kwargs")
+                arguments["model_init_kwargs"] = {
+                    **ref_opts,
+                    **(dict(existing_init) if isinstance(existing_init, Mapping) else {}),
+                }
+        init_meta = None
+        need_init_ref = has_init_adapter and (effective_beta > 0.0 or _needs_preserve_kl_reference(recipe))
+        use_grpo_ref_proxy = False
+        if has_init_adapter:
+            model, init_meta = load_init_adapter(
+                model,
+                recipe,
+                tokenizer=tokenizer,
+                attach_reference=need_init_ref,
+                ref_adapter_name="reference",
+            )
+            if need_init_ref:
+                valid_grpo_fields = {f.name for f in dataclasses.fields(GRPOConfig)}
+                if "ref_adapter_name" in valid_grpo_fields:
+                    arguments["ref_adapter_name"] = "reference"
+                    if "model_adapter_name" in valid_grpo_fields:
+                        arguments["model_adapter_name"] = "default"
+                    init_meta["reference_mode"] = "frozen_ref_adapter"
+                else:
+                    use_grpo_ref_proxy = True
+                    init_meta["reference_mode"] = "proxy_frozen_ref_adapter"
+            else:
+                init_meta["reference_mode"] = "beta_zero_no_ref"
         if settings.engine != "unsloth" and (colocated or reference):
             # TRL reloads the policy by name only here; Unsloth's own vLLM loads the pinned
             # snapshot itself (unsloth.load).
             _name_by_snapshot(recipe, model)
+        from actuator.adapters.trl.vllm_shared import (
+            get_shared_vllm_handle,
+            intercept_shared_vllm_generation,
+            make_shared_vllm_trainer_cls,
+        )
+        from actuator.recipes.optimizers import is_actgra_optimizer
+        from actuator.recipes.schema import (
+            is_gguf_source,
+            offload_layers_active,
+            rollout_kv_cache_mode,
+        )
+
+        shared_handle = get_shared_vllm_handle(model)
+        rollout_kv_mode = rollout_kv_cache_mode(settings.rollout_kv_cache)
         trainer_class = GRPOTrainer
+        is_actuator_grpo = False
         if settings.vllm_mode == "async":
             # Decoupled async agentic RL orchestrator + off-policy clipped IS / IcePop / IPO trainer.
             from actuator.adapters.trl.async_grpo import AsyncAgenticGRPOTrainer as trainer_class
@@ -2771,9 +4055,354 @@ def build_method_trainer(
             extra["async_loss_type"] = named_loss
             if named_loss in _TRL_GRPO_LOSSES:
                 arguments["loss_type"] = named_loss
-        elif settings.engine == "actuator":
-            # Single-GPU colocated fast path (async_grpo.ActuatorGRPOTrainer).
+        elif is_sequential_vllm(settings.vllm_mode, use_vllm=settings.use_vllm):
+            # Single-GPU stop-and-swap sequential GRPO (vllm_mode: sequential).
+            from actuator.adapters.trl.sequential_grpo import (
+                SequentialGRPOConfig,
+                get_sequential_grpo_trainer_class,
+            )
+            from actuator.recipes.hardware import vram_limit_gib
+            from actuator.recipes.optimizers import get_custom_optimizer
+            from actuator.recipes.schema import (
+                _TRL_GRPO_LOSSES,
+                ASYNC_DEFAULT_LOSS,
+            )
+
+            seq_custom_opt = get_custom_optimizer(settings.optim)
+            if seq_custom_opt is not None and seq_custom_opt.uses_linear_hooks:
+                raise ActuatorRefusal(
+                    f"training.optim: {seq_custom_opt.name} uses linear autograd hooks and cannot "
+                    "combine with training.vllm_mode: sequential. Use training.vllm_mode: colocate "
+                    "with training.vllm_weight_sharing: shared, or switch training.optim to "
+                    "adamw_torch.",
+                    code="compat_conflict",
+                )
+            if offload_layers_active(settings.offload_layers):
+                raise ActuatorRefusal(
+                    "training.vllm_mode: sequential cannot combine with training.offload_layers. "
+                    "Set training.offload_layers: none or disable vLLM (training.use_vllm: false).",
+                    code="compat_conflict",
+                )
+            if (
+                extra.get("environment_factory") is not None
+                or extra.get("tools") is not None
+                or trains_on_tasks(recipe)
+                or trains_on_openenv(recipe)
+                or (recipe.transform.harness is not None and str(recipe.transform.harness).strip())
+            ):
+                raise ActuatorRefusal(
+                    "training.vllm_mode: sequential does not support multi-turn "
+                    "environment_factory, harbor:, openenv:, tool-calling, or external harness "
+                    "recipes. Use training.vllm_mode: async or training.vllm_mode: colocate.",
+                    code="compat_conflict",
+                )
+            if (
+                settings.select_best
+                or settings.early_stopping_patience is not None
+                or arguments.get("load_best_model_at_end") is True
+                or recipe.trainer_args.get("load_best_model_at_end") is True
+            ):
+                raise ActuatorRefusal(
+                    "training.vllm_mode: sequential does not support training.select_best, "
+                    "training.early_stopping_patience, or trainer_args.load_best_model_at_end. "
+                    "Remove them or switch to training.vllm_mode: colocate or server.",
+                    code="compat_conflict",
+                )
+            if (
+                arguments.get("use_adaptive_entropy") is True
+                or recipe.trainer_args.get("use_adaptive_entropy") is True
+                or recipe.trainer_args.get("adaptive_entropy") is True
+            ):
+                raise ActuatorRefusal(
+                    "training.vllm_mode: sequential does not support adaptive entropy "
+                    "(trainer_args.use_adaptive_entropy). Use fixed trainer_args.entropy_coef "
+                    "or switch to training.vllm_mode: colocate or server.",
+                    code="compat_conflict",
+                )
+            if settings.route_flagged is not None:
+                raise ActuatorRefusal(
+                    "training.vllm_mode: sequential cannot combine with training.route_flagged "
+                    "(GRAFT). Disable vLLM (training.use_vllm: false) to run GRAFT.",
+                    code="compat_conflict",
+                )
+
+            trainer_class = get_sequential_grpo_trainer_class()
+            named_loss = str(arguments.pop("loss_type", ASYNC_DEFAULT_LOSS)).strip().lower()
+            if named_loss in _TRL_GRPO_LOSSES:
+                arguments["loss_type"] = named_loss
+            # Preserve pinned revisions cleanly: propagate snapshot resolution / offline errors
+            # rather than stripping @revision and serving unpinned Hub main.
+            base_snapshot = str(pinned_snapshot(recipe.model, HF_WEIGHTS))
+            _, base_revision = hub_source(recipe.model)
+            seq_judge_raw = settings.sequential_judge_model
+            seq_judge_resolved: str | None = None
+            seq_judge_revision: str | None = None
+            if seq_judge_raw:
+                seq_judge_resolved = str(pinned_snapshot(seq_judge_raw, HF_WEIGHTS))
+                _, seq_judge_revision = hub_source(seq_judge_raw)
+            max_imp_ratio = recipe.trainer_args.get(
+                "vllm_importance_sampling_clip_max",
+                recipe.trainer_args.get("vllm_importance_sampling_cap", 10.0),
+            )
+            seq_max_comp = int(
+                arguments.get("max_completion_length") or settings.max_length or 512
+            )
+            seq_max_prompt = int(
+                recipe.trainer_args.get("max_prompt_length")
+                or arguments.get("max_prompt_length")
+                or 0
+            )
+            seq_vllm_max_len = (
+                int(recipe.trainer_args["vllm_max_model_length"])
+                if recipe.trainer_args.get("vllm_max_model_length") is not None
+                else max(
+                    2048,
+                    seq_max_comp * 2 + 1024,
+                    int(settings.max_length or 0),
+                    seq_max_prompt + seq_max_comp,
+                )
+            )
+            extra["sequential_config"] = SequentialGRPOConfig(
+                base_model=base_snapshot,
+                base_revision=base_revision,
+                policy_model_id=str(recipe.model),
+                stop_after_round=settings.stop_after_round,
+                sequential_judge_model=seq_judge_resolved,
+                sequential_judge_model_id=seq_judge_raw,
+                sequential_judge_revision=seq_judge_revision,
+                sequential_judge_reasoning_effort=settings.sequential_judge_reasoning_effort,
+                vllm_gpu_memory_utilization=float(
+                    recipe.trainer_args.get("vllm_gpu_memory_utilization", 0.85)
+                ),
+                vllm_max_model_len=seq_vllm_max_len,
+                max_length=settings.max_length,
+                cudagraph_mode="PIECEWISE",
+                enforce_eager=bool(recipe.trainer_args.get("vllm_enforce_eager", False)),
+                lora_r=recipe.lora.r if recipe.lora is not None else None,
+                trust_remote_code=bool(recipe.model_args.get("trust_remote_code", False)),
+                enable_thinking=settings.enable_thinking,
+                vram_limit_gb=vram_limit_gib(settings.vram_limit_gb),
+                loss_type=named_loss,
+                max_importance_ratio=float(max_imp_ratio) if max_imp_ratio is not None else 10.0,
+            )
+            # Strip sequential-only vLLM keys that GRPOConfig rejects if passed with use_vllm=False.
+            arguments.pop("vllm_mode", None)
+            arguments["use_vllm"] = False
+        elif (
+            not settings.use_vllm
+            and settings.gguf_packed is not False
+            and is_gguf_source(recipe.model, recipe.gguf_file)
+            and offload_layers_active(settings.offload_layers)
+        ):
+            # Streamed packed-GGUF GRPO (35B+ MoE on 12-24 GB GPUs): stop-and-swap via
+            # SequentialGRPOTrainer + LlamaServerRolloutBackend (zero duplicate loop;
+            # keeps install_packed_gguf_loss() active for GPU backward).
+            from actuator.adapters.trl.sequential_grpo import (
+                LlamaServerRolloutBackend,
+                SequentialGRPOConfig,
+                get_sequential_grpo_trainer_class,
+                resolve_physical_gpu_identity,
+            )
+            from actuator.recipes.hardware import vram_limit_gib
+            from actuator.recipes.optimizers import get_custom_optimizer
+            from actuator.recipes.schema import (
+                _TRL_GRPO_LOSSES,
+                ASYNC_DEFAULT_LOSS,
+            )
+
+            seq_custom_opt = get_custom_optimizer(settings.optim)
+            if seq_custom_opt is not None and seq_custom_opt.uses_linear_hooks:
+                raise ActuatorRefusal(
+                    f"training.optim: {seq_custom_opt.name} uses linear autograd hooks and cannot "
+                    "combine with streamed packed-GGUF GRPO. Switch training.optim to "
+                    "adamw_torch or paged_adamw_8bit.",
+                    code="compat_conflict",
+                )
+            if rollout_kv_mode is not None:
+                raise ActuatorRefusal(
+                    f"training.rollout_kv_cache: {rollout_kv_mode} applies to Hugging Face "
+                    "generate() rollouts and cannot combine with streamed packed-GGUF GRPO "
+                    "(which uses llama-server stop-and-swap rollouts). Set "
+                    "training.rollout_kv_cache: none.",
+                    code="compat_conflict",
+                )
+            if (
+                extra.get("environment_factory") is not None
+                or extra.get("tools") is not None
+                or trains_on_tasks(recipe)
+                or trains_on_openenv(recipe)
+                or (recipe.transform.harness is not None and str(recipe.transform.harness).strip())
+            ):
+                raise ActuatorRefusal(
+                    "Streamed packed-GGUF GRPO does not support multi-turn "
+                    "environment_factory, harbor:, openenv:, tool-calling, or external harness "
+                    "recipes. Use resident packed-GGUF GRPO (offload_layers: none) or "
+                    "training.vllm_mode: async on a 16-bit HF model.",
+                    code="compat_conflict",
+                )
+            if (
+                settings.select_best
+                or settings.early_stopping_patience is not None
+                or arguments.get("load_best_model_at_end") is True
+                or recipe.trainer_args.get("load_best_model_at_end") is True
+            ):
+                raise ActuatorRefusal(
+                    "Streamed packed-GGUF GRPO does not support training.select_best, "
+                    "training.early_stopping_patience, or trainer_args.load_best_model_at_end.",
+                    code="compat_conflict",
+                )
+            if (
+                arguments.get("use_adaptive_entropy") is True
+                or recipe.trainer_args.get("use_adaptive_entropy") is True
+                or recipe.trainer_args.get("adaptive_entropy") is True
+            ):
+                raise ActuatorRefusal(
+                    "Streamed packed-GGUF GRPO does not support adaptive entropy "
+                    "(trainer_args.use_adaptive_entropy). Use fixed trainer_args.entropy_coef.",
+                    code="compat_conflict",
+                )
+            if settings.route_flagged is not None:
+                raise ActuatorRefusal(
+                    "Streamed packed-GGUF GRPO cannot combine with training.route_flagged (GRAFT).",
+                    code="compat_conflict",
+                )
+
+            from actuator.eval.quantized import resolve_complete_gguf_shards
+
+            base_for_gguf = model.get_base_model() if hasattr(model, "get_base_model") else model
+            gguf_manifest = getattr(base_for_gguf, "_actuator_gguf_manifest", None) or getattr(
+                model, "_actuator_gguf_manifest", None
+            )
+            manifest_paths = (
+                tuple(gguf_manifest.base_gguf_paths)
+                if gguf_manifest is not None and getattr(gguf_manifest, "base_gguf_paths", None)
+                else ()
+            )
+            base_gguf_path: Path | None = None
+            if manifest_paths:
+                # Preserve logical snapshot filenames (never .resolve() symlinks into hash blobs).
+                base_gguf_path = Path(os.path.abspath(os.path.expanduser(str(manifest_paths[0]))))
+            else:
+                cand = Path(os.path.abspath(os.path.expanduser(str(recipe.model))))
+                if cand.is_file() and cand.suffix.lower() == ".gguf":
+                    base_gguf_path = cand
+                elif cand.is_dir() and recipe.gguf_file:
+                    sub = Path(os.path.abspath(str(cand / str(recipe.gguf_file))))
+                    if sub.is_file():
+                        base_gguf_path = sub
+            if base_gguf_path is None or not base_gguf_path.is_file():
+                raise ActuatorRefusal(
+                    "Streamed packed-GGUF GRPO could not locate the base .gguf file "
+                    "on disk for llama-server rollouts.",
+                    code="incompatible_block",
+                )
+            verified_shards = resolve_complete_gguf_shards(
+                base_gguf_path, manifest_paths=manifest_paths, check_header=True
+            )
+            base_gguf_path = verified_shards[0]
+
+            trainer_class = get_sequential_grpo_trainer_class()
+            named_loss = str(arguments.pop("loss_type", ASYNC_DEFAULT_LOSS)).strip().lower()
+            if named_loss in _TRL_GRPO_LOSSES:
+                arguments["loss_type"] = named_loss
+
+            max_imp_ratio = recipe.trainer_args.get(
+                "vllm_importance_sampling_clip_max",
+                recipe.trainer_args.get("vllm_importance_sampling_cap", 10.0),
+            )
+            seq_max_comp = int(
+                arguments.get("max_completion_length") or settings.max_length or 512
+            )
+            seq_max_prompt = int(
+                recipe.trainer_args.get("max_prompt_length")
+                or arguments.get("max_prompt_length")
+                or 0
+            )
+            seq_ctx = max(
+                2048,
+                seq_max_comp * 2 + 1024,
+                int(settings.max_length or 0),
+                seq_max_prompt + seq_max_comp,
+            )
+            eff_vram_limit = vram_limit_gib(settings.vram_limit_gb)
+            exec_dev = getattr(base_for_gguf, "_actuator_execution_device", None)
+            logical_idx = 0
+            if exec_dev is not None and ":" in str(exec_dev):
+                with contextlib.suppress(ValueError):
+                    logical_idx = int(str(exec_dev).split(":", 1)[1])
+            phys_idx, phys_uuid = resolve_physical_gpu_identity(logical_idx)
+            work_dir = Path(str(arguments.get("output_dir") or ".")) / "_sequential_work"
+
+            extra["rollout_backend"] = LlamaServerRolloutBackend(
+                base_gguf=base_gguf_path,
+                tokenizer=tokenizer,
+                work_dir=work_dir,
+                gguf_manifest=gguf_manifest,
+                gpu_index=phys_idx,
+                gpu_uuid=phys_uuid,
+                max_model_len=seq_ctx,
+                vram_limit_gb=eff_vram_limit,
+                lora_dtype="f16",
+                seed=int(arguments.get("seed", recipe.run.seed) or 42),
+            )
+            extra["sequential_config"] = SequentialGRPOConfig(
+                base_model=str(base_gguf_path),
+                policy_model_id=str(recipe.model),
+                stop_after_round=settings.stop_after_round,
+                vllm_max_model_len=seq_ctx,
+                max_length=settings.max_length,
+                lora_r=recipe.lora.r if recipe.lora is not None else None,
+                trust_remote_code=bool(recipe.model_args.get("trust_remote_code", False)),
+                enable_thinking=settings.enable_thinking,
+                vram_limit_gb=eff_vram_limit,
+                loss_type=named_loss,
+                max_importance_ratio=float(max_imp_ratio) if max_imp_ratio is not None else 10.0,
+                rollout_backend_kind="llama_server",
+            )
+            arguments.pop("vllm_mode", None)
+            arguments["use_vllm"] = False
+        elif settings.engine == "actuator" or rollout_kv_mode is not None:
+            # Single-GPU colocated / HF compressed-KV rollout fast path (async_grpo.ActuatorGRPOTrainer).
             from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
+
+            is_actuator_grpo = True
+        if rollout_kv_mode is not None and is_actuator_grpo:
+            extra["rollout_kv_cache"] = rollout_kv_mode
+        if arguments.get("cast_lm_head_to_fp32") is True or (
+            recipe.trainer_args.get("cast_lm_head_to_fp32") is True
+        ):
+            from actuator.recipes.schema import is_gguf_source
+
+            has_packed_head = False
+            try:
+                from actuator.adapters.trl.fastpath.gguf_packed import is_gguf_output_head
+
+                base_for_head = (
+                    model.get_base_model() if hasattr(model, "get_base_model") else model
+                )
+                out_head = (
+                    base_for_head.get_output_embeddings()
+                    if hasattr(base_for_head, "get_output_embeddings")
+                    else getattr(base_for_head, "lm_head", None)
+                )
+                has_packed_head = out_head is not None and is_gguf_output_head(out_head)
+            except ImportError:
+                has_packed_head = False
+            if (
+                has_packed_head
+                or settings.gguf_packed is True
+                or (
+                    settings.gguf_packed is not False
+                    and is_gguf_source(recipe.model, recipe.gguf_file)
+                )
+            ):
+                raise ActuatorRefusal(
+                    "trainer_args.cast_lm_head_to_fp32: true is incompatible with packed GGUF "
+                    "output heads (TRL replaces ActuatorGGUFOutputHead.forward with dense "
+                    "F.linear on packed bytes). Remove trainer_args.cast_lm_head_to_fp32 "
+                    "(packed-GGUF chunked loss already computes logits and log-probs in FP32).",
+                    code="compat_conflict",
+                )
         try:
             grpo_args = GRPOConfig(**arguments)
             if settings.route_flagged is not None:
@@ -2785,6 +4414,7 @@ def build_method_trainer(
                     validate_graft_runtime,
                 )
 
+                is_actuator_grpo = True
                 graft_cfg = validate_graft_runtime(recipe, model=model, args=grpo_args)
                 fp16_amp = bool(
                     getattr(grpo_args, "fp16", False)
@@ -2801,16 +4431,38 @@ def build_method_trainer(
                         batch_size=int(grpo_args.per_device_train_batch_size),
                         max_length=int(settings.max_length or 512),
                     )
-            trainer = trainer_class(
-                model=model,
-                reward_funcs=funcs,
-                args=grpo_args,
-                train_dataset=dataset,
-                eval_dataset=eval_dataset,
-                processing_class=tokenizer,
-                peft_config=peft_config,
-                **extra,
-            )
+            if shared_handle is not None and not is_actuator_grpo:
+                trainer_class = make_shared_vllm_trainer_cls(trainer_class)
+            actgra_cfg = None
+            if is_actgra_optimizer(settings.optim):
+                from actuator.adapters.trl.appliance import _actgra_config_for
+                from actuator.adapters.trl.fastpath.actgra import make_actgra_trainer_class
+
+                trainer_class = make_actgra_trainer_class(trainer_class)
+                actgra_cfg = _actgra_config_for(recipe)
+                extra["actgra_config"] = actgra_cfg
+            with intercept_shared_vllm_generation(shared_handle):
+                trainer = trainer_class(
+                    model=model,
+                    reward_funcs=funcs,
+                    args=grpo_args,
+                    train_dataset=dataset,
+                    eval_dataset=eval_dataset,
+                    processing_class=tokenizer,
+                    peft_config=peft_config,
+                    **extra,
+                )
+            if actgra_cfg is not None:
+                trainer._actuator_actgra_config = actgra_cfg
+                trainer.actuator_custom_optim = "actgra"
+            if init_meta is not None:
+                if use_grpo_ref_proxy and getattr(trainer, "ref_model", None) is None:
+                    trainer.ref_model = InitAdapterRefModelProxy(
+                        trainer.model,
+                        ref_adapter_name="reference",
+                        active_adapter_name="default",
+                    )
+                trainer.actuator_init_adapter = init_meta
         except BaseException:
             if rollout_env is not None and callable(getattr(rollout_env, "close", None)):
                 try:
@@ -2850,6 +4502,8 @@ def build_method_trainer(
                     "Merge-aware BF16 LoRA active on %d adapted layer(s).",
                     len(ctx.wrapped_modules),
                 )
+        if boost_meta is not None:
+            trainer.actuator_boost = boost_meta
         return trainer
     if kind == "reward":
         # TRL 1.14.2's RewardTrainer (reward_trainer.py:334-353): the Bradley-Terry loss on
@@ -2880,27 +4534,60 @@ def build_method_trainer(
     if kind == "self_distill":
         from actuator.adapters.trl.self_distill import build_trainer
 
-        return build_trainer(
-            recipe,
+        init_meta = None
+        eff_recipe, eff_common = recipe, common
+        if has_init_adapter:
+            model, init_meta = load_init_adapter(
+                model, recipe, tokenizer=tokenizer, attach_reference=False
+            )
+            eff_recipe, eff_common, declared_tmk, ref_mode = _prepare_self_distill_init_adapter(
+                recipe, common
+            )
+            init_meta["teacher_model_kind"] = declared_tmk
+            init_meta["reference_mode"] = ref_mode
+        trainer = build_trainer(
+            eff_recipe,
             model,
             tokenizer,
             dataset,
             eval_dataset=eval_dataset,
-            common=common,
+            common=eff_common,
             peft_config=peft_config,
+            ssd_jsd_threshold=getattr(eff_recipe.transform, "ssd_jsd_threshold", None),
         )
+        if init_meta is not None:
+            if init_meta.get("teacher_model_kind") in ("init_adapter", "ema"):
+                _seed_init_adapter_ema_teacher(trainer, eff_recipe)
+            trainer.actuator_init_adapter = init_meta
+        return trainer
     if kind == "sdpo":
         from actuator.adapters.trl.distill import build_sdpo_trainer
 
-        return build_sdpo_trainer(
-            recipe,
+        init_meta = None
+        eff_recipe, eff_common = recipe, common
+        if has_init_adapter:
+            model, init_meta = load_init_adapter(
+                model, recipe, tokenizer=tokenizer, attach_reference=False
+            )
+            eff_recipe, eff_common, declared_tmk, ref_mode = _prepare_self_distill_init_adapter(
+                recipe, common
+            )
+            init_meta["teacher_model_kind"] = declared_tmk
+            init_meta["reference_mode"] = ref_mode
+        trainer = build_sdpo_trainer(
+            eff_recipe,
             model,
             tokenizer,
             dataset,
             eval_dataset=eval_dataset,
-            common=common,
+            common=eff_common,
             peft_config=peft_config,
         )
+        if init_meta is not None:
+            if init_meta.get("teacher_model_kind") in ("init_adapter", "ema"):
+                _seed_init_adapter_ema_teacher(trainer, eff_recipe)
+            trainer.actuator_init_adapter = init_meta
+        return trainer
     if kind == "mopd":
         from actuator.adapters.trl.distill import build_mopd_trainer
 
@@ -3896,7 +5583,7 @@ def pairs_within(
     return kept.remove_columns(["__shortened", "__dropped"]), shortened, dropped
 
 
-def _vllm_arguments(recipe: ApplianceRecipe) -> dict[str, Any]:
+def _vllm_arguments(recipe: ApplianceRecipe, *, model: Any = None) -> dict[str, Any]:
     """The generation settings GRPO's and on-policy distillation's configs share, TRL's same
     field names on both (``grpo_config.py:582-634``, ``distillation_config.py:296-353``).
 
@@ -3908,13 +5595,17 @@ def _vllm_arguments(recipe: ApplianceRecipe) -> dict[str, Any]:
     ``server`` and ``colocate`` only (``generation/vllm_generation.py:300-366``): the same
     server, which the launcher starts the same way, driven by Actuator's decoupled async
     orchestrator (``async_grpo.AsyncAgenticGRPOTrainer``)."""
+    from actuator.adapters.trl.vllm_placement import (
+        is_colocated_vllm,
+        is_dedicated_vllm_server,
+        trl_vllm_config_kwargs,
+    )
+
     settings = recipe.trainer_settings
     if not settings.use_vllm:
         return {}
-    arguments: dict[str, Any] = {"use_vllm": True}
-    served = settings.vllm_mode in ("server", "async")
-    if settings.vllm_mode is not None:
-        arguments["vllm_mode"] = "server" if served else settings.vllm_mode
+    arguments: dict[str, Any] = trl_vllm_config_kwargs(settings.use_vllm, settings.vllm_mode)
+    served = is_dedicated_vllm_server(settings.vllm_mode, use_vllm=True)
     if served:
         arguments["vllm_server_host"] = recipe.trainer_args.get("vllm_server_host", "127.0.0.1")
         env_server = os.environ.get("ACTUATOR_VLLM_SERVER")
@@ -3924,6 +5615,47 @@ def _vllm_arguments(recipe: ApplianceRecipe) -> dict[str, Any]:
             parsed_env = urllib.parse.urlparse(env_server)
             if parsed_env.port and (parsed_env.port != 8000 or trains_on_harness(recipe)):
                 arguments["vllm_server_base_url"] = env_server
+    elif is_colocated_vllm(settings.use_vllm, settings.vllm_mode):
+        from actuator.adapters.trl.appliance import resolve_vllm_weight_sharing
+        from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
+
+        if model is not None and get_shared_vllm_handle(model) is not None:
+            sharing = "shared"
+        else:
+            model_cfg = getattr(model, "config", None) if model is not None else None
+            sharing = resolve_vllm_weight_sharing(recipe, config=model_cfg, read_hub=False)
+        if sharing == "sleep":
+            arguments.setdefault("vllm_enable_sleep_mode", True)
+            if "vllm_gpu_memory_utilization" not in recipe.trainer_args:
+                from actuator.recipes.hardware import vram_limit_gib
+
+                limit_gib = vram_limit_gib(getattr(settings, "vram_limit_gb", None))
+                if limit_gib is not None:
+                    try:
+                        import torch
+
+                        if torch.cuda.is_available():
+                            _, total_b = torch.cuda.mem_get_info()
+                            limit_b = limit_gib * (1024**3)
+                            if total_b > 0 and limit_b < total_b:
+                                used_b = max(
+                                    torch.cuda.memory_allocated(),
+                                    torch.cuda.memory_reserved(),
+                                )
+                                model_b = 0
+                                if model is not None and hasattr(model, "parameters"):
+                                    model_b = sum(
+                                        int(p.numel()) * int(p.element_size())
+                                        for p in model.parameters()
+                                    )
+                                trainer_b = max(used_b, model_b)
+                                avail_b = max(0.0, limit_b - trainer_b - (2.0 * (1024**3)))
+                                capped = min(0.3, max(0.05, avail_b / float(total_b)))
+                                arguments["vllm_gpu_memory_utilization"] = round(capped, 4)
+                    except Exception:  # noqa: BLE001
+                        pass
+        elif sharing == "shared":
+            arguments["vllm_enable_sleep_mode"] = False
     return arguments
 
 
@@ -3969,7 +5701,9 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
                 f"MOPD, and on-policy distillation (training.distill_on_policy) sample, and this "
                 f"recipe trains {kind!r}, which samples none. Switch it off."
             )
-        server = settings.vllm_mode in ("server", "async")
+        from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+
+        server = is_dedicated_vllm_server(settings.vllm_mode, use_vllm=settings.use_vllm)
     if importlib.util.find_spec("vllm") is None:
         return (
             "vLLM is not installed here. It runs on Linux with an NVIDIA GPU: install it there "
@@ -4011,8 +5745,8 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
         return (
             f"training.vllm_mode: {recipe.trainer_settings.vllm_mode} runs vLLM on a GPU of its "
             f"own and trains on the others, and this machine shows {gpus}. Use vllm_mode: "
-            f"colocate, which shares one, or point trainer_args.vllm_server_base_url at an "
-            f"external vLLM server."
+            f"colocate or vllm_mode: sequential on a single GPU, or point "
+            f"trainer_args.vllm_server_base_url at an external vLLM server."
         )
     return None
 
@@ -4119,14 +5853,28 @@ def _four_bit_problem(
                 return None
         except (OSError, ValueError):
             pass  # the configuration cannot be read here, which the model's load then names
-    if recipe.lora is not None and recipe.trainer_settings.vllm_mode in ("server", "async"):
+    from actuator.adapters.trl.vllm_placement import (
+        is_dedicated_vllm_server,
+        is_sequential_vllm,
+    )
+
+    is_server = is_dedicated_vllm_server(recipe.trainer_settings.vllm_mode, use_vllm=True)
+    is_sequential = is_sequential_vllm(recipe.trainer_settings.vllm_mode, use_vllm=True)
+    if recipe.lora is not None and is_server:
         from actuator.adapters.trl.environments import trains_on_harness
 
         if trains_on_harness(recipe):
             # External harness mode syncs LoRA adapters from disk via /v1/load_lora_adapter
             # rather than NCCL full-weight streaming, so a 4-bit NF4 base + LoRA is valid.
             return None
-    cannot = vllm_4bit_unavailable(server=recipe.trainer_settings.vllm_mode in ("server", "async"))
+    if recipe.lora is not None and is_sequential and not stored:
+        # Sequential mode serves the 16-bit base + disk LoRA adapter during rollouts and
+        # trains QLoRA NF4 on the paused-and-resumed GPU without NCCL full-weight sync.
+        return None
+    cannot = vllm_4bit_unavailable(
+        server=(is_server or is_sequential),
+        disk_lora_sync=(is_sequential and recipe.lora is not None and not stored),
+    )
     if cannot is None:
         return None
     other = "remove quantization: nf4" if declared else "train a checkpoint stored in 16 bits"

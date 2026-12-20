@@ -58,11 +58,11 @@ def normalize_sitrep_host(host: str | None) -> str:
 
 
 def _parse_ndjson(text: str, *, source_label: str) -> list[dict[str, Any]]:
+    from actuator.data.jsonl import iter_jsonl_lines_numbered
+
     records: list[dict[str, Any]] = []
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+    for lineno, raw_line in iter_jsonl_lines_numbered(text):
         line = raw_line.strip()
-        if not line:
-            continue
         try:
             obj = json.loads(line)
         except ValueError as exc:

@@ -43,14 +43,19 @@ from actuator.harness.semantic_floor import (
 
 __all__ = [
     "OVERFIT_CRITIC_PATTERNS",
+    "CostAdjustedCandidate",
     "OverfitScreenResult",
     "PruningReport",
     "PruningStepRecord",
     "RrsiConfig",
     "SurfaceHistoryEntry",
     "annealed_edit_budget",
+    "compute_noise_calibrated_delta",
+    "cost_adjusted_score",
     "prune_redundant_components",
+    "score_with_missing_trials_zero",
     "screen_overfit",
+    "select_cost_adjusted_candidate",
     "select_next_surface",
 ]
 
@@ -93,6 +98,9 @@ class RrsiConfig:
     stall_threshold: int = 2
     max_drop: float = 0.005
     min_tokens_saved: int = 50
+    cost_weight: float = 0.0
+    missing_trial_zero: bool = True
+    prune_after_promotion: bool = True
 
     def __post_init__(self) -> None:
         if self.min_edit_budget < 0 or self.initial_edit_budget < self.min_edit_budget:
@@ -103,6 +111,195 @@ class RrsiConfig:
             raise ValueError("max_drop must be finite and non-negative")
         if self.min_tokens_saved < 0:
             raise ValueError("min_tokens_saved must be non-negative")
+        if not math.isfinite(self.cost_weight) or self.cost_weight < 0.0:
+            raise ValueError("cost_weight must be finite and non-negative")
+
+
+@dataclass(frozen=True)
+class CostAdjustedCandidate:
+    """One candidate scored under RRSI base-calibrated noise floor and token cost."""
+
+    candidate_id: str
+    accuracy: float
+    token_count: int
+    delta: float
+    adjusted_score: float
+    clears_noise_floor: bool
+    payload: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "accuracy": round(self.accuracy, 6),
+            "token_count": self.token_count,
+            "delta": round(self.delta, 6),
+            "adjusted_score": round(self.adjusted_score, 6),
+            "clears_noise_floor": self.clears_noise_floor,
+        }
+
+
+def compute_noise_calibrated_delta(
+    repeated_baseline_scores: Sequence[float | Mapping[str, float]],
+    *,
+    min_delta: float = 0.0,
+    k_sigma: float = 1.96,
+) -> float:
+    """Compute RRSI base-calibrated noise floor ``delta`` from repeated baseline runs.
+
+    Accepts either scalar run means or per-task score mappings. Returns the maximum
+    of ``min_delta``, observed spread, and ``k_sigma * sample_std``.
+    """
+    floor = max(0.0, float(min_delta))
+    if not math.isfinite(floor):
+        raise ValueError("min_delta must be finite")
+    if not math.isfinite(k_sigma) or k_sigma < 0.0:
+        raise ValueError("k_sigma must be finite and non-negative")
+    if len(repeated_baseline_scores) < 2:
+        return floor
+
+    means: list[float] = []
+    for run in repeated_baseline_scores:
+        if isinstance(run, Mapping):
+            vals = [float(v) for v in run.values()]
+            if not vals or any(not math.isfinite(v) for v in vals):
+                raise ValueError("repeated baseline mappings must contain non-empty finite scores")
+            means.append(math.fsum(vals) / len(vals))
+        else:
+            if isinstance(run, bool):
+                raise TypeError("repeated baseline scores must be numeric floats, not bool")
+            val = float(run)
+            if not math.isfinite(val):
+                raise ValueError("repeated baseline scores must be finite")
+            means.append(val)
+
+    spread = max(means) - min(means)
+    grand = math.fsum(means) / len(means)
+    var = math.fsum((m - grand) ** 2 for m in means) / (len(means) - 1)
+    sd = math.sqrt(max(0.0, var))
+    return max(floor, spread, float(k_sigma) * sd)
+
+
+def score_with_missing_trials_zero(
+    task_ids: Sequence[str],
+    per_task_trials: Mapping[str, Sequence[float | None]] | Mapping[str, float],
+    *,
+    expected_trials_per_task: int | None = None,
+) -> tuple[dict[str, float], float]:
+    """Compute per-task and overall mean scores counting every missing/unscored trial as ``0.0``.
+
+    Prevents candidates that induce timeouts or dropped trials from inflating mean
+    scores by omitting failed attempts.
+    """
+    ordered = tuple(str(tid) for tid in task_ids)
+    if not ordered:
+        raise ValueError("task_ids must be non-empty")
+    if expected_trials_per_task is not None and expected_trials_per_task < 1:
+        raise ValueError("expected_trials_per_task must be >= 1 when set")
+
+    per_task: dict[str, float] = {}
+    for tid in ordered:
+        raw = per_task_trials.get(tid)
+        if raw is None:
+            per_task[tid] = 0.0
+            continue
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            cleaned = [
+                float(v)
+                if (v is not None and not isinstance(v, bool) and math.isfinite(float(v)))
+                else 0.0
+                for v in raw
+            ]
+            denom = (
+                max(expected_trials_per_task, len(cleaned))
+                if expected_trials_per_task is not None
+                else max(1, len(cleaned))
+            )
+            per_task[tid] = math.fsum(cleaned) / denom
+        else:
+            if isinstance(raw, bool) or not math.isfinite(float(raw)):
+                per_task[tid] = 0.0
+            else:
+                per_task[tid] = float(raw)
+
+    mean_score = math.fsum(per_task.values()) / len(ordered)
+    return per_task, mean_score
+
+
+def cost_adjusted_score(
+    accuracy: float,
+    token_count: int,
+    *,
+    baseline_tokens: int = 0,
+    cost_weight: float = 0.0,
+) -> float:
+    """Compute RRSI cost-adjusted objective ``accuracy - cost_weight * max(0, delta_tokens / 1000)``."""
+    acc = float(accuracy)
+    if not math.isfinite(acc):
+        raise ValueError("accuracy must be finite")
+    weight = float(cost_weight)
+    if not math.isfinite(weight) or weight < 0.0:
+        raise ValueError("cost_weight must be finite and non-negative")
+    extra_tokens = max(0, int(token_count) - max(0, int(baseline_tokens)))
+    return acc - weight * (extra_tokens / 1000.0)
+
+
+def select_cost_adjusted_candidate(
+    candidates: Sequence[tuple[str, float, int, Any]],
+    *,
+    baseline_score: float,
+    noise_delta: float = 0.0,
+    baseline_tokens: int = 0,
+    cost_weight: float = 0.0,
+) -> tuple[CostAdjustedCandidate | None, tuple[CostAdjustedCandidate, ...]]:
+    """Rank candidates by RRSI cost-adjusted score after enforcing base-calibrated ``noise_delta``.
+
+    Each item in ``candidates`` is ``(candidate_id, accuracy, token_count, payload)``.
+    Only candidates whose accuracy gain ``accuracy - baseline_score >= max(noise_delta, 1e-9)``
+    are eligible for selection; among eligible candidates, highest cost-adjusted score wins
+    with smaller token count as tie-breaker.
+    """
+    base = float(baseline_score)
+    floor = max(0.0, float(noise_delta))
+    min_gain = max(1e-9, floor)
+    scored: list[CostAdjustedCandidate] = []
+    for cid, acc, tok, payload in candidates:
+        f_acc = float(acc)
+        delta = f_acc - base
+        clears = math.isfinite(f_acc) and (delta >= min_gain)
+        adj = (
+            cost_adjusted_score(
+                f_acc,
+                int(tok),
+                baseline_tokens=baseline_tokens,
+                cost_weight=cost_weight,
+            )
+            if math.isfinite(f_acc)
+            else float("-inf")
+        )
+        scored.append(
+            CostAdjustedCandidate(
+                candidate_id=str(cid),
+                accuracy=f_acc,
+                token_count=int(tok),
+                delta=delta,
+                adjusted_score=adj,
+                clears_noise_floor=clears,
+                payload=payload,
+            )
+        )
+    ranked = sorted(
+        scored,
+        key=lambda c: (
+            1 if c.clears_noise_floor else 0,
+            c.adjusted_score,
+            -c.token_count,
+            c.candidate_id,
+        ),
+        reverse=True,
+    )
+    eligible = [c for c in ranked if c.clears_noise_floor]
+    winner = eligible[0] if eligible else None
+    return winner, tuple(ranked)
 
 
 @dataclass(frozen=True)
@@ -486,6 +683,7 @@ def prune_redundant_components(
     min_tokens_saved: int = 50,
     budget: BudgetLedger | None = None,
     protected_sections: Collection[str] = (),
+    dev_eval_charges_budget: bool = False,
 ) -> PruningReport:
     """Greedily prune redundant prompt/skill sections on ``split.dev_ids`` only.
 
@@ -558,9 +756,7 @@ def prune_redundant_components(
             continue
 
         if budget is not None:
-            try:
-                budget.consume_rollouts(len(dev_ids))
-            except BudgetExhaustedError as exc:
+            if budget.exhausted():
                 stopped_by_budget = True
                 skipped_ids.append(sid)
                 audit.append(
@@ -572,13 +768,49 @@ def prune_redundant_components(
                         drop=0.0,
                         headroom=eff_max_drop,
                         pruned=False,
-                        reason=f"stopped by budget: {exc}",
+                        reason=f"stopped by budget: {budget.exhaustion_reason() or 'budget exhausted'}",
                     )
                 )
                 break
+            if not dev_eval_charges_budget:
+                try:
+                    budget.consume_rollouts(len(dev_ids))
+                except BudgetExhaustedError as exc:
+                    stopped_by_budget = True
+                    skipped_ids.append(sid)
+                    audit.append(
+                        PruningStepRecord(
+                            section_id=sid,
+                            token_count=sec_tokens,
+                            score_before=current_score,
+                            score_after=current_score,
+                            drop=0.0,
+                            headroom=eff_max_drop,
+                            pruned=False,
+                            reason=f"stopped by budget: {exc}",
+                        )
+                    )
+                    break
 
         candidate_sections = {k: v for k, v in kept.items() if k != sid}
-        raw_score = dev_eval_fn(candidate_sections, dev_ids)
+        try:
+            raw_score = dev_eval_fn(candidate_sections, dev_ids)
+        except BudgetExhaustedError as exc:
+            stopped_by_budget = True
+            skipped_ids.append(sid)
+            audit.append(
+                PruningStepRecord(
+                    section_id=sid,
+                    token_count=sec_tokens,
+                    score_before=current_score,
+                    score_after=current_score,
+                    drop=0.0,
+                    headroom=eff_max_drop,
+                    pruned=False,
+                    reason=f"stopped by budget: {exc}",
+                )
+            )
+            break
         dev_evals_run += 1
         cand_score = _score_from_dev_eval(
             raw_score, split=split, context="prune_redundant_components"

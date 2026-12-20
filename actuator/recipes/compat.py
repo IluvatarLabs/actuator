@@ -60,11 +60,18 @@ from actuator.recipes._harness_compat import (
     CompatReport as HarnessCompatReport,
 )
 from actuator.recipes.hardware import Machine, detect
+from actuator.recipes.optimizers import (
+    get_custom_optimizer,
+    is_actgra_optimizer,
+)
 from actuator.recipes.schema import (
     HARBOR,
     OPENENV,
     VERIFIERS,
     ApplianceRecipe,
+    is_gguf_source,
+    offload_layers_active,
+    rollout_kv_cache_mode,
     training_defaults,
 )
 
@@ -143,6 +150,7 @@ ArtifactKind = Literal[
     "mlx",
     "torchao",
     "draft-head",
+    "cartridge-bundle",
 ]
 
 CompatState = Literal["compatible", "ordered", "degraded", "incompatible"]
@@ -470,6 +478,30 @@ BLOCKS: dict[str, BlockContract] = {
         allowed_kv_dtypes=VLLM_KV_DTYPES,
         offline_safe=True,
     ),
+    "kernel_opt": BlockContract(
+        name="kernel_opt",
+        accepts=frozenset({"hf-16bit", "peft-adapter"}),
+        emits="hf-16bit",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "export-kernel-kit": BlockContract(
+        name="export-kernel-kit",
+        accepts=frozenset({"hf-16bit", "peft-adapter"}),
+        emits="compressed-tensors",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
     "export-mlx": BlockContract(
         name="export-mlx",
         accepts=frozenset({"hf-16bit"}),
@@ -528,6 +560,18 @@ BLOCKS: dict[str, BlockContract] = {
         allowed_hosts=_ALL_HOSTS,
         min_sm=None,
         allowed_kv_dtypes=GGUF_KV_DTYPES,
+        offline_safe=True,
+    ),
+    "soft_prompt_compose": BlockContract(
+        name="soft_prompt_compose",
+        accepts=frozenset({"cartridge-bundle", "hf-16bit"}),
+        emits="cartridge-bundle",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
         offline_safe=True,
     ),
     "eval-quantized": BlockContract(
@@ -1140,6 +1184,7 @@ def _traits_from_gguf(
     has_engram = False
     has_ple = False
     has_output_weight = False
+    has_vision = shard_path.name.lower().startswith("mmproj")
     for shard in shards:
         try:
             hdr = read_gguf_header(shard)
@@ -1153,6 +1198,15 @@ def _traits_from_gguf(
             )
         for k, v in hdr.kv_map.items():
             kv_map.setdefault(k, v)
+            k_low = k.lower()
+            if k_low == "clip.has_vision_encoder":
+                try:
+                    if v.decode():
+                        has_vision = True
+                except Exception:  # noqa: BLE001
+                    has_vision = True
+            elif k_low.startswith("clip.vision.") or ".vision." in k_low:
+                has_vision = True
         for t in hdr.tensors:
             low = t.name.lower()
             if t.name == "output.weight":
@@ -1161,6 +1215,8 @@ def _traits_from_gguf(
                 has_engram = True
             if "per_layer_token_embd" in low or "embed_tokens_per_layer" in low:
                 has_ple = True
+            if low.startswith(("v.", "mm.", "visual.", "vision.")):
+                has_vision = True
 
     def _kv_int(key: str) -> int | None:
         entry = kv_map.get(key)
@@ -1194,6 +1250,8 @@ def _traits_from_gguf(
         has_engram = True
     if arch and f"{arch}.ple_layer_ids" in kv_map:
         has_ple = True
+    if arch and (arch in _GGUF_VISION_ARCH_NAMES or arch.endswith(("vl", "vision", "vlmoe"))):
+        has_vision = True
     return ModelTraits(
         source=source,
         artifact_kind="gguf",
@@ -1204,6 +1262,7 @@ def _traits_from_gguf(
         num_key_value_heads=kv_heads,
         tie_word_embeddings=not has_output_weight,
         is_moe=is_moe,
+        has_processor=has_vision,
         is_mla=is_mla,
         blocked_run_dir=blocked_run_dir,
         vocab_size=vocab,
@@ -1305,6 +1364,26 @@ def inspect_model_traits(
                 layer_types=base_traits.layer_types if base_traits else None,
                 full_attention_interval=base_traits.full_attention_interval if base_traits else None,
                 non_interval_hybrid=base_traits.non_interval_hybrid if base_traits else False,
+            )
+
+        # Cartridge / CSPD soft-prompt bundle directory (cartridge_config.json + cartridge.safetensors).
+        if (resolved / "cartridge_config.json").is_file() and (
+            resolved / "cartridge.safetensors"
+        ).is_file():
+            cart_cfg = _read_json_dict(resolved / "cartridge_config.json") or {}
+            base_str = (
+                str(cart_cfg.get("base_model"))
+                if isinstance(cart_cfg.get("base_model"), str) and cart_cfg.get("base_model")
+                else None
+            )
+            hid = cart_cfg.get("hidden_size")
+            return ModelTraits(
+                source=raw,
+                artifact_kind="cartridge-bundle",
+                hidden_size=int(hid) if isinstance(hid, int) and not isinstance(hid, bool) else None,
+                base_model=base_str,
+                blocked_run_dir=blocked,
+                config_loaded=True,
             )
 
         cfg = _read_json_dict(resolved / "config.json")
@@ -1538,6 +1617,392 @@ def _normalize_kv(value: Any) -> str | None:
     return text or None
 
 
+_IMAGE_COLUMN_NAMES: frozenset[str] = frozenset({"image", "images"})
+_GGUF_VISION_ARCH_NAMES: frozenset[str] = frozenset(
+    {
+        "clip",
+        "llava",
+        "mllama",
+        "pixtral",
+        "qwen2vl",
+        "qwen25vl",
+        "qwen3vl",
+        "qwen35vl",
+        "internvl",
+        "minicpmv",
+        "paligemma",
+        "idefics3",
+    }
+)
+
+
+def _row_has_vision_content(row: Mapping[str, Any]) -> bool:
+    """Whether a single parsed dataset row declares image columns or multimodal image parts."""
+    for key in row:
+        if str(key).strip().lower() in _IMAGE_COLUMN_NAMES:
+            return True
+    for key in ("messages", "conversations"):
+        turns = row.get(key)
+        if not isinstance(turns, Sequence) or isinstance(turns, (str, bytes)):
+            continue
+        for turn in turns:
+            if not isinstance(turn, Mapping):
+                continue
+            content = turn.get("content")
+            if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
+                continue
+            for part in content:
+                if isinstance(part, Mapping):
+                    ptype = str(part.get("type") or "").strip().lower()
+                    if ptype in ("image", "image_url"):
+                        return True
+    return False
+
+
+def _first_local_dataset_row(dataset: Any) -> Mapping[str, Any] | None:
+    """Read only the first row of a local JSONL/JSON/CSV/TSV file (stdlib only, zero torch)."""
+    if not isinstance(dataset, (str, Path)):
+        return None
+    raw = str(dataset).strip()
+    if not raw or raw.startswith(("example:", "local:", "env:", "harbor:", "openenv:", "vf:")):
+        return None
+    path = Path(raw).expanduser()
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".jsonl":
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    obj = json.loads(stripped)
+                    return obj if isinstance(obj, Mapping) else None
+            return None
+        if suffix in (".csv", ".tsv"):
+            import csv
+
+            delim = "\t" if suffix == ".tsv" else ","
+            with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter=delim)
+                for row in reader:
+                    return dict(row)
+                if reader.fieldnames:
+                    return {str(name): "" for name in reader.fieldnames if name is not None}
+            return None
+        if suffix == ".json":
+            if path.stat().st_size > 2 * 1024 * 1024:
+                return None
+            obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(obj, Mapping):
+                return obj
+            if isinstance(obj, list) and obj and isinstance(obj[0], Mapping):
+                return obj[0]
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _has_vision_dataset(
+    transform: Mapping[str, Any] | None,
+    *,
+    opts: Mapping[str, Any] | None = None,
+    dataset_columns: Sequence[str] | None = None,
+) -> bool:
+    """Whether recipe/block options or a local dataset file declare vision/image training inputs."""
+    o = opts or {}
+    if _schema_bool(o.get("has_images")) or _schema_bool(o.get("vision")):
+        return True
+    raw_images = o.get("images")
+    if isinstance(raw_images, bool):
+        if raw_images:
+            return True
+    elif isinstance(raw_images, (int, float)) and raw_images > 0:
+        return True
+    elif (
+        isinstance(raw_images, Sequence)
+        and not isinstance(raw_images, (str, bytes))
+        and len(raw_images) > 0
+    ):
+        return True
+
+    cols = dataset_columns if dataset_columns is not None else o.get("dataset_columns")
+    if isinstance(cols, Sequence) and not isinstance(cols, (str, bytes)):
+        if any(str(c).strip().lower() in _IMAGE_COLUMN_NAMES for c in cols):
+            return True
+
+    tr = transform or {}
+    col_map = tr.get("columns") if isinstance(tr.get("columns"), Mapping) else o.get("columns")
+    if isinstance(col_map, Mapping):
+        if any(str(v).strip().lower() in _IMAGE_COLUMN_NAMES for v in col_map.values()):
+            return True
+
+    dataset = tr.get("dataset") or o.get("dataset")
+    row = _first_local_dataset_row(dataset)
+    if row is not None and _row_has_vision_content(row):
+        return True
+    return False
+
+
+def _resolve_explicit_use_vllm(
+    *sources: Any,
+    vllm_mode: Any = None,
+    default_use_vllm: bool = False,
+) -> bool:
+    """Resolve effective ``use_vllm`` honoring explicit ``False`` over ``vllm_mode`` and defaults."""
+    explicit: bool | None = None
+    for val in sources:
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            explicit = val
+            break
+        if isinstance(val, str) and val.strip().lower() in ("false", "0", "no", "off"):
+            explicit = False
+            break
+        if _schema_bool(val):
+            explicit = True
+            break
+    if explicit is False:
+        return False
+    if explicit is True:
+        return True
+    return bool(vllm_mode) or bool(default_use_vllm)
+
+
+def _is_colocated_vllm(use_vllm: Any, vllm_mode: Any) -> bool:
+    """Whether vLLM is configured to run colocated on the training GPU.
+
+    Delegates to :func:`actuator.adapters.trl.vllm_placement.is_colocated_vllm`.
+    """
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+
+    return is_colocated_vllm(use_vllm, vllm_mode)
+
+
+_CHECKPOINTING_KWARGS_KEYS: tuple[str, ...] = (
+    "gradient_checkpointing_kwargs",
+    "activation_checkpointing_kwargs",
+)
+
+
+def _explicit_use_reentrant_true(*sources: Any) -> bool:
+    """Whether any config mapping declares an invalid or truthy ``use_reentrant`` on
+    ``gradient_checkpointing_kwargs`` or its Transformers 5.26+ alias
+    ``activation_checkpointing_kwargs``.
+
+    For ``training.cpu_offload_activations: true``, both kwargs dicts (when present) must be a
+    mapping (or JSON object string) whose ``use_reentrant`` value is absent, ``None``, or strict
+    Python ``False``. Any non-bool value (e.g. ``1``, ``0``, ``"false"``, ``"true"``), ``True``,
+    or unparseable/non-mapping value on EITHER alias is rejected.
+    """
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        for key in _CHECKPOINTING_KWARGS_KEYS:
+            if key not in src:
+                continue
+            gc_kwargs = src.get(key)
+            if gc_kwargs is None:
+                continue
+            if isinstance(gc_kwargs, str):
+                try:
+                    gc_kwargs = json.loads(gc_kwargs)
+                except ValueError:
+                    return True
+            if not isinstance(gc_kwargs, Mapping):
+                return True
+            if "use_reentrant" in gc_kwargs:
+                val = gc_kwargs.get("use_reentrant")
+                if val is not None and (not isinstance(val, bool) or val is True):
+                    return True
+    return False
+
+
+def _check_sequential_judge_same_family(
+    policy_model: Any,
+    judge_model: Any,
+) -> tuple[bool, str]:
+    """Check whether ``judge_model`` shares a normalized model family with ``policy_model``."""
+    p_str = str(policy_model or "").strip()
+    j_str = str(judge_model or "").strip()
+    if not p_str or not j_str:
+        return False, ""
+    from actuator.eval.providers import validate_judge_against_policy
+
+    try:
+        validate_judge_against_policy(
+            j_str,
+            p_str,
+            allow_smaller_judge=True,
+            context="training.sequential_judge_model",
+        )
+    except ActuatorRefusal as exc:
+        return True, str(exc.facts.get("family") or "")
+    return False, ""
+
+
+def _builtin_env_is_multiturn(env_str: str) -> bool:
+    """Return True when a built-in ``env:<name>`` environment declares ``multi_turn = True``."""
+    low = env_str.strip().lower()
+    if not low.startswith("env:"):
+        return False
+    from actuator.probes.envs import _REGISTRY
+
+    factory = _REGISTRY.get(low.removeprefix("env:").strip())
+    return bool(getattr(factory, "multi_turn", False))
+
+
+def _has_sequential_multiturn_env(
+    transform: Mapping[str, Any] | None,
+    *,
+    opts: Mapping[str, Any] | None = None,
+    trainer_args: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether a recipe/block configures a multi-turn environment unsupported by stop-and-swap GRPO."""
+    tr = transform or {}
+    o = opts or {}
+    ta = trainer_args or {}
+    env_raw = tr.get("environment") or o.get("environment")
+    env_str = str(env_raw).strip() if env_raw is not None else ""
+    if env_str:
+        if not env_str.startswith(("env:", VERIFIERS)):
+            return True
+        if _builtin_env_is_multiturn(env_str):
+            return True
+    if tr.get("environment_factory") is not None or o.get("environment_factory") is not None or ta.get("environment_factory") is not None:
+        return True
+    if tr.get("tools") or o.get("tools"):
+        return True
+    harness_val = tr.get("harness") or o.get("harness")
+    if isinstance(harness_val, str) and harness_val.strip():
+        return True
+    return False
+
+
+def _is_per_reward_normalization(*sources: Any) -> bool:
+    """Whether any source requests per-reward normalization (``per_reward``/``gdpo``/``normalize_then_sum``)."""
+    for src in sources:
+        if src is None:
+            continue
+        get = src.get if isinstance(src, Mapping) else (lambda k, _s=src: getattr(_s, k, None))
+        rn = get("reward_normalization")
+        if isinstance(rn, str) and rn.strip().lower() in ("per_reward", "gdpo"):
+            return True
+        moa = get("multi_objective_aggregation")
+        if isinstance(moa, str) and moa.strip().lower() == "normalize_then_sum":
+            return True
+    return False
+
+
+def _norm_artifact_kind(kind: Any) -> str:
+    """Canonicalize artifact kind spellings (e.g. ``cartridge_bundle`` -> ``cartridge-bundle``)."""
+    return str(kind or "").strip().lower().replace("_", "-")
+
+
+def _coerce_sampling_number(raw: Any) -> tuple[float | None, bool]:
+    """Coerce numeric or quoted numeric sampling controls; return ``(value, is_invalid)``."""
+    if raw is None:
+        return None, False
+    if isinstance(raw, bool):
+        return None, True
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return (val, False) if math.isfinite(val) else (None, True)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or s.lower() in ("none", "null"):
+            return None, False
+        try:
+            val = float(s)
+        except ValueError:
+            return None, True
+        return (val, False) if math.isfinite(val) else (None, True)
+    return None, True
+
+
+def _streamed_gguf_non_neutral_sampling(*sources: Any) -> dict[str, Any]:
+    """Return any non-neutral or invalid sampling controls unsupported by temperature-only streamed GGUF GRPO."""
+    bad: dict[str, Any] = {}
+    for src in sources:
+        if src is None:
+            continue
+        get = src.get if isinstance(src, Mapping) else (lambda k, _s=src: getattr(_s, k, None))
+        top_k = get("top_k")
+        tk_val, tk_bad = _coerce_sampling_number(top_k)
+        if tk_bad or (tk_val is not None and abs(tk_val) > 1e-9):
+            bad.setdefault("top_k", top_k)
+        top_p = get("top_p")
+        tp_val, tp_bad = _coerce_sampling_number(top_p)
+        if tp_bad or (tp_val is not None and abs(tp_val - 1.0) > 1e-9):
+            bad.setdefault("top_p", top_p)
+        min_p = get("min_p")
+        mp_val, mp_bad = _coerce_sampling_number(min_p)
+        if mp_bad or (mp_val is not None and abs(mp_val) > 1e-9):
+            bad.setdefault("min_p", min_p)
+        for rp_key in ("repetition_penalty", "repeat_penalty"):
+            rp = get(rp_key)
+            rp_val, rp_bad = _coerce_sampling_number(rp)
+            if rp_bad or (rp_val is not None and abs(rp_val - 1.0) > 1e-9):
+                bad.setdefault(rp_key, rp)
+    return bad
+
+
+def _has_sequential_eval_selection(
+    training_map: Mapping[str, Any] | None,
+    *,
+    raw_training: Any = None,
+    opts: Mapping[str, Any] | None = None,
+    trainer_args: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether ``select_best``, ``early_stop``, ``early_stopping_patience``, or ``load_best_model_at_end`` is requested."""
+    tr = training_map or {}
+    o = opts or {}
+    ta = trainer_args or {}
+    select_best = (
+        _attr(raw_training, "select_best")
+        if raw_training is not None and _attr(raw_training, "select_best") is not None
+        else (o.get("select_best") if o.get("select_best") is not None else tr.get("select_best"))
+    )
+    if _schema_bool(select_best):
+        return True
+    if _schema_bool(o.get("early_stop")) or _schema_bool(tr.get("early_stop")):
+        return True
+    patience = (
+        _attr(raw_training, "early_stopping_patience")
+        if raw_training is not None and _attr(raw_training, "early_stopping_patience") is not None
+        else (
+            o.get("early_stopping_patience")
+            if o.get("early_stopping_patience") is not None
+            else tr.get("early_stopping_patience")
+        )
+    )
+    if patience is not None:
+        return True
+    if (
+        _schema_bool(ta.get("load_best_model_at_end"))
+        or _schema_bool(o.get("load_best_model_at_end"))
+        or _schema_bool(tr.get("load_best_model_at_end"))
+    ):
+        return True
+    return False
+
+
+def _has_sequential_adaptive_entropy(*sources: Any) -> bool:
+    """Whether any mapping requests TRL's ``use_adaptive_entropy`` / ``adaptive_entropy``."""
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        if _schema_bool(src.get("use_adaptive_entropy")) or _schema_bool(src.get("adaptive_entropy")):
+            return True
+    return False
+
+
 def _gguf_uses_k_quants(quant_spec: Any, target_vram: Any, max_kld: Any) -> bool:
     if target_vram is not None or max_kld is not None:
         return True
@@ -1644,9 +2109,11 @@ def validate_block(
     if overlap_issue is not None:
         issues.append(overlap_issue)
 
-    # 3. Artifact handoff check.
-    if traits.artifact_kind not in contract.accepts:
-        if traits.artifact_kind == "peft-adapter" and "hf-16bit" in contract.accepts:
+    # 3. Artifact handoff check (canonicalize underscore/hyphen spellings before comparing).
+    norm_received_kind = _norm_artifact_kind(traits.artifact_kind)
+    norm_accepted_kinds = {_norm_artifact_kind(a) for a in contract.accepts}
+    if norm_received_kind not in norm_accepted_kinds:
+        if norm_received_kind == "peft-adapter" and "hf-16bit" in norm_accepted_kinds:
             remedy = (
                 "Insert a `merge` stage (or run `actuator export <adapter> --merged`) to fold the "
                 f"LoRA adapter into 16-bit weights before `{block}`."
@@ -1673,6 +2140,19 @@ def validate_block(
                 "reference model for `draft-head`."
             )
             code = "artifact_kind_mismatch"
+        elif norm_received_kind == "cartridge-bundle" and block in {
+            "export-gguf",
+            "export-lora-gguf",
+            "export-vllm",
+            "export-mlx",
+            "export-torchao",
+        }:
+            remedy = (
+                "Soft-prompt cartridge bundles support Hugging Face inputs_embeds serving only "
+                "(load with `actuator.load_cartridge(bundle_dir).prepare_inputs_embeds(model, input_ids)`). "
+                "GGUF, Ollama, MLX, vLLM, and TorchAO exports are not supported for soft-prompt cartridges."
+            )
+            code = "cartridge_unsupported_target"
         else:
             remedy = (
                 f"`{block}` accepts {sorted(contract.accepts)}; run it on a 16-bit HF checkpoint "
@@ -1805,9 +2285,9 @@ def validate_block(
         engine = opts.get("engine")
         transform_opt = opts.get("transform")
         if isinstance(transform_opt, Mapping) and transform_opt:
-            raw_method = transform_opt.get("kind") or "sft"
+            raw_method = transform_opt.get("kind") or opts.get("method") or opts.get("kind") or "sft"
         else:
-            raw_method = opts.get("method") or "sft"
+            raw_method = opts.get("method") or opts.get("kind") or "sft"
         method = str(raw_method).strip().lower()
         if method == "circuit-breaker":
             method = "circuit_breaker"
@@ -1843,6 +2323,11 @@ def validate_block(
             if opts.get("offload_layers") is not None
             else training_cfg.get("offload_layers")
         )
+        cpu_offload_act_opt = bool(
+            opts.get("cpu_offload_activations")
+            if opts.get("cpu_offload_activations") is not None
+            else training_cfg.get("cpu_offload_activations")
+        )
         grad_ckpt_opt = (
             opts.get("gradient_checkpointing")
             if "gradient_checkpointing" in opts
@@ -1852,8 +2337,91 @@ def validate_block(
         export_mode_opt = str(
             opts.get("export_mode") or export_dict.get("format") or ""
         ).strip().lower()
+        vllm_mode_opt = (
+            opts.get("vllm_mode")
+            if opts.get("vllm_mode") is not None
+            else (
+                training_cfg.get("vllm_mode")
+                if training_cfg.get("vllm_mode") is not None
+                else (
+                    trainer_args.get("vllm_mode")
+                    if trainer_args.get("vllm_mode") is not None
+                    else ("async" if method == "mopd" else None)
+                )
+            )
+        )
+        use_vllm_opt = _resolve_explicit_use_vllm(
+            opts.get("use_vllm"),
+            training_cfg.get("use_vllm"),
+            trainer_args.get("use_vllm"),
+            engine_args.get("use_vllm"),
+            opts.get("vllm"),
+            vllm_mode=vllm_mode_opt,
+            default_use_vllm=(method == "mopd"),
+        )
 
         from actuator.recipes.schema import offload_layers_active as _offload_active
+
+        if method == "cartridge":
+            from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+            exp_ollama_opt = bool(export_dict.get("ollama") or opts.get("ollama"))
+            bad_cart_targets = unsupported_cartridge_export_targets(
+                opts.get("export_mode"),
+                opts.get("format"),
+                opts.get("export_format"),
+                export_dict.get("format"),
+                export_dict.get("export_format"),
+                ollama=exp_ollama_opt,
+            )
+            if bad_cart_targets:
+                bad_tgt = bad_cart_targets[0]
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="cartridge_unsupported_target",
+                        block=block,
+                        message=(
+                            f"`transform.kind: cartridge` does not support export/serving target "
+                            f"{bad_tgt!r}; soft-prompt cartridges support Hugging Face inputs_embeds "
+                            "serving only."
+                        ),
+                        remedy=(
+                            "Set `export.format: bundle` and serve via Hugging Face `inputs_embeds` "
+                            "(`actuator.load_cartridge(bundle_dir)`). Drop unsupported export targets."
+                        ),
+                        facts={"method": "cartridge", "target": bad_tgt, "targets": bad_cart_targets},
+                    )
+                )
+            if use_vllm_opt:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="cartridge_vllm_unsupported",
+                        block=block,
+                        message=(
+                            "`transform.kind: cartridge` does not support vLLM serving or rollouts "
+                            "(`training.use_vllm: true`); soft-prompt cartridges support Hugging Face "
+                            "inputs_embeds serving only."
+                        ),
+                        remedy="Set `training.use_vllm: false` and omit `training.vllm_mode`.",
+                        facts={"method": "cartridge", "use_vllm": True},
+                    )
+                )
+            if (engine or training_cfg.get("engine")) == "mlx":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="cartridge_mlx_unsupported",
+                        block=block,
+                        message=(
+                            "`transform.kind: cartridge` does not support `training.engine: mlx`; "
+                            "soft-prompt cartridges train and serve via PyTorch / Hugging Face inputs_embeds."
+                        ),
+                        remedy="Set `training.engine: actuator` or `trl` (or omit `training.engine`).",
+                        facts={"method": "cartridge", "engine": "mlx"},
+                    )
+                )
 
         if _offload_active(offload_layers_opt):
             if grad_ckpt_opt is False or trainer_args.get("gradient_checkpointing") is False:
@@ -1892,8 +2460,486 @@ def validate_block(
                         facts={"offload_layers": offload_layers_opt},
                     )
                 )
+            if _is_colocated_vllm(use_vllm_opt, vllm_mode_opt):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`training.offload_layers` cannot combine with colocated vLLM "
+                            "(`training.vllm_mode: colocate`) because 3-tier layer streaming and "
+                            "colocated vLLM compete for the same GPU's VRAM budget."
+                        ),
+                        remedy=(
+                            "Set `training.vllm_mode: server` or `training.vllm_mode: async` on a "
+                            "separate GPU, set `training.use_vllm: false`, or disable "
+                            "`training.offload_layers` (`none`)."
+                        ),
+                        facts={"offload_layers": offload_layers_opt, "vllm_mode": "colocate"},
+                    )
+                )
+            from actuator.adapters.trl.vllm_placement import is_sequential_vllm as _is_seq_vllm
+
+            if _is_seq_vllm(vllm_mode_opt, use_vllm=use_vllm_opt):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`training.offload_layers` cannot combine with sequential vLLM "
+                            "(`training.vllm_mode: sequential`) because 3-tier layer streaming "
+                            "pause/resume is not yet supported with stop-and-swap vLLM."
+                        ),
+                        remedy=(
+                            "Set `training.offload_layers: none` with `training.vllm_mode: sequential`, "
+                            "or set `training.use_vllm: false`."
+                        ),
+                        facts={"offload_layers": offload_layers_opt, "vllm_mode": "sequential"},
+                    )
+                )
+
+        if cpu_offload_act_opt:
+            if _offload_active(offload_layers_opt):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`training.cpu_offload_activations` cannot combine with "
+                            "`training.offload_layers` because 3-tier layer streaming manages its "
+                            "own layer-boundary checkpointing."
+                        ),
+                        remedy=(
+                            "Disable `training.cpu_offload_activations` (`false`) or disable "
+                            "`training.offload_layers` (`none`)."
+                        ),
+                        facts={
+                            "cpu_offload_activations": True,
+                            "offload_layers": offload_layers_opt,
+                        },
+                    )
+                )
+            if _explicit_use_reentrant_true(opts, training_cfg, trainer_args):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`training.cpu_offload_activations` requires non-reentrant gradient "
+                            "checkpointing (`use_reentrant: false`) and cannot combine with "
+                            "explicit `gradient_checkpointing_kwargs.use_reentrant: true`."
+                        ),
+                        remedy=(
+                            "Remove `use_reentrant: true` (Actuator auto-forces "
+                            "`use_reentrant: false`) or disable `training.cpu_offload_activations`."
+                        ),
+                        facts={"cpu_offload_activations": True, "use_reentrant": True},
+                    )
+                )
+
+        rollout_kv_opt = (
+            opts.get("rollout_kv_cache")
+            if opts.get("rollout_kv_cache") is not None
+            else training_cfg.get("rollout_kv_cache")
+        )
+        if rollout_kv_cache_mode(rollout_kv_opt) is not None and use_vllm_opt:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"`training.rollout_kv_cache: {rollout_kv_opt}` applies to Hugging Face "
+                        "GRPO rollouts and cannot combine with `training.use_vllm: true`."
+                    ),
+                    remedy=(
+                        "Set `training.use_vllm: false` to use compressed HF rollout KV cache, "
+                        "or set `training.rollout_kv_cache: none` when generating with vLLM."
+                    ),
+                    facts={"rollout_kv_cache": rollout_kv_opt, "use_vllm": True},
+                )
+            )
+
+        from actuator.adapters.trl.vllm_placement import is_sequential_vllm as _is_seq_vllm_blk
+
+        if _is_seq_vllm_blk(vllm_mode_opt, use_vllm=use_vllm_opt):
+            seq_gpus_opt = opts.get("gpus") or training_cfg.get("gpus")
+            seq_dist_opt = opts.get("distributed") or training_cfg.get("distributed")
+            seq_fsdp_opt = (
+                opts.get("fsdp")
+                or opts.get("fsdp_offload")
+                or training_cfg.get("fsdp")
+                or trainer_args.get("fsdp")
+                or trainer_args.get("fsdp_config")
+            )
+            if (
+                (isinstance(seq_gpus_opt, int) and seq_gpus_opt > 1)
+                or seq_dist_opt in ("ddp", "fsdp", "fsdp2")
+                or seq_fsdp_opt
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sequential_vllm_multi_gpu_unsupported",
+                        block=block,
+                        message=(
+                            "`training.vllm_mode: sequential` is a single-GPU stop-and-swap GRPO "
+                            "mode and cannot combine with multi-GPU FSDP2/DDP."
+                        ),
+                        remedy=(
+                            "Run with `--gpus 1` for `vllm_mode: sequential`, or switch to "
+                            "`training.vllm_mode: async` across multiple GPUs."
+                        ),
+                        facts={"vllm_mode": "sequential", "gpus": seq_gpus_opt},
+                    )
+                )
+            seq_judge_opt = (
+                opts.get("sequential_judge_model")
+                or training_cfg.get("sequential_judge_model")
+            )
+            seq_policy_opt = opts.get("model") or traits.source
+            same_fam_blk, fam_name_blk = _check_sequential_judge_same_family(
+                seq_policy_opt, seq_judge_opt
+            )
+            if same_fam_blk:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sequential_judge_same_family_as_policy",
+                        block=block,
+                        message=(
+                            f"`training.sequential_judge_model` ({seq_judge_opt!r}) shares model "
+                            f"family {fam_name_blk!r} with policy model {seq_policy_opt!r}, "
+                            "risking self-judging reward collapse."
+                        ),
+                        remedy="Choose a non-same-family model for `training.sequential_judge_model`.",
+                        facts={
+                            "policy_model": seq_policy_opt,
+                            "sequential_judge_model": seq_judge_opt,
+                            "family": fam_name_blk,
+                        },
+                    )
+                )
+            optim_blk = opts.get("optim") or training_cfg.get("optim") or trainer_args.get("optim")
+            custom_opt_blk = get_custom_optimizer(optim_blk if isinstance(optim_blk, str) else None)
+            if custom_opt_blk is not None and custom_opt_blk.uses_linear_hooks:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="custom_optim_sequential_vllm_incompatible",
+                        block=block,
+                        message=(
+                            f"`training.optim: {custom_opt_blk.name}` uses linear autograd hooks "
+                            "and cannot combine with `training.vllm_mode: sequential`."
+                        ),
+                        remedy=(
+                            "Use `training.vllm_mode: colocate` with "
+                            "`training.vllm_weight_sharing: shared`, or switch `training.optim` "
+                            "to `adamw_torch`."
+                        ),
+                        facts={"optim": custom_opt_blk.name, "vllm_mode": "sequential"},
+                    )
+                )
+            if _has_sequential_multiturn_env(transform_cfg, opts=opts, trainer_args=trainer_args):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sequential_vllm_multiturn_env_unsupported",
+                        block=block,
+                        message=(
+                            "`training.vllm_mode: sequential` does not support multi-turn "
+                            "`environment_factory`, `harbor:`, `openenv:`, tool-calling, or "
+                            "external harness recipes."
+                        ),
+                        remedy="Use `training.vllm_mode: async` or `training.vllm_mode: colocate`.",
+                        facts={"vllm_mode": "sequential"},
+                    )
+                )
+            if _has_sequential_eval_selection(training_cfg, opts=opts, trainer_args=trainer_args):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sequential_vllm_eval_selection_unsupported",
+                        block=block,
+                        message=(
+                            "`training.vllm_mode: sequential` does not support `select_best`, "
+                            "`early_stop` / `early_stopping_patience`, or `load_best_model_at_end`."
+                        ),
+                        remedy=(
+                            "Remove `select_best` / `early_stop` / `load_best_model_at_end`, or "
+                            "switch to `training.vllm_mode: colocate` or `server`."
+                        ),
+                        facts={"vllm_mode": "sequential"},
+                    )
+                )
+            if _has_sequential_adaptive_entropy(opts, training_cfg, trainer_args):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sequential_vllm_adaptive_entropy_unsupported",
+                        block=block,
+                        message=(
+                            "`training.vllm_mode: sequential` does not support adaptive entropy "
+                            "(`use_adaptive_entropy`)."
+                        ),
+                        remedy=(
+                            "Use fixed `trainer_args.entropy_coef` with `vllm_mode: sequential`, "
+                            "or switch to `training.vllm_mode: colocate` or `server`."
+                        ),
+                        facts={"vllm_mode": "sequential", "use_adaptive_entropy": True},
+                    )
+                )
+            if uses_graft:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sequential_vllm_graft_unsupported",
+                        block=block,
+                        message=(
+                            "`training.vllm_mode: sequential` cannot combine with "
+                            "`training.route_flagged` (GRAFT)."
+                        ),
+                        remedy="Set `training.use_vllm: false` when using GRAFT.",
+                        facts={"vllm_mode": "sequential", "route_flagged": route_flagged},
+                    )
+                )
+            if _is_per_reward_normalization(transform_cfg, opts, training_cfg, trainer_args):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="per_reward_norm_async_unsupported",
+                        block=block,
+                        message=(
+                            "Per-reward normalization (`reward_normalization: per_reward` / "
+                            "`multi_objective_aggregation: normalize_then_sum`) is not supported "
+                            "with `training.vllm_mode: sequential`, which sums rewards before "
+                            "group normalization."
+                        ),
+                        remedy=(
+                            "Use `training.vllm_mode: colocate` or `server` with per-reward "
+                            "normalization, or use `reward_normalization: group`."
+                        ),
+                        facts={"vllm_mode": "sequential", "reward_normalization": "per_reward"},
+                    )
+                )
 
         if traits.artifact_kind == "gguf":
+            if method == "grpo" and _offload_active(offload_layers_opt) and not use_vllm_opt:
+                if _is_per_reward_normalization(transform_cfg, opts, training_cfg, trainer_args):
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="gguf_streamed_grpo_per_reward_unsupported",
+                            block=block,
+                            message=(
+                                "Streamed packed-GGUF GRPO does not support per-reward normalization "
+                                "(`reward_normalization: per_reward` / `gdpo` / "
+                                "`multi_objective_aggregation: normalize_then_sum`) because its "
+                                "off-policy trainer sums raw rewards before group normalization."
+                            ),
+                            remedy=(
+                                "Remove `reward_normalization: per_reward` / `normalize_then_sum` "
+                                "(use `reward_normalization: group`), or use resident packed-GGUF "
+                                "GRPO (`training.offload_layers: none`)."
+                            ),
+                            facts={
+                                "artifact_kind": "gguf",
+                                "method": "grpo",
+                                "reward_normalization": "per_reward",
+                            },
+                        )
+                    )
+                bad_sampling_blk = _streamed_gguf_non_neutral_sampling(
+                    opts, training_cfg, trainer_args
+                )
+                if bad_sampling_blk:
+                    keys_str = ", ".join(f"{k}={v!r}" for k, v in sorted(bad_sampling_blk.items()))
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="gguf_streamed_grpo_sampling_unsupported",
+                            block=block,
+                            message=(
+                                f"Streamed packed-GGUF GRPO does not support non-neutral sampling "
+                                f"controls ({keys_str}) because its llama-server rollout backend "
+                                "enforces temperature-only sampling (`samplers: ['temperature']`) "
+                                "for exact off-policy importance-sampling logprob parity."
+                            ),
+                            remedy=(
+                                "Remove top_k/top_p/min_p/repetition_penalty (or use neutral values: "
+                                "top_k=0, top_p=1.0, min_p=0.0, repetition_penalty=1.0), or use "
+                                "resident packed-GGUF GRPO (`training.offload_layers: none`)."
+                            ),
+                            facts={
+                                "artifact_kind": "gguf",
+                                "method": "grpo",
+                                "sampling": bad_sampling_blk,
+                            },
+                        )
+                    )
+                if rollout_kv_cache_mode(rollout_kv_opt) is not None:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                f"`training.rollout_kv_cache: {rollout_kv_opt}` applies to Hugging Face "
+                                "generate() rollouts and cannot combine with streamed packed-GGUF GRPO "
+                                "(which generates via llama-server --lora stop-and-swap)."
+                            ),
+                            remedy="Set `training.rollout_kv_cache: none` for streamed packed-GGUF GRPO.",
+                            facts={
+                                "artifact_kind": "gguf",
+                                "method": "grpo",
+                                "rollout_kv_cache": rollout_kv_opt,
+                            },
+                        )
+                    )
+                if _has_sequential_multiturn_env(transform_cfg, opts=opts, trainer_args=trainer_args):
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                "Streamed packed-GGUF GRPO does not support multi-turn "
+                                "`environment_factory`, `harbor:`, `openenv:`, tool-calling, or "
+                                "external harness recipes."
+                            ),
+                            remedy=(
+                                "Use resident packed-GGUF GRPO (`offload_layers: none`) or "
+                                "`training.vllm_mode: async` on a 16-bit HF model."
+                            ),
+                            facts={"artifact_kind": "gguf", "method": "grpo", "offload_layers": offload_layers_opt},
+                        )
+                    )
+                if opts.get("probe_scores") is not None:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="gguf_streamed_grpo_probe_scores_unsupported",
+                            block=block,
+                            message=(
+                                "Streamed packed-GGUF GRPO does not support mid-training "
+                                "`probe_scores` callbacks because naive streamed HF generate() "
+                                "is refused during training."
+                            ),
+                            remedy=(
+                                "Remove `probe_scores` (end-of-run `preserve` probe packs are "
+                                "scored automatically via llama-server), or set `offload_layers: none`."
+                            ),
+                            facts={"artifact_kind": "gguf", "method": "grpo", "probe_scores": True},
+                        )
+                    )
+                if _has_sequential_eval_selection(training_cfg, opts=opts, trainer_args=trainer_args):
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                "Streamed packed-GGUF GRPO does not support `select_best`, "
+                                "`early_stop` / `early_stopping_patience`, or `load_best_model_at_end`."
+                            ),
+                            remedy="Remove `select_best` / `early_stop` / `load_best_model_at_end`.",
+                            facts={"artifact_kind": "gguf", "method": "grpo"},
+                        )
+                    )
+                if _has_sequential_adaptive_entropy(opts, training_cfg, trainer_args):
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                "Streamed packed-GGUF GRPO does not support adaptive entropy "
+                                "(`use_adaptive_entropy`)."
+                            ),
+                            remedy="Use fixed `trainer_args.entropy_coef`.",
+                            facts={"artifact_kind": "gguf", "method": "grpo", "use_adaptive_entropy": True},
+                        )
+                    )
+                if uses_graft:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                "Streamed packed-GGUF GRPO cannot combine with "
+                                "`training.route_flagged` (GRAFT)."
+                            ),
+                            remedy="Remove `training.route_flagged` or set `training.offload_layers: none`.",
+                            facts={"artifact_kind": "gguf", "method": "grpo", "route_flagged": route_flagged},
+                        )
+                    )
+            if use_vllm_opt:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "vLLM rollout generation (`training.use_vllm: true`) cannot combine with "
+                            "a packed GGUF base model because vLLM cannot sync packed GGUF training weights."
+                        ),
+                        remedy=(
+                            "Set `training.use_vllm: false` (and omit `training.vllm_mode`), or train "
+                            "a 16-bit Hugging Face model when using vLLM."
+                        ),
+                        facts={"artifact_kind": "gguf", "use_vllm": True},
+                    )
+                )
+            if (
+                trainer_args.get("cast_lm_head_to_fp32") is True
+                or opts.get("cast_lm_head_to_fp32") is True
+                or training_cfg.get("cast_lm_head_to_fp32") is True
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`trainer_args.cast_lm_head_to_fp32: true` cannot combine with a "
+                            "packed GGUF output head because TRL replaces `ActuatorGGUFOutputHead` "
+                            "with dense FP32 linear projection over packed bytes."
+                        ),
+                        remedy=(
+                            "Remove `trainer_args.cast_lm_head_to_fp32` (packed-GGUF chunked loss "
+                            "already computes logits and log-probs in FP32)."
+                        ),
+                        facts={"artifact_kind": "gguf", "cast_lm_head_to_fp32": True},
+                    )
+                )
+            if (
+                traits.has_processor
+                or _schema_bool(opts.get("is_vlm"))
+                or _schema_bool(opts.get("has_vision_processor"))
+                or _has_vision_dataset(transform_cfg, opts=opts)
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="images_unsupported",
+                        block=block,
+                        message=(
+                            "Packed GGUF training is text-only and cannot train a vision-language "
+                            "model (VLM) or image dataset."
+                        ),
+                        remedy=(
+                            "Train vision tasks on a 16-bit Hugging Face VLM checkpoint (optionally "
+                            "with 4-bit QLoRA via `quantization: nf4`), or use a text-only model and "
+                            "dataset with packed GGUF."
+                        ),
+                        facts={"artifact_kind": "gguf", "vision": True},
+                    )
+                )
             if not uses_lora:
                 issues.append(
                     CompatIssue(
@@ -3222,6 +4268,76 @@ def validate_block(
                     block=block,
                     message=sf.message,
                     remedy=sf.remedy,
+                )
+            )
+
+    elif block == "soft_prompt_compose":
+        from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+        exp_nested = opts.get("export") if isinstance(opts.get("export"), Mapping) else {}
+        tr_nested = opts.get("training") if isinstance(opts.get("training"), Mapping) else {}
+        has_ollama = bool(opts.get("ollama") or exp_nested.get("ollama"))
+        bad_sp_targets = unsupported_cartridge_export_targets(
+            opts.get("format"),
+            opts.get("export_format"),
+            opts.get("export_mode"),
+            opts.get("target"),
+            opts.get("serving_target"),
+            exp_nested.get("format"),
+            exp_nested.get("export_format"),
+            exp_nested.get("export_mode"),
+            ollama=has_ollama,
+        )
+        if bad_sp_targets:
+            bad_lbl = bad_sp_targets[0]
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="cartridge_unsupported_target",
+                    block=block,
+                    message=(
+                        f"`soft_prompt_compose` does not support export/serving target {bad_lbl!r}; "
+                        "composed CSPD soft prompts support Hugging Face inputs_embeds serving only."
+                    ),
+                    remedy=(
+                        "Serve the composed `cartridge_bundle` via Hugging Face `inputs_embeds` "
+                        "(`actuator.load_cartridge(out_dir)`), and drop unsupported export targets."
+                    ),
+                    facts={"block": "soft_prompt_compose", "target": bad_lbl, "targets": bad_sp_targets},
+                )
+            )
+        if bool(
+            opts.get("use_vllm")
+            or opts.get("vllm_mode")
+            or tr_nested.get("use_vllm")
+            or tr_nested.get("vllm_mode")
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="cartridge_vllm_unsupported",
+                    block=block,
+                    message=(
+                        "`soft_prompt_compose` does not support vLLM serving or rollouts; "
+                        "composed CSPD soft prompts support Hugging Face inputs_embeds serving only."
+                    ),
+                    remedy="Set `training.use_vllm: false` and omit `training.vllm_mode`.",
+                    facts={"block": "soft_prompt_compose", "use_vllm": True},
+                )
+            )
+        eng_sp = str(opts.get("engine") or tr_nested.get("engine") or "").strip().lower()
+        if eng_sp == "mlx":
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="cartridge_mlx_unsupported",
+                    block=block,
+                    message=(
+                        "`soft_prompt_compose` does not support `engine: mlx`; "
+                        "composed CSPD soft prompts serve via PyTorch / Hugging Face inputs_embeds."
+                    ),
+                    remedy="Use `engine: actuator` or `trl` (or omit `engine`).",
+                    facts={"block": "soft_prompt_compose", "engine": "mlx"},
                 )
             )
 
@@ -5233,7 +6349,7 @@ def validate_sequence(
 validate_pipeline = validate_sequence
 
 # ---------------------------------------------------------------------------
-# 8-stage recipe & GGUF structural compatibility validator
+# 7-stage recipe & GGUF structural compatibility validator
 # ---------------------------------------------------------------------------
 
 CompatibilityState = Literal["compatible", "ordered", "degraded", "incompatible"]
@@ -5244,20 +6360,19 @@ CANONICAL_STAGE_ORDER: tuple[str, ...] = (
     "merge_adapter",
     "pre_ptq_structural",
     "quantize_and_package",
-    "post_quant_patch",
     "draft_head",
     "verify",
 )
-"""Exact 8-stage order for composing model-transformation blocks."""
+"""Exact 7-stage order for composing model-transformation blocks."""
 
 STAGE_DESCRIPTIONS: dict[str, str] = {
     "train": (
         "Fine-tune, RL, safe SFT, circuit breaker, or QAT "
-        "(optional hooks: zclip, fused KL, A-GEM, safety anchor, rubric replay)"
+        "(optional hooks: zclip, fused KL, A-GEM, safety anchor)"
     ),
     "surgery_or_condition": (
-        "KL circuit conditioning followed by directional surgery, over-refusal "
-        "calibration, or steer bake plus optional post-surgery healing"
+        "Directional surgery, over-refusal calibration, or steer bake plus optional "
+        "post-surgery healing"
     ),
     "merge_adapter": "Merge a LoRA adapter onto its 16-bit base checkpoint",
     "pre_ptq_structural": (
@@ -5268,10 +6383,6 @@ STAGE_DESCRIPTIONS: dict[str, str] = {
     "quantize_and_package": (
         "Post-training quantization (GGUF, vLLM, TorchAO, or MLX) and KV-cache "
         "calibration, followed by Rule-P BPE vocabulary trimming"
-    ),
-    "post_quant_patch": (
-        "In-place +0 B GGUF zero_rows or on-grid level patching gated by "
-        "four-control anti-placebo verification"
     ),
     "draft_head": (
         "Speculative draft-head training (EAGLE-3 or MTP) against the final "
@@ -5454,6 +6565,51 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Frozen-backbone cost-quality model router MLP specialist with exact upper-envelope lambda sweep.",
     ),
+    "cartridge": _spec(
+        "cartridge",
+        "train",
+        "1",
+        "hf_16bit",
+        "cartridge_bundle (HF inputs_embeds only)",
+        True,
+        "Frozen-backbone soft-prompt cartridge (context Top-K KL or CSPD RL expert; HF inputs_embeds serving only).",
+    ),
+    "soft_prompt_compose": _spec(
+        "soft_prompt_compose",
+        "merge_adapter",
+        "3",
+        "cartridge_bundle",
+        "cartridge_bundle (HF inputs_embeds only)",
+        True,
+        "Zero-torch CSPD concatenation [P_1; ...; P_N] of compatible soft-prompt cartridge bundles (HF inputs_embeds serving only).",
+    ),
+    "reward_head": _spec(
+        "reward_head",
+        "train",
+        "1",
+        "hf_16bit",
+        "specialist_bundle",
+        True,
+        "Frozen-backbone scalar Linear(H, 1) mixed Bradley-Terry + pointwise BCE reward specialist.",
+    ),
+    "forge": _spec(
+        "forge",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Generational recursive self-improvement (RSI) Forge orchestrator with disjoint confirmation gates and rollback.",
+    ),
+    "kernel_opt": _spec(
+        "kernel_opt",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "hf_or_adapter",
+        True,
+        "Custom GPU kernel profiling, roofline calibration, 5-stage anti-cheat verification, and serving-kit synthesis.",
+    ),
     "distill": _spec(
         "distill",
         "train",
@@ -5544,25 +6700,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Interleaved safety-boundary KL retain anchor during SFT.",
     ),
-    "rubric_replay": _spec(
-        "rubric_replay",
-        "train",
-        "1",
-        "training_loop",
-        "training_loop",
-        True,
-        "Rubric-driven prioritized replay curriculum hook during RL training.",
-    ),
-    # Stage 2: surgery_or_condition (2a conditioning -> 2b surgery/steer -> 2c heal)
-    "kl_condition": _spec(
-        "kl_condition",
-        "surgery_or_condition",
-        "2a",
-        "hf_16bit",
-        "hf_16bit",
-        True,
-        "Low-rank KL circuit conditioning to concentrate task activity before extraction.",
-    ),
+    # Stage 2: surgery_or_condition (2b surgery/steer -> 2c heal)
     "abliterate": _spec(
         "abliterate",
         "surgery_or_condition",
@@ -5764,31 +6902,21 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Rule-P BPE vocabulary trimming via byte-for-byte quantized row copy (drops unused vocab entries).",
     ),
-    # Stage 6: post_quant_patch
-    "patch_zero_rows": _spec(
-        "patch_zero_rows",
-        "post_quant_patch",
-        "6",
-        "gguf_quantized",
-        "gguf_quantized",
-        True,
-        "In-place +0 B GGUF zero_rows or on-grid level patching with 4-control gate.",
-    ),
-    # Stage 7: draft_head
+    # Stage 6: draft_head
     "draft_head": _spec(
         "draft_head",
         "draft_head",
-        "7",
+        "6",
         "any_artifact",
         "draft_head",
         True,
         "Speculative draft-head training (EAGLE-3 or MTP) against frozen final weights.",
     ),
-    # Stage 8: verify
+    # Stage 7: verify
     "verify": _spec(
         "verify",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5797,7 +6925,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
     "eval_verdict": _spec(
         "eval_verdict",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5806,7 +6934,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
     "eval_diff": _spec(
         "eval_diff",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5815,7 +6943,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
     "eval_safety": _spec(
         "eval_safety",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5824,7 +6952,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
     "eval_science": _spec(
         "eval_science",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5833,7 +6961,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
     "eval_quantized": _spec(
         "eval_quantized",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5842,7 +6970,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
     "eval_agent": _spec(
         "eval_agent",
         "verify",
-        "8",
+        "7",
         "any_artifact",
         "receipt",
         True,
@@ -5858,10 +6986,6 @@ _BLOCK_ALIASES: dict[str, str] = {
     "recovery-qat": "recovery_qat",
     "fused-kl": "fused_kl",
     "safety-anchor": "safety_anchor",
-    "rubric-replay": "rubric_replay",
-    "condition": "kl_condition",
-    "conditioning": "kl_condition",
-    "kl-condition": "kl_condition",
     "surgery": "abliterate",
     "steer": "steer_live",
     "steer-live": "steer_live",
@@ -5889,8 +7013,6 @@ _BLOCK_ALIASES: dict[str, str] = {
     "vocab_trim": "trim_vocab",
     "vocab-trim": "trim_vocab",
     "trim-vocab": "trim_vocab",
-    "patch": "patch_zero_rows",
-    "patch-zero-rows": "patch_zero_rows",
     "draft-head": "draft_head",
     "verdict": "eval_verdict",
     "diff": "eval_diff",
@@ -5902,7 +7024,6 @@ _BLOCK_ALIASES: dict[str, str] = {
 
 _SUB_STAGE_RANK: dict[str, int] = {
     "1": 0,
-    "2a": 0,
     "2b": 1,
     "2c": 2,
     "3": 0,
@@ -5913,7 +7034,6 @@ _SUB_STAGE_RANK: dict[str, int] = {
     "5b": 1,
     "6": 0,
     "7": 0,
-    "8": 0,
 }
 
 # Within sub-stage 4a, convert precedes rotate; within 4c, MoE expert pruning precedes MLP slicing.
@@ -6376,51 +7496,6 @@ def _check_vocab_trim(
         )
 
 
-def _check_patch_zero_rows(
-    traits: Mapping[str, Any],
-    *,
-    findings: list[CompatibilityFinding],
-) -> None:
-    if traits.get("gated_mlp") is False:
-        findings.append(
-            CompatibilityFinding(
-                state="incompatible",
-                blocks=("patch_zero_rows",),
-                code="patch_requires_gated_mlp",
-                message=(
-                    "+0 B GGUF zero_rows patching requires a gated MLP architecture "
-                    "(such as SwiGLU or GeGLU)."
-                ),
-                remedy="Omit zero_rows patching on non-gated MLP models.",
-            )
-        )
-    n_embd = traits.get("n_embd", traits.get("hidden_size"))
-    block_size = traits.get("quant_block_size", traits.get("block_size"))
-    if (
-        isinstance(n_embd, int)
-        and isinstance(block_size, int)
-        and not isinstance(n_embd, bool)
-        and not isinstance(block_size, bool)
-        and block_size > 0
-        and n_embd % block_size != 0
-    ):
-        findings.append(
-            CompatibilityFinding(
-                state="incompatible",
-                blocks=("patch_zero_rows",),
-                code="patch_unaligned_block_size",
-                message=(
-                    f"+0 B GGUF zero_rows patching requires hidden dimension n_embd ({n_embd}) "
-                    f"to be divisible by the quantization block size ({block_size})."
-                ),
-                remedy=(
-                    "Choose a quantization grid whose block size divides n_embd, "
-                    "or omit zero_rows patching."
-                ),
-            )
-        )
-
-
 def _check_chain_ordering(
     known_blocks: Sequence[str],
     canonical: tuple[str, ...],
@@ -6439,23 +7514,6 @@ def _check_chain_ordering(
         return first in pos and second in pos and max(pos[first]) > min(pos[second])
 
     # Specific high-signal ordering diagnostics
-    if _appears_after("kl_condition", "abliterate") or _appears_after("kl_condition", "overrefusal") or _appears_after("kl_condition", "steer_bake"):
-        specific_hit = True
-        findings.append(
-            CompatibilityFinding(
-                state="ordered",
-                blocks=("kl_condition", "abliterate"),
-                code="condition_before_surgery",
-                message=(
-                    "KL circuit conditioning must precede directional surgery so "
-                    "conditioning updates do not overwrite orthogonalized directions."
-                ),
-                remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
-                stage_order=canonical,
-                enforced_blocking=True,
-            )
-        )
-
     for surg in sorted(_SURGERY_BLOCKS):
         if _appears_after(surg, "heal"):
             specific_hit = True
@@ -6488,7 +7546,7 @@ def _check_chain_ordering(
                     )
                 )
 
-    for target in ("rotate", "imatrix", "gguf_convert", "prune_experts", "slice_mlp", "drop_subblocks", *sorted(_PTQ_BLOCKS), "trim_vocab", "patch_zero_rows", "draft_head"):
+    for target in ("rotate", "imatrix", "gguf_convert", "prune_experts", "slice_mlp", "drop_subblocks", *sorted(_PTQ_BLOCKS), "trim_vocab", "draft_head"):
         if _appears_after("convert", target):
             specific_hit = True
             findings.append(
@@ -6562,25 +7620,6 @@ def _check_chain_ordering(
             )
             break
 
-    for pre_patch in (*sorted(_PTQ_BLOCKS), "trim_vocab"):
-        if _appears_after(pre_patch, "patch_zero_rows"):
-            specific_hit = True
-            findings.append(
-                CompatibilityFinding(
-                    state="ordered",
-                    blocks=(pre_patch, "patch_zero_rows"),
-                    code="patch_after_quantization",
-                    message=(
-                        f"+0 B GGUF zero_rows patching must run after {pre_patch} on the "
-                        "quantized GGUF artifact."
-                    ),
-                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
-                    stage_order=canonical,
-                    enforced_blocking=True,
-                )
-            )
-            break
-
     if "draft_head" in pos:
         earliest_draft = min(pos["draft_head"])
         later_mutators = [
@@ -6615,7 +7654,7 @@ def _check_chain_ordering(
                 code="out_of_order",
                 message=(
                     f"Requested block order ({' -> '.join(known_blocks)}) violates the "
-                    f"canonical 8-stage pipeline order ({' -> '.join(canonical)})."
+                    f"canonical pipeline stage order ({' -> '.join(canonical)})."
                 ),
                 remedy=f"Reorder blocks to: {' -> '.join(canonical)}.",
                 stage_order=canonical,
@@ -6719,11 +7758,11 @@ def validate_transform_chain(
                 )
             )
 
-    # 4. Directional surgery / conditioning / conversion / rotation / structural pre-PTQ cuts on pre-quantized input
+    # 4. Directional surgery / conversion / rotation / structural pre-PTQ cuts on pre-quantized input
     is_quantized_input = bool(ctx.get("is_quantized_input") or traits.get("is_quantized"))
     if is_quantized_input:
         for blk in sorted(
-            block_set & (_SURGERY_BLOCKS | {"kl_condition", "convert", "rotate", "prune_experts", "slice_mlp"})
+            block_set & (_SURGERY_BLOCKS | {"convert", "rotate", "prune_experts", "slice_mlp"})
         ):
             findings.append(
                 CompatibilityFinding(
@@ -6849,20 +7888,6 @@ def validate_transform_chain(
         _check_drop_subblocks(allow_custom_runtime=allow_custom_runtime, findings=findings)
     if "trim_vocab" in block_set:
         _check_vocab_trim(traits, findings=findings)
-    if "patch_zero_rows" in block_set:
-        _check_patch_zero_rows(traits, findings=findings)
-        if not is_quantized_input and not (block_set & {"quantize_gguf", "dynamic_gguf"}):
-            findings.append(
-                CompatibilityFinding(
-                    state="ordered",
-                    blocks=("patch_zero_rows",),
-                    code="patch_requires_quantized_gguf",
-                    message="+0 B GGUF zero_rows patching requires a quantized GGUF input or preceding GGUF quantization stage.",
-                    remedy="Run GGUF quantization (Stage 5a) before applying zero_rows patching (Stage 6).",
-                    stage_order=canonical,
-                    enforced_blocking=True,
-                )
-            )
 
     # 10. Hardware-specific checks
     if "quantize_mlx" in block_set and host is not None and host not in _APPLE_HOSTS:
@@ -6959,6 +7984,671 @@ def _as_mapping(obj: Any) -> dict[str, Any]:
     return {k: getattr(obj, k) for k in dir(obj) if not k.startswith("_")}
 
 
+@dataclass(frozen=True)
+class _SharedVllmOptimFinding:
+    """Normalized finding shared between ``validate_recipe_compatibility`` and
+    ``check_recipe_compatibility`` so both validators stay strictly in sync."""
+
+    rule_id: str
+    blocks: tuple[str, ...]
+    block_a: str
+    block_b: str
+    state: CompatState
+    message: str
+    remedy: str | None = None
+    plain: str = ""
+    remedies: tuple[Mapping[str, Any], ...] = ()
+    blocks_run: bool = False
+    auto_action: str | None = None
+    changes_run: bool = False
+
+
+_HYBRID_MODEL_TYPE_TOKENS: frozenset[str] = frozenset(
+    {
+        "bamba",
+        "falcon_h1",
+        "falcon_mamba",
+        "granite_hybrid",
+        "granitemoehybrid",
+        "jamba",
+        "lfm2",
+        "mamba",
+        "mamba2",
+        "minimax",
+        "nemotron_h",
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_next",
+        "recurrent_gemma",
+        "rwkv",
+        "zamba",
+        "zamba2",
+    }
+)
+
+
+def _is_hybrid_traits(traits: Mapping[str, Any]) -> bool:
+    if not traits:
+        return False
+    if traits.get("is_hybrid") is True or traits.get("non_interval_hybrid") is True:
+        return True
+    model_type = str(traits.get("model_type") or "").strip().lower()
+    if model_type in _HYBRID_MODEL_TYPE_TOKENS:
+        return True
+    layer_types = traits.get("layer_types")
+    if isinstance(layer_types, Sequence) and not isinstance(layer_types, (str, bytes)):
+        for lt in layer_types:
+            low = str(lt).strip().lower()
+            if any(
+                tok in low
+                for tok in ("linear", "mamba", "ssm", "conv", "gdn", "delta", "recurrent", "rwkv")
+            ):
+                return True
+    return False
+
+
+def _normalize_sharing_value(raw: Any) -> str | None:
+    if raw is None or raw is False:
+        return "none" if raw is False else None
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("none", "off"):
+            return "none"
+        if low in ("auto", "shared", "sleep"):
+            return low
+    return None
+
+
+def _collect_vllm_sharing_and_custom_optim_findings(
+    *,
+    kind: str,
+    distill_on_policy: bool,
+    has_harness: bool,
+    engine: str | None,
+    raw_use_vllm: Any,
+    vllm_mode: str | None,
+    vllm_weight_sharing: str | None,
+    optim: str | None,
+    lora_present: bool,
+    quantization: str | None,
+    is_gguf: bool,
+    experts_in_4bit: bool,
+    dtype: str,
+    device: str | None,
+    effective_host: str | None,
+    cc: tuple[int, int] | None,
+    gpus: int,
+    fsdp_enabled: bool,
+    deepspeed_enabled: bool,
+    offload_layers_on: bool,
+    activation_offloading: bool,
+    route_flagged: bool,
+    qat_scheme: Any,
+    fp8_training: Any,
+    engram_offload: Any = None,
+    chat_template: Any = None,
+    expandable_segments: bool,
+    compile_layers_on: bool,
+    use_liger_kernel: bool,
+    cast_lm_head_to_fp32: bool,
+    vllm_enable_sleep_mode: bool,
+    grpo_beta: float,
+    precompute_ref_log_probs: bool,
+    control_enabled: bool,
+    project_conflicts: bool,
+    kl_coef: float,
+    adaptive_kl: Any,
+    safety_anchor: bool,
+    is_vlm: bool,
+    is_moe: bool,
+    is_hybrid: bool,
+) -> list[_SharedVllmOptimFinding]:
+    """Evaluate all colocated vLLM weight-sharing and custom-optimizer compatibility rules."""
+    out: list[_SharedVllmOptimFinding] = []
+    sharing = _normalize_sharing_value(vllm_weight_sharing)
+    custom_opt = get_custom_optimizer(optim)
+
+    # Rule 1: vllm_weight_sharing: shared|sleep scope check.
+    from actuator.adapters.trl.vllm_placement import is_non_colocated_vllm
+
+    if sharing in ("shared", "sleep"):
+        scope_reasons: list[str] = []
+        if raw_use_vllm is False:
+            scope_reasons.append("training.use_vllm is false")
+        if is_non_colocated_vllm(vllm_mode, use_vllm=True):
+            scope_reasons.append(f"training.vllm_mode is {vllm_mode!r}")
+        if kind not in ("grpo", "distill", "sdpo"):
+            scope_reasons.append(f"transform.kind is {kind!r}")
+        elif kind == "distill" and not distill_on_policy:
+            scope_reasons.append("distill is off-policy (training.distill_on_policy is false)")
+        if has_harness:
+            scope_reasons.append("transform.harness uses managed HTTP vLLM servers")
+        if scope_reasons:
+            out.append(
+                _SharedVllmOptimFinding(
+                    rule_id="vllm_weight_sharing_scope_incompatible",
+                    blocks=("vllm_weight_sharing", kind),
+                    block_a=f"vllm_weight_sharing:{sharing}",
+                    block_b=f"transform:{kind}",
+                    state="incompatible",
+                    message=(
+                        f"training.vllm_weight_sharing: {sharing} applies only to single-GPU "
+                        f"colocated GRPO, SDPO, and on-policy distillation ({'; '.join(scope_reasons)})."
+                    ),
+                    remedy=(
+                        "Set training.vllm_weight_sharing: none, or use single-GPU colocated "
+                        "GRPO / SDPO / on-policy distill with training.use_vllm: true."
+                    ),
+                    plain=(
+                        "Single-GPU vLLM weight sharing only applies to single-GPU colocated "
+                        "GRPO, SDPO, or on-policy distillation. Turn it off for this run."
+                    ),
+                    remedies=(
+                        {
+                            "set": {"vllm_weight_sharing": "none"},
+                            "label": "Turn off vLLM weight sharing",
+                        },
+                    ),
+                    blocks_run=True,
+                )
+            )
+
+    # Rule 2: vllm_weight_sharing: shared eligibility check.
+    if sharing == "shared":
+        shared_reasons: list[str] = []
+        if gpus > 1 or fsdp_enabled:
+            shared_reasons.append(
+                f"multi-GPU / FSDP ({gpus} GPUs)" if gpus > 1 else "FSDP is enabled"
+            )
+        if engine in ("mlx", "unsloth"):
+            shared_reasons.append(f"training.engine is {engine!r}")
+        if quantization in ("nf4", "affine4"):
+            shared_reasons.append(f"quantization is {quantization!r}")
+        if is_gguf:
+            shared_reasons.append("packed GGUF base weights")
+        if experts_in_4bit:
+            shared_reasons.append("training.experts_in_4bit is true")
+        if lora_present:
+            shared_reasons.append("lora adapter is enabled")
+        if is_vlm:
+            shared_reasons.append("vision-language (VLM) architecture")
+        if is_moe:
+            shared_reasons.append("mixture-of-experts (MoE) architecture")
+        if is_hybrid:
+            shared_reasons.append("hybrid / linear-attention architecture")
+        if dtype == "float32":
+            shared_reasons.append("training.dtype is float32")
+        elif not dtype and custom_opt is None:
+            shared_reasons.append(
+                "training.dtype is unset on stock full-weight training (loads FP32; set training.dtype: bfloat16 or float16)"
+            )
+        if cast_lm_head_to_fp32:
+            shared_reasons.append("trainer_args.cast_lm_head_to_fp32 is true")
+        if vllm_enable_sleep_mode:
+            shared_reasons.append("trainer_args.vllm_enable_sleep_mode is true")
+        engram_active = (
+            engram_offload is not None
+            and engram_offload is not False
+            and str(engram_offload).strip().lower() not in ("", "none", "off")
+        )
+        chat_template_active = isinstance(chat_template, str) and bool(chat_template.strip())
+        if engram_active:
+            shared_reasons.append(
+                f"training.engram_offload ({engram_offload!r}) offloads embedding tables after load"
+            )
+        if chat_template_active:
+            shared_reasons.append(
+                f"training.chat_template ({chat_template!r}) resizes embeddings after load"
+            )
+        if qat_scheme:
+            shared_reasons.append(
+                f"training.qat_scheme ({qat_scheme!r}) wraps linear layers after load"
+            )
+        if fp8_training:
+            shared_reasons.append(
+                f"training.fp8_training ({fp8_training!r}) swaps linear modules after load"
+            )
+        if shared_reasons:
+            can_sleep = (
+                gpus <= 1
+                and not fsdp_enabled
+                and engine not in ("mlx", "unsloth")
+                and not is_gguf
+            )
+            remedy_list: tuple[Mapping[str, Any], ...] = (
+                (
+                    {"set": {"vllm_weight_sharing": "sleep"}, "label": "Switch to sleep mode"},
+                    {"set": {"vllm_weight_sharing": "none"}, "label": "Turn off weight sharing"},
+                )
+                if can_sleep
+                else (
+                    {"set": {"vllm_weight_sharing": "none"}, "label": "Turn off weight sharing"},
+                )
+            )
+            out.append(
+                _SharedVllmOptimFinding(
+                    rule_id="vllm_weight_sharing_shared_incompatible",
+                    blocks=("vllm_weight_sharing", "train"),
+                    block_a="vllm_weight_sharing:shared",
+                    block_b="model_or_training",
+                    state="incompatible",
+                    message=(
+                        "training.vllm_weight_sharing: shared requires a single-GPU full-weight "
+                        "dense BF16/FP16 text-only causal LM on actuator or trl "
+                        f"({'; '.join(shared_reasons)})."
+                    ),
+                    remedy=(
+                        "Use training.vllm_weight_sharing: sleep (or auto) for LoRA, 4-bit, "
+                        "or non-dense architectures, or drop the conflicting setting."
+                    ),
+                    plain=(
+                        "Zero-copy vLLM weight sharing works on single-GPU full-weight dense "
+                        "text models in 16-bit precision. Switch to sleep mode or turn it off."
+                    ),
+                    remedies=remedy_list,
+                    blocks_run=True,
+                )
+            )
+
+    # Rule 3: vllm_weight_sharing: sleep + expandable_segments -> ordered auto-disable.
+    if sharing == "sleep" and expandable_segments:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="vllm_weight_sharing_sleep_disables_expandable_segments",
+                blocks=("vllm_weight_sharing", "expandable_segments"),
+                block_a="vllm_weight_sharing:sleep",
+                block_b="expandable_segments:true",
+                state="ordered",
+                message=(
+                    "training.vllm_weight_sharing: sleep conflicts with CUDA expandable_segments "
+                    "(vLLM CuMemAllocator); Actuator automatically disables expandable_segments "
+                    "before CUDA initialization."
+                ),
+                remedy="Leave training.expandable_segments unset or false when using sleep mode.",
+                plain=(
+                    "Sleep mode for fast rollouts conflicts with expandable GPU memory segments, "
+                    "so Actuator turns expandable segments off automatically for this run."
+                ),
+                remedies=(
+                    {"set": {"expandable_segments": False}, "label": "Disable expandable segments"},
+                ),
+                blocks_run=False,
+                auto_action="disable_expandable_segments",
+                changes_run=True,
+            )
+        )
+
+    if custom_opt is None:
+        return out
+
+    opt_name = custom_opt.name
+
+    # Rule 4: custom_opt vs LoRA, quantization, GGUF, dtype, non-CUDA / SM < 8.0 / engine.
+    hw_weight_reasons: list[str] = []
+    if custom_opt.requires_full_weights and lora_present:
+        hw_weight_reasons.append("lora adapter is enabled (requires full-weight training)")
+    if quantization in ("nf4", "affine4"):
+        hw_weight_reasons.append(f"quantization: {quantization} is set")
+    if is_gguf:
+        hw_weight_reasons.append("packed GGUF base weights are not full BF16")
+    if experts_in_4bit:
+        hw_weight_reasons.append("training.experts_in_4bit is true")
+    if custom_opt.requires_bf16_weights and dtype in ("float32", "float16"):
+        hw_weight_reasons.append(f"training.dtype is {dtype!r} (requires bfloat16)")
+    if engine in ("mlx", "unsloth"):
+        hw_weight_reasons.append(f"training.engine is {engine!r} (requires actuator or trl)")
+    if custom_opt.cuda_only and (
+        effective_host in ("cpu", "mps", "apple", "apple_silicon", "rocm")
+        or device in ("cpu", "mps")
+    ):
+        target_label = device or effective_host or "non-CUDA"
+        hw_weight_reasons.append(f"target hardware is {target_label!r} (CUDA-only)")
+    if cc is not None and cc < custom_opt.min_compute_capability:
+        min_maj, min_min = custom_opt.min_compute_capability
+        hw_weight_reasons.append(
+            f"GPU compute capability {cc[0]}.{cc[1]} is below required {min_maj}.{min_min} (native BF16)"
+        )
+    if hw_weight_reasons:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_weights_or_hardware_incompatible",
+                blocks=(opt_name, "train"),
+                block_a=f"optim:{opt_name}",
+                block_b="weights_or_hardware",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} is a CUDA BF16 (compute capability >= 8.0) "
+                    f"full-weight optimizer ({'; '.join(hw_weight_reasons)})."
+                ),
+                remedy=(
+                    "Train full weights in bfloat16 on an NVIDIA Ampere or newer GPU with "
+                    "training.engine: actuator or trl, or switch training.optim to adamw_torch."
+                ),
+                plain=(
+                    f"The {opt_name} optimizer trains full 16-bit weights on modern NVIDIA GPUs "
+                    "without LoRA or 4-bit quantization. Switch back to the standard optimizer "
+                    "or remove LoRA/quantization."
+                ),
+                remedies=(
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 5: custom_opt vs multi-GPU, FSDP2, DeepSpeed, offload_layers, activation_offloading.
+    dist_reasons: list[str] = []
+    if (not custom_opt.fsdp2_safe) and (gpus > 1 or fsdp_enabled):
+        if fsdp_enabled:
+            dist_reasons.append("FSDP2 sharding is enabled")
+        if gpus > 1:
+            dist_reasons.append(f"--gpus {gpus} multi-GPU training is requested")
+    if deepspeed_enabled:
+        dist_reasons.append("DeepSpeed is enabled")
+    if offload_layers_on:
+        dist_reasons.append("training.offload_layers layer streaming is active")
+    if activation_offloading:
+        dist_reasons.append("training.activation_offloading is true")
+    if dist_reasons:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_distributed_or_offload_incompatible",
+                blocks=(opt_name, "distributed"),
+                block_a=f"optim:{opt_name}",
+                block_b="distributed_or_offload",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} runs on a single CUDA GPU without FSDP2, "
+                    f"DeepSpeed, layer streaming, or activation offloading ({'; '.join(dist_reasons)})."
+                ),
+                remedy=(
+                    "Run with --gpus 1 and disable FSDP2/DeepSpeed/offload_layers/activation_offloading, "
+                    "or switch training.optim to adamw_torch for multi-GPU FSDP2."
+                ),
+                plain=(
+                    f"The {opt_name} optimizer runs on one GPU without layer streaming or CPU "
+                    "offloading. Train on one GPU or switch to the standard optimizer."
+                ),
+                remedies=(
+                    {"set": {"gpus": 1}, "label": "Train on one GPU"},
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 5b: custom_opt with linear autograd hooks vs vllm_mode: sequential.
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm as _is_seq_vllm_opt
+
+    if custom_opt.uses_linear_hooks and _is_seq_vllm_opt(
+        vllm_mode, use_vllm=(raw_use_vllm is not False)
+    ):
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_sequential_vllm_incompatible",
+                blocks=(opt_name, "vllm_mode:sequential"),
+                block_a=f"optim:{opt_name}",
+                block_b="vllm_mode:sequential",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} uses linear autograd hooks and cannot combine "
+                    "with training.vllm_mode: sequential."
+                ),
+                remedy=(
+                    "Use training.vllm_mode: colocate with training.vllm_weight_sharing: shared "
+                    f"for {opt_name}, or switch training.optim to adamw_torch."
+                ),
+                plain=(
+                    f"The {opt_name} optimizer cannot combine with sequential stop-and-swap vLLM. "
+                    "Use colocated shared-weight vLLM or switch back to the standard optimizer."
+                ),
+                remedies=(
+                    {
+                        "set": {"vllm_mode": "colocate", "vllm_weight_sharing": "shared"},
+                        "label": "Use colocated shared-weight vLLM",
+                    },
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 6: custom_opt vs mutually exclusive wrappers and adapter-dependent control hooks.
+    wrapper_reasons: list[str] = []
+    if route_flagged:
+        wrapper_reasons.append("training.route_flagged (GRAFT) uses its own SplitMomentAdamW optimizer")
+    if qat_scheme:
+        wrapper_reasons.append(f"training.qat_scheme ({qat_scheme!r}) wraps linear layers")
+    if fp8_training:
+        wrapper_reasons.append(f"training.fp8_training ({fp8_training!r}) swaps linear modules")
+    if project_conflicts:
+        wrapper_reasons.append("control.preserve.project_conflicts (A-GEM) requires dense parameter grads")
+    if control_enabled:
+        if safety_anchor:
+            wrapper_reasons.append("control.preserve.safety_anchor requires LoRA adapter toggling")
+        if (kl_coef > 0.0 or bool(adaptive_kl)) and kind != "grpo":
+            wrapper_reasons.append(
+                "control.preserve KL / adaptive_kl uses LoRA adapter toggling on non-ref methods"
+            )
+    if wrapper_reasons:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_wrapper_or_control_incompatible",
+                blocks=(opt_name, "wrappers"),
+                block_a=f"optim:{opt_name}",
+                block_b="wrappers_or_control",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} cannot combine with mutually exclusive linear "
+                    f"wrappers or adapter-toggling control hooks ({'; '.join(wrapper_reasons)})."
+                ),
+                remedy=(
+                    "Disable route_flagged, qat_scheme, fp8_training, A-GEM, and non-ref "
+                    "control.preserve hooks, or switch training.optim to adamw_torch."
+                ),
+                plain=(
+                    f"The {opt_name} optimizer cannot combine with GRAFT, QAT, FP8, A-GEM, or "
+                    "adapter-based forgetting hooks. Turn those off or use the standard optimizer."
+                ),
+                remedies=(
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 7: custom_opt unsupported transform.kind.
+    if kind not in custom_opt.supported_kinds:
+        supported = ", ".join(custom_opt.supported_kinds)
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_method_unsupported",
+                blocks=(opt_name, kind),
+                block_a=f"optim:{opt_name}",
+                block_b=f"transform:{kind}",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} supports transform.kind in ({supported}), "
+                    f"not {kind!r}."
+                ),
+                remedy=f"Use training.optim: {opt_name} with {supported}, or switch training.optim to adamw_torch.",
+                plain=(
+                    f"The {opt_name} optimizer supports {supported} runs only, not {kind}. "
+                    "Switch to the standard optimizer for this method."
+                ),
+                remedies=(
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 7b: custom_opt is not supported on external agent-harness GRPO runs.
+    if has_harness:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_harness_unsupported",
+                blocks=(opt_name, "harness"),
+                block_a=f"optim:{opt_name}",
+                block_b="transform:harness",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} is not supported with external transform.harness "
+                    "runs (agent-harness GRPO uses its own trainer loop)."
+                ),
+                remedy=(
+                    "Switch training.optim to adamw_torch for agent-harness GRPO runs, "
+                    "or train without transform.harness."
+                ),
+                plain=(
+                    f"The {opt_name} optimizer does not support external agent-harness runs. "
+                    "Switch back to the standard optimizer for harness GRPO."
+                ),
+                remedies=(
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 8: custom_opt + 3D stacked MoE expert weights.
+    if is_moe:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_moe_unsupported",
+                blocks=(opt_name, "moe"),
+                block_a=f"optim:{opt_name}",
+                block_b="model:moe",
+                state="incompatible",
+                message=(
+                    f"training.optim: {opt_name} does not support 3D stacked Mixture-of-Experts "
+                    "expert weights."
+                ),
+                remedy="Use LoRA/QLoRA (or --offload-layers auto) for MoE models, or switch training.optim to adamw_torch.",
+                plain=(
+                    f"The {opt_name} optimizer works on dense models and does not support "
+                    "mixture-of-experts models. Use LoRA or the standard optimizer instead."
+                ),
+                remedies=(
+                    {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
+                ),
+                blocks_run=True,
+            )
+        )
+
+    # Rule 9: ActGRA + GRPO(beta > 0) or DPO without precompute_ref_log_probs -> degraded 2x VRAM warning.
+    if is_actgra_optimizer(opt_name) and not lora_present:
+        if kind == "grpo" and grpo_beta > 0.0:
+            out.append(
+                _SharedVllmOptimFinding(
+                    rule_id="actgra_ref_model_double_vram_warning",
+                    blocks=(opt_name, "grpo_ref_model"),
+                    block_a=f"optim:{opt_name}",
+                    block_b=f"grpo:beta={grpo_beta:g}",
+                    state="degraded",
+                    message=(
+                        f"Full-weight GRPO with training.optim: {opt_name} and beta={grpo_beta:g} > 0 "
+                        "loads a second full BF16 reference model copy (2x weight VRAM, roughly +14.2 GiB at 7B)."
+                    ),
+                    remedy="Set training.beta: 0.0 for single-GPU 24-32 GB fits, or use a larger GPU.",
+                    plain=(
+                        "With a non-zero KL penalty, full-weight GRPO keeps a second full copy of "
+                        "the model in GPU memory. Set beta to 0 to fit on a 24-32 GB GPU."
+                    ),
+                    remedies=(
+                        {"set": {"beta": 0.0}, "label": "Set GRPO beta to 0.0"},
+                    ),
+                    blocks_run=False,
+                )
+            )
+        elif kind == "dpo" and not precompute_ref_log_probs:
+            out.append(
+                _SharedVllmOptimFinding(
+                    rule_id="actgra_ref_model_double_vram_warning",
+                    blocks=(opt_name, "dpo_ref_model"),
+                    block_a=f"optim:{opt_name}",
+                    block_b="dpo:live_ref_model",
+                    state="degraded",
+                    message=(
+                        f"Full-weight DPO with training.optim: {opt_name} without "
+                        "trainer_args.precompute_ref_log_probs: true loads a second full BF16 "
+                        "reference model copy (2x weight VRAM, roughly +14.2 GiB at 7B)."
+                    ),
+                    remedy="Set trainer_args.precompute_ref_log_probs: true for single-GPU 24-32 GB fits.",
+                    plain=(
+                        "Full-weight DPO keeps a second full copy of the model in GPU memory "
+                        "unless reference scores are precomputed. Enable precompute_ref_log_probs "
+                        "to fit on a 24-32 GB GPU."
+                    ),
+                    remedies=(
+                        {
+                            "set": {"trainer_args.precompute_ref_log_probs": True},
+                            "label": "Precompute DPO reference scores",
+                        },
+                    ),
+                    blocks_run=False,
+                )
+            )
+
+    # Rule 10: custom_opt with linear hooks + fastpath.compile_layers -> ordered auto-disable.
+    if custom_opt.uses_linear_hooks and engine in (None, "actuator") and compile_layers_on:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_disables_compile_layers",
+                blocks=(opt_name, "compile_layers"),
+                block_a=f"optim:{opt_name}",
+                block_b="fastpath:compile_layers",
+                state="ordered",
+                message=(
+                    f"training.optim: {opt_name} uses custom linear autograd hooks and stands "
+                    "fastpath.compile_layers aside while keeping fast_attention, fused_norm, "
+                    "fused_loss, and lean_step active."
+                ),
+                remedy="Leave engine_args.compile_layers unset (auto-disabled) or set it to false.",
+                plain=(
+                    f"To keep {opt_name}'s low-memory hooks safe, Actuator turns off layer "
+                    "compilation while keeping attention, norm, and fused loss speed-ups on."
+                ),
+                remedies=(
+                    {"set": {"engine_args.compile_layers": False}, "label": "Disable compile_layers"},
+                ),
+                blocks_run=False,
+                auto_action="disable_compile_layers",
+                changes_run=True,
+            )
+        )
+
+    # Rule 11: custom_opt with linear hooks + use_liger_kernel -> ordered guard.
+    if custom_opt.uses_linear_hooks and use_liger_kernel:
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="custom_optim_guards_liger_kernel",
+                blocks=(opt_name, "use_liger_kernel"),
+                block_a=f"optim:{opt_name}",
+                block_b="training:use_liger_kernel",
+                state="ordered",
+                message=(
+                    f"training.optim: {opt_name} freezes lm_head; Actuator guards Liger fused "
+                    "cross-entropy so frozen lm_head weights never crash (Actuator's fused_loss "
+                    "handles frozen lm_head natively)."
+                ),
+                remedy="Disable training.use_liger_kernel on the actuator engine, or rely on the pre-load guard.",
+                plain=(
+                    f"Actuator guards Liger's loss kernel when using {opt_name} so the frozen "
+                    "output layer never errors."
+                ),
+                remedies=(
+                    {"set": {"use_liger_kernel": False}, "label": "Disable Liger kernel"},
+                ),
+                blocks_run=False,
+                auto_action="guard_liger_frozen_lm_head",
+                changes_run=True,
+            )
+        )
+
+    return out
+
+
 def validate_recipe_compatibility(
     recipe: Any,
     *,
@@ -6975,6 +8665,8 @@ def validate_recipe_compatibility(
             "architectures": list(traits_obj.architectures),
             "is_moe": traits_obj.is_moe,
             "is_mla": traits_obj.is_mla,
+            "is_hybrid": traits_obj.is_hybrid,
+            "layer_types": traits_obj.layer_types,
             "has_processor": traits_obj.has_processor,
             "has_engram": traits_obj.has_engram,
             "has_ple": traits_obj.has_ple,
@@ -6983,9 +8675,11 @@ def validate_recipe_compatibility(
         traits = dict(model_traits or {})
     host = _normalize_host(host_kind)
     cc = _compute_capability(traits, None)
+    if cc is None and host_kind is not None:
+        host_caps = getattr(host_kind, "compute_caps", None)
+        if host_caps:
+            cc = min(host_caps)
     findings: list[CompatibilityFinding] = []
-
-    from actuator.recipes.schema import is_gguf_source, offload_layers_active
 
     quantization = _get_attr_or_key(recipe, "quantization")
     lora = _get_attr_or_key(recipe, "lora")
@@ -7009,16 +8703,224 @@ def validate_recipe_compatibility(
     effective_host = declared_device or host
     dtype = str(training.get("dtype") or "").strip().lower()
     export_format = str(
-        export.get("format") or _get_attr_or_key(recipe, "export_mode") or "adapter"
+        export.get("format")
+        or _get_attr_or_key(recipe, "export_mode")
+        or ("bundle" if kind == "cartridge" else "adapter")
     ).strip().lower()
     is_gguf = (
         traits.get("artifact_kind") == "gguf"
+        or training.get("gguf_packed") is True
         or is_gguf_source(
             str(model_spec) if model_spec is not None else None,
             str(gguf_file) if gguf_file is not None else None,
         )
     )
+    ts_obj = getattr(recipe, "trainer_settings", None)
+    ts_vllm_mode = getattr(ts_obj, "vllm_mode", None) if ts_obj is not None else None
+    ts_use_vllm = getattr(ts_obj, "use_vllm", None) if ts_obj is not None else None
+    vllm_mode_req = (
+        training.get("vllm_mode")
+        if training.get("vllm_mode") is not None
+        else (
+            trainer_args.get("vllm_mode")
+            if trainer_args.get("vllm_mode") is not None
+            else (ts_vllm_mode if ts_vllm_mode is not None else ("async" if kind == "mopd" else None))
+        )
+    )
+    use_vllm_req = _resolve_explicit_use_vllm(
+        training.get("use_vllm"),
+        trainer_args.get("use_vllm"),
+        ts_use_vllm if "use_vllm" not in training else None,
+        vllm_mode=vllm_mode_req,
+        default_use_vllm=(kind == "mopd"),
+    )
+    rollout_kv_req = training.get("rollout_kv_cache")
+    if rollout_kv_cache_mode(rollout_kv_req) is not None and use_vllm_req:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("train", "vllm"),
+                code="rollout_kv_cache_vllm_incompatible",
+                message=(
+                    f"`training.rollout_kv_cache: {rollout_kv_req}` applies to Hugging Face "
+                    "GRPO rollouts and cannot combine with `training.use_vllm: true`."
+                ),
+                remedy=(
+                    "Set `training.use_vllm: false` to use compressed HF rollout KV cache, "
+                    "or set `training.rollout_kv_cache: none` when generating with vLLM."
+                ),
+            )
+        )
     if is_gguf:
+        if kind == "grpo" and offload_layers_active(offload_layers) and not use_vllm_req:
+            if _is_per_reward_normalization(transform, training, trainer_args, ts_obj):
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_per_reward_unsupported",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support per-reward normalization "
+                            "(`reward_normalization: per_reward` / `gdpo` / "
+                            "`multi_objective_aggregation: normalize_then_sum`) because its "
+                            "off-policy trainer sums raw rewards before group normalization."
+                        ),
+                        remedy=(
+                            "Remove `reward_normalization: per_reward` / `normalize_then_sum` "
+                            "(use `reward_normalization: group`), or use resident packed-GGUF "
+                            "GRPO (`training.offload_layers: none`)."
+                        ),
+                    )
+                )
+            bad_sampling_rc = _streamed_gguf_non_neutral_sampling(training, trainer_args, ts_obj)
+            if bad_sampling_rc:
+                keys_str = ", ".join(f"{k}={v!r}" for k, v in sorted(bad_sampling_rc.items()))
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_sampling_unsupported",
+                        message=(
+                            f"Streamed packed-GGUF GRPO does not support non-neutral sampling "
+                            f"controls ({keys_str}) because its llama-server rollout backend "
+                            "enforces temperature-only sampling (`samplers: ['temperature']`) "
+                            "for exact off-policy importance-sampling logprob parity."
+                        ),
+                        remedy=(
+                            "Remove top_k/top_p/min_p/repetition_penalty (or use neutral values: "
+                            "top_k=0, top_p=1.0, min_p=0.0, repetition_penalty=1.0), or use "
+                            "resident packed-GGUF GRPO (`training.offload_layers: none`)."
+                        ),
+                    )
+                )
+            if rollout_kv_cache_mode(rollout_kv_req) is not None:
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_rollout_kv_incompatible",
+                        message=(
+                            f"`training.rollout_kv_cache: {rollout_kv_req}` applies to Hugging Face "
+                            "generate() rollouts and cannot combine with streamed packed-GGUF GRPO "
+                            "(which generates via llama-server --lora stop-and-swap)."
+                        ),
+                        remedy="Set `training.rollout_kv_cache: none` for streamed packed-GGUF GRPO.",
+                    )
+                )
+            if _has_sequential_multiturn_env(transform, trainer_args=trainer_args):
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_multiturn_unsupported",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support multi-turn "
+                            "`environment_factory`, `harbor:`, `openenv:`, tool-calling, or "
+                            "external harness recipes."
+                        ),
+                        remedy=(
+                            "Use resident packed-GGUF GRPO (`offload_layers: none`) or "
+                            "`training.vllm_mode: async` on a 16-bit HF model."
+                        ),
+                    )
+                )
+            if _get_attr_or_key(recipe, "probe_scores") is not None:
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers", "probe_scores"),
+                        code="gguf_streamed_grpo_probe_scores_unsupported",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support mid-training "
+                            "`probe_scores` callbacks because naive streamed HF generate() "
+                            "is refused during training."
+                        ),
+                        remedy=(
+                            "Remove `probe_scores` (end-of-run `preserve` probe packs are "
+                            "scored automatically via llama-server), or set `offload_layers: none`."
+                        ),
+                    )
+                )
+            if _has_sequential_eval_selection(training, trainer_args=trainer_args):
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_eval_selection_unsupported",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support `select_best`, "
+                            "`early_stop` / `early_stopping_patience`, or `load_best_model_at_end`."
+                        ),
+                        remedy="Remove `select_best` / `early_stop` / `load_best_model_at_end`.",
+                    )
+                )
+            if _has_sequential_adaptive_entropy({}, training, trainer_args):
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_adaptive_entropy_unsupported",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support adaptive entropy "
+                            "(`use_adaptive_entropy`)."
+                        ),
+                        remedy="Use fixed `trainer_args.entropy_coef`.",
+                    )
+                )
+            if training.get("route_flagged") is not None:
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("train", "grpo", "offload_layers"),
+                        code="gguf_streamed_grpo_graft_unsupported",
+                        message=(
+                            "Streamed packed-GGUF GRPO cannot combine with "
+                            "`training.route_flagged` (GRAFT)."
+                        ),
+                        remedy="Remove `training.route_flagged` or set `training.offload_layers: none`.",
+                    )
+                )
+        if use_vllm_req:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train", "vllm"),
+                    code="gguf_vllm_incompatible",
+                    message=(
+                        "vLLM rollout generation (`training.use_vllm: true`) cannot combine with "
+                        "a packed GGUF base model because vLLM cannot sync packed GGUF training weights."
+                    ),
+                    remedy=(
+                        "Set `training.use_vllm: false` (and omit `training.vllm_mode`), or train "
+                        "a 16-bit Hugging Face model when using vLLM."
+                    ),
+                )
+            )
+        is_gguf_vlm = _is_vlm(traits) or _has_vision_dataset(transform)
+        if not is_gguf_vlm and not traits and model_spec is not None:
+            inspected = inspect_model_traits(
+                str(model_spec),
+                allow_hub=False,
+                gguf_file=str(gguf_file) if gguf_file is not None else None,
+            )
+            is_gguf_vlm = inspected.has_processor
+        if is_gguf_vlm:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="gguf_vlm_incompatible",
+                    message=(
+                        "Packed GGUF training is text-only and cannot train a vision-language "
+                        "model (VLM) or image dataset."
+                    ),
+                    remedy=(
+                        "Train vision tasks on a 16-bit Hugging Face VLM checkpoint (optionally "
+                        "with 4-bit QLoRA via `quantization: nf4`), or use a text-only model and "
+                        "dataset with packed GGUF."
+                    ),
+                )
+            )
         if lora is None:
             findings.append(
                 CompatibilityFinding(
@@ -7097,6 +8999,23 @@ def validate_recipe_compatibility(
                     remedy="Use `training.engine: actuator` or `training.engine: trl`.",
                 )
             )
+        if trainer_args.get("cast_lm_head_to_fp32") is True:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train", "gguf"),
+                    code="gguf_cast_lm_head_fp32_incompatible",
+                    message=(
+                        "`trainer_args.cast_lm_head_to_fp32: true` cannot combine with a packed "
+                        "GGUF output head because TRL replaces `ActuatorGGUFOutputHead` with "
+                        "dense FP32 linear projection over packed bytes."
+                    ),
+                    remedy=(
+                        "Remove `trainer_args.cast_lm_head_to_fp32` (packed-GGUF chunked loss "
+                        "already computes logits and log-probs in FP32)."
+                    ),
+                )
+            )
     if offload_layers_active(offload_layers):
         if training.get("gradient_checkpointing") is False or trainer_args.get("gradient_checkpointing") is False:
             findings.append(
@@ -7120,6 +9039,207 @@ def validate_recipe_compatibility(
                         "training.offload_layers cannot combine with FSDP2 multi-GPU sharding."
                     ),
                     remedy="Use single-GPU `--offload-layers auto` or multi-GPU `--fsdp-offload`.",
+                )
+            )
+        if _is_colocated_vllm(use_vllm_req, vllm_mode_req):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train", "vllm"),
+                    code="offload_layers_vllm_colocate_incompatible",
+                    message=(
+                        "`training.offload_layers` cannot combine with colocated vLLM "
+                        "(`training.vllm_mode: colocate`) because 3-tier layer streaming and "
+                        "colocated vLLM compete for the same GPU's VRAM budget."
+                    ),
+                    remedy=(
+                        "Set `training.vllm_mode: server` or `training.vllm_mode: async` on a "
+                        "separate GPU, set `training.use_vllm: false`, or disable "
+                        "`training.offload_layers` (`none`)."
+                    ),
+                )
+            )
+        from actuator.adapters.trl.vllm_placement import is_sequential_vllm as _is_seq_vllm_rc
+
+        if _is_seq_vllm_rc(vllm_mode_req, use_vllm=use_vllm_req):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train", "vllm"),
+                    code="offload_layers_vllm_sequential_incompatible",
+                    message=(
+                        "`training.offload_layers` cannot combine with sequential vLLM "
+                        "(`training.vllm_mode: sequential`) because 3-tier layer streaming "
+                        "pause/resume is not yet supported with stop-and-swap vLLM."
+                    ),
+                    remedy=(
+                        "Set `training.offload_layers: none` with `training.vllm_mode: sequential`, "
+                        "or set `training.use_vllm: false`."
+                    ),
+                )
+            )
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm as _is_seq_vllm_rc2
+
+    if _is_seq_vllm_rc2(vllm_mode_req, use_vllm=use_vllm_req):
+        seq_gpus_rc = _as_int(training.get("gpus") or _get_attr_or_key(recipe, "gpus")) or 1
+        seq_fsdp_rc = bool(
+            training.get("fsdp")
+            or trainer_args.get("fsdp")
+            or trainer_args.get("fsdp_config")
+            or training.get("distributed") in ("ddp", "fsdp", "fsdp2")
+        )
+        if seq_gpus_rc > 1 or seq_fsdp_rc:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "distributed"),
+                    code="sequential_vllm_multi_gpu_unsupported",
+                    message=(
+                        "training.vllm_mode: sequential is a single-GPU stop-and-swap GRPO mode "
+                        "and cannot combine with multi-GPU FSDP2/DDP."
+                    ),
+                    remedy=(
+                        "Run with --gpus 1 for vllm_mode: sequential, or switch to "
+                        "training.vllm_mode: async across multiple GPUs."
+                    ),
+                )
+            )
+        seq_judge_rc = training.get("sequential_judge_model") or (
+            getattr(ts_obj, "sequential_judge_model", None) if ts_obj is not None else None
+        )
+        same_fam_rc, fam_name_rc = _check_sequential_judge_same_family(model_spec, seq_judge_rc)
+        if same_fam_rc:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "sequential_judge"),
+                    code="sequential_judge_same_family_as_policy",
+                    message=(
+                        f"training.sequential_judge_model ({seq_judge_rc!r}) shares model family "
+                        f"{fam_name_rc!r} with policy model {model_spec!r}, risking self-judging "
+                        "reward collapse."
+                    ),
+                    remedy="Choose a non-same-family model for training.sequential_judge_model.",
+                )
+            )
+        if _has_sequential_multiturn_env(transform, trainer_args=trainer_args):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "environment"),
+                    code="sequential_vllm_multiturn_env_unsupported",
+                    message=(
+                        "training.vllm_mode: sequential does not support multi-turn "
+                        "environment_factory, harbor:, openenv:, tool-calling, or external harness "
+                        "recipes."
+                    ),
+                    remedy="Use training.vllm_mode: async or training.vllm_mode: colocate.",
+                )
+            )
+        if _has_sequential_eval_selection(
+            training, raw_training=ts_obj, trainer_args=trainer_args
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "eval"),
+                    code="sequential_vllm_eval_selection_unsupported",
+                    message=(
+                        "training.vllm_mode: sequential does not support training.select_best, "
+                        "training.early_stopping_patience, or trainer_args.load_best_model_at_end."
+                    ),
+                    remedy=(
+                        "Remove select_best / early_stop / load_best_model_at_end, or switch to "
+                        "training.vllm_mode: colocate or server."
+                    ),
+                )
+            )
+        if _has_sequential_adaptive_entropy(training, trainer_args):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "entropy"),
+                    code="sequential_vllm_adaptive_entropy_unsupported",
+                    message=(
+                        "training.vllm_mode: sequential does not support adaptive entropy "
+                        "(trainer_args.use_adaptive_entropy)."
+                    ),
+                    remedy=(
+                        "Use fixed trainer_args.entropy_coef with vllm_mode: sequential, or "
+                        "switch to training.vllm_mode: colocate or server."
+                    ),
+                )
+            )
+        if training.get("route_flagged") is not None or (
+            ts_obj is not None and getattr(ts_obj, "route_flagged", None) is not None
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "graft"),
+                    code="sequential_vllm_graft_unsupported",
+                    message=(
+                        "training.vllm_mode: sequential cannot combine with "
+                        "training.route_flagged (GRAFT)."
+                    ),
+                    remedy="Set training.use_vllm: false when using GRAFT.",
+                )
+            )
+        if _is_per_reward_normalization(transform, training, trainer_args, ts_obj):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vllm_mode:sequential", "reward_normalization"),
+                    code="per_reward_norm_async_unsupported",
+                    message=(
+                        "Per-reward normalization (`reward_normalization: per_reward` / "
+                        "`multi_objective_aggregation: normalize_then_sum`) is not supported "
+                        "with `training.vllm_mode: sequential`, which sums raw rewards before "
+                        "group normalization."
+                    ),
+                    remedy=(
+                        "Use `training.vllm_mode: colocate` or `server` with per-reward "
+                        "normalization, or use `reward_normalization: group`."
+                    ),
+                )
+            )
+    cpu_offload_act = bool(
+        training.get("cpu_offload_activations")
+        or (getattr(ts_obj, "cpu_offload_activations", False) if ts_obj is not None else False)
+    )
+    if cpu_offload_act:
+        if offload_layers_active(offload_layers):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="cpu_offload_activations_offload_layers_incompatible",
+                    message=(
+                        "`training.cpu_offload_activations` cannot combine with "
+                        "`training.offload_layers` because 3-tier layer streaming manages its "
+                        "own layer-boundary checkpointing."
+                    ),
+                    remedy=(
+                        "Disable `training.cpu_offload_activations` (`false`) or disable "
+                        "`training.offload_layers` (`none`)."
+                    ),
+                )
+            )
+        if _explicit_use_reentrant_true(training, trainer_args):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="cpu_offload_activations_reentrant_incompatible",
+                    message=(
+                        "`training.cpu_offload_activations` requires non-reentrant gradient "
+                        "checkpointing (`use_reentrant: false`) and cannot combine with "
+                        "explicit `gradient_checkpointing_kwargs.use_reentrant: true`."
+                    ),
+                    remedy=(
+                        "Remove `use_reentrant: true` (Actuator auto-forces "
+                        "`use_reentrant: false`) or disable `training.cpu_offload_activations`."
+                    ),
                 )
             )
 
@@ -7492,7 +9612,7 @@ def validate_recipe_compatibility(
                     remedy="Remove the control: block (or set control.enabled: false).",
                 )
             )
-    if kind in ("decision", "router"):
+    if kind in ("decision", "router", "cartridge", "reward_head"):
         if engine in ("mlx", "unsloth"):
             findings.append(
                 CompatibilityFinding(
@@ -7566,6 +9686,48 @@ def validate_recipe_compatibility(
                     remedy="Use eval.mode: fast (the default) or eval.mode: none.",
                 )
             )
+        if kind == "cartridge":
+            from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+            exp_ollama = bool(export.get("ollama"))
+            bad_rc_targets = unsupported_cartridge_export_targets(
+                export.get("format"),
+                export.get("export_format"),
+                _get_attr_or_key(recipe, "export_mode"),
+                ollama=exp_ollama,
+            )
+            if bad_rc_targets:
+                bad_tgt = bad_rc_targets[0]
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("cartridge", bad_tgt),
+                        code="cartridge_unsupported_target",
+                        message=(
+                            f"`transform.kind: cartridge` does not support export/serving target "
+                            f"{bad_tgt!r}; soft-prompt cartridges support Hugging Face inputs_embeds "
+                            "serving only (not GGUF, Ollama, MLX, vLLM, TorchAO, adapter, or merged checkpoints)."
+                        ),
+                        remedy=(
+                            "Set `export.format: bundle` and serve via Hugging Face `inputs_embeds` "
+                            "with `actuator.load_cartridge(...)`."
+                        ),
+                    )
+                )
+            if use_vllm_req:
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("cartridge", "vllm"),
+                        code="cartridge_vllm_unsupported",
+                        message=(
+                            "`transform.kind: cartridge` does not support vLLM serving or rollouts "
+                            "(`training.use_vllm: true`); soft-prompt cartridges support Hugging Face "
+                            "inputs_embeds serving only."
+                        ),
+                        remedy="Set `training.use_vllm: false` and omit `training.vllm_mode`.",
+                    )
+                )
         if kind == "router":
             router_block = _as_mapping(transform.get("router"))
             cands = router_block.get("candidates")
@@ -7718,8 +9880,89 @@ def validate_recipe_compatibility(
         )
     if export.get("trim_vocab") is not None:
         _check_vocab_trim(traits, findings=findings)
-    if export.get("patch_zero_rows"):
-        _check_patch_zero_rows(traits, findings=findings)
+
+    engine_args_map = _as_mapping(_get_attr_or_key(recipe, "engine_args"))
+    gpus_val = _as_int(training.get("gpus") or _get_attr_or_key(recipe, "gpus")) or 1
+    fsdp_val = bool(
+        training.get("fsdp")
+        or trainer_args.get("fsdp")
+        or trainer_args.get("fsdp_config")
+        or os.environ.get("ACCELERATE_USE_FSDP")
+        or os.environ.get("FSDP_SHARDING_STRATEGY")
+    )
+    grpo_beta_val = (
+        float(recipe.effective_grpo_beta())
+        if hasattr(recipe, "effective_grpo_beta") and callable(recipe.effective_grpo_beta)
+        else float(
+            _as_float(training.get("beta"))
+            if _as_float(training.get("beta")) is not None
+            else (_as_float(trainer_args.get("beta")) or kl_coef or 0.0)
+        )
+    )
+    shared_optim_findings = _collect_vllm_sharing_and_custom_optim_findings(
+        kind=kind,
+        distill_on_policy=_schema_bool(training.get("distill_on_policy")),
+        has_harness=bool(str(transform.get("harness") or "").strip()),
+        engine=engine,
+        raw_use_vllm=training.get("use_vllm"),
+        vllm_mode=training.get("vllm_mode"),
+        vllm_weight_sharing=training.get("vllm_weight_sharing"),
+        optim=training.get("optim") or trainer_args.get("optim"),
+        lora_present=lora is not None,
+        quantization=quantization,
+        is_gguf=bool(is_gguf or training.get("gguf_packed") is True),
+        experts_in_4bit=training.get("experts_in_4bit") is True,
+        dtype=dtype,
+        device=declared_device,
+        effective_host=effective_host,
+        cc=cc,
+        gpus=gpus_val,
+        fsdp_enabled=fsdp_val,
+        deepspeed_enabled=bool(trainer_args.get("deepspeed") or training.get("deepspeed")),
+        offload_layers_on=offload_layers_active(offload_layers),
+        activation_offloading=bool(
+            _schema_bool(training.get("activation_offloading"))
+            or _schema_bool(trainer_args.get("activation_offloading"))
+        ),
+        route_flagged=bool(training.get("route_flagged")),
+        qat_scheme=qat_scheme,
+        fp8_training=fp8_training,
+        engram_offload=(
+            training.get("engram_offload")
+            if training.get("engram_offload") is not None
+            else ("ram" if training.get("ple_cpu_offload") is True else None)
+        ),
+        chat_template=training.get("chat_template"),
+        expandable_segments=training.get("expandable_segments") is True,
+        compile_layers_on=engine_args_map.get("compile_layers", True) is not False,
+        use_liger_kernel=bool(
+            _schema_bool(training.get("use_liger_kernel"))
+            or _schema_bool(trainer_args.get("use_liger_kernel"))
+        ),
+        cast_lm_head_to_fp32=trainer_args.get("cast_lm_head_to_fp32") is True,
+        vllm_enable_sleep_mode=trainer_args.get("vllm_enable_sleep_mode") is True,
+        grpo_beta=grpo_beta_val,
+        precompute_ref_log_probs=trainer_args.get("precompute_ref_log_probs") is True,
+        control_enabled=control_enabled,
+        project_conflicts=project_conflicts,
+        kl_coef=kl_coef,
+        adaptive_kl=adaptive_kl,
+        safety_anchor=safety_anchor,
+        is_vlm=_is_vlm(traits),
+        is_moe=bool(traits.get("is_moe")),
+        is_hybrid=_is_hybrid_traits(traits),
+    )
+    for item in shared_optim_findings:
+        findings.append(
+            CompatibilityFinding(
+                state=item.state,
+                blocks=item.blocks,
+                code=item.rule_id,
+                message=item.message,
+                remedy=item.remedy,
+                enforced_blocking=item.blocks_run,
+            )
+        )
 
     return _build_report(findings, canonical, clean_blocks=tuple(active_blocks))
 
@@ -7736,12 +9979,10 @@ def validate_export_compatibility(
     slice_mlp: bool = False,
     drop_subblocks: bool = False,
     trim_vocab: str | int | None = None,
-    patch_zero_rows: bool = False,
     allow_custom_runtime: bool = False,
     is_quantized_input: bool = False,
     draft_head: bool = False,
     rotate: bool = False,
-    condition: bool = False,
     surgery: bool = False,
     host_kind: str | None = None,
 ) -> CompatibilityReport:
@@ -7755,8 +9996,6 @@ def validate_export_compatibility(
 
     # Build the implied block sequence in canonical order
     active: list[str] = []
-    if condition:
-        active.append("kl_condition")
     if surgery:
         active.append("abliterate")
     if rotate:
@@ -7780,12 +10019,31 @@ def validate_export_compatibility(
         active.append(export_block)
     if trim_vocab is not None:
         active.append("trim_vocab")
-    if patch_zero_rows:
-        active.append("patch_zero_rows")
     if draft_head:
         active.append("draft_head")
 
     canonical = _canonicalize_blocks(active) if active else CANONICAL_STAGE_ORDER
+
+    # 0. Soft-prompt cartridge bundles only support HF inputs_embeds serving
+    from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+    norm_art_kind = _norm_artifact_kind(traits.get("artifact_kind"))
+    if norm_art_kind == "cartridge-bundle" and unsupported_cartridge_export_targets(fmt):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("cartridge", fmt),
+                code="cartridge_unsupported_target",
+                message=(
+                    f"Soft-prompt cartridge bundles cannot be exported to {fmt!r}; "
+                    "only Hugging Face `inputs_embeds` serving is supported."
+                ),
+                remedy=(
+                    "Load the cartridge bundle directly with `actuator.load_cartridge(bundle_dir)` "
+                    "and serve on a 16-bit Hugging Face model via `prepare_inputs_embeds(...)`."
+                ),
+            )
+        )
 
     # 1. VLM + text-only quantized export
     if _is_vlm(traits) and fmt in _TEXT_ONLY_EXPORT_FORMATS:
@@ -7835,16 +10093,6 @@ def validate_export_compatibility(
                         "4-bit/8-bit or GGUF weights."
                     ),
                     remedy="Run surgery on the 16-bit base or merged checkpoint first, then quantize afterward.",
-                )
-            )
-        if condition:
-            findings.append(
-                CompatibilityFinding(
-                    state="incompatible",
-                    blocks=("kl_condition",),
-                    code="condition_on_quantized_weights",
-                    message="KL circuit conditioning requires 16-bit weights before quantization.",
-                    remedy="Run conditioning on the 16-bit checkpoint prior to quantization.",
                 )
             )
         if rotate:
@@ -7971,48 +10219,7 @@ def validate_export_compatibility(
             )
         _check_vocab_trim(traits, findings=findings)
 
-    # 7. +0 B GGUF zero_rows patching
-    if patch_zero_rows:
-        if fmt != "gguf":
-            findings.append(
-                CompatibilityFinding(
-                    state="incompatible",
-                    blocks=("patch_zero_rows", fmt),
-                    code="patch_requires_gguf",
-                    message="+0 B zero_rows patching operates only on quantized GGUF files.",
-                    remedy="Export to a quantized GGUF file before applying zero_rows patching.",
-                )
-            )
-        elif unquantized_only:
-            findings.append(
-                CompatibilityFinding(
-                    state="ordered",
-                    blocks=("patch_zero_rows", "quantize_gguf"),
-                    code="patch_after_quantization",
-                    message=(
-                        "+0 B GGUF zero_rows patching must run after Stage 5 quantization "
-                        "(and any vocabulary trimming), not pre-quant."
-                    ),
-                    remedy="Run GGUF quantization first, then apply zero_rows patching on the quantized GGUF.",
-                    stage_order=canonical,
-                    enforced_blocking=True,
-                )
-            )
-        _check_patch_zero_rows(traits, findings=findings)
-
-    # 8. Explicit canonical ordering constraints (non-blocking when unordered kwargs can execute in order)
-    if condition and surgery and not is_quantized_input:
-        findings.append(
-            CompatibilityFinding(
-                state="ordered",
-                blocks=("kl_condition", "abliterate"),
-                code="condition_before_surgery",
-                message="KL circuit conditioning must execute before directional surgery.",
-                remedy=f"Execute in canonical order: {' -> '.join(canonical)}.",
-                stage_order=canonical,
-                enforced_blocking=False,
-            )
-        )
+    # 7. Explicit canonical ordering constraints (non-blocking when unordered kwargs can execute in order)
     if rotate and not is_quantized_input and (imatrix or prune_experts is not None or slice_mlp):
         downstream = tuple(
             name
@@ -9480,16 +11687,7 @@ def check_recipe_compatibility(
             )
 
     # Rule 20: scoring each reward separately vs the no-scaling (Dr. GRPO) loss.
-    reward_norm = (
-        _attr(transform, "reward_normalization")
-        or _attr(raw_training, "reward_normalization")
-        or training.get("reward_normalization")
-        or trainer_args.get("reward_normalization")
-    )
-    is_per_reward = isinstance(reward_norm, str) and reward_norm.strip().lower() in (
-        "per_reward",
-        "gdpo",
-    )
+    is_per_reward = _is_per_reward_normalization(transform, raw_training, training, trainer_args)
     loss_type = str(trainer_args.get("loss_type") or training.get("loss_type") or "").strip().lower()
     scale_rewards = trainer_args.get("scale_rewards")
     scale_none = scale_rewards is False or (
@@ -9518,28 +11716,27 @@ def check_recipe_compatibility(
             )
         )
     # Rule 20b: scoring each reward separately is the standard GRPO trainer's
-    # (multi_objective_aggregation), and vllm_mode: async trains with Actuator's own.
-    if is_per_reward and use_vllm and vllm_mode == "async":
+    # (multi_objective_aggregation), and vllm_mode: async / sequential train with Actuator's own.
+    if is_per_reward and use_vllm and vllm_mode in ("async", "sequential"):
         findings.append(
             CompatFinding(
                 rule_id="per_reward_norm_async_unsupported",
                 block_a="reward_normalization:per_reward",
-                block_b="vllm_mode:async",
+                block_b=f"vllm_mode:{vllm_mode}",
                 state="incompatible",
                 message=(
                     "Balancing each reward separately is done by the standard GRPO trainer, and "
-                    "training.vllm_mode: async trains with Actuator's asynchronous trainer, which "
-                    "adds its rewards together without it."
+                    f"training.vllm_mode: {vllm_mode} trains with Actuator's off-policy trainer, "
+                    "which adds its rewards together without it."
                 ),
                 remedy=(
                     "Use training.vllm_mode: colocate or server with reward_normalization: "
-                    "per_reward, or drop reward_normalization to keep vllm_mode: async."
+                    f"per_reward, or drop reward_normalization to keep vllm_mode: {vllm_mode}."
                 ),
                 blocks_run=True,
                 plain=(
-                    "Scoring each reward separately does not work with training that runs "
-                    "beside a separate answer server. Score the rewards together, or let the "
-                    "model answer and train in turn."
+                    "Scoring each reward separately does not work with this off-policy vLLM mode. "
+                    "Score the rewards together, or switch to colocated GRPO."
                 ),
                 remedies=(
                     {"set": {"reward_normalization": "group"}, "label": "Score rewards together"},
@@ -9547,6 +11744,158 @@ def check_recipe_compatibility(
                 ),
             )
         )
+
+    # Rule 20c: vllm_mode: sequential is single-GPU stop-and-swap (refuse multi-GPU, same-family judge,
+    # multi-turn environments, eval-based best-model selection, adaptive entropy, and GRAFT).
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm
+
+    seq_use_vllm_20c = _resolve_explicit_use_vllm(
+        _attr(raw_training, "use_vllm"),
+        trainer_args.get("use_vllm"),
+        training.get("use_vllm"),
+        vllm_mode=vllm_mode,
+    )
+    if is_sequential_vllm(vllm_mode, use_vllm=seq_use_vllm_20c):
+        seq_gpus = max(1, ctx.num_processes, _as_int(training.get("gpus")) or 1)
+        seq_fsdp = bool(
+            ctx.fsdp_enabled
+            or training.get("fsdp")
+            or trainer_args.get("fsdp")
+            or trainer_args.get("fsdp_config")
+            or training.get("distributed") in ("ddp", "fsdp", "fsdp2")
+        )
+        if seq_gpus > 1 or seq_fsdp:
+            findings.append(
+                CompatFinding(
+                    rule_id="sequential_vllm_multi_gpu_unsupported",
+                    block_a="vllm_mode:sequential",
+                    block_b="distributed:multi_gpu",
+                    state="incompatible",
+                    message=(
+                        "training.vllm_mode: sequential is a single-GPU stop-and-swap GRPO mode "
+                        "and cannot combine with multi-GPU FSDP2/DDP."
+                    ),
+                    remedy=(
+                        "Run with --gpus 1 for vllm_mode: sequential, or switch to "
+                        "training.vllm_mode: async across multiple GPUs."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Sequential stop-and-swap vLLM runs on one GPU. Use --gpus 1, or switch "
+                        "to async mode for multiple GPUs."
+                    ),
+                )
+            )
+        seq_judge = _attr(raw_training, "sequential_judge_model") or training.get(
+            "sequential_judge_model"
+        )
+        policy_model = _attr(recipe, "model")
+        same_fam, fam_name = _check_sequential_judge_same_family(policy_model, seq_judge)
+        if same_fam:
+            findings.append(
+                CompatFinding(
+                    rule_id="sequential_judge_same_family_as_policy",
+                    block_a=f"sequential_judge:{seq_judge}",
+                    block_b=f"policy:{policy_model}",
+                    state="incompatible",
+                    message=(
+                        f"training.sequential_judge_model ({seq_judge!r}) shares model family "
+                        f"{fam_name!r} with policy model {policy_model!r}, risking self-judging "
+                        "reward collapse."
+                    ),
+                    remedy="Choose a non-same-family model for training.sequential_judge_model.",
+                    blocks_run=True,
+                    plain=(
+                        "The sequential judge belongs to the same model family as the policy "
+                        "being trained. Pick a judge from a different model family."
+                    ),
+                )
+            )
+        if _has_sequential_multiturn_env(_as_mapping(transform), trainer_args=trainer_args):
+            findings.append(
+                CompatFinding(
+                    rule_id="sequential_vllm_multiturn_env_unsupported",
+                    block_a="vllm_mode:sequential",
+                    block_b="transform:environment",
+                    state="incompatible",
+                    message=(
+                        "training.vllm_mode: sequential does not support multi-turn "
+                        "environment_factory, harbor:, openenv:, tool-calling, or external harness "
+                        "recipes."
+                    ),
+                    remedy="Use training.vllm_mode: async or training.vllm_mode: colocate.",
+                    blocks_run=True,
+                    plain=(
+                        "Sequential stop-and-swap vLLM only supports single-turn prompt rollouts. "
+                        "Use async or colocated vLLM for multi-turn environments."
+                    ),
+                )
+            )
+        if _has_sequential_eval_selection(
+            training, raw_training=raw_training, trainer_args=trainer_args
+        ):
+            findings.append(
+                CompatFinding(
+                    rule_id="sequential_vllm_eval_selection_unsupported",
+                    block_a="vllm_mode:sequential",
+                    block_b="training:select_best",
+                    state="incompatible",
+                    message=(
+                        "training.vllm_mode: sequential does not support training.select_best, "
+                        "training.early_stopping_patience, or trainer_args.load_best_model_at_end."
+                    ),
+                    remedy=(
+                        "Remove select_best / early_stop / load_best_model_at_end, or switch to "
+                        "training.vllm_mode: colocate or server."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Sequential stop-and-swap vLLM does not run mid-training best-checkpoint "
+                        "selection or early stopping. Turn those off or switch vLLM modes."
+                    ),
+                )
+            )
+        if _has_sequential_adaptive_entropy(training, trainer_args):
+            findings.append(
+                CompatFinding(
+                    rule_id="sequential_vllm_adaptive_entropy_unsupported",
+                    block_a="vllm_mode:sequential",
+                    block_b="trainer_args:use_adaptive_entropy",
+                    state="incompatible",
+                    message=(
+                        "training.vllm_mode: sequential does not support adaptive entropy "
+                        "(trainer_args.use_adaptive_entropy)."
+                    ),
+                    remedy=(
+                        "Use fixed trainer_args.entropy_coef with vllm_mode: sequential, or "
+                        "switch to training.vllm_mode: colocate or server."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Adaptive entropy is not supported in sequential stop-and-swap vLLM mode. "
+                        "Use a fixed entropy coefficient or switch vLLM modes."
+                    ),
+                )
+            )
+        if (
+            _attr(raw_training, "route_flagged") is not None
+            or training.get("route_flagged") is not None
+        ):
+            findings.append(
+                CompatFinding(
+                    rule_id="sequential_vllm_graft_unsupported",
+                    block_a="vllm_mode:sequential",
+                    block_b="training:route_flagged",
+                    state="incompatible",
+                    message=(
+                        "training.vllm_mode: sequential cannot combine with "
+                        "training.route_flagged (GRAFT)."
+                    ),
+                    remedy="Set training.use_vllm: false when using GRAFT.",
+                    blocks_run=True,
+                    plain="Sequential vLLM cannot combine with GRAFT gradient routing.",
+                )
+            )
 
     # Rule 21: FSDP2 (DTensor sharded weights) + bitsandbytes 8-bit/paged optimizers fail on
     # step 1 with a mixed Tensor/DTensor error inside bitsandbytes' blockwise update kernel.
@@ -9707,8 +12056,14 @@ def check_recipe_compatibility(
                 )
             )
 
-    # Rule 21b-specialist: frozen-backbone specialist blocks (transform.kind in ("decision", "router")).
-    if kind in ("decision", "router"):
+    # Rule 21b-specialist: frozen-backbone specialist blocks (decision, router, cartridge, reward_head).
+    if kind in ("decision", "router", "cartridge", "reward_head"):
+        _specialist_label = {
+            "decision": "Decision",
+            "router": "Router",
+            "cartridge": "Context cartridge",
+            "reward_head": "Reward head",
+        }.get(kind, "Specialist")
         if engine in ("mlx", "unsloth"):
             findings.append(
                 CompatFinding(
@@ -9723,7 +12078,7 @@ def check_recipe_compatibility(
                     remedy="Set training.engine: actuator or trl (or leave it unset).",
                     blocks_run=True,
                     plain=(
-                        f"{'Decision' if kind == 'decision' else 'Router'} specialist training does "
+                        f"{_specialist_label} specialist training does "
                         f"not run on {_ENGINE_WORDS[engine]}. Switch to Actuator's own engine."
                     ),
                     remedies=({"set": {"engine": "actuator"}, "label": "Use Actuator's engine"},),
@@ -9742,7 +12097,7 @@ def check_recipe_compatibility(
                     remedy="Remove the lora section from the recipe.",
                     blocks_run=True,
                     plain=(
-                        f"{'Decision' if kind == 'decision' else 'Router'} specialists train a "
+                        f"{_specialist_label} specialists train a "
                         "lightweight head on a frozen model and do not use LoRA."
                     ),
                     remedies=({"set": {"lora_r": None}, "label": "Remove LoRA"},),
@@ -9788,6 +12143,65 @@ def check_recipe_compatibility(
                     ),
                 )
             )
+        if kind == "cartridge":
+            from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+            export_sec = _attr(recipe, "export")
+            exp_extra = getattr(export_sec, "model_extra", None)
+            exp_ollama = bool(
+                (isinstance(exp_extra, Mapping) and exp_extra.get("ollama"))
+                or (isinstance(export_sec, Mapping) and export_sec.get("ollama"))
+                or _attr(export_sec, "ollama", False)
+            )
+            bad_chk_targets = unsupported_cartridge_export_targets(
+                _attr(export_sec, "format"),
+                _attr(export_sec, "export_format"),
+                _attr(recipe, "export_mode"),
+                ollama=exp_ollama,
+            )
+            if bad_chk_targets:
+                bad_tgt = bad_chk_targets[0]
+                findings.append(
+                    CompatFinding(
+                        rule_id="cartridge_unsupported_target",
+                        block_a="transform:cartridge",
+                        block_b=f"export:{bad_tgt}",
+                        state="incompatible",
+                        message=(
+                            f"transform.kind: cartridge does not support export/serving target "
+                            f"{bad_tgt!r}; soft-prompt cartridges support Hugging Face inputs_embeds "
+                            "serving only (not GGUF, Ollama, MLX, vLLM, TorchAO, adapter, or merged checkpoints)."
+                        ),
+                        remedy=(
+                            "Set export.format: bundle and load via actuator.load_cartridge(...) "
+                            "with Hugging Face inputs_embeds."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            f"Soft-prompt cartridges cannot export to {bad_tgt.upper()}. "
+                            "Save as a cartridge bundle and serve with Hugging Face inputs_embeds."
+                        ),
+                        remedies=({"set": {"export_format": "bundle"}, "label": "Save as bundle"},),
+                    )
+                )
+            if use_vllm or vllm_mode is not None:
+                findings.append(
+                    CompatFinding(
+                        rule_id="cartridge_vllm_unsupported",
+                        block_a="transform:cartridge",
+                        block_b="vllm",
+                        state="incompatible",
+                        message=(
+                            "transform.kind: cartridge does not support vLLM serving or rollouts "
+                            "(training.use_vllm: true); soft-prompt cartridges support Hugging Face "
+                            "inputs_embeds serving only."
+                        ),
+                        remedy="Set training.use_vllm: false and omit training.vllm_mode.",
+                        blocks_run=True,
+                        plain="Soft-prompt cartridges do not run on vLLM. Turn off vLLM to continue.",
+                        remedies=({"set": {"use_vllm": False}, "label": "Turn off vLLM"},),
+                    )
+                )
         if _attr(recipe, "eval_mode") == "strict":
             findings.append(
                 CompatFinding(
@@ -10450,6 +12864,616 @@ def check_recipe_compatibility(
                 plain=(
                     "On-policy distillation on a reasoning model can shorten thinking chains. "
                     "Watch reasoning length and enable trust-region stabilization if needed."
+                ),
+            )
+        )
+
+    # Rule 21d: Single-GPU colocated vLLM weight sharing & custom optimizers (e.g. ActGRA).
+    raw_traits_map = _as_mapping(ctx.model_traits) if ctx.model_traits is not None else {}
+    if isinstance(ctx.model_traits, ModelTraits):
+        raw_traits_map.setdefault("is_hybrid", ctx.model_traits.is_hybrid)
+        raw_traits_map.setdefault("layer_types", ctx.model_traits.layer_types)
+        raw_traits_map.setdefault("is_moe", ctx.model_traits.is_moe)
+        raw_traits_map.setdefault("artifact_kind", ctx.model_traits.artifact_kind)
+        raw_traits_map.setdefault("model_type", ctx.model_traits.model_type)
+        raw_traits_map.setdefault("has_processor", ctx.model_traits.has_processor)
+    ctx_cc = hw_info.compute_capability if hw_info is not None else None
+    if ctx_cc is None and ctx.hardware is not None:
+        hw_caps = getattr(ctx.hardware, "compute_caps", None)
+        if hw_caps:
+            ctx_cc = min(hw_caps)
+    if ctx_cc is None:
+        ctx_cc = _compute_capability(raw_traits_map, None)
+    ctrl_map = _as_mapping(_attr(recipe, "control"))
+    ctrl_on = bool(ctrl_map) and bool(ctrl_map.get("enabled", True))
+    preserve_map = (
+        _as_mapping(ctrl_map.get("preserve") or ctrl_map.get("preserve_kl")) if ctrl_on else {}
+    )
+    kl_coef_ctx = float(preserve_map.get("kl_coef", preserve_map.get("beta", 0.0)) or 0.0)
+    adaptive_kl_ctx = ctrl_map.get("adaptive_kl") if ctrl_on else None
+    project_conflicts_ctx = bool(preserve_map.get("project_conflicts", False))
+    safety_anchor_ctx = bool(preserve_map.get("safety_anchor", False))
+    grpo_beta_ctx = (
+        float(recipe.effective_grpo_beta())
+        if hasattr(recipe, "effective_grpo_beta") and callable(recipe.effective_grpo_beta)
+        else float(
+            _as_float(_attr(raw_training, "beta"))
+            if _as_float(_attr(raw_training, "beta")) is not None
+            else (
+                _as_float(training.get("beta"))
+                if _as_float(training.get("beta")) is not None
+                else (_as_float(trainer_args.get("beta")) or kl_coef_ctx or 0.0)
+            )
+        )
+    )
+    raw_use_vllm_ctx = (
+        _attr(raw_training, "use_vllm")
+        if _attr(raw_training, "use_vllm") is not None
+        else training.get("use_vllm")
+    )
+    raw_sharing_ctx = (
+        _attr(raw_training, "vllm_weight_sharing")
+        if _attr(raw_training, "vllm_weight_sharing") is not None
+        else training.get("vllm_weight_sharing")
+    )
+    raw_optim_ctx = (
+        _attr(raw_training, "optim")
+        or training.get("optim")
+        or trainer_args.get("optim")
+    )
+    raw_dtype_ctx = str(
+        _attr(raw_training, "dtype") or training.get("dtype") or ""
+    ).strip().lower()
+    raw_gguf_file = _attr(recipe, "gguf_file")
+    is_gguf_ctx = (
+        raw_traits_map.get("artifact_kind") == "gguf"
+        or _attr(raw_training, "gguf_packed") is True
+        or training.get("gguf_packed") is True
+        or is_gguf_source(model_name, str(raw_gguf_file) if raw_gguf_file is not None else None)
+    )
+    eff_host_ctx = device_val or (hw_info.kind if hw_info is not None else None)
+    gpus_ctx = max(1, ctx.num_processes, _as_int(training.get("gpus")) or 1)
+    fsdp_ctx = bool(
+        ctx.fsdp_enabled
+        or training.get("fsdp")
+        or trainer_args.get("fsdp")
+        or trainer_args.get("fsdp_config")
+    )
+    shared_optim_ctx_findings = _collect_vllm_sharing_and_custom_optim_findings(
+        kind=kind,
+        distill_on_policy=on_policy_distill_flag,
+        has_harness=bool(str(_attr(transform, "harness") or "").strip()),
+        engine=engine,
+        raw_use_vllm=raw_use_vllm_ctx,
+        vllm_mode=vllm_mode,
+        vllm_weight_sharing=raw_sharing_ctx,
+        optim=raw_optim_ctx,
+        lora_present=lora is not None,
+        quantization=quantization,
+        is_gguf=is_gguf_ctx,
+        experts_in_4bit=(
+            _attr(raw_training, "experts_in_4bit") is True
+            or training.get("experts_in_4bit") is True
+        ),
+        dtype=raw_dtype_ctx,
+        device=device_val or None,
+        effective_host=eff_host_ctx,
+        cc=ctx_cc,
+        gpus=gpus_ctx,
+        fsdp_enabled=fsdp_ctx,
+        deepspeed_enabled=bool(trainer_args.get("deepspeed") or training.get("deepspeed")),
+        offload_layers_on=offload_layers_active(
+            _attr(raw_training, "offload_layers")
+            if _attr(raw_training, "offload_layers") is not None
+            else training.get("offload_layers")
+        ),
+        activation_offloading=bool(
+            _attr(raw_training, "activation_offloading")
+            or training.get("activation_offloading")
+            or trainer_args.get("activation_offloading")
+        ),
+        route_flagged=bool(
+            _attr(raw_training, "route_flagged") or training.get("route_flagged")
+        ),
+        qat_scheme=_attr(raw_training, "qat_scheme") or training.get("qat_scheme"),
+        fp8_training=_attr(raw_training, "fp8_training") or training.get("fp8_training"),
+        engram_offload=(
+            _attr(raw_training, "engram_offload")
+            if _attr(raw_training, "engram_offload") is not None
+            else (
+                training.get("engram_offload")
+                if training.get("engram_offload") is not None
+                else (
+                    "ram"
+                    if (
+                        _attr(raw_training, "ple_cpu_offload") is True
+                        or training.get("ple_cpu_offload") is True
+                    )
+                    else None
+                )
+            )
+        ),
+        chat_template=_attr(raw_training, "chat_template") or training.get("chat_template"),
+        expandable_segments=(
+            _attr(raw_training, "expandable_segments") is True
+            or training.get("expandable_segments") is True
+        ),
+        compile_layers_on=engine_args.get("compile_layers", True) is not False,
+        use_liger_kernel=bool(
+            _attr(raw_training, "use_liger_kernel")
+            or training.get("use_liger_kernel")
+            or trainer_args.get("use_liger_kernel")
+        ),
+        cast_lm_head_to_fp32=trainer_args.get("cast_lm_head_to_fp32") is True,
+        vllm_enable_sleep_mode=trainer_args.get("vllm_enable_sleep_mode") is True,
+        grpo_beta=grpo_beta_ctx,
+        precompute_ref_log_probs=trainer_args.get("precompute_ref_log_probs") is True,
+        control_enabled=ctrl_on,
+        project_conflicts=project_conflicts_ctx,
+        kl_coef=kl_coef_ctx,
+        adaptive_kl=adaptive_kl_ctx,
+        safety_anchor=safety_anchor_ctx,
+        is_vlm=bool(traits.is_vlm or _is_vlm(raw_traits_map)),
+        is_moe=bool(ctx.is_moe is True or raw_traits_map.get("is_moe")),
+        is_hybrid=_is_hybrid_traits(raw_traits_map),
+    )
+    for item in shared_optim_ctx_findings:
+        findings.append(
+            CompatFinding(
+                rule_id=item.rule_id,
+                block_a=item.block_a,
+                block_b=item.block_b,
+                state=item.state,
+                message=item.message,
+                remedy=item.remedy,
+                plain=item.plain,
+                remedies=item.remedies,
+                blocks_run=item.blocks_run,
+                auto_action=item.auto_action,
+                changes_run=item.changes_run,
+            )
+        )
+
+    # Rule 21e: Packed GGUF and 3-tier offload_layers preflight refusals (mirrored in
+    # validate_block and validate_recipe_compatibility so `actuator validate` refuses up front
+    # on every host before hardware or weight-load checks).
+    gguf_file_str = str(raw_gguf_file) if raw_gguf_file is not None else None
+    eff_vllm_mode = (
+        vllm_mode
+        if vllm_mode is not None
+        else (
+            trainer_args.get("vllm_mode")
+            if trainer_args.get("vllm_mode") is not None
+            else ("async" if kind == "mopd" else None)
+        )
+    )
+    eff_use_vllm = _resolve_explicit_use_vllm(
+        raw_use_vllm_ctx,
+        trainer_args.get("use_vllm"),
+        training.get("use_vllm"),
+        vllm_mode=eff_vllm_mode,
+        default_use_vllm=(kind == "mopd"),
+    )
+    turn_off_vllm_set: dict[str, Any] = {"use_vllm": False, "vllm_mode": None}
+    if raw_sharing_ctx is not None and str(raw_sharing_ctx).strip().lower() not in (
+        "",
+        "none",
+        "false",
+    ):
+        turn_off_vllm_set["vllm_weight_sharing"] = "none"
+    offload_layers_val = (
+        _attr(raw_training, "offload_layers")
+        if _attr(raw_training, "offload_layers") is not None
+        else training.get("offload_layers")
+    )
+    rollout_kv_val = (
+        _attr(raw_training, "rollout_kv_cache")
+        if _attr(raw_training, "rollout_kv_cache") is not None
+        else training.get("rollout_kv_cache")
+    )
+    if rollout_kv_cache_mode(rollout_kv_val) is not None and eff_use_vllm:
+        findings.append(
+            CompatFinding(
+                rule_id="rollout_kv_cache_vllm_incompatible",
+                block_a="rollout_kv_cache",
+                block_b="use_vllm",
+                state="incompatible",
+                message=(
+                    f"`training.rollout_kv_cache: {rollout_kv_val}` applies to Hugging Face "
+                    "GRPO rollouts and cannot combine with `training.use_vllm: true`."
+                ),
+                remedy=(
+                    "Set `training.use_vllm: false` to use compressed HF rollout KV cache, "
+                    "or set `training.rollout_kv_cache: none` when generating with vLLM."
+                ),
+                blocks_run=True,
+                plain=(
+                    "Compressed HF rollout KV cache cannot combine with vLLM rollouts. "
+                    "Turn off vLLM or disable training.rollout_kv_cache."
+                ),
+                remedies=(
+                    {"set": dict(turn_off_vllm_set), "label": "Turn off vLLM"},
+                    {"set": {"rollout_kv_cache": "none"}, "label": "Disable rollout KV cache"},
+                ),
+            )
+        )
+    if is_gguf_ctx:
+        if kind == "grpo" and offload_layers_active(offload_layers_val) and not eff_use_vllm:
+            if _is_per_reward_normalization(transform, raw_training, training, trainer_args):
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_per_reward_unsupported",
+                        block_a="reward_normalization:per_reward",
+                        block_b="gguf:offload_layers",
+                        state="incompatible",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support per-reward normalization "
+                            "(`reward_normalization: per_reward` / `gdpo` / "
+                            "`multi_objective_aggregation: normalize_then_sum`) because its "
+                            "off-policy trainer sums raw rewards before group normalization."
+                        ),
+                        remedy=(
+                            "Remove `reward_normalization: per_reward` / `normalize_then_sum` "
+                            "(use `reward_normalization: group`), or use resident packed-GGUF "
+                            "GRPO (`training.offload_layers: none`)."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "Scoring each reward separately does not work with streamed packed-GGUF "
+                            "GRPO. Score rewards together, or turn off layer offloading."
+                        ),
+                        remedies=(
+                            {"set": {"reward_normalization": "group"}, "label": "Score rewards together"},
+                            {"set": {"offload_layers": "none"}, "label": "Disable layer offloading"},
+                        ),
+                    )
+                )
+            bad_sampling_ctx = _streamed_gguf_non_neutral_sampling(
+                raw_training, training, trainer_args
+            )
+            if bad_sampling_ctx:
+                keys_str = ", ".join(f"{k}={v!r}" for k, v in sorted(bad_sampling_ctx.items()))
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_sampling_unsupported",
+                        block_a="gguf:offload_layers",
+                        block_b="sampling",
+                        state="incompatible",
+                        message=(
+                            f"Streamed packed-GGUF GRPO does not support non-neutral sampling "
+                            f"controls ({keys_str}) because its llama-server rollout backend "
+                            "enforces temperature-only sampling (`samplers: ['temperature']`) "
+                            "for exact off-policy importance-sampling logprob parity."
+                        ),
+                        remedy=(
+                            "Remove top_k/top_p/min_p/repetition_penalty (or use neutral values: "
+                            "top_k=0, top_p=1.0, min_p=0.0, repetition_penalty=1.0), or use "
+                            "resident packed-GGUF GRPO (`training.offload_layers: none`)."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            f"Streamed packed-GGUF GRPO only supports temperature sampling and "
+                            f"cannot apply {keys_str}. Remove those sampling overrides or turn off "
+                            "layer offloading."
+                        ),
+                    )
+                )
+            if rollout_kv_cache_mode(rollout_kv_val) is not None:
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_rollout_kv_incompatible",
+                        block_a="gguf",
+                        block_b="rollout_kv_cache",
+                        state="incompatible",
+                        message=(
+                            f"`training.rollout_kv_cache: {rollout_kv_val}` applies to Hugging Face "
+                            "generate() rollouts and cannot combine with streamed packed-GGUF GRPO "
+                            "(which generates via llama-server --lora stop-and-swap)."
+                        ),
+                        remedy="Set `training.rollout_kv_cache: none` for streamed packed-GGUF GRPO.",
+                        blocks_run=True,
+                        plain=(
+                            "Compressed HF rollout KV cache cannot combine with streamed packed-GGUF "
+                            "GRPO (which uses llama-server rollouts). Disable training.rollout_kv_cache."
+                        ),
+                        remedies=(
+                            {"set": {"rollout_kv_cache": "none"}, "label": "Disable rollout KV cache"},
+                        ),
+                    )
+                )
+            if _has_sequential_multiturn_env(_as_mapping(transform), trainer_args=trainer_args):
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_multiturn_unsupported",
+                        block_a="gguf",
+                        block_b="offload_layers",
+                        state="incompatible",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support multi-turn "
+                            "`environment_factory`, `harbor:`, `openenv:`, tool-calling, or "
+                            "external harness recipes."
+                        ),
+                        remedy=(
+                            "Use resident packed-GGUF GRPO (`offload_layers: none`) or "
+                            "`training.vllm_mode: async` on a 16-bit HF model."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "Streamed packed-GGUF GRPO does not support multi-turn environments or "
+                            "tools. Disable layer offloading or switch to a 16-bit model."
+                        ),
+                    )
+                )
+            if _attr(recipe, "probe_scores") is not None:
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_probe_scores_unsupported",
+                        block_a="gguf:offload_layers",
+                        block_b="probe_scores",
+                        state="incompatible",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support mid-training "
+                            "`probe_scores` callbacks because naive streamed HF generate() "
+                            "is refused during training."
+                        ),
+                        remedy=(
+                            "Remove `probe_scores` (end-of-run `preserve` probe packs are "
+                            "scored automatically via llama-server), or set `offload_layers: none`."
+                        ),
+                        blocks_run=True,
+                        plain=(
+                            "Mid-training probe score callbacks do not work with streamed "
+                            "packed-GGUF GRPO. Remove probe_scores or disable layer offloading."
+                        ),
+                    )
+                )
+            if _has_sequential_eval_selection(training, trainer_args=trainer_args):
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_eval_selection_unsupported",
+                        block_a="gguf",
+                        block_b="offload_layers",
+                        state="incompatible",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support `select_best`, "
+                            "`early_stop` / `early_stopping_patience`, or `load_best_model_at_end`."
+                        ),
+                        remedy="Remove `select_best` / `early_stop` / `load_best_model_at_end`.",
+                        blocks_run=True,
+                        plain=(
+                            "Streamed packed-GGUF GRPO cannot combine with select_best, early_stop, "
+                            "or load_best_model_at_end."
+                        ),
+                    )
+                )
+            if _has_sequential_adaptive_entropy({}, training, trainer_args):
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_adaptive_entropy_unsupported",
+                        block_a="gguf",
+                        block_b="offload_layers",
+                        state="incompatible",
+                        message=(
+                            "Streamed packed-GGUF GRPO does not support adaptive entropy "
+                            "(`use_adaptive_entropy`)."
+                        ),
+                        remedy="Use fixed `trainer_args.entropy_coef`.",
+                        blocks_run=True,
+                        plain=(
+                            "Streamed packed-GGUF GRPO does not support adaptive entropy; use fixed "
+                            "entropy_coef."
+                        ),
+                    )
+                )
+            if (
+                _attr(raw_training, "route_flagged") is not None
+                or training.get("route_flagged") is not None
+            ):
+                findings.append(
+                    CompatFinding(
+                        rule_id="gguf_streamed_grpo_graft_unsupported",
+                        block_a="gguf",
+                        block_b="route_flagged",
+                        state="incompatible",
+                        message=(
+                            "Streamed packed-GGUF GRPO cannot combine with "
+                            "`training.route_flagged` (GRAFT)."
+                        ),
+                        remedy="Remove `training.route_flagged` or set `training.offload_layers: none`.",
+                        blocks_run=True,
+                        plain="Streamed packed-GGUF GRPO cannot combine with GRAFT (route_flagged).",
+                    )
+                )
+        if eff_use_vllm:
+            findings.append(
+                CompatFinding(
+                    rule_id="gguf_vllm_incompatible",
+                    block_a="gguf",
+                    block_b="use_vllm",
+                    state="incompatible",
+                    message=(
+                        "vLLM rollout generation (`training.use_vllm: true`) cannot combine with "
+                        "a packed GGUF base model because vLLM cannot sync packed GGUF training weights."
+                    ),
+                    remedy=(
+                        "Set `training.use_vllm: false` (and omit `training.vllm_mode`), or train "
+                        "a 16-bit Hugging Face model when using vLLM."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "vLLM rollouts cannot combine with a packed GGUF base model. "
+                        "Turn off vLLM or switch to a 16-bit Hugging Face model."
+                    ),
+                    remedies=({"set": dict(turn_off_vllm_set), "label": "Turn off vLLM"},),
+                )
+            )
+        is_gguf_vision = traits.is_vlm or _has_vision_dataset(
+            _as_mapping(transform), dataset_columns=ctx.dataset_columns
+        )
+        if not is_gguf_vision and model_name:
+            is_gguf_vision = inspect_model_traits(
+                model_name, allow_hub=False, gguf_file=gguf_file_str
+            ).has_processor
+        if is_gguf_vision:
+            findings.append(
+                CompatFinding(
+                    rule_id="gguf_vlm_incompatible",
+                    block_a="gguf",
+                    block_b="vision",
+                    state="incompatible",
+                    message=(
+                        "Packed GGUF training is text-only and cannot train a vision-language "
+                        "model (VLM) or image dataset."
+                    ),
+                    remedy=(
+                        "Train vision tasks on a 16-bit Hugging Face VLM checkpoint (optionally "
+                        "with 4-bit QLoRA via `quantization: nf4`), or use a text-only model and "
+                        "dataset with packed GGUF."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Packed GGUF training only supports text models and text datasets. "
+                        "Use a 16-bit Hugging Face vision model for image training."
+                    ),
+                )
+            )
+        if trainer_args.get("cast_lm_head_to_fp32") is True:
+            findings.append(
+                CompatFinding(
+                    rule_id="gguf_cast_lm_head_fp32_incompatible",
+                    block_a="gguf",
+                    block_b="cast_lm_head_to_fp32",
+                    state="incompatible",
+                    message=(
+                        "`trainer_args.cast_lm_head_to_fp32: true` cannot combine with a packed "
+                        "GGUF output head because TRL replaces `ActuatorGGUFOutputHead` with "
+                        "dense FP32 linear projection over packed bytes."
+                    ),
+                    remedy=(
+                        "Remove `trainer_args.cast_lm_head_to_fp32` (packed-GGUF chunked loss "
+                        "already computes logits and log-probs in FP32)."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "FP32 output head casting cannot combine with a packed GGUF base model. "
+                        "Remove cast_lm_head_to_fp32."
+                    ),
+                )
+            )
+
+    cpu_offload_act_val = bool(
+        _attr(raw_training, "cpu_offload_activations") is True
+        or training.get("cpu_offload_activations") is True
+    )
+    if offload_layers_active(offload_layers_val) and _is_colocated_vllm(
+        eff_use_vllm, eff_vllm_mode
+    ):
+        findings.append(
+            CompatFinding(
+                rule_id="offload_layers_vllm_colocate_incompatible",
+                block_a="offload_layers",
+                block_b="vllm_mode:colocate",
+                state="incompatible",
+                message=(
+                    "`training.offload_layers` cannot combine with colocated vLLM "
+                    "(`training.vllm_mode: colocate`) because 3-tier layer streaming and "
+                    "colocated vLLM compete for the same GPU's VRAM budget."
+                ),
+                remedy=(
+                    "Set `training.vllm_mode: server` or `training.vllm_mode: async` on a "
+                    "separate GPU, set `training.use_vllm: false`, or disable "
+                    "`training.offload_layers` (`none`)."
+                ),
+                blocks_run=True,
+                plain=(
+                    "3-tier layer offloading cannot run alongside colocated vLLM on the same GPU. "
+                    "Move vLLM to a separate GPU (server/async), turn off vLLM, or disable layer offloading."
+                ),
+                remedies=(
+                    {"set": dict(turn_off_vllm_set), "label": "Turn off vLLM"},
+                    {"set": {"offload_layers": "none"}, "label": "Disable layer offloading"},
+                ),
+            )
+        )
+    if offload_layers_active(offload_layers_val) and is_sequential_vllm(
+        eff_vllm_mode, use_vllm=eff_use_vllm
+    ):
+        findings.append(
+            CompatFinding(
+                rule_id="offload_layers_vllm_sequential_incompatible",
+                block_a="offload_layers",
+                block_b="vllm_mode:sequential",
+                state="incompatible",
+                message=(
+                    "`training.offload_layers` cannot combine with sequential vLLM "
+                    "(`training.vllm_mode: sequential`) because 3-tier layer streaming "
+                    "pause/resume is not yet supported with stop-and-swap vLLM."
+                ),
+                remedy=(
+                    "Set `training.offload_layers: none` with `training.vllm_mode: sequential`, "
+                    "or set `training.use_vllm: false`."
+                ),
+                blocks_run=True,
+                plain=(
+                    "3-tier layer offloading cannot yet combine with sequential stop-and-swap "
+                    "vLLM. Disable layer offloading or turn off vLLM."
+                ),
+                remedies=(
+                    {"set": {"offload_layers": "none"}, "label": "Disable layer offloading"},
+                    {"set": dict(turn_off_vllm_set), "label": "Turn off vLLM"},
+                ),
+            )
+        )
+    if cpu_offload_act_val and offload_layers_active(offload_layers_val):
+        findings.append(
+            CompatFinding(
+                rule_id="cpu_offload_activations_offload_layers_incompatible",
+                block_a="cpu_offload_activations",
+                block_b="offload_layers",
+                state="incompatible",
+                message=(
+                    "`training.cpu_offload_activations` cannot combine with "
+                    "`training.offload_layers` because 3-tier layer streaming manages its "
+                    "own layer-boundary checkpointing."
+                ),
+                remedy=(
+                    "Disable `training.cpu_offload_activations` (`false`) or disable "
+                    "`training.offload_layers` (`none`)."
+                ),
+                blocks_run=True,
+                plain=(
+                    "CPU activation offloading cannot run alongside 3-tier layer offloading. "
+                    "Turn off either CPU activation offloading or layer offloading."
+                ),
+                remedies=(
+                    {"set": {"cpu_offload_activations": False}, "label": "Disable CPU activation offloading"},
+                    {"set": {"offload_layers": "none"}, "label": "Disable layer offloading"},
+                ),
+            )
+        )
+    if cpu_offload_act_val and _explicit_use_reentrant_true(training, trainer_args):
+        findings.append(
+            CompatFinding(
+                rule_id="cpu_offload_activations_reentrant_incompatible",
+                block_a="cpu_offload_activations",
+                block_b="use_reentrant",
+                state="incompatible",
+                message=(
+                    "`training.cpu_offload_activations` requires non-reentrant gradient "
+                    "checkpointing (`use_reentrant: false`) and cannot combine with "
+                    "explicit `gradient_checkpointing_kwargs.use_reentrant: true`."
+                ),
+                remedy=(
+                    "Remove `use_reentrant: true` (Actuator auto-forces "
+                    "`use_reentrant: false`) or disable `training.cpu_offload_activations`."
+                ),
+                blocks_run=True,
+                plain=(
+                    "CPU activation offloading requires non-reentrant gradient checkpointing. "
+                    "Remove use_reentrant: true or turn off CPU activation offloading."
+                ),
+                remedies=(
+                    {"set": {"cpu_offload_activations": False}, "label": "Disable CPU activation offloading"},
                 ),
             )
         )

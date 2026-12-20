@@ -197,13 +197,13 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     for key in ("assistant_only_loss", "use_vllm", "vllm_mode"):  # where the config has them
         if hasattr(args, key):
             training[key] = getattr(args, key)
-    if training.get("use_vllm") and training.get("vllm_mode") == "server":
-        # TRL's config says server for the asynchronous mode too (methods._vllm_arguments): the
-        # trainer that generated the next batch while the current one trained names it.
-        from actuator.adapters.trl.async_grpo import AsyncAgenticGRPOTrainer
+    from actuator.adapters.trl.vllm_placement import resolve_readback_vllm_mode
 
-        if isinstance(trainer, AsyncAgenticGRPOTrainer):
-            training["vllm_mode"] = "async"
+    resolved_use_vllm, resolved_vllm_mode = resolve_readback_vllm_mode(trainer, training)
+    if resolved_use_vllm is not None:
+        training["use_vllm"] = resolved_use_vllm
+    if resolved_vllm_mode is not None:
+        training["vllm_mode"] = resolved_vllm_mode
     training.update(getattr(trainer, "actuator_pairs", {}))  # ORPO's (methods.pairs_within)
     history = trainer.state.log_history
     # transformers' final log row: its training-loop time (before on_train_begin to
@@ -253,6 +253,16 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
             resolved["loss_type"] = off_policy.loss_type
         elif isinstance(getattr(trainer, "loss_type", None), str):
             resolved["loss_type"] = trainer.loss_type
+    seq_cfg = getattr(trainer, "sequential_config", None)
+    if seq_cfg is not None:
+        if getattr(seq_cfg, "rollout_backend_kind", "vllm") == "vllm":
+            resolved["use_vllm"] = True
+            resolved["vllm_mode"] = "sequential"
+        if getattr(seq_cfg, "loss_type", None):
+            resolved["loss_type"] = seq_cfg.loss_type
+    custom_optim = getattr(trainer, "actuator_custom_optim", None)
+    if custom_optim is not None:
+        resolved["optim"] = custom_optim
     optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)  # accelerate's wrapper
     cls = type(optimizer)
     # Liger's kernels the fast path applied itself on the actuator engine (SFT), else None.
@@ -270,7 +280,11 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
             key: resolved.get(key) for key in getattr(trainer, "actuator_trainer_args", ())
         },
         expandable_segments=expandable_segments_on(),
-        optim=getattr(args.optim, "value", args.optim),
+        optim=(
+            custom_optim
+            if custom_optim is not None
+            else getattr(args.optim, "value", args.optim)
+        ),
         optimizer_class=None if optimizer is None else f"{cls.__module__}.{cls.__qualname__}",
         use_liger_kernel=args.use_liger_kernel or liger is not None,
         attn_implementation=raw_attn,
@@ -393,14 +407,15 @@ def _fast_path(trainer: Any) -> dict[str, dict[str, Any]]:
 
         now = nf4.counts()
         reports["fused_nf4"]["calls"] = {key: now[key] - start.get(key, 0) for key in now}
-    if reports.get("compile_layers", {}).get("active"):
+    ckpt_active = bool(reports.get("checkpoint", {}).get("active"))
+    compile_active = bool(reports.get("compile_layers", {}).get("active"))
+    if ckpt_active or compile_active:
         from actuator.adapters.trl.fastpath import checkpoint
 
         start_ckpt = getattr(trainer, "actuator_checkpoint_counts", None) or {}
         now_ckpt = checkpoint.counts()
         summary = checkpoint.summary_for(getattr(trainer, "model", None))
-        reports["compile_layers"]["checkpoint_skip"] = dict(summary)
-        reports["compile_layers"]["checkpoint"] = {
+        ckpt_stats = {
             "offloaded": int(now_ckpt["offloaded"]) - int(start_ckpt.get("offloaded", 0)),
             "replayed": int(now_ckpt["replayed"]) - int(start_ckpt.get("replayed", 0)),
             "torch_checkpoint": int(now_ckpt["torch_checkpoint"])
@@ -414,6 +429,12 @@ def _fast_path(trainer: Any) -> dict[str, dict[str, Any]]:
             "mode": summary["mode"],
             "dynamic_fallbacks": summary["dynamic_fallbacks"],
         }
+        if ckpt_active:
+            reports["checkpoint"]["checkpoint_skip"] = dict(summary)
+            reports["checkpoint"]["calls"] = dict(ckpt_stats)
+        if compile_active:
+            reports["compile_layers"]["checkpoint_skip"] = dict(summary)
+            reports["compile_layers"]["checkpoint"] = dict(ckpt_stats)
     fused_norm = reports.get("fused_norm")
     if (
         fused_norm is not None

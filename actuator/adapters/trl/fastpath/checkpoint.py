@@ -39,32 +39,39 @@ pinned for the next forward. The tensor read back lives until the layer's backwa
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 
 __all__ = [
+    "DEFAULT_CPU_OFFLOAD_MIN_BYTES",
     "HostOffload",
     "OffloadedCheckpoint",
     "checkpoint",
     "clear_staging",
     "compute_skip_budget_and_k",
     "counts",
+    "cpu_offload_activations_hooks",
     "estimate_layer_bytes_per_token",
     "forwarding",
     "forwarding_scope",
+    "in_warmup",
     "install",
+    "install_cpu_offload_activations",
+    "live_summary_for",
     "register",
     "replay_scope",
     "replaying",
     "resolve_skip_setting",
     "summary_for",
+    "uninstall_cpu_offload_activations",
     "uses_kv_sharing",
 ]
 
@@ -436,6 +443,17 @@ class _SkipPlanner:
         self.skipped_replays: int = 0
         self.budget_bytes: int = 0
         self.dynamic_fallbacks: int = 0
+        # Shared live telemetry dict mutated in-place (mirrors compile.py ``running``) so both
+        # ``trainer.actuator_fast_path`` and ``readback.py`` reflect calibrated runtime values.
+        self._telemetry: dict[str, Any] = {
+            "kept_layers": 0,
+            "total_layers": int(self.total_layers),
+            "skipped_replays": 0,
+            "budget_mib": 0.0,
+            "why_off": None,
+            "mode": "off",
+            "dynamic_fallbacks": 0,
+        }
 
         self._cap_k: int | None = None
         self._current_keep_from: int = self.total_layers
@@ -463,25 +481,31 @@ class _SkipPlanner:
         mode, fixed_k, why_off = resolve_skip_setting(skip_layers)
         if mode == "off":
             self.why_off = why_off
+            self._sync_telemetry()
             return
 
         # Automatic safe opt-outs (always force kept_layers = 0).
         eff_ws = _effective_world_size(world_size)
         if eff_ws > 1:
             self.why_off = f"distributed training (world_size={eff_ws})"
+            self._sync_telemetry()
             return
         sharded = _is_sharded_launch()
         if sharded is not None:
             self.why_off = f"sharded launch ({sharded})"
+            self._sync_telemetry()
             return
         if vllm_colocate:
             self.why_off = "vllm_mode=colocate shares GPU VRAM with vLLM KV cache"
+            self._sync_telemetry()
             return
         if uses_kv_sharing(layers) or (model is not None and uses_kv_sharing(model)):
             self.why_off = "cross-layer KV sharing"
+            self._sync_telemetry()
             return
         if self._device_type != "cuda" and self._mem_info_fn is None and not self._allow_non_cuda:
             self.why_off = f"non-CUDA device ({self._device_type})"
+            self._sync_telemetry()
             return
 
         self.mode = mode
@@ -503,6 +527,22 @@ class _SkipPlanner:
                     self.budget_bytes = max(0, int((usable - margin) * _BUDGET_FRACTION))
                 except Exception:  # noqa: BLE001
                     pass
+        self._sync_telemetry()
+
+    def _sync_telemetry(self) -> None:
+        """Mutate the shared telemetry dict in-place so live readers never observe stale snapshots."""
+        t = self._telemetry
+        t["kept_layers"] = int(self.kept_layers)
+        t["total_layers"] = int(self.total_layers)
+        t["skipped_replays"] = int(self.skipped_replays)
+        t["budget_mib"] = round(self.budget_bytes / (1024**2), 1)
+        t["why_off"] = self.why_off
+        t["mode"] = self.mode
+        t["dynamic_fallbacks"] = int(self.dynamic_fallbacks)
+
+    def in_warmup(self) -> bool:
+        """Whether this auto planner is currently running its 1-microbatch warmup calibration."""
+        return self.mode == "auto" and self._warmup_started and not self._calibrated
 
     @staticmethod
     def _detect_device_type(layers: list[Any]) -> str:
@@ -583,6 +623,7 @@ class _SkipPlanner:
                 if usable < margin:
                     k_eff = 0
                     self.dynamic_fallbacks += 1
+                    self._sync_telemetry()
             self._current_keep_from = self.total_layers - k_eff
             return
 
@@ -664,11 +705,13 @@ class _SkipPlanner:
                 k_eff = 0
             if k_eff < prev_approved or k_live < prev_approved:
                 self.dynamic_fallbacks += 1
+            self._sync_telemetry()
             self._current_keep_from = self.total_layers - k_eff
             return
 
         if k_live < prev_approved:
             self.dynamic_fallbacks += 1
+        self._sync_telemetry()
         self._current_keep_from = self.total_layers - k_live
 
     def _calibrate(
@@ -733,6 +776,7 @@ class _SkipPlanner:
                 f"insufficient free VRAM headroom (budget={budget / 1024**2:.1f} MiB, "
                 f"per_layer_est={est_layer / 1024**2:.1f} MiB)"
             )
+        self._sync_telemetry()
 
     def should_skip(self, layer: Any, args: tuple[Any, ...], function: Any) -> bool:
         if self.mode == "off":
@@ -744,37 +788,54 @@ class _SkipPlanner:
             self._begin_forward(_extract_hidden_states(args, function))
         if idx >= self._current_keep_from:
             self.skipped_replays += 1
+            self._telemetry["skipped_replays"] = int(self.skipped_replays)
             return True
         return False
 
+    def live_summary(self) -> dict[str, Any]:
+        """Return the shared telemetry dict mutated in-place as calibration and training advance."""
+        self._sync_telemetry()
+        return self._telemetry
+
     def summary(self) -> dict[str, Any]:
-        return {
-            "kept_layers": int(self.kept_layers),
-            "total_layers": int(self.total_layers),
-            "skipped_replays": int(self.skipped_replays),
-            "budget_mib": round(self.budget_bytes / (1024**2), 1),
-            "why_off": self.why_off,
-            "mode": self.mode,
-            "dynamic_fallbacks": int(self.dynamic_fallbacks),
-        }
+        self._sync_telemetry()
+        return dict(self._telemetry)
 
 
-def summary_for(model_or_layers: Any = None) -> dict[str, Any]:
-    """Return the adaptive checkpoint-skip telemetry summary for ``model_or_layers``, or for the
-    most recently registered stack when ``model_or_layers`` is ``None``."""
+def _find_planner(model_or_layers: Any = None) -> _SkipPlanner | None:
+    if model_or_layers is None:
+        return _LAST_PLANNER() if _LAST_PLANNER is not None else None
     planner: _SkipPlanner | None = None
     if isinstance(model_or_layers, (list, tuple)):
         for layer in model_or_layers:
             planner = _PLANNERS.get(layer)
             if planner is not None:
                 break
-    elif model_or_layers is not None and hasattr(model_or_layers, "modules"):
+    elif hasattr(model_or_layers, "modules"):
         for mod in model_or_layers.modules():
             planner = _PLANNERS.get(mod)
             if planner is not None:
                 break
-    if planner is None and _LAST_PLANNER is not None:
-        planner = _LAST_PLANNER()
+    return planner
+
+
+def live_summary_for(model_or_layers: Any = None) -> dict[str, Any] | None:
+    """Return the live in-place telemetry dict for ``model_or_layers``, or ``None`` if unregistered."""
+    planner = _find_planner(model_or_layers)
+    return planner.live_summary() if planner is not None else None
+
+
+def in_warmup(layer: Any) -> bool:
+    """Whether ``layer`` belongs to an auto checkpoint-skip stack currently in its 1-microbatch
+    warmup calibration pass (before ``kept_layers`` is resolved for micro-batch 2)."""
+    planner = _PLANNERS.get(layer)
+    return planner is not None and planner.in_warmup()
+
+
+def summary_for(model_or_layers: Any = None) -> dict[str, Any]:
+    """Return the adaptive checkpoint-skip telemetry summary for ``model_or_layers``, or for the
+    most recently registered stack when ``model_or_layers`` is ``None``."""
+    planner = _find_planner(model_or_layers)
     if planner is None:
         return {
             "kept_layers": 0,
@@ -860,14 +921,46 @@ def register(
     return planner
 
 
-def install() -> None:
+def unregister(layers: list[Any] | tuple[Any, ...]) -> None:
+    """Remove any prior offloaded-checkpoint registration for ``layers`` (used when a reused model
+    stands aside for explicit non-reentrant ``gradient_checkpointing_kwargs``)."""
+    for layer in layers:
+        _LAYERS.discard(layer)
+        _LAST.discard(layer)
+        _PLANNERS.pop(layer, None)
+        _LAYER_INDEX.pop(layer, None)
+
+
+def install(layers: list[Any] | None = None, model: Any = None) -> None:
     """Put :func:`checkpoint` under the name transformers builds its checkpoint function from, once
-    per process (the module documentation)."""
+    per process, and rebind any already-enabled checkpoint wrapper on ``layers`` and ``model``."""
     from transformers import modeling_utils
 
     if modeling_utils.checkpoint is not checkpoint:
         _REPLACED[:] = [modeling_utils.checkpoint]
         modeling_utils.checkpoint = checkpoint
+    if _REPLACED:
+        orig = _REPLACED[0]
+        seen: set[int] = set()
+        targets: list[Any] = []
+        if layers:
+            for layer in layers:
+                if id(layer) not in seen:
+                    seen.add(id(layer))
+                    targets.append(layer)
+        if model is not None and hasattr(model, "modules"):
+            for mod in model.modules():
+                if id(mod) not in seen:
+                    seen.add(id(mod))
+                    targets.append(mod)
+        for mod in targets:
+            fn = getattr(mod, "_gradient_checkpointing_func", None)
+            if fn is orig:
+                mod._gradient_checkpointing_func = checkpoint
+            elif isinstance(fn, functools.partial) and fn.func is orig:
+                mod._gradient_checkpointing_func = functools.partial(
+                    checkpoint, *fn.args, **(fn.keywords or {})
+                )
 
 
 def replaying() -> Any:
@@ -904,12 +997,17 @@ def replay_scope(layer: Any) -> Iterator[None]:
 
 def checkpoint(function: Any, *args: Any, **kwargs: Any) -> Any:
     """transformers' checkpoint of one layer call (the module documentation): ``function`` is the
-    layer's ``__call__`` with its keyword arguments bound, or, from transformers 5.23, where the
-    checkpoint wraps the layer's ``forward``, a compiled layer's region bound to the layer
-    (``compile._Regions.forward_for``), ``args`` its positional ones. Either way the layer is the
-    bound function's ``__self__``; transformers 5.23's own call, ``partial(forward, self)``, has
-    none, and goes to the function this one replaced, as for a layer not registered here."""
+    layer's ``__call__`` with its keyword arguments bound (transformers <= 5.20), a compiled
+    layer's region bound to the layer (``compile._Regions.forward_for``), or transformers 5.23+'s
+    ``partial(forward, self, **kwargs)`` when ``compile_layers`` is off. Supports both bound-method
+    ``function.func.__self__`` and unbound ``partial(forward, self, ...)`` where ``self`` sits at
+    ``function.args[0]`` so :class:`OffloadedCheckpoint` and ``checkpoint_skip`` operate
+    independently of ``compile_layers``."""
     layer = getattr(getattr(function, "func", None), "__self__", None)
+    if layer is None and isinstance(function, functools.partial) and function.args:
+        candidate = function.args[0]
+        if candidate in _LAYERS or getattr(candidate, "_actuator_stream_managed", False):
+            layer = candidate
     if layer is not None and getattr(layer, "_actuator_stream_managed", False):
         return function(*args)
     if layer is None or layer not in _LAYERS or _TORCH_ONLY & set(kwargs):
@@ -1208,3 +1306,184 @@ def _stream(device: torch.device) -> Any:
     if stream is None:
         stream = _STREAMS[index] = torch.cuda.Stream(device=index)
     return stream
+
+
+# ---------------------------------------------------------------------------
+# Forward-Scoped Activation CPU Offloading (saved_tensors_hooks)
+# ---------------------------------------------------------------------------
+
+DEFAULT_CPU_OFFLOAD_MIN_BYTES: int = 8 * 1024 * 1024
+"""Default minimum saved-tensor size (8 MiB) offloaded to pinned host memory by
+:func:`cpu_offload_activations_hooks` (targets layer-boundary activations while skipping tiny
+scalars, masks, and metadata)."""
+
+_CPU_OFFLOAD_SENTINEL = object()
+_CPU_OFFLOAD_STATE_ATTR = "_actuator_cpu_offload_activations_state"
+_CPU_OFFLOAD_DEPTH = threading.local()
+
+
+def cpu_offload_activations_hooks(
+    *,
+    min_bytes: int = DEFAULT_CPU_OFFLOAD_MIN_BYTES,
+    pin_memory: bool = True,
+    stats: dict[str, int] | None = None,
+) -> Any:
+    """Return a ``torch.autograd.graph.saved_tensors_hooks`` context manager that offloads
+    large non-parameter CUDA saved tensors (``>= min_bytes``) to pinned host memory.
+
+    Copies execute on the current CUDA stream (matching ``torch.autograd.graph.save_on_cpu``)
+    so there is no cross-stream view/lifetime race; falls back to pageable CPU RAM if host
+    pinning is unavailable. Scope strictly around model forward so recomputed inner activations
+    during non-reentrant checkpoint backward stay on GPU and optimizer steps are never hooked.
+    """
+    threshold = max(1, int(min_bytes))
+    want_pin = bool(pin_memory)
+
+    def _pack(tensor: Any) -> Any:
+        # Require exact torch.Tensor (never torch.nn.Parameter, FSDP2 DTensor, or torchao tensor
+        # subclasses) so subclass metadata is never stripped into plain CPU tensors.
+        if (
+            type(tensor) is not torch.Tensor
+            or not tensor.is_cuda
+            or tensor.is_sparse
+            or (tensor._base is not None and type(tensor._base) is not torch.Tensor)
+            or int(tensor.nbytes) < threshold
+        ):
+            # Return a detached handle per PyTorch's saved_tensors_hooks contract so pass-through
+            # tensors never form autograd reference cycles that leak graphs on aborted forwards.
+            return tensor.detach() if isinstance(tensor, torch.Tensor) else tensor
+        is_pinned = want_pin
+        if is_pinned:
+            try:
+                host_buf = torch.empty(
+                    tensor.shape,
+                    dtype=tensor.dtype,
+                    layout=tensor.layout,
+                    device="cpu",
+                    pin_memory=True,
+                )
+            except RuntimeError:
+                is_pinned = False
+                host_buf = torch.empty(
+                    tensor.shape,
+                    dtype=tensor.dtype,
+                    layout=tensor.layout,
+                    device="cpu",
+                    pin_memory=False,
+                )
+        else:
+            host_buf = torch.empty(
+                tensor.shape,
+                dtype=tensor.dtype,
+                layout=tensor.layout,
+                device="cpu",
+                pin_memory=False,
+            )
+        host_buf.copy_(tensor, non_blocking=is_pinned)
+        if stats is not None:
+            stats["offloaded_tensors"] = stats.get("offloaded_tensors", 0) + 1
+            stats["offloaded_bytes"] = stats.get("offloaded_bytes", 0) + int(tensor.nbytes)
+        return (_CPU_OFFLOAD_SENTINEL, tensor.device, host_buf, is_pinned)
+
+    def _unpack(packed: Any) -> Any:
+        if (
+            isinstance(packed, tuple)
+            and len(packed) == 4
+            and packed[0] is _CPU_OFFLOAD_SENTINEL
+        ):
+            _sentinel, device, host_buf, is_pinned = packed
+            return host_buf.to(device, non_blocking=is_pinned)
+        return packed
+
+    return torch.autograd.graph.saved_tensors_hooks(_pack, _unpack)
+
+
+def install_cpu_offload_activations(
+    model: Any,
+    *,
+    min_bytes: int = DEFAULT_CPU_OFFLOAD_MIN_BYTES,
+    pin_memory: bool = True,
+    gradient_checkpointing_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Wrap ``model.forward`` so :func:`cpu_offload_activations_hooks` wraps ONLY training forward.
+
+    Enforces the non-reentrant checkpointing contract at runtime: refuses explicit
+    ``gradient_checkpointing_kwargs={"use_reentrant": True}`` with
+    :class:`~actuator.errors.ActuatorRefusal`. Idempotent across repeated calls.
+    """
+    from actuator.errors import ActuatorRefusal
+
+    if isinstance(gradient_checkpointing_kwargs, Mapping) and (
+        gradient_checkpointing_kwargs.get("use_reentrant") is True
+    ):
+        msg = (
+            "training.cpu_offload_activations cannot run with explicit "
+            "gradient_checkpointing_kwargs={'use_reentrant': True}. Remove use_reentrant=True "
+            "(Actuator auto-forces use_reentrant=False) or disable training.cpu_offload_activations."
+        )
+        raise ActuatorRefusal(
+            msg,
+            code="incompatible",
+            facts={"cpu_offload_activations": True, "use_reentrant": True, "plain": msg},
+        )
+
+    existing = model.__dict__.get(_CPU_OFFLOAD_STATE_ATTR)
+    if isinstance(existing, dict):
+        existing["min_bytes"] = max(1, int(min_bytes))
+        existing["pin_memory"] = bool(pin_memory)
+        return existing["report"]
+
+    had_instance = "forward" in model.__dict__
+    orig_instance = model.__dict__.get("forward")
+    orig_bound = model.forward
+    stats: dict[str, int] = {"offloaded_tensors": 0, "offloaded_bytes": 0, "forward_calls": 0}
+    state: dict[str, Any] = {
+        "had_instance": had_instance,
+        "orig_instance": orig_instance,
+        "orig_bound": orig_bound,
+        "min_bytes": max(1, int(min_bytes)),
+        "pin_memory": bool(pin_memory),
+        "stats": stats,
+    }
+    report: dict[str, Any] = {
+        "active": True,
+        "min_bytes": state["min_bytes"],
+        "pin_memory": state["pin_memory"],
+        "stats": stats,
+    }
+    state["report"] = report
+    setattr(model, _CPU_OFFLOAD_STATE_ATTR, state)
+
+    @functools.wraps(orig_bound)
+    def _forward_with_cpu_offload(*args: Any, **kwargs: Any) -> Any:
+        if not torch.is_grad_enabled() or not getattr(model, "training", False):
+            return orig_bound(*args, **kwargs)
+        depth = getattr(_CPU_OFFLOAD_DEPTH, "depth", 0)
+        if depth > 0:
+            return orig_bound(*args, **kwargs)
+        _CPU_OFFLOAD_DEPTH.depth = depth + 1
+        stats["forward_calls"] += 1
+        try:
+            with cpu_offload_activations_hooks(
+                min_bytes=state["min_bytes"],
+                pin_memory=state["pin_memory"],
+                stats=stats,
+            ):
+                return orig_bound(*args, **kwargs)
+        finally:
+            _CPU_OFFLOAD_DEPTH.depth = depth
+
+    model.forward = _forward_with_cpu_offload
+    return report
+
+
+def uninstall_cpu_offload_activations(model: Any) -> bool:
+    """Restore ``model.forward`` wrapped by :func:`install_cpu_offload_activations`."""
+    state = model.__dict__.pop(_CPU_OFFLOAD_STATE_ATTR, None)
+    if not isinstance(state, dict):
+        return False
+    if state["had_instance"]:
+        model.forward = state["orig_instance"]
+    else:
+        model.__dict__.pop("forward", None)
+    return True

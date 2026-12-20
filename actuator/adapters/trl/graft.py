@@ -1400,11 +1400,10 @@ def load_graft_anchor_batches(
     if path.is_file():
         suffix = path.suffix.lower()
         if suffix == ".jsonl":
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
+            from actuator.data.jsonl import iter_jsonl_lines
+
+            for line in iter_jsonl_lines(path.read_text(encoding="utf-8")):
+                obj = json.loads(line.strip())
                 if isinstance(obj, Mapping):
                     rows.append(dict(obj))
         elif suffix == ".json":

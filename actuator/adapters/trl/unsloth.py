@@ -462,8 +462,10 @@ def unsloth_unavailable(recipe: Any = None, *, read_hub: bool = True) -> str | N
             f"offloading; Unsloth brings its own (fused kernels, offloaded checkpointing). "
             f"Switch them off, {_NEXT}."
         )
-    if settings.use_vllm and settings.vllm_mode in ("server", "async"):
-        # async generates from the same server as server mode (methods._vllm_arguments).
+    from actuator.adapters.trl.vllm_placement import is_non_colocated_vllm
+
+    if is_non_colocated_vllm(settings.vllm_mode, use_vllm=settings.use_vllm):
+        # server, async, and sequential run vLLM outside the training process.
         return (
             "Unsloth generates with vLLM inside the training process, sharing the model's "
             f"weights, so vllm_mode: {settings.vllm_mode} runs on the actuator and trl engines. "

@@ -2263,10 +2263,12 @@ def _extract_usage_tokens(body: bytes, *, content_type: str = "") -> tuple[int, 
     ctype = content_type.lower()
     is_sse = "text/event-stream" in ctype or body.lstrip().startswith((b"data:", b"event:"))
     if is_sse:
+        from actuator.data.jsonl import iter_jsonl_lines
+
         max_out = 0
         max_reas = 0
         text = body.decode("utf-8", errors="replace")
-        for raw_line in text.splitlines():
+        for raw_line in iter_jsonl_lines(text):
             line = raw_line.strip()
             if not line.startswith("data:") or '"usage"' not in line:
                 continue

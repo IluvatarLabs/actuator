@@ -51,18 +51,28 @@ class RuntimeProfile:
     (``lm_eval/models/vllm_causallms.py``, 0.4.13) rather than its transformers one, on Linux
     with an NVIDIA GPU and vLLM installed. Off by default. Both models of the gate are
     measured the same way (the reference cache is keyed on the whole profile)."""
+    kv_cache: str | None = None
+    """Optional compressed KV cache mode (``"int4"`` or ``"int3"``) for local Transformers
+    evaluation generation (``actuator eval --kv-cache int4|int3``)."""
 
     def __post_init__(self) -> None:
         if type(self.samples) is not int or self.samples <= 0:
             raise ValueError("samples must be a positive integer")
         if type(self.vllm) is not bool:
             raise ValueError("vllm must be true or false")
+        if self.kv_cache is not None and self.kv_cache not in ("int4", "int3"):
+            raise ValueError(f"kv_cache must be 'int4', 'int3', or None, got {self.kv_cache!r}")
         if self.batch_only:
             more = (self.device, self.dtype, self.max_new_tokens) != (None, None, None) or (
                 (self.apply_chat_template, self.seed, self.warmup_requests) != (True, 0, 0)
                 or bool(self.grammar_schemas)
             )
-            if (self.batch_size is None and self.samples == 1 and not self.vllm) or more:
+            if (
+                self.batch_size is None
+                and self.samples == 1
+                and not self.vllm
+                and self.kv_cache is None
+            ) or more:
                 raise ValueError(
                     "evaluation: give batch_size, samples or vllm alone (the run's own "
                     "measurement, changed only there), or a whole profile with engine_version, "

@@ -170,7 +170,7 @@ EXIT_INDETERMINATE = 4
 """Completed search whose verdict is indeterminate."""
 
 EVAL_MODES = ("fast", "strict", "none")
-EXPORT_MODES = ("adapter", "merged", "lora-gguf")
+EXPORT_MODES = ("adapter", "merged", "lora-gguf", "bundle")
 DEFAULT_EVAL_MODE = "fast"
 DEFAULT_EXPORT_MODE = "adapter"
 _EXAMPLE_PREFIX = "example:"
@@ -212,6 +212,10 @@ MORE_COMMANDS: tuple[tuple[str, str], ...] = (
         "run a local capture proxy to record agent sessions across OpenAI, Anthropic, and Google",
     ),
     ("env", "inspect and run pre-flight integrity checks on RL environments"),
+    ("forge", "run generational RSI Forge campaigns, mine PR/compiler recovery pairs, or inspect lineage"),
+    ("kernel-opt", "profile hotspots, run env:kernel-bench, optimize GPU kernels, and export verified serving-kits"),
+    ("trainer-api", "run the interactive two-lane Trainer API server (train + sample)"),
+    ("triaxis", "run tri-axis (weights <-> harness <-> kernels) co-optimization and inspect reports"),
     (serve_cli.COMMAND, serve_cli.HELP),
     (mcp_cli.COMMAND, mcp_cli.HELP),
     ("stop", "ask a running job to stop after the current step, keep its model, and judge it"),
@@ -256,6 +260,7 @@ _CANARY_ZERO_ARG_FLAGS: frozenset[str] = frozenset(
         "-v",
         "--verbose",
         "--dry-run",
+        "--plan",
         "--json",
         "--no-eval",
         "--verify-export",
@@ -442,8 +447,8 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
         default=None,
         help=(
             "artifact to write after training: adapter (default for LoRA, <1s), merged "
-            "(full 16-bit; default for full-parameter ES), or lora-gguf (direct llama.cpp "
-            "--lora GGUF adapter)"
+            "(full 16-bit; default for full-weight ActGRA and full-parameter ES), or lora-gguf "
+            "(direct llama.cpp --lora GGUF adapter)"
         ),
     )
     eval_group.add_argument(
@@ -850,10 +855,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="strictly read-only preview: print runnable YAML without writing anything to disk",
     )
     train.add_argument(
+        "--plan",
+        action="store_true",
+        help="read-only deterministic RunPlan preview (VRAM, batch/tokens, auto-LR, and cost estimate; zero weight load)",
+    )
+    train.add_argument(
+        "--max-cost-usd",
+        dest="max_cost_usd",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="hard maximum spend cap in USD enforced across judge/reflection API calls and GPU wall-time",
+    )
+    train.add_argument(
+        "--gpu-hourly-usd",
+        dest="gpu_hourly_usd",
+        type=float,
+        default=None,
+        metavar="USD_PER_HR",
+        help="GPU hourly rate in USD/hr used by --plan and SpendLedger cost tracking",
+    )
+    train.add_argument(
+        "--exclude-datasets-of",
+        dest="exclude_datasets_of",
+        action="append",
+        default=[],
+        metavar="PATH_OR_REPO",
+        help="decontaminate training rows against eval datasets, task directories, repos, or files (repeatable)",
+    )
+    train.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
-        help="with --dry-run: print structured JSON preview (recipe, settings, estimate, refusal)",
+        help="with --dry-run or --plan: print structured JSON preview (recipe, settings, estimate, run_plan, refusal)",
     )
     _add_v2_execution_flags(train, is_train=True)
     harness_group = train.add_argument_group("agent harness & co-optimization")
@@ -973,6 +1007,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="URL",
         help="OpenAI-compatible API base URL for --reflection-model",
+    )
+    run.add_argument(
+        "--stop-after-round",
+        dest="stop_after_round",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "in training.vllm_mode: sequential or streamed packed-GGUF GRPO, stop cleanly "
+            "after completing 1-indexed round N and write an atomic resumable checkpoint"
+        ),
     )
     _add_v2_execution_flags(run, is_train=False)
 
@@ -1128,6 +1173,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="continue a pipeline past a train stage whose Ship-Gate held back export",
     )
     resume.add_argument("--gpus", type=int, default=None, metavar="N", help="train on N GPUs")
+    resume.add_argument(
+        "--stop-after-round",
+        dest="stop_after_round",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "in training.vllm_mode: sequential or streamed packed-GGUF GRPO, "
+            "stop cleanly after completing 1-indexed round N"
+        ),
+    )
 
     explain = sub.add_parser("explain", help=help_of["explain"])
     explain.add_argument("run_dir", help="report directory written by train, run, or search")
@@ -1155,6 +1211,16 @@ def build_parser() -> argparse.ArgumentParser:
     proxy_cli = _proxy_cli()
     proxy = sub.add_parser("proxy", help=help_of["proxy"])
     proxy_cli.add_arguments(proxy)
+
+    from actuator.harness.forge import add_forge_subparser
+    from actuator.harness.triaxis import add_triaxis_subparser
+    from actuator.kernels.cli import add_kernel_opt_subparser
+    from actuator.trainer_api.cli import add_trainer_api_subparser
+
+    add_forge_subparser(sub)
+    add_kernel_opt_subparser(sub)
+    add_trainer_api_subparser(sub)
+    add_triaxis_subparser(sub)
 
     # Shared GPU / FSDP / verbosity flags
     for p in (train, run):
@@ -1586,6 +1652,10 @@ def _command(argv: list[str] | None) -> int:
         "data": data_cli.run,
         "proxy": lambda a: _proxy_cli().run(a),
         "env": _cmd_env,
+        "forge": _cmd_forge,
+        "kernel-opt": _cmd_kernel_opt,
+        "trainer-api": _cmd_trainer_api,
+        "triaxis": _cmd_triaxis,
         "serve": serve_cli.run,
         mcp_cli.COMMAND: mcp_cli.run,
         "stop": _cmd_stop,
@@ -1693,9 +1763,11 @@ def _stopped(args: Any) -> list[str]:
         ]
     if (folder / "receipt.json").is_file():
         return labelled("Next", [explain_plain(folder)])
+    from actuator.data.jsonl import iter_jsonl_lines
+
     last: dict[str, Any] = {}
     rows_file = folder / PROGRESS_FILE
-    for line in rows_file.read_text(encoding="utf-8").splitlines() if rows_file.is_file() else ():
+    for line in iter_jsonl_lines(rows_file.read_text(encoding="utf-8")) if rows_file.is_file() else ():
         try:
             row = json.loads(line)
         except ValueError:
@@ -1844,7 +1916,9 @@ def _kept_after_out_of_memory(args: Any, exc: BaseException | None) -> None:
 
 
 def _training_began(phases: Path) -> bool:
-    for line in phases.read_text(encoding="utf-8").splitlines() if phases.is_file() else ():
+    from actuator.data.jsonl import iter_jsonl_lines
+
+    for line in iter_jsonl_lines(phases.read_text(encoding="utf-8")) if phases.is_file() else ():
         try:
             row = json.loads(line)
         except ValueError:
@@ -2411,14 +2485,40 @@ def _validate(args: Any, result: dict[str, Any] | None = None) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _cmd_forge(args: Any) -> int:
+    from actuator.harness.forge import run_forge_cli
+
+    return run_forge_cli(args)
+
+
+def _cmd_kernel_opt(args: Any) -> int:
+    from actuator.kernels.cli import run_kernel_opt_cli
+
+    return run_kernel_opt_cli(args)
+
+
+def _cmd_trainer_api(args: Any) -> int:
+    from actuator.trainer_api.cli import run_trainer_api_cli
+
+    return run_trainer_api_cli(args)
+
+
+def _cmd_triaxis(args: Any) -> int:
+    from actuator.harness.triaxis import run_triaxis_cli
+
+    return run_triaxis_cli(args)
+
+
 def _cmd_train(args: Any) -> int:
-    """``actuator train`` (or ``--dry-run --json`` machine preview)."""
+    """``actuator train`` (or ``--dry-run`` / ``--plan`` ``--json`` machine preview)."""
+    if getattr(args, "plan", False):
+        args.dry_run = True
     if not getattr(args, "as_json", False):
         return _train(args)
     if not args.dry_run:
         raise ActuatorRefusal(
-            "--json goes with --dry-run: it prints the preview of a run instead of starting it. "
-            "Add --dry-run, or leave out --json. Nothing was written."
+            "--json goes with --dry-run or --plan: it prints the preview of a run instead of starting it. "
+            "Add --dry-run or --plan, or leave out --json. Nothing was written."
         )
     preview: dict[str, Any] = dict.fromkeys(
         ("recipe", "settings", "split", "command", "out", "estimate", "refused")
@@ -2461,7 +2561,12 @@ def _inject_v2_document_fields(
     if export_mode is not None:
         doc["export_mode"] = export_mode
     elif "export_mode" not in doc:
-        doc["export_mode"] = DEFAULT_EXPORT_MODE
+        tf_kind = (
+            str((doc.get("transform") or {}).get("kind") or "").strip().lower()
+            if isinstance(doc.get("transform"), Mapping)
+            else ""
+        )
+        doc["export_mode"] = "bundle" if tf_kind == "cartridge" else DEFAULT_EXPORT_MODE
     suites = normalize_canary_suites(canary)
     if suites:
         doc["canary"] = True if suites == ("general",) else ",".join(suites)
@@ -2596,10 +2701,12 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     except ActuatorRefusal as exc:
         raise _written(exc) from None
 
+    from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+
     detail = args.verbose or args.dry_run
     one_card = (
         launch.pin_one_card(plain=not detail, apply=not args.dry_run)
-        if args.gpus == 1 and typed_map.get("training.vllm_mode") not in ("server", "async")
+        if args.gpus == 1 and not is_dedicated_vllm_server(typed_map.get("training.vllm_mode"))
         else None
     )
 
@@ -2891,6 +2998,28 @@ def _train_dry_run(
             target_path = out / recipe_filename
             rendered = render_recipe(runnable_doc, comments, path=target_path, written=False, split=False)
             compat_warnings = list(getattr(val_report, "warnings", ()) or ())
+            deterministic_plan: Any = None
+            if getattr(args, "plan", False) and not isinstance(recipe, PipelineRecipe):
+                from actuator.recipes.plan import plan_recipe as _build_run_plan
+
+                eff_lr_mode = (
+                    "auto"
+                    if getattr(args, "training.lr_mode", None) == "auto"
+                    or getattr(args, "lr_mode", None) == "auto"
+                    or getattr(recipe.trainer_settings, "lr_mode", "fixed") == "auto"
+                    else "default"
+                )
+                deterministic_plan = _build_run_plan(
+                    recipe,
+                    gpus=args.gpus,
+                    dataset_rows=(split_counts.get("train") if split_counts else None),
+                    lr_mode=eff_lr_mode,
+                    gpu_hourly_usd=getattr(args, "gpu_hourly_usd", None),
+                    max_cost_usd=getattr(args, "max_cost_usd", None),
+                    strict_eval=(eval_mode == "strict"),
+                    read_hub=False,
+                    probe_device=False,
+                )
             if preview is not None:
                 chosen = settings_fn(runnable_doc, comments)
                 if getattr(args, "full_finetuning", False):
@@ -2922,8 +3051,38 @@ def _train_dry_run(
                     out=str(out),
                     estimate=None if isinstance(recipe, PipelineRecipe) else _estimate(runnable_doc, fit),
                     plan=plan_data,
+                    **(
+                        {"run_plan": deterministic_plan.to_dict()}
+                        if deterministic_plan is not None
+                        else {}
+                    ),
                 )
                 return EXIT_OK
+
+            if deterministic_plan is not None:
+                p_dict = deterministic_plan.to_dict()
+                vram_d = p_dict.get("vram") or {}
+                cost_d = p_dict.get("cost") or {}
+                print("# Deterministic RunPlan (read-only; zero weights loaded)")
+                print(
+                    f"#   model={p_dict['model']} method={p_dict['transform_kind']} "
+                    f"device={p_dict['device']} gpus={p_dict['gpus']} "
+                    f"effective_batch={p_dict['effective_batch_size']} "
+                    f"steps={p_dict['compiled_steps']} tokens={p_dict['estimated_tokens']}"
+                )
+                print(
+                    f"#   lr={p_dict['learning_rate']:.3g} (mode={p_dict['lr_mode']})"
+                )
+                print(
+                    f"#   vram_fit={vram_d.get('fit')} peak_gib={vram_d.get('peak_gib')} "
+                    f"est_cost_usd={cost_d.get('estimated_total_usd')} "
+                    f"max_cost_usd={cost_d.get('max_cost_usd')} ok={p_dict['ok']}"
+                )
+                if p_dict.get("refusal_reason"):
+                    print(f"#   refusal_reason={p_dict['refusal_reason']}")
+                for note in (*(p_dict.get("notes") or ()), *(cost_d.get("notes") or ())):
+                    print(f"#   note: {note}")
+                print()
 
             if chosen_out:
                 print(f"# Suggested output directory: {out} (--out DIR chooses another).\n")
@@ -3253,11 +3412,27 @@ def resume_point(run: Path) -> Path:
             f"the recipe `actuator train` writes into its run directory.{own} Nothing was run."
         )
     if (run / "receipt.json").is_file():
-        raise ActuatorRefusal(
-            f"The run in {run} finished (its receipt is written), so there is nothing to "
-            f"resume: `actuator explain {run} --plain` says how it did. To train longer, train "
-            f"again with more steps (--steps N). Nothing was run."
-        )
+        stopped_mid_seq = False
+        try:
+            rec_doc = json.loads((run / "receipt.json").read_text(encoding="utf-8"))
+            rec_tr = rec_doc.get("training") if isinstance(rec_doc, dict) else None
+            seq_meta = rec_tr.get("sequential") if isinstance(rec_tr, dict) else None
+            if (
+                isinstance(seq_meta, dict)
+                and seq_meta.get("stopped_after_round") is not None
+                and isinstance(rec_tr.get("steps"), int)
+                and isinstance(rec_tr.get("max_steps"), int)
+                and rec_tr["steps"] < rec_tr["max_steps"]
+            ):
+                stopped_mid_seq = True
+        except (OSError, ValueError):
+            stopped_mid_seq = False
+        if not stopped_mid_seq:
+            raise ActuatorRefusal(
+                f"The run in {run} finished (its receipt is written), so there is nothing to "
+                f"resume: `actuator explain {run} --plain` says how it did. To train longer, train "
+                f"again with more steps (--steps N). Nothing was run."
+            )
     saved = run / launch.CHECKPOINTS_DIR
     checkpoint = _last_checkpoint(saved)
     if checkpoint is None:
@@ -3415,10 +3590,16 @@ def _cmd_resume(args: Any) -> int:
         if (document.get("training") or {}).get("resume_from_checkpoint")
         else ""
     )
-    document["training"] = {
+    resumed_training = {
         **(document.get("training") or {}),
         "resume_from_checkpoint": str(checkpoint.resolve()),
     }
+    resumed_stop_after = getattr(args, "stop_after_round", None)
+    if resumed_stop_after is not None:
+        resumed_training["stop_after_round"] = int(resumed_stop_after)
+    else:
+        resumed_training.pop("stop_after_round", None)
+    document["training"] = resumed_training
     if args.gpus is None and isinstance(document.get("transform"), Mapping):
         if document["transform"].get("kind") == "es":
             es_topo = _es_checkpoint_topology(checkpoint)
@@ -3658,6 +3839,7 @@ def _apply_cli_overrides_to_recipe(
     epistemic: bool = False,
     gguf_file: str | None = None,
     allow_high_lr: bool = False,
+    stop_after_round: int | None = None,
 ) -> Any:
     """Return recipe updated with explicit CLI v2 flags when supported."""
     from actuator.eval.spec import normalize_canary_suites
@@ -3690,6 +3872,31 @@ def _apply_cli_overrides_to_recipe(
             updates["pre_flight"] = existing_pf.model_copy(update={"allow_high_lr": True})
         else:
             updates["pre_flight"] = PreFlightSection(allow_high_lr=True)
+    if stop_after_round is not None:
+        if int(stop_after_round) <= 0:
+            raise ActuatorRefusal("--stop-after-round must be a positive integer (>= 1).")
+        from actuator.recipes.schema import is_gguf_source, offload_layers_active
+
+        tr_settings = getattr(recipe, "trainer_settings", None)
+        tr_transform = getattr(recipe, "transform", None)
+        effective_gguf_file = updates.get("gguf_file", getattr(recipe, "gguf_file", None))
+        is_streamed_gguf_grpo = bool(
+            getattr(tr_transform, "kind", None) == "grpo"
+            and not getattr(tr_settings, "use_vllm", False)
+            and getattr(tr_settings, "gguf_packed", None) is not False
+            and is_gguf_source(getattr(recipe, "model", ""), effective_gguf_file)
+            and offload_layers_active(getattr(tr_settings, "offload_layers", None))
+        )
+        if getattr(tr_settings, "vllm_mode", None) != "sequential" and not is_streamed_gguf_grpo:
+            raise ActuatorRefusal(
+                "--stop-after-round applies only to recipes with training.vllm_mode: sequential "
+                "or streamed packed-GGUF GRPO."
+            )
+        existing_tr = getattr(recipe, "training", None)
+        if existing_tr is not None and hasattr(existing_tr, "model_copy"):
+            updates["training"] = existing_tr.model_copy(
+                update={"stop_after_round": int(stop_after_round)}
+            )
     if early_stop:
         from actuator.recipes.pipeline import early_stopped
 
@@ -4038,6 +4245,7 @@ def _cmd_run(args: Any) -> int:
             recipe,
             processes=gpus,
             has_reflection_lm=bool(refl_model and str(refl_model).strip()),
+            export_mode=export_mode,
         )
         run_dir = Path(args.out) if args.out is not None else Path(recipe.report)
         if getattr(args, "new_run_id", None):
@@ -4062,6 +4270,7 @@ def _cmd_run(args: Any) -> int:
                     reflection_api_base=refl_base,
                     strict_gate=strict_gate,
                     gpus=gpus,
+                    export_mode=export_mode,
                 )
             except BaseException:
                 if owned is not None:
@@ -4094,6 +4303,7 @@ def _cmd_run(args: Any) -> int:
         epistemic=epistemic,
         gguf_file=getattr(args, "gguf_file", None),
         allow_high_lr=allow_high_lr,
+        stop_after_round=getattr(args, "stop_after_round", None),
     )
     owned = getattr(args, "owned", None)
     plain = not (getattr(args, "verbose", False) or launch.inside_launch())
@@ -4361,6 +4571,7 @@ def _cmd_run_dry_run(
                 pipe_recipe,
                 processes=gpus,
                 has_reflection_lm=bool(refl_model and str(refl_model).strip()),
+                export_mode=export_mode,
             )
         print(yaml.safe_dump(raw, sort_keys=False), end="")
         chain = " -> ".join(f"{s.id} ({s.kind})" for s in pipe_recipe.enabled_steps())
@@ -4403,6 +4614,11 @@ def _cmd_run_dry_run(
         pf_block = dict(raw.get("pre_flight") or {})
         pf_block["allow_high_lr"] = True
         raw["pre_flight"] = pf_block
+    stop_after_arg = getattr(args, "stop_after_round", None)
+    if stop_after_arg is not None:
+        training_block = dict(raw.get("training") or {})
+        training_block["stop_after_round"] = int(stop_after_arg)
+        raw["training"] = training_block
     if early_stop:
         training_block = dict(raw.get("training") or {})
         training_block.setdefault("select_best", True)

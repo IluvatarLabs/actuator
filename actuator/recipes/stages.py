@@ -8,8 +8,9 @@ compatibility and ordering upfront with zero ``torch`` imports.
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -31,6 +32,7 @@ ArtifactKind = Literal[
     "acl_filtered_dataset",
     "company_brain_dataset",
     "traces",
+    "cartridge_bundle",
     "bundle",
     "verdict",
 ]
@@ -68,13 +70,19 @@ BlockKind = Literal[
     "mopd",
     "decision",
     "router",
+    "cartridge",
+    "reward_head",
+    "forge",
+    "kernel_opt",
+    "triaxis",
     # Stage 2: behavioral surgery & steering
     "abliterate",
     "steer",
     "heal",
-    # Stage 3: adapter composition & base merge
+    # Stage 3: adapter & soft-prompt composition, base merge
     "lora_soup",
     "super_adapter",
+    "soft_prompt_compose",
     "merge_base",
     "mergekit",
     # Stage 4: offline pre-PTQ transforms
@@ -114,6 +122,11 @@ EXECUTABLE_BLOCK_KINDS: frozenset[str] = frozenset(
         "mopd",
         "decision",
         "router",
+        "cartridge",
+        "reward_head",
+        "forge",
+        "kernel_opt",
+        "triaxis",
         "abliterate",
         "harness_adapter",
         "harness_refine",
@@ -123,6 +136,7 @@ EXECUTABLE_BLOCK_KINDS: frozenset[str] = frozenset(
         "skillopt_sleep",
         "lora_soup",
         "super_adapter",
+        "soft_prompt_compose",
         "merge_base",
         "mergekit",
         "eval_heldout",
@@ -147,6 +161,8 @@ TRAINING_RECIPE_KINDS: frozenset[str] = frozenset(
         "mopd",
         "decision",
         "router",
+        "cartridge",
+        "reward_head",
         "abliterate",
         "harness_adapter",
     }
@@ -282,6 +298,10 @@ def runs_agent_tasks(recipe: Any) -> bool:
             ):
                 continue
             if kind in AGENT_TASK_STEP_KINDS:
+                return True
+            if kind == "triaxis" and (
+                _has_container_source(config) or config.get("harness_enabled") is True
+            ):
                 return True
             if kind == "task_synth" and str(config.get("verify_mode", "")).strip().lower() == "docker":
                 return True
@@ -423,13 +443,19 @@ CANONICAL_STAGE_INDEX: dict[str, int] = {
     "mopd": 1,
     "decision": 1,
     "router": 1,
+    "cartridge": 1,
+    "reward_head": 1,
+    "forge": 1,
+    "kernel_opt": 1,
+    "triaxis": 1,
     # Stage 2: Behavioral surgery / steering / heal
     "abliterate": 2,
     "steer": 2,
     "heal": 2,
-    # Stage 3: Adapter composition & base merge
+    # Stage 3: Adapter & soft-prompt composition, base merge
     "lora_soup": 3,
     "super_adapter": 3,
+    "soft_prompt_compose": 3,
     "merge_base": 3,
     "mergekit": 3,
     # Stage 4: Offline pre-PTQ transforms
@@ -578,6 +604,9 @@ _COMMON_TRAINING_CONFIG_KEYS: frozenset[str] = frozenset(
         "experts_in_4bit",
         "ple_cpu_offload",
         "vllm_mode",
+        "stop_after_round",
+        "sequential_judge_model",
+        "sequential_judge_reasoning_effort",
         "use_vllm",
         "vllm_server_base_url",
         "vllm_gpu_memory_utilization",
@@ -592,6 +621,11 @@ _COMMON_TRAINING_CONFIG_KEYS: frozenset[str] = frozenset(
         "warm_started",
         "init_adapter",
         "init_adapter_path",
+        "allow_init_adapter_mismatch",
+        "teacher_model_kind",
+        "antidoom_enabled",
+        "graceful_abstention",
+        "boost_weighting_enabled",
     }
 )
 
@@ -681,6 +715,7 @@ _HARNESS_REFINE_CONFIG_KEYS: frozenset[str] = frozenset(
         "k_dev_attempts",
         "k_train_attempts",
         "baseline_noise_repeats",
+        "max_dev_tasks",
         "min_noise_floor",
         "editable_paths",
         "allowlisted_paths",
@@ -715,8 +750,13 @@ _HARNESS_REFINE_CONFIG_KEYS: frozenset[str] = frozenset(
         "agent_step_limit",
         "max_output_tokens",
         "require_statistical_significance",
+        "require_execution_evidence",
+        "scheduler_mode",
+        "fork_branches",
+        "fork_checkpoints",
         "model_param_billions",
         "dataset",
+        "blocks",
     }
 )
 
@@ -748,6 +788,10 @@ _COOPT_CONFIG_KEYS: frozenset[str] = (
                 "weight_train",
                 "min_train_improvement",
                 "alpha",
+                "blocks",
+                "gate_weight_promotion",
+                "weight_promotion_noise_floor",
+                "weight_promotion_require_improvement",
             }
         )
     )
@@ -1031,7 +1075,7 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
             "out",
         }
     ),
-    "skillopt_sleep": _HARNESS_REFINE_CONFIG_KEYS
+    "skillopt_sleep": (_HARNESS_REFINE_CONFIG_KEYS - frozenset({"max_dev_tasks"}))
     | frozenset(
         {
             "traces",
@@ -1074,6 +1118,7 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
             "distillation_alpha",
             "distillation_topk",
             "distill_on_policy",
+            "ssd_jsd_threshold",
         }
     ),
     "sdpo": _HARNESS_RL_CONFIG_KEYS
@@ -1144,11 +1189,222 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
             "lrs",
         }
     ),
+    "cartridge": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "mode",
+            "context_text",
+            "context_file",
+            "cartridge_context_path",
+            "cartridge_tokens",
+            "num_prefix_tokens",
+            "insert_position",
+            "prefix_robust_prob",
+            "prefix_robust_max_tokens",
+            "teacher_model",
+            "teacher_completions_path",
+            "batch_size",
+            "grad_accum_steps",
+            "warmup_ratio",
+            "weight_decay",
+            "optimizer",
+            "max_completion_tokens",
+            "enable_thinking",
+            "system_prompt",
+            "top_k",
+            "temperature",
+            "lr",
+            "steps",
+            "max_seq_len",
+            "report_fraction",
+            "min_eval_items",
+            "strict_context",
+        }
+    ),
+    "reward_head": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "rubric",
+            "max_seq_len",
+            "epochs",
+            "weight_decay",
+            "select_fraction",
+            "report_fraction",
+            "min_eval_items",
+            "min_pairwise_accuracy",
+            "min_auroc",
+            "max_ece",
+            "pairwise_weight",
+            "pointwise_weight",
+        }
+    ),
+    "forge": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "action",
+            "repo",
+            "pr_export",
+            "traces",
+            "max_commits",
+            "branch",
+            "since",
+            "include_all_commits",
+            "trace_format",
+            "scrub_pii",
+            "stamp_provenance",
+            "base_model",
+            "output_dir",
+            "max_generations",
+            "training_mode",
+            "outcome_type",
+            "higher_is_better",
+            "gate_mode",
+            "confirmation_slice_size",
+            "alpha",
+            "min_improvement_delta",
+            "non_inferiority_margin",
+            "family_regression_margin",
+            "canary_regression_margin",
+            "min_canary_score",
+            "min_format_validity",
+            "max_token_budget_ratio",
+            "pass_k",
+            "strict_gate",
+            "override_reason",
+            "replay_mix_ratio",
+            "replay_min_per_family",
+            "replay_max_examples",
+            "replay_near_dup_threshold",
+            "lora_targets",
+            "seed",
+            "train_ids",
+            "confirmation_pool_ids",
+            "test_ids",
+            "family_map",
+            "resume",
+            "evaluate_final_test",
+            "extra",
+            "train_dataset",
+            "dpo_dataset",
+            "eval_command",
+            "eval_env",
+            "enable_thinking",
+            "base_recipe_overrides",
+            "harness_patch_dir",
+            "max_cost_usd",
+            "gpu_hourly_usd",
+        }
+    ),
+    "kernel_opt": frozenset(
+        {
+            "action",
+            "model",
+            "target_families",
+            "op_family",
+            "candidate",
+            "candidates_dir",
+            "families",
+            "list_tasks",
+            "quick",
+            "proxy_log",
+            "events_json",
+            "hidden_size",
+            "num_heads",
+            "head_dim",
+            "roofline",
+            "device",
+            "max_seconds",
+            "isolation",
+            "backend",
+            "negative_control",
+            "parity_receipt",
+            "gpu_arch",
+            "driver_ver",
+            "model_sha",
+        }
+    ),
+    "triaxis": _COMMON_TRAINING_CONFIG_KEYS
+    | frozenset(
+        {
+            "base_model",
+            "output_dir",
+            "max_cycles",
+            "op_families",
+            "target_families",
+            "kernel_forks_per_cycle",
+            "min_kernel_speedup",
+            "kernel_backend",
+            "kernel_isolation",
+            "kernel_candidate",
+            "kernel_max_seconds",
+            "kernel_negative_control",
+            "kernel_roofline",
+            "harness",
+            "harnesses",
+            "harness_enabled",
+            "harness_engine",
+            "harness_rollout_budget_per_cycle",
+            "harness_patch_dir",
+            "reflection_model",
+            "editable_paths",
+            "semantic_floor",
+            "guard",
+            "sandbox",
+            "training_mode",
+            "lora_targets",
+            "outcome_type",
+            "higher_is_better",
+            "gate_mode",
+            "confirmation_slice_size",
+            "alpha",
+            "min_headroom",
+            "regression_tolerance",
+            "harness_noise_floor",
+            "max_cost_usd",
+            "gpu_hourly_usd",
+            "seed",
+            "train_ids",
+            "confirmation_pool_ids",
+            "test_ids",
+            "family_map",
+            "enable_multi_harness_eval",
+            "eval_harnesses",
+            "min_transfer_ratio",
+            "blocks",
+            "strict_gate",
+            "extra",
+            "eval_env",
+            "eval_command",
+            "train_dataset",
+            "dpo_dataset",
+            "enable_thinking",
+            "base_recipe_overrides",
+        }
+    ),
     "abliterate": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"tool"}),
     "steer": frozenset({"bake", "baked", "bake_mode", "live_only", "mode", "quantization", "device"}),
     "heal": _COMMON_TRAINING_CONFIG_KEYS,
     "lora_soup": _ADAPTER_COMPOSITION_CONFIG_KEYS,
     "super_adapter": _ADAPTER_COMPOSITION_CONFIG_KEYS,
+    "soft_prompt_compose": frozenset(
+        {
+            "bundles",
+            "max_model_len",
+            "min_remaining_context",
+            "expected_base_model",
+            "expected_base_model_fingerprint",
+            "model_config",
+            "format",
+            "export_format",
+            "export_mode",
+            "target",
+            "serving_target",
+            "ollama",
+            "use_vllm",
+            "vllm_mode",
+            "engine",
+        }
+    ),
     "merge_base": frozenset({"method", "weight", "weights", "model", "target_acl_scope"}),
     "mergekit": frozenset({"method", "weight", "weights", "config", "model", "target_acl_scope"}),
     "rotate": frozenset({"quantization", "method", "device"}),
@@ -1304,6 +1560,51 @@ class StageArtifactRef(_StrictStageModel):
     artifact: ArtifactKind
 
 
+def parse_step_input_ref(
+    ref: Any,
+    *,
+    known_step_ids: Collection[str] | None = None,
+) -> tuple[str, str, str] | tuple[str, Path, str] | None:
+    """Parse a pipeline step input reference into one canonical representation.
+
+    Shared by preflight compatibility checks (``_harness_compat.py``) and runtime
+    pipeline execution (``pipeline.py``) so ``StageArtifactRef``, mapping dicts,
+    ``$step`` / ``$step.artifact`` strings, and literal paths resolve identically:
+    - ``("step", from_step, artifact)`` for step references (``artifact`` may be ``""``)
+    - ``("path", expanded_path, raw_str)`` for non-empty literal filesystem paths
+    - ``None`` for invalid/empty inputs
+    """
+    if isinstance(ref, StageArtifactRef):
+        from_id = str(ref.from_step or "").strip()
+        art = str(ref.artifact or "").strip()
+        return ("step", from_id, art) if from_id else None
+    if isinstance(ref, Mapping) and "from_step" in ref:
+        from_id = str(ref.get("from_step") or "").strip()
+        art = str(ref.get("artifact") or "").strip()
+        return ("step", from_id, art) if from_id else None
+    if isinstance(ref, str):
+        raw = ref.strip()
+        if not raw:
+            return None
+        if raw.startswith("$"):
+            body = raw[1:].strip()
+            if not body:
+                return None
+            if known_step_ids is not None and body in known_step_ids:
+                return ("step", body, "")
+            if "." in body:
+                from_id, art = (part.strip() for part in body.rsplit(".", 1))
+                return ("step", from_id, art) if from_id else None
+            return ("step", body, "")
+        return ("path", Path(raw).expanduser(), raw)
+    if isinstance(ref, Path):
+        raw = str(ref).strip()
+        if not raw:
+            return None
+        return ("path", ref.expanduser(), raw)
+    return None
+
+
 class StepSpec(_StrictStageModel):
     """One modular block inside a ``PipelineRecipe``."""
 
@@ -1346,17 +1647,31 @@ class StepSpec(_StrictStageModel):
                 reasoning_control(self.config["reasoning_effort"])
             except ValueError as exc:
                 raise ValueError(f"step {self.id!r}: {exc}") from exc
-        conc = self.config.get("max_concurrent_containers")
-        if conc is not None and (isinstance(conc, bool) or not isinstance(conc, int) or conc < 1):
+        for key in (
+            "max_concurrent_containers",
+            "max_dev_tasks",
+            "reflection_max_tokens",
+            "k_dev_attempts",
+            "k_train_attempts",
+            "baseline_noise_repeats",
+            "rollout_budget",
+            "harness_rollout_budget_per_cycle",
+            "max_rollout_calls",
+        ):
+            val = self.config.get(key)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1):
+                raise ValueError(
+                    f"step {self.id!r}: {key} must be a whole number of at least 1, got {val!r}"
+                )
+        wall = self.config.get("max_wall_seconds")
+        if wall is not None and (
+            isinstance(wall, bool)
+            or not isinstance(wall, (int, float))
+            or not math.isfinite(float(wall))
+            or float(wall) <= 0.0
+        ):
             raise ValueError(
-                f"step {self.id!r}: max_concurrent_containers must be a whole number of at "
-                f"least 1, got {conc!r}"
-            )
-        cap = self.config.get("reflection_max_tokens")
-        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
-            raise ValueError(
-                f"step {self.id!r}: reflection_max_tokens must be a whole number of at least 1, "
-                f"got {cap!r}"
+                f"step {self.id!r}: max_wall_seconds must be a positive number, got {wall!r}"
             )
         if self.kind == "verifier_hygiene":
             cache = self.config.get("cache")
@@ -1368,6 +1683,20 @@ class StepSpec(_StrictStageModel):
 class PipelineRunSection(_StrictStageModel):
     id: str = Field(default="pipeline", min_length=1)
     seed: int = 42
+
+
+class PipelineBudgetSection(_StrictStageModel):
+    """Optional pipeline-wide spend budget shared across all steps."""
+
+    max_cost_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    gpu_hourly_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+
+    @field_validator("max_cost_usd", "gpu_hourly_usd", mode="before")
+    @classmethod
+    def _reject_bool_cost(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("budget cost fields must be positive numbers, not booleans")
+        return value
 
 
 class PipelineRecipe(_StrictStageModel):
@@ -1383,6 +1712,7 @@ class PipelineRecipe(_StrictStageModel):
     harness: str | None = Field(default=None, min_length=1)
     harness_versions: dict[str, str] = Field(default_factory=dict)
     acl_scope: str = "org"
+    budget: PipelineBudgetSection | None = None
     steps: tuple[StepSpec, ...] = Field(min_length=1)
     deliver: str | None = Field(default=None, min_length=1)
     report: str = Field(default="runs/pipeline", min_length=1)

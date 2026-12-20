@@ -55,21 +55,34 @@ from actuator.harness.hygiene import (
     task_has_reference,
 )
 from actuator.harness.hygiene_cache import ControlResult
+from actuator.harness.qualify import (
+    DEFAULT_FRONTIER_TARGET_PASS_RATE,
+    FrontierTaskScore,
+    compute_task_novelty,
+    frontier_difficulty_score,
+    score_frontier_task,
+)
 
 TASK_SYNTH_SCHEMA = "actuator.task-synth/v1"
 SUPPORTED_FAMILIES: tuple[str, ...] = ("repair", "build", "extend")
 VERIFY_MODES: tuple[str, ...] = ("static", "local_python", "docker")
 
 __all__ = [
+    "DEFAULT_FRONTIER_TARGET_PASS_RATE",
     "SUPPORTED_FAMILIES",
     "TASK_SYNTH_SCHEMA",
     "VERIFY_MODES",
+    "FrontierTaskScore",
     "TaskSynthConfig",
     "TaskSynthReport",
     "TaskVerificationResult",
     "audit_synthesized_verifier",
+    "compute_task_novelty",
+    "frontier_difficulty_score",
     "generate_python_mutants",
     "parse_operational_traces",
+    "score_frontier_task",
+    "score_synthesized_tasks",
     "synthesize_tasks",
     "verify_synthesized_task",
 ]
@@ -120,6 +133,7 @@ class TaskVerificationResult:
     mutants_killed: int = 0
     mutant_kill_rate: float | None = None
     reason: str = ""
+    frontier_score: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,6 +155,7 @@ class TaskVerificationResult:
                 round(self.mutant_kill_rate, 4) if self.mutant_kill_rate is not None else None
             ),
             "reason": self.reason,
+            **({"frontier_score": dict(self.frontier_score)} if self.frontier_score is not None else {}),
         }
 
 
@@ -1144,11 +1159,11 @@ def _parse_single_trace_file(path: Path) -> list[dict[str, Any]]:
         return []
 
     # .jsonl file
+    from actuator.data.jsonl import iter_jsonl_lines
+
     parsed_lines: list[dict[str, Any]] = []
-    for raw_line in text.splitlines():
+    for raw_line in iter_jsonl_lines(text):
         line = raw_line.strip()
-        if not line:
-            continue
         try:
             obj = json.loads(line)
         except ValueError:
@@ -3490,6 +3505,64 @@ def verify_synthesized_task(
     )
 
 
+def _read_task_signature_text(task_dir: Path) -> str:
+    parts: list[str] = []
+    instr = task_dir / "instruction.md"
+    if instr.is_file():
+        parts.append(instr.read_text(encoding="utf-8", errors="replace"))
+    tests_dir = task_dir / "tests"
+    if tests_dir.is_dir():
+        for py_file in sorted(tests_dir.rglob("*.py")):
+            if py_file.is_file():
+                parts.append(py_file.read_text(encoding="utf-8", errors="replace"))
+    return "\n".join(parts)
+
+
+def score_synthesized_tasks(
+    results: Sequence[TaskVerificationResult],
+    *,
+    pass_rates: Mapping[str, float] | None = None,
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE,
+    existing_task_texts: Sequence[str] = (),
+    concentration: float = 5.0,
+) -> list[FrontierTaskScore]:
+    """Score synthesized tasks with Ornith multiplicative ``V * D(p*=0.2) * N`` and rank descending.
+
+    Validity ``V`` is ``0.0`` for failed/quarantined tasks and ``mutant_kill_rate`` (or ``1.0``
+    when passed without mutant runs) for verified passing tasks; ``D(p*=0.2)`` peaks at ``1.0``
+    for ``pass_rate == 0.2``; ``N`` measures lexical novelty against prior tasks.
+    """
+    rates = pass_rates or {}
+    seen_texts = list(existing_task_texts)
+    scored: list[FrontierTaskScore] = []
+
+    for res in results:
+        if not res.passed:
+            validity = 0.0
+        elif res.mutant_kill_rate is not None:
+            validity = max(0.0, min(1.0, float(res.mutant_kill_rate)))
+        else:
+            validity = 1.0
+        p_rate = float(rates.get(res.task_id, target_pass_rate))
+        sig_text = _read_task_signature_text(res.task_dir) or f"{res.family} {res.task_id}"
+        novelty = compute_task_novelty(sig_text, seen_texts)
+        scored.append(
+            score_frontier_task(
+                res.task_id,
+                validity=validity,
+                pass_rate=p_rate,
+                novelty=novelty,
+                target_pass_rate=target_pass_rate,
+                concentration=concentration,
+            )
+        )
+        if res.passed and sig_text.strip():
+            seen_texts.append(sig_text)
+
+    scored.sort(key=lambda item: (-item.score, -item.difficulty, item.task_id))
+    return scored
+
+
 def synthesize_tasks(
     traces_path: str | Path,
     out_dir: str | Path,
@@ -3507,6 +3580,8 @@ def synthesize_tasks(
     verifier_timeout_sec: float = 60.0,
     agent_timeout_sec: float = 300.0,
     max_mutants: int = 12,
+    pass_rates: Mapping[str, float] | None = None,
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE,
 ) -> TaskSynthReport:
     """Synthesize and verify Harbor tasks from operational agent traces.
 
@@ -3666,6 +3741,22 @@ def synthesize_tasks(
                 all_results.append(final_verdict)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
+
+    if pass_rates is not None and all_results:
+        frontier_by_id = {
+            fs.task_id: fs.to_dict()
+            for fs in score_synthesized_tasks(
+                all_results,
+                pass_rates=pass_rates,
+                target_pass_rate=target_pass_rate,
+            )
+        }
+        all_results = [
+            replace(r, frontier_score=frontier_by_id.get(r.task_id)) for r in all_results
+        ]
+        quarantined_results = [
+            replace(r, frontier_score=frontier_by_id.get(r.task_id)) for r in quarantined_results
+        ]
 
     manifest_path = out_root / "synth_manifest.json"
     report = TaskSynthReport(

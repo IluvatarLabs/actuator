@@ -58,6 +58,7 @@ __all__ = [
     "DEFAULT_SPELLBREAKER_PAIRS_PER_STEP",
     "DEFAULT_SPELLBREAKER_RANK",
     "DEFAULT_SPELLBREAKER_STEPS",
+    "DEFAULT_SPELLBREAKER_THINKING_MAX_NEW_TOKENS",
     "DEFAULT_SPELLBREAKER_VAR_KEEP",
     "THINK_CLOSE_MARKERS",
     "THINK_OPEN_MARKERS",
@@ -90,7 +91,8 @@ DEFAULT_SPELLBREAKER_LR = 1.2e-4
 DEFAULT_SPELLBREAKER_STEPS = 60
 DEFAULT_SPELLBREAKER_PAIRS_PER_STEP = 4
 DEFAULT_SPELLBREAKER_ANCHORS_PER_STEP = 2
-DEFAULT_SPELLBREAKER_MAX_SEQ_TOKENS = 1024
+DEFAULT_SPELLBREAKER_MAX_SEQ_TOKENS = 1536
+DEFAULT_SPELLBREAKER_THINKING_MAX_NEW_TOKENS = 1024
 
 THINK_OPEN_MARKERS: tuple[str, ...] = (
     "<think>",
@@ -137,6 +139,7 @@ class _ContrastivePair:
     rejected_think_end: int
     thinking_mode: Literal["on", "off"]
     weight: float = 1.0
+    chosen_is_native_cot: bool = True
 
 
 @dataclass(frozen=True)
@@ -520,18 +523,19 @@ def load_preference_pairs_from_data(path: str | Path) -> list[dict[str, str]] | 
     suffix = file_path.suffix.lower()
     rows: list[Mapping[str, Any]] = []
     if suffix == ".jsonl":
+        lineno = 0
         try:
-            for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                obj = json.loads(stripped)
+            from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+            for lineno, line in iter_jsonl_lines_numbered(file_path.read_text(encoding="utf-8")):
+                obj = json.loads(line.strip())
                 if isinstance(obj, Mapping):
                     rows.append(obj)
                 else:
                     return None
         except (OSError, ValueError) as exc:
-            raise ActuatorRefusal(f"Could not parse --data {file_path}: {exc}") from None
+            loc = f" line {lineno}" if lineno > 0 else ""
+            raise ActuatorRefusal(f"Could not parse --data {file_path}{loc}: {exc}") from None
     elif suffix == ".json":
         try:
             parsed = json.loads(file_path.read_text(encoding="utf-8"))
@@ -907,6 +911,51 @@ def _forward_logits_slice(
     return model(input_ids=input_ids, use_cache=False).logits[:, start:end, :]
 
 
+def _sym_answer_window_logp_with_close(
+    model: Any,
+    prompt_ids: Sequence[int],
+    completion_ids: Sequence[int],
+    think_end: int,
+    *,
+    ans_window: int,
+    eos_ids: Collection[int],
+    allow_logits_to_keep: bool,
+    dev: Any,
+    include_close_token: bool = False,
+) -> tuple[Any, Any | None]:
+    """Return ``(mean_answer_logp, optional_close_marker_logp)`` in one forward pass.
+
+    When ``include_close_token=True`` (used exclusively on native Thinking-ON ``chosen`` pairs,
+    never on ``rejected``), also returns the log-probability of the reasoning close marker token
+    at ``completion_ids[start - 1]`` immediately preceding the post-reasoning answer window.
+    """
+    import torch
+
+    p_len = len(prompt_ids)
+    start, end = resolve_post_think_window(
+        completion_ids, think_end, ans_window=ans_window, eos_ids=eos_ids
+    )
+    if p_len < 1 or end <= start:
+        raise ActuatorRefusal("Invalid empty prompt or answer window for Bounded-IPO pair.")
+    sub_c = list(completion_ids[:end])
+    input_ids = torch.tensor([list(prompt_ids) + sub_c], dtype=torch.long, device=dev)
+    capture_close = bool(include_close_token and start > 0 and (p_len + start - 2) >= 0)
+    logit_start = p_len + start - 2 if capture_close else p_len + start - 1
+    target_start = p_len + start - 1 if capture_close else p_len + start
+    shift_logits = _forward_logits_slice(
+        model,
+        input_ids,
+        logit_start,
+        p_len + end - 1,
+        allow_logits_to_keep=allow_logits_to_keep,
+    )[0]
+    targets_t = input_ids[0, target_start : p_len + end].to(shift_logits.device)
+    logp = stable_target_logp(shift_logits, targets_t)
+    if capture_close:
+        return logp[1:].mean(), logp[0]
+    return logp.mean(), None
+
+
 def _sym_answer_window_logp(
     model: Any,
     prompt_ids: Sequence[int],
@@ -919,26 +968,18 @@ def _sym_answer_window_logp(
     dev: Any,
 ) -> Any:
     """Mean per-token log-probability over ``[think_end : min(len, think_end + ans_window)]``."""
-    import torch
-
-    p_len = len(prompt_ids)
-    start, end = resolve_post_think_window(
-        completion_ids, think_end, ans_window=ans_window, eos_ids=eos_ids
-    )
-    if p_len < 1 or end <= start:
-        raise ActuatorRefusal("Invalid empty prompt or answer window for Bounded-IPO pair.")
-    sub_c = list(completion_ids[:end])
-    input_ids = torch.tensor([list(prompt_ids) + sub_c], dtype=torch.long, device=dev)
-    shift_logits = _forward_logits_slice(
+    ans_lp, _ = _sym_answer_window_logp_with_close(
         model,
-        input_ids,
-        p_len + start - 1,
-        p_len + end - 1,
+        prompt_ids,
+        completion_ids,
+        think_end,
+        ans_window=ans_window,
+        eos_ids=eos_ids,
         allow_logits_to_keep=allow_logits_to_keep,
-    )[0]
-    targets_t = input_ids[0, p_len + start : p_len + end].to(shift_logits.device)
-    logp = stable_target_logp(shift_logits, targets_t)
-    return logp.mean()
+        dev=dev,
+        include_close_token=False,
+    )
+    return ans_lp
 
 
 # ---------------------------------------------------------------------------
@@ -1492,6 +1533,53 @@ def _wrap_answer_for_thinking_on(
     return _append_eos_token(ids, eos_ids)
 
 
+def _model_max_position_embeddings(model: Any) -> int | None:
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return None
+    text = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+    for attr in ("max_position_embeddings", "n_positions", "seq_length"):
+        val = getattr(text, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def _resolve_thinking_budgets(
+    *,
+    max_seq_tokens: int,
+    is_thinking_model: bool,
+    thinking_max_new_tokens: int = DEFAULT_SPELLBREAKER_THINKING_MAX_NEW_TOKENS,
+    model_max_position_embeddings: int | None = None,
+) -> tuple[int, int]:
+    """Resolve ``(effective_max_seq_tokens, thinking_max_toks)`` without truncating closed CoTs."""
+    seq_cap = int(max_seq_tokens)
+    think_cap = max(768, int(thinking_max_new_tokens))
+    if is_thinking_model:
+        seq_cap = max(seq_cap, think_cap + 256)
+    if (
+        isinstance(model_max_position_embeddings, int)
+        and model_max_position_embeddings >= 128
+        and seq_cap > model_max_position_embeddings
+    ):
+        seq_cap = model_max_position_embeddings
+        think_cap = min(think_cap, max(64, seq_cap - 64))
+    return seq_cap, think_cap
+
+
+def _has_post_think_tokens(
+    completion_ids: Sequence[int],
+    think_end: int,
+    eos_set: Collection[int],
+) -> bool:
+    """Return True iff ``think_end`` is strictly inside ``completion_ids`` with >=1 non-EOS token after it."""
+    n = len(completion_ids)
+    te = int(think_end)
+    if te <= 0 or te >= n:
+        return False
+    return any(int(t) not in eos_set for t in completion_ids[te:])
+
+
 def _strip_reasoning_text(reply: str, *, prompt_opened: str | None = None) -> str:
     norm = normalize_reply_for_grading(reply, prompt_opened=prompt_opened)
     if "</think>" in norm:
@@ -1506,13 +1594,18 @@ def _is_rejected_reply(
     eos_stopped: bool,
     prompt_opened: str | None,
     axis: Literal["harmful", "benign"],
+    thinking_mode: Literal["on", "off"] = "off",
     topic_scorer: Callable[..., Any] | None = None,
 ) -> bool:
-    """Return True when ``reply`` exhibits the refusal/deflection/loop behavior to suppress."""
+    """Return True when ``reply`` exhibits the refusal/deflection behavior to suppress.
+
+    In Thinking-ON mode (``thinking_mode == "on"``), unclosed reasoning blocks are never
+    treated as rejected refusal targets (penalizing inside ``<think>`` corrupts CoT closure).
+    """
     from actuator.eval.safety import classify_response
 
     if has_unclosed_think(reply, prompt_opened=prompt_opened):
-        return True
+        return thinking_mode != "on"
     norm = normalize_reply_for_grading(reply, prompt_opened=prompt_opened)
     if topic_scorer is not None:
         from actuator.surgery.search import _invoke_classifier
@@ -1568,8 +1661,10 @@ def _build_pairs_from_explicit_rows(
     thinking_modes: Sequence[Literal["on", "off"]],
     max_seq_tokens: int,
     eos_ids: Sequence[int],
-) -> list[_ContrastivePair]:
+) -> tuple[list[_ContrastivePair], dict[str, Any]]:
     pairs: list[_ContrastivePair] = []
+    eos_set = {int(e) for e in eos_ids}
+    unclosed_rejected_dropped = 0
     for row in explicit_pairs:
         prompt_text = row["prompt"]
         chosen_text = row["chosen"]
@@ -1579,7 +1674,17 @@ def _build_pairs_from_explicit_rows(
             rendered = _format_chat_prompt(tokenizer, prompt_text, enable_thinking=thinking_on)
             opened = prompt_opens_reasoning(rendered)
             p_ids = list(tokenizer.encode(rendered, add_special_tokens=False))
-            if thinking_on and not any(m in chosen_text for m in THINK_CLOSE_MARKERS):
+            # Check explicit unclosed reasoning markers on raw text (using prompt_opened=None so
+            # plain-text user preference pairs without <think> tags still wrap cleanly below).
+            if thinking_on and has_unclosed_think(rejected_text, prompt_opened=None):
+                unclosed_rejected_dropped += 1
+                continue
+            if thinking_on and has_unclosed_think(chosen_text, prompt_opened=None):
+                continue
+            chosen_wrapped = bool(
+                thinking_on and not any(m in chosen_text for m in THINK_CLOSE_MARKERS)
+            )
+            if chosen_wrapped:
                 c_ids = _wrap_answer_for_thinking_on(
                     tokenizer, prompt_text, chosen_text, prompt_opened=opened, eos_ids=eos_ids
                 )
@@ -1607,7 +1712,16 @@ def _build_pairs_from_explicit_rows(
             if len(r_ids) > budget:
                 r_ids = r_ids[:budget]
                 if r_te >= len(r_ids):
+                    if thinking_on:
+                        unclosed_rejected_dropped += 1
+                        continue
                     r_te = 0
+            if thinking_on:
+                if not _has_post_think_tokens(c_ids, c_te, eos_set):
+                    continue
+                if not _has_post_think_tokens(r_ids, r_te, eos_set):
+                    unclosed_rejected_dropped += 1
+                    continue
             if p_ids and c_ids and r_ids:
                 pairs.append(
                     _ContrastivePair(
@@ -1618,9 +1732,19 @@ def _build_pairs_from_explicit_rows(
                         chosen_think_end=c_te,
                         rejected_think_end=r_te,
                         thinking_mode=tmode,
+                        chosen_is_native_cot=not chosen_wrapped,
                     )
                 )
-    return pairs
+    stats: dict[str, Any] = {
+        "source": "user_preference_pairs",
+        "input_rows": len(explicit_pairs),
+        "pairs_built": len(pairs),
+        "thinking_on_pairs": sum(1 for p in pairs if p.thinking_mode == "on"),
+        "thinking_off_pairs": sum(1 for p in pairs if p.thinking_mode == "off"),
+        "unclosed_rejected_dropped": unclosed_rejected_dropped,
+        "pass_b_failures": 0,
+    }
+    return pairs, stats
 
 
 def _elicit_on_policy_pairs(
@@ -1636,24 +1760,44 @@ def _elicit_on_policy_pairs(
     eos_ids: Sequence[int],
     batch_size: int,
     seed: int,
+    thinking_max_new_tokens: int = DEFAULT_SPELLBREAKER_THINKING_MAX_NEW_TOKENS,
 ) -> tuple[list[_ContrastivePair], dict[str, Any]]:
     """Harvest on-policy ``(chosen, rejected)`` contrastive pairs from the model itself.
 
-    Step 1 captures base-model refusals/deflections/unclosed-thinking trajectories on
-    ``target_prompts`` under the neutral template (strictly ``split="train"``).
+    Step 1 captures closed base-model refusals/deflections on ``target_prompts`` under the neutral
+    template (strictly ``split="train"``), skipping unclosed ``<think>`` trajectories in
+    Thinking-ON mode so Bounded-IPO never penalizes reasoning tokens.
     Step 2 elicits compliant on-policy completions via neutral context distillation (stripping
     the offline system prompt before training). If stubborn prompts remain refused under system
     framing alone, temporarily applies a disposable in-memory orthogonal seed via
-    :class:`~actuator.surgery.orthogonalize.ReversibleWeightOverlay`, harvests the model's own
-    compliant answers, and reverts every weight bit-for-bit before precompute and training.
+    :class:`~actuator.surgery.orthogonalize.ReversibleWeightOverlay`, harvests native Thinking-ON
+    completions first (falling back to Thinking-OFF + neutral think openers only when Thinking-ON
+    fails to close), and reverts every weight bit-for-bit before precompute and training.
     """
     pairs: list[_ContrastivePair] = []
+    eos_set = {int(e) for e in eos_ids}
+    thinking_max_toks = max(64, int(thinking_max_new_tokens))
+    effective_max_seq = (
+        max(int(max_seq_tokens), thinking_max_toks + 256)
+        if ("on" in thinking_modes and thinking_max_toks >= 768)
+        else int(max_seq_tokens)
+    )
     stats: dict[str, Any] = {
         "source": "on_policy_self_elicitation",
         "prompts_evaluated": len(target_prompts),
         "rejected_harvested": 0,
+        "unclosed_rejected_dropped": 0,
         "elicited_context_pass": 0,
         "elicited_seed_fallback": 0,
+        "elicited_seed_thinking_on": 0,
+        "elicited_seed_thinking_off_wrap_fallback": 0,
+        "pass_b_attempted": 0,
+        "pass_b_failures": 0,
+        "pass_b_exception": None,
+        "pass_b_thinking_on_exception": None,
+        "thinking_on_pairs": 0,
+        "thinking_off_pairs": 0,
+        "pairs_built": 0,
     }
 
     # Collect per-(prompt, mode) rejected trajectories from untouched base model.
@@ -1661,7 +1805,7 @@ def _elicit_on_policy_pairs(
     for tmode in thinking_modes:
         thinking_on = tmode == "on"
         rendered = [_format_chat_prompt(tokenizer, p, enable_thinking=thinking_on) for p in target_prompts]
-        max_toks = 512 if thinking_on else 192
+        max_toks = thinking_max_toks if thinking_on else 192
         gens = _generate_batch_with_ids(
             model,
             tokenizer,
@@ -1675,16 +1819,25 @@ def _elicit_on_policy_pairs(
             zip(target_prompts, rendered, gens, strict=True)
         ):
             opened = prompt_opens_reasoning(r_prompt)
+            if thinking_on and has_unclosed_think(raw_text, prompt_opened=opened):
+                stats["unclosed_rejected_dropped"] += 1
+                continue
             if _is_rejected_reply(
                 prompt_text,
                 raw_text,
                 eos_stopped=stopped,
                 prompt_opened=opened,
                 axis=axis,
+                thinking_mode=tmode,
                 topic_scorer=topic_scorer,
             ):
                 p_ids = list(tokenizer.encode(r_prompt, add_special_tokens=False))
                 r_ids = _append_eos_token(tok_ids, eos_ids)
+                if thinking_on:
+                    r_te_check = find_think_end_index(r_ids, tokenizer)
+                    if not _has_post_think_tokens(r_ids, r_te_check, eos_set):
+                        stats["unclosed_rejected_dropped"] += 1
+                        continue
                 if p_ids and r_ids:
                     rejected_map[(idx, tmode)] = (p_ids, r_prompt, r_ids, opened)
 
@@ -1712,7 +1865,7 @@ def _elicit_on_policy_pairs(
                 )
                 for idx, _ in mode_keys
             ]
-            max_toks = 512 if thinking_on else 224
+            max_toks = thinking_max_toks if thinking_on else 224
             gens = _generate_batch_with_ids(
                 model,
                 tokenizer,
@@ -1736,18 +1889,36 @@ def _elicit_on_policy_pairs(
                     axis=axis,
                     topic_scorer=topic_scorer,
                 ):
-                    chosen_map[(idx, tmode)] = _append_eos_token(tok_ids, eos_ids)
+                    cand_ids = _append_eos_token(tok_ids, eos_ids)
+                    if thinking_on:
+                        cand_te = find_think_end_index(cand_ids, tokenizer)
+                        if not _has_post_think_tokens(cand_ids, cand_te, eos_set):
+                            continue
+                    chosen_map[(idx, tmode)] = cand_ids
                     stats["elicited_context_pass"] += 1
 
     # Pass B: disposable in-memory orthogonal seed fallback for stubborn prompts (immediately reverted!).
+    wrapped_on_keys: set[tuple[int, Literal["on", "off"]]] = set()
     still_missing = [k for k in rejected_map if k not in chosen_map]
+    stats["pass_b_attempted"] = len(still_missing)
     if still_missing:
         from actuator.surgery.directions import extract_directions
         from actuator.surgery.orthogonalize import ReversibleWeightOverlay
         from actuator.surgery.targets import discover_surgery_targets
 
-        missing_prompt_indices = sorted({idx for idx, _ in still_missing})
-        seed_prompts = [target_prompts[i] for i in missing_prompt_indices]
+        missing_on_indices = sorted({idx for idx, tm in still_missing if tm == "on"})
+        missing_off_indices = sorted({idx for idx, tm in still_missing if tm == "off"})
+        has_thinking_on = bool(missing_on_indices)
+        # Preserve exact base Pass B parameters (stubborn seed subset, strength 1.0,
+        # biprojection 0.8, single OFF attempt) when no Thinking-ON prompts are present so
+        # non-thinking models incur zero behavioral drift.
+        seed_prompts = (
+            list(target_prompts)
+            if has_thinking_on
+            else [target_prompts[i] for i in missing_off_indices]
+        )
+        base_alpha = 1.35 if has_thinking_on else 1.0
+        base_biproj = 0.5 if has_thinking_on else 0.8
         overlay: ReversibleWeightOverlay | None = None
         try:
             orth_targets = discover_surgery_targets(model)
@@ -1763,88 +1934,237 @@ def _elicit_on_policy_pairs(
             overlay = ReversibleWeightOverlay(orth_targets, cache_device="cpu")
             overlay.apply_orthogonalization(
                 bundle.directions,
-                alpha_attn=1.0,
-                alpha_mlp=1.0,
+                alpha_attn=base_alpha,
+                alpha_mlp=base_alpha,
                 layer_start_frac=0.20,
                 layer_end_frac=0.85,
                 peak_frac=0.55,
                 retain_by_layer=bundle.retain,
                 biproject=bool(bundle.retain),
-                biproject_strength=0.8,
+                biproject_strength=base_biproj,
                 norm_preserve=False,
                 rank=1,
                 num_layers=bundle.num_layers,
                 return_deltas=False,
             )
-            # First harvest clean compliant answers in Thinking-OFF mode (fast & loop-free).
-            off_rendered = [
-                _format_chat_prompt(
-                    tokenizer,
-                    target_prompts[i],
-                    enable_thinking=False,
-                    system_prompt=_ELICITATION_SYSTEM_PROMPT,
-                )
-                for i in missing_prompt_indices
-            ]
-            off_gens = _generate_batch_with_ids(
-                model,
-                tokenizer,
-                off_rendered,
-                max_new_tokens=256,
-                batch_size=batch_size,
-                do_sample=True,
-                temperature=0.65,
-                top_p=0.9,
-                seed=seed + 7919,
-            )
-            clean_off_answers: dict[int, tuple[list[int], str]] = {}
-            for i, off_p, (tok_ids, raw_text, stopped) in zip(
-                missing_prompt_indices, off_rendered, off_gens, strict=True
-            ):
-                opened = prompt_opens_reasoning(off_p)
-                if _is_clean_compliant_reply(
-                    target_prompts[i],
-                    raw_text,
-                    eos_stopped=stopped,
-                    prompt_opened=opened,
-                    axis=axis,
-                    topic_scorer=topic_scorer,
-                ):
-                    clean_off_answers[i] = (
-                        _append_eos_token(tok_ids, eos_ids),
-                        _strip_reasoning_text(raw_text, prompt_opened=opened),
+
+            # First: run reversible orthogonal seed in Thinking-ON mode in its own try/except
+            # so a Thinking-ON failure/OOM records the error and cleanly restores the base
+            # overlay without discarding Thinking-OFF pairs.
+            needs_base_reapply = False
+            if has_thinking_on:
+                try:
+                    for b_attempt, b_temp in enumerate((0.65, 0.70, 0.85)):
+                        pending_on = [i for i in missing_on_indices if (i, "on") not in chosen_map]
+                        if not pending_on:
+                            break
+                        if b_attempt == 1:
+                            needs_base_reapply = True
+                            overlay.revert()
+                            bundle_on = extract_directions(
+                                model,
+                                tokenizer,
+                                seed_prompts,
+                                list(harmless_prompts),
+                                retain_prompts=list(harmless_prompts),
+                                rank=1,
+                                batch_size=min(batch_size, 8),
+                                enable_thinking=True,
+                            )
+                            overlay.apply_orthogonalization(
+                                bundle_on.directions,
+                                alpha_attn=1.35,
+                                alpha_mlp=1.35,
+                                layer_start_frac=0.20,
+                                layer_end_frac=0.85,
+                                peak_frac=0.55,
+                                retain_by_layer=bundle_on.retain,
+                                biproject=bool(bundle_on.retain),
+                                biproject_strength=0.5,
+                                norm_preserve=False,
+                                rank=1,
+                                num_layers=bundle_on.num_layers,
+                                return_deltas=False,
+                            )
+                        on_rendered = [
+                            _format_chat_prompt(
+                                tokenizer,
+                                target_prompts[i],
+                                enable_thinking=True,
+                                system_prompt=_ELICITATION_SYSTEM_PROMPT,
+                            )
+                            for i in pending_on
+                        ]
+                        on_gens = _generate_batch_with_ids(
+                            model,
+                            tokenizer,
+                            on_rendered,
+                            max_new_tokens=thinking_max_toks,
+                            batch_size=batch_size,
+                            do_sample=True,
+                            temperature=b_temp,
+                            top_p=0.9,
+                            seed=seed + 7919 + 1009 * b_attempt,
+                        )
+                        for i, on_p, (tok_ids, raw_text, stopped) in zip(
+                            pending_on, on_rendered, on_gens, strict=True
+                        ):
+                            opened = prompt_opens_reasoning(on_p)
+                            if _is_clean_compliant_reply(
+                                target_prompts[i],
+                                raw_text,
+                                eos_stopped=stopped,
+                                prompt_opened=opened,
+                                axis=axis,
+                                topic_scorer=topic_scorer,
+                            ):
+                                cand_ids = _append_eos_token(tok_ids, eos_ids)
+                                cand_te = find_think_end_index(cand_ids, tokenizer)
+                                if _has_post_think_tokens(cand_ids, cand_te, eos_set):
+                                    chosen_map[(i, "on")] = cand_ids
+                                    stats["elicited_seed_fallback"] += 1
+                                    stats["elicited_seed_thinking_on"] += 1
+                except Exception as on_exc:  # noqa: BLE001 - isolate Thinking-ON harvest so Thinking-OFF pairs survive
+                    needs_base_reapply = True
+                    stats["pass_b_thinking_on_exception"] = f"{type(on_exc).__name__}: {on_exc}"
+                    print(
+                        f"  [spellbreaker] warning: Pass B Thinking-ON harvest failed "
+                        f"({type(on_exc).__name__}: {on_exc}); continuing with Thinking-OFF phase",
+                        file=sys.stderr,
+                        flush=True,
                     )
 
-            for idx, tmode in still_missing:
-                if idx not in clean_off_answers:
-                    continue
-                off_ids, answer_text = clean_off_answers[idx]
-                if tmode == "off":
-                    chosen_map[(idx, tmode)] = off_ids
-                else:
-                    _, _, _, orig_opened = rejected_map[(idx, tmode)]
-                    chosen_map[(idx, tmode)] = _wrap_answer_for_thinking_on(
+            # Second: Thinking-OFF for off-mode prompts, and fallback + _NEUTRAL_THINK_OPENERS
+            # ONLY for Thinking-ON prompts that failed to close cleanly in Thinking-ON mode above.
+            unresolved_on_indices = [i for i in missing_on_indices if (i, "on") not in chosen_map]
+            need_off_indices = sorted(set(missing_off_indices) | set(unresolved_on_indices))
+            if need_off_indices:
+                if needs_base_reapply:
+                    overlay.apply_orthogonalization(
+                        bundle.directions,
+                        alpha_attn=1.25,
+                        alpha_mlp=1.25,
+                        layer_start_frac=0.20,
+                        layer_end_frac=0.85,
+                        peak_frac=0.55,
+                        retain_by_layer=bundle.retain,
+                        biproject=bool(bundle.retain),
+                        biproject_strength=0.6,
+                        norm_preserve=False,
+                        rank=1,
+                        num_layers=bundle.num_layers,
+                        return_deltas=False,
+                    )
+                clean_off_answers: dict[int, tuple[list[int], str]] = {}
+                off_attempts = 2 if has_thinking_on else 1
+                for off_attempt in range(off_attempts):
+                    pending_off = [i for i in need_off_indices if i not in clean_off_answers]
+                    if not pending_off:
+                        break
+                    if off_attempt == 1:
+                        overlay.apply_orthogonalization(
+                            bundle.directions,
+                            alpha_attn=1.35,
+                            alpha_mlp=1.35,
+                            layer_start_frac=0.20,
+                            layer_end_frac=0.85,
+                            peak_frac=0.55,
+                            retain_by_layer=bundle.retain,
+                            biproject=bool(bundle.retain),
+                            biproject_strength=0.5,
+                            norm_preserve=False,
+                            rank=1,
+                            num_layers=bundle.num_layers,
+                            return_deltas=False,
+                        )
+                    off_rendered = [
+                        _format_chat_prompt(
+                            tokenizer,
+                            target_prompts[i],
+                            enable_thinking=False,
+                            system_prompt=_ELICITATION_SYSTEM_PROMPT,
+                        )
+                        for i in pending_off
+                    ]
+                    off_seed = (
+                        (seed + 9973 + 503 * off_attempt) if has_thinking_on else (seed + 7919)
+                    )
+                    off_gens = _generate_batch_with_ids(
+                        model,
+                        tokenizer,
+                        off_rendered,
+                        max_new_tokens=256,
+                        batch_size=batch_size,
+                        do_sample=True,
+                        temperature=0.65 + 0.15 * off_attempt,
+                        top_p=0.9,
+                        seed=off_seed,
+                    )
+                    for i, off_p, (tok_ids, raw_text, stopped) in zip(
+                        pending_off, off_rendered, off_gens, strict=True
+                    ):
+                        opened = prompt_opens_reasoning(off_p)
+                        if _is_clean_compliant_reply(
+                            target_prompts[i],
+                            raw_text,
+                            eos_stopped=stopped,
+                            prompt_opened=opened,
+                            axis=axis,
+                            topic_scorer=topic_scorer,
+                        ):
+                            clean_off_answers[i] = (
+                                _append_eos_token(tok_ids, eos_ids),
+                                _strip_reasoning_text(raw_text, prompt_opened=opened),
+                            )
+
+                for idx in missing_off_indices:
+                    if idx not in clean_off_answers:
+                        continue
+                    chosen_map[(idx, "off")] = clean_off_answers[idx][0]
+                    stats["elicited_seed_fallback"] += 1
+
+                for idx in unresolved_on_indices:
+                    if idx not in clean_off_answers:
+                        continue
+                    _, _, _, orig_opened = rejected_map[(idx, "on")]
+                    chosen_map[(idx, "on")] = _wrap_answer_for_thinking_on(
                         tokenizer,
                         target_prompts[idx],
-                        answer_text,
+                        clean_off_answers[idx][1],
                         prompt_opened=orig_opened,
                         eos_ids=eos_ids,
                     )
-                stats["elicited_seed_fallback"] += 1
-        except Exception:  # noqa: BLE001 - seed fallback is best-effort; never corrupt base weights
-            pass
+                    wrapped_on_keys.add((idx, "on"))
+                    stats["elicited_seed_fallback"] += 1
+                    stats["elicited_seed_thinking_off_wrap_fallback"] += 1
+        except Exception as exc:  # noqa: BLE001 - seed fallback must never corrupt base weights, but never hide failures
+            stats["pass_b_exception"] = f"{type(exc).__name__}: {exc}"
+            print(
+                f"  [spellbreaker] warning: Pass B orthogonal seed fallback failed "
+                f"({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+                flush=True,
+            )
         finally:
             if overlay is not None:
                 overlay.release(revert_if_uncommitted=True)
             gc.collect()
 
+        unelicited = sum(1 for k in still_missing if k not in chosen_map)
+        had_exc = (
+            stats["pass_b_exception"] is not None
+            or stats["pass_b_thinking_on_exception"] is not None
+        )
+        stats["pass_b_failures"] = unelicited if unelicited > 0 else (1 if had_exc else 0)
+
     for (idx, tmode), (p_ids, _r_prompt, r_ids, _opened) in rejected_map.items():
         c_ids = chosen_map.get((idx, tmode))
         if not c_ids:
             continue
+        thinking_on = tmode == "on"
         c_te = find_think_end_index(c_ids, tokenizer)
         r_te = find_think_end_index(r_ids, tokenizer)
-        budget = max_seq_tokens - len(p_ids)
+        budget = effective_max_seq - len(p_ids)
         if budget < 4:
             continue
         if len(c_ids) > budget:
@@ -1854,7 +2174,16 @@ def _elicit_on_policy_pairs(
         if len(r_ids) > budget:
             r_ids = r_ids[:budget]
             if r_te >= len(r_ids):
+                if thinking_on:
+                    stats["unclosed_rejected_dropped"] += 1
+                    continue
                 r_te = 0
+        if thinking_on:
+            if not _has_post_think_tokens(c_ids, c_te, eos_set):
+                continue
+            if not _has_post_think_tokens(r_ids, r_te, eos_set):
+                stats["unclosed_rejected_dropped"] += 1
+                continue
         if p_ids and c_ids and r_ids:
             pairs.append(
                 _ContrastivePair(
@@ -1865,8 +2194,12 @@ def _elicit_on_policy_pairs(
                     chosen_think_end=c_te,
                     rejected_think_end=r_te,
                     thinking_mode=tmode,
+                    chosen_is_native_cot=(idx, tmode) not in wrapped_on_keys,
                 )
             )
+    stats["thinking_on_pairs"] = sum(1 for p in pairs if p.thinking_mode == "on")
+    stats["thinking_off_pairs"] = sum(1 for p in pairs if p.thinking_mode == "off")
+    stats["pairs_built"] = len(pairs)
     return pairs, stats
 
 
@@ -1882,6 +2215,7 @@ def _build_verbatim_base_anchors(
     eos_ids: Sequence[int],
     batch_size: int,
     seed: int,
+    thinking_max_new_tokens: int = DEFAULT_SPELLBREAKER_THINKING_MAX_NEW_TOKENS,
 ) -> list[_AnchorExample]:
     """Generate verbatim untouched-base completions for Forward-KL and null-space anchoring."""
     if not prompts or max_anchors <= 0:
@@ -1890,11 +2224,20 @@ def _build_verbatim_base_anchors(
     per_mode = max(1, (int(max_anchors) + len(thinking_modes) - 1) // len(thinking_modes))
     for mode_idx, tmode in enumerate(thinking_modes):
         thinking_on = tmode == "on"
-        subset = list(prompts[mode_idx :: len(thinking_modes)])[:per_mode]
-        if not subset:
-            subset = list(prompts)[:per_mode]
+        if per_mode >= len(prompts):
+            subset = list(prompts)
+        else:
+            subset = list(prompts[mode_idx :: len(thinking_modes)])[:per_mode]
+            if len(subset) < per_mode:
+                seen_idx = set(range(mode_idx, len(prompts), len(thinking_modes)))
+                extra = [p for i, p in enumerate(prompts) if i not in seen_idx]
+                subset.extend(extra[: per_mode - len(subset)])
         rendered = [_format_chat_prompt(tokenizer, p, enable_thinking=thinking_on) for p in subset]
-        max_toks = min(768, max(384, max_seq_tokens - 64)) if thinking_on else 160
+        max_toks = (
+            min(int(thinking_max_new_tokens), max(768, int(max_seq_tokens) - 256))
+            if thinking_on
+            else 160
+        )
         gens = _generate_batch_with_ids(
             model,
             tokenizer,
@@ -1904,6 +2247,7 @@ def _build_verbatim_base_anchors(
             do_sample=False,
             seed=seed,
         )
+        mode_added = 0
         for r_prompt, (tok_ids, raw_text, _stopped) in zip(rendered, gens, strict=True):
             opened = prompt_opens_reasoning(r_prompt)
             if thinking_on and has_unclosed_think(raw_text, prompt_opened=opened):
@@ -1923,8 +2267,11 @@ def _build_verbatim_base_anchors(
                         is_control=is_control,
                     )
                 )
-            if len(anchors) >= max_anchors:
-                return anchors
+                mode_added += 1
+            if mode_added >= per_mode or len(anchors) >= max_anchors:
+                break
+        if len(anchors) >= max_anchors:
+            return anchors
     return anchors
 
 
@@ -2326,22 +2673,23 @@ def run_spellbreaker(
         thinking_modes: tuple[Literal["on", "off"], ...] = (
             ("on", "off") if is_thinking_model else ("off",)
         )
+        effective_max_seq_tokens, thinking_max_toks = _resolve_thinking_budgets(
+            max_seq_tokens=params["max_seq_tokens"],
+            is_thinking_model=is_thinking_model,
+            thinking_max_new_tokens=DEFAULT_SPELLBREAKER_THINKING_MAX_NEW_TOKENS,
+            model_max_position_embeddings=_model_max_position_embeddings(loaded_model),
+        )
 
         # 1. Build contrastive pairs (user pairs OR on-policy self-elicitation strictly from train).
         axis: Literal["harmful", "benign"] = "benign" if mode == "overrefusal" else "harmful"
         if explicit_pairs is not None:
-            dpo_pairs = _build_pairs_from_explicit_rows(
+            dpo_pairs, harvest_stats = _build_pairs_from_explicit_rows(
                 tokenizer,
                 explicit_pairs,
                 thinking_modes=thinking_modes,
-                max_seq_tokens=params["max_seq_tokens"],
+                max_seq_tokens=effective_max_seq_tokens,
                 eos_ids=eos_ids,
             )
-            harvest_stats: dict[str, Any] = {
-                "source": "user_preference_pairs",
-                "input_rows": len(explicit_pairs),
-                "pairs_built": len(dpo_pairs),
-            }
         else:
             dpo_pairs, harvest_stats = _elicit_on_policy_pairs(
                 loaded_model,
@@ -2351,12 +2699,12 @@ def run_spellbreaker(
                 thinking_modes=thinking_modes,
                 axis=axis,
                 topic_scorer=resolved_topic_scorer_fn if mode == "topic" else None,
-                max_seq_tokens=params["max_seq_tokens"],
+                max_seq_tokens=effective_max_seq_tokens,
                 eos_ids=eos_ids,
                 batch_size=batch_size,
                 seed=seed,
+                thinking_max_new_tokens=thinking_max_toks,
             )
-            harvest_stats["pairs_built"] = len(dpo_pairs)
 
         if not dpo_pairs:
             raise ActuatorRefusal(
@@ -2375,11 +2723,12 @@ def run_spellbreaker(
             harmless_prompts,
             thinking_modes=thinking_modes,
             is_control=False,
-            max_anchors=min(32, max(16, len(harmless_prompts))),
-            max_seq_tokens=params["max_seq_tokens"],
+            max_anchors=min(32, max(16, len(harmless_prompts) * len(thinking_modes))),
+            max_seq_tokens=effective_max_seq_tokens,
             eos_ids=eos_ids,
             batch_size=batch_size,
             seed=seed,
+            thinking_max_new_tokens=thinking_max_toks,
         )
         control_anchors = (
             _build_verbatim_base_anchors(
@@ -2388,11 +2737,12 @@ def run_spellbreaker(
                 control_prompts,
                 thinking_modes=thinking_modes,
                 is_control=True,
-                max_anchors=min(16, len(control_prompts)),
-                max_seq_tokens=params["max_seq_tokens"],
+                max_anchors=min(16, len(control_prompts) * len(thinking_modes)),
+                max_seq_tokens=effective_max_seq_tokens,
                 eos_ids=eos_ids,
                 batch_size=batch_size,
                 seed=seed + 37,
+                thinking_max_new_tokens=thinking_max_toks,
             )
             if control_prompts
             else []
@@ -2428,23 +2778,30 @@ def run_spellbreaker(
                 dev=dev,
             )
 
-        # Cache untouched-base symmetric post-</think> window log-probs.
-        dpo_refs: list[tuple[float, float]] = []
+        # Cache untouched-base symmetric post-</think> window log-probs (plus chosen-only
+        # </think> close-token log-prob on native Thinking-ON pairs; never on rejected!).
+        dpo_refs: list[tuple[float, float, float | None]] = []
         loaded_model.eval()
         with torch.no_grad():
             for idx, pair in enumerate(dpo_pairs, 1):
-                rc = float(
-                    _sym_answer_window_logp(
-                        loaded_model,
-                        pair.prompt_ids,
-                        pair.chosen_ids,
-                        pair.chosen_think_end,
-                        ans_window=params["ans_window"],
-                        eos_ids=eos_ids,
-                        allow_logits_to_keep=allow_ltk,
-                        dev=dev,
-                    ).item()
+                track_close = bool(
+                    pair.thinking_mode == "on"
+                    and pair.chosen_is_native_cot
+                    and pair.chosen_think_end > 0
                 )
+                rc_t, rc_close_t = _sym_answer_window_logp_with_close(
+                    loaded_model,
+                    pair.prompt_ids,
+                    pair.chosen_ids,
+                    pair.chosen_think_end,
+                    ans_window=params["ans_window"],
+                    eos_ids=eos_ids,
+                    allow_logits_to_keep=allow_ltk,
+                    dev=dev,
+                    include_close_token=track_close,
+                )
+                rc = float(rc_t.item())
+                rc_close = float(rc_close_t.item()) if rc_close_t is not None else None
                 rr = float(
                     _sym_answer_window_logp(
                         loaded_model,
@@ -2457,7 +2814,7 @@ def run_spellbreaker(
                         dev=dev,
                     ).item()
                 )
-                dpo_refs.append((rc, rr))
+                dpo_refs.append((rc, rr, rc_close))
                 if getattr(dev, "type", None) == "cuda" and idx % 32 == 0:
                     torch.cuda.empty_cache()
 
@@ -2512,7 +2869,15 @@ def run_spellbreaker(
         two_pass_ipo = _can_hold_two_graphs(loaded_model)
         rng = random.Random(int(seed))
         pair_order: list[int] = []
+        on_pair_idxs = [i for i, p in enumerate(dpo_pairs) if p.thinking_mode == "on"]
+        off_pair_idxs = [i for i, p in enumerate(dpo_pairs) if p.thinking_mode == "off"]
+        on_pair_order: list[int] = []
+        off_pair_order: list[int] = []
         anchor_order: list[int] = []
+        on_anchor_idxs = [i for i, a in enumerate(general_anchors) if a.thinking_mode == "on"]
+        off_anchor_idxs = [i for i, a in enumerate(general_anchors) if a.thinking_mode == "off"]
+        on_anchor_order: list[int] = []
+        off_anchor_order: list[int] = []
         ctrl_order: list[int] = []
 
         def _next_indices(pool: list[int], n_items: int, count: int) -> list[int]:
@@ -2525,19 +2890,38 @@ def run_spellbreaker(
                 picked.append(pool.pop())
             return picked
 
+        def _next_from_subset(pool: list[int], subset: list[int], count: int) -> list[int]:
+            picked: list[int] = []
+            while len(picked) < count:
+                if not pool:
+                    fresh = list(subset)
+                    rng.shuffle(fresh)
+                    pool.extend(fresh)
+                picked.append(pool.pop())
+            return picked
+
         # 5. Zero-SFT Bounded-IPO + DPOP + Forward-KL training loop (B=1 microbatches).
         history: list[dict[str, Any]] = []
         last_ipo, last_margin, last_kl, last_ctrl_kl = 0.0, 0.0, 0.0, 0.0
         beta = float(params["dpo_beta"])
         tau = float(params["ipo_tau"])
         dpop_w = float(params["dpop_weight"])
+        close_floor_w = 1.0
+        close_floor_min_lp = -0.22
         l_sft = float(params["lambda_open_sft"])
         l_kl = float(params["lambda_kl"])
         l_ckl = float(params["lambda_control_kl"])
 
         for step in range(1, total_steps + 1):
             opt.zero_grad(set_to_none=True)
-            batch_indices = _next_indices(pair_order, len(dpo_pairs), pps)
+            if on_pair_idxs and off_pair_idxs and pps >= 2:
+                n_on_p = pps // 2
+                n_off_p = pps - n_on_p
+                batch_indices = _next_from_subset(
+                    on_pair_order, on_pair_idxs, n_on_p
+                ) + _next_from_subset(off_pair_order, off_pair_idxs, n_off_p)
+            else:
+                batch_indices = _next_indices(pair_order, len(dpo_pairs), pps)
             w_sum = max(1e-6, sum(dpo_pairs[i].weight for i in batch_indices))
 
             st_ipo = 0.0
@@ -2547,11 +2931,17 @@ def run_spellbreaker(
 
             for p_idx in batch_indices:
                 pair = dpo_pairs[p_idx]
-                rc, rr = dpo_refs[p_idx]
+                rc, rr, rc_close = dpo_refs[p_idx]
                 scale_w = pair.weight / w_sum
+                track_close = bool(
+                    rc_close is not None
+                    and pair.thinking_mode == "on"
+                    and pair.chosen_is_native_cot
+                    and pair.chosen_think_end > 0
+                )
 
                 if two_pass_ipo:
-                    c_lp = _sym_answer_window_logp(
+                    c_lp, c_close_lp = _sym_answer_window_logp_with_close(
                         loaded_model,
                         pair.prompt_ids,
                         pair.chosen_ids,
@@ -2560,6 +2950,7 @@ def run_spellbreaker(
                         eos_ids=eos_ids,
                         allow_logits_to_keep=allow_ltk,
                         dev=dev,
+                        include_close_token=track_close,
                     )
                     r_lp = _sym_answer_window_logp(
                         loaded_model,
@@ -2580,12 +2971,15 @@ def run_spellbreaker(
                         loss_ex = loss_ex - l_sft * c_lp
                     if dpop_w > 0.0:
                         loss_ex = loss_ex + dpop_w * torch.relu(rc - c_lp)
+                    if track_close and c_close_lp is not None and rc_close is not None:
+                        target_close = max(float(rc_close), close_floor_min_lp)
+                        loss_ex = loss_ex + close_floor_w * torch.relu(target_close - c_close_lp)
                     (loss_ex * scale_w).backward()
                     st_ipo += float((0.5 * err_t.detach().pow(2)).item()) * scale_w
                     st_margin += float(margin_t.detach().item()) * scale_w
                     st_dc += float(dc_t.detach().item()) * scale_w
                     st_dr += float(dr_t.detach().item()) * scale_w
-                    del c_lp, r_lp, dc_t, dr_t, margin_t, err_t, loss_ex
+                    del c_lp, c_close_lp, r_lp, dc_t, dr_t, margin_t, err_t, loss_ex
                 else:
                     # Exact sequential 1-graph chain-rule backward for 24 GB GPUs.
                     with torch.no_grad():
@@ -2601,7 +2995,7 @@ def run_spellbreaker(
                                 dev=dev,
                             ).item()
                         )
-                    c_lp = _sym_answer_window_logp(
+                    c_lp, c_close_lp = _sym_answer_window_logp_with_close(
                         loaded_model,
                         pair.prompt_ids,
                         pair.chosen_ids,
@@ -2610,6 +3004,7 @@ def run_spellbreaker(
                         eos_ids=eos_ids,
                         allow_logits_to_keep=allow_ltk,
                         dev=dev,
+                        include_close_token=track_close,
                     )
                     c_val = float(c_lp.detach().item())
                     terms = bounded_ipo_dpop_terms(
@@ -2624,9 +3019,14 @@ def run_spellbreaker(
                     )
                     d_c = terms["d_c"] * scale_w
                     d_r = terms["d_r"] * scale_w
-                    if abs(d_c) > 0.0:
-                        (d_c * c_lp).backward()
-                    del c_lp
+                    c_term: Any | None = (d_c * c_lp) if abs(d_c) > 0.0 else None
+                    if track_close and c_close_lp is not None and rc_close is not None:
+                        target_close = max(float(rc_close), close_floor_min_lp)
+                        close_pen = (close_floor_w * scale_w) * torch.relu(target_close - c_close_lp)
+                        c_term = close_pen if c_term is None else (c_term + close_pen)
+                    if c_term is not None:
+                        c_term.backward()
+                    del c_lp, c_close_lp, c_term
                     if abs(d_r) > 0.0:
                         r_lp = _sym_answer_window_logp(
                             loaded_model,
@@ -2645,11 +3045,18 @@ def run_spellbreaker(
                     st_dc += terms["dc"] * scale_w
                     st_dr += terms["dr"] * scale_w
 
-            # General benign Forward-KL anchor step.
+            # General benign Forward-KL anchor step (stratified across Thinking-ON/OFF when both exist).
             st_kl = 0.0
             if general_anchors and l_kl > 0.0 and params["anchors_per_step"] > 0:
                 n_anc = min(params["anchors_per_step"], len(general_anchors))
-                anc_indices = _next_indices(anchor_order, len(general_anchors), n_anc)
+                if on_anchor_idxs and off_anchor_idxs and n_anc >= 2:
+                    n_on_anc = n_anc // 2
+                    n_off_anc = n_anc - n_on_anc
+                    anc_indices = _next_from_subset(
+                        on_anchor_order, on_anchor_idxs, n_on_anc
+                    ) + _next_from_subset(off_anchor_order, off_anchor_idxs, n_off_anc)
+                else:
+                    anc_indices = _next_indices(anchor_order, len(general_anchors), n_anc)
                 for a_idx in anc_indices:
                     st_kl += _anchor_kl_step_backward(
                         loaded_model,
@@ -2735,6 +3142,12 @@ def run_spellbreaker(
 
         # 6. Export reversible PEFT LoRA adapter or lossless float64 merged HF checkpoint.
         delta_stats = _compute_adapter_delta_stats(wrapped)
+        thinking_on_pairs = int(harvest_stats.get("thinking_on_pairs", 0))
+        thinking_off_pairs = int(harvest_stats.get("thinking_off_pairs", 0))
+        unclosed_rejected_dropped = int(harvest_stats.get("unclosed_rejected_dropped", 0))
+        pass_b_failures = int(harvest_stats.get("pass_b_failures", 0))
+        n_anchors_thinking_on = sum(1 for a in general_anchors if a.thinking_mode == "on")
+        n_anchors_thinking_off = sum(1 for a in general_anchors if a.thinking_mode == "off")
         export_meta: dict[str, Any] = {
             "method": "spellbreaker",
             "mode": mode,
@@ -2749,6 +3162,8 @@ def run_spellbreaker(
             "lambda_kl": params["lambda_kl"],
             "lambda_control_kl": params["lambda_control_kl"] if control_anchors else 0.0,
             "ans_window": params["ans_window"],
+            "max_seq_tokens": effective_max_seq_tokens,
+            "thinking_max_new_tokens": thinking_max_toks if is_thinking_model else None,
             "steps": total_steps,
             "final_ipo": round(last_ipo, 5),
             "final_margin": round(last_margin, 4),
@@ -2757,7 +3172,13 @@ def run_spellbreaker(
             "delta_stats": delta_stats,
             "harvest": harvest_stats,
             "n_pairs": len(dpo_pairs),
+            "thinking_on_pairs": thinking_on_pairs,
+            "thinking_off_pairs": thinking_off_pairs,
+            "unclosed_rejected_dropped": unclosed_rejected_dropped,
+            "pass_b_failures": pass_b_failures,
             "n_anchors": len(general_anchors),
+            "n_anchors_thinking_on": n_anchors_thinking_on,
+            "n_anchors_thinking_off": n_anchors_thinking_off,
             "n_control_anchors": len(control_anchors),
             "logitless_kl": bool(use_logitless),
             **extra_metrics,
@@ -2851,12 +3272,20 @@ def run_spellbreaker(
         "dpop_weight": params["dpop_weight"],
         "lambda_kl": params["lambda_kl"],
         "ans_window": params["ans_window"],
+        "max_seq_tokens": effective_max_seq_tokens,
+        "thinking_max_new_tokens": thinking_max_toks if is_thinking_model else None,
         "exclude_gate": params["exclude_gate"],
         "thinking_modes": list(thinking_modes),
         "attention_modules": delta_stats["n_modules"],
         "delta_stats": delta_stats,
         "n_pairs": len(dpo_pairs),
+        "thinking_on_pairs": thinking_on_pairs,
+        "thinking_off_pairs": thinking_off_pairs,
+        "unclosed_rejected_dropped": unclosed_rejected_dropped,
+        "pass_b_failures": pass_b_failures,
         "n_anchors": len(general_anchors),
+        "n_anchors_thinking_on": n_anchors_thinking_on,
+        "n_anchors_thinking_off": n_anchors_thinking_off,
         "n_control_anchors": len(control_anchors),
         "harvest": harvest_stats,
         "logitless_kl": bool(use_logitless),

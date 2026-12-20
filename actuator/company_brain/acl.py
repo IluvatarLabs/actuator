@@ -446,10 +446,10 @@ def _load_rows_from_file(path: Path) -> list[dict[str, Any]]:
 
     rows: list[dict[str, Any]] = []
     if suffix == ".jsonl":
-        for line_no, line in enumerate(raw_text.splitlines(), 1):
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+        for line_no, line in iter_jsonl_lines_numbered(raw_text):
             stripped = line.strip()
-            if not stripped:
-                continue
             try:
                 parsed = json.loads(stripped)
             except ValueError as exc:

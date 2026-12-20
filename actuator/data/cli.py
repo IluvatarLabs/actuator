@@ -105,6 +105,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="emit the full dataset validation and quality report as JSON",
     )
+    check.add_argument(
+        "--preview",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "preview up to N validated rows with zero model weights loaded, showing estimated "
+            "tokens, trained assistant share, and truncated context vs train spans"
+        ),
+    )
     cut = sub.add_parser(
         "split", help="write train/dev/unseen files and split.json; check them against --eval packs"
     )
@@ -305,12 +315,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     keep.add_argument("data", help="the prompt rows to filter")
-    keep.add_argument("--model", required=True, help="the model that answers them")
+    keep.add_argument(
+        "--model",
+        default=None,
+        help="the model that answers them (optional when resuming --stage grade from --work-dir)",
+    )
     keep.add_argument(
         "--reward",
         default=None,
         metavar="SPEC",
-        help="what scores each answer (transform.reward; optional when --env is given)",
+        help="what scores each answer (transform.reward; optional when --env or --stage generate is given)",
     )
     keep.add_argument(
         "--env",
@@ -359,6 +373,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     keep.add_argument(
+        "--reasoning-effort",
+        default=None,
+        metavar="LEVEL",
+        help="optional reasoning_effort level passed to rollout generation (e.g. low, medium, high)",
+    )
+    keep.add_argument(
         "--max-new-tokens",
         "--max-length",
         dest="max_new_tokens",
@@ -396,10 +416,46 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     keep.add_argument(
+        "--work-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "staging directory for resumable 2-phase filtering (caches raw_rollouts.jsonl and "
+            "graded_prompts.jsonl across restarts and sequential policy/judge runs)"
+        ),
+    )
+    keep.add_argument(
+        "--stage",
+        default="all",
+        choices=("all", "generate", "grade"),
+        help=(
+            "two-stage execution mode: generate (rollout caching only), grade (score from "
+            "--work-dir cache), or all (default combined run)"
+        ),
+    )
+    keep.add_argument(
+        "--answer-judge",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "optional non-same-family answer-equivalence judge spec or OpenAI-compatible URL "
+            "for free-form verifier:long_context_rlvr grading"
+        ),
+    )
+    keep.add_argument(
+        "--judge-reasoning-effort",
+        default=None,
+        metavar="LEVEL",
+        help="optional reasoning_effort forwarded to --answer-judge (e.g. low)",
+    )
+    keep.add_argument(
         "--out",
-        required=True,
+        default=None,
         metavar="FILE",
-        help="the file the kept rows go to; the counts are recorded beside it, in FILE.filter.json",
+        help=(
+            "the file the kept rows go to (required for --stage all and --stage grade); "
+            "the counts are recorded beside it, in FILE.filter.json"
+        ),
     )
 
     tr = sub.add_parser(
@@ -814,15 +870,37 @@ def run(args: argparse.Namespace) -> int:
             min_pass=args.min_pass,
             max_pass=args.max_pass,
             enable_thinking=args.enable_thinking,
+            reasoning_effort=getattr(args, "reasoning_effort", None),
             max_new_tokens=args.max_new_tokens,
             use_vllm=args.use_vllm,
             vllm_url=args.vllm_url,
             batch_size=args.batch_size,
+            work_dir=getattr(args, "work_dir", None),
+            stage=getattr(args, "stage", "all"),
+            answer_judge=getattr(args, "answer_judge", None),
+            judge_reasoning_effort=getattr(args, "judge_reasoning_effort", None),
         )
+        if record.get("stage") == "generate":
+            print(
+                f"cached rollouts for {record['total_rows']} prompts "
+                f"(generated {record['generated_rows']}, resumed {record['cached_rows']}, "
+                f"{record['samples']} samples each): {record['raw_rollouts_path']}"
+            )
+            samples_flag = (
+                f" --samples {record['samples']}"
+                if int(record["samples"]) != _FILTER_SAMPLES
+                else ""
+            )
+            print(
+                f"  next: run `actuator data filter {args.data} --stage grade "
+                f"--work-dir {record['work_dir']}{samples_flag} --reward SPEC --out KEPT.jsonl`"
+            )
+            return 0
+        display_model = record.get("model") or args.model or "model"
         if record["rule"] == "band":
             low = f"at least {args.min_pass:g}" if args.min_pass is not None else "above 0"
             high = f"at most {args.max_pass:g}" if args.max_pass is not None else "below 1"
-            kept_what = f"the ones {args.model} solves at a rate {low} and {high}"
+            kept_what = f"the ones {display_model} solves at a rate {low} and {high}"
             details = [
                 f"{record['dropped_all_pass']} always solved",
                 f"{record['dropped_all_fail']} never solved",
@@ -830,7 +908,7 @@ def run(args: argparse.Namespace) -> int:
             if record.get("dropped_out_of_band"):
                 details.append(f"{record['dropped_out_of_band']} solved at a rate outside the band")
         else:
-            kept_what = f"the ones whose answers from {args.model} scored differently"
+            kept_what = f"the ones whose answers from {display_model} scored differently"
             other = record["all_alike"] - record["always_solved"] - record["never_solved"]
             details = [
                 f"{record['all_alike']} whose answers all scored the same ("
@@ -860,6 +938,9 @@ def run(args: argparse.Namespace) -> int:
             raise DataRefusal(
                 f"--threshold must be in (0, 1], got {threshold!r}"
             )
+        preview_n = int(getattr(args, "preview", 0) or 0)
+        if preview_n < 0:
+            raise DataRefusal(f"--preview must be >= 0, got {preview_n!r}")
         curated_rows, q_report = curate_dataset(
             rows.rows,
             dedupe=dedupe,
@@ -868,6 +949,11 @@ def run(args: argparse.Namespace) -> int:
             group_by=group_by,
             near_dup_threshold=threshold,
         )
+        row_previews = None
+        if preview_n > 0:
+            from actuator.data.corpus import format_row_previews, preview_rows
+
+            row_previews = preview_rows(curated_rows, limit=preview_n)
         out_path = getattr(args, "out", None)
         if out_path:
             target = Path(out_path).expanduser()
@@ -889,6 +975,7 @@ def run(args: argparse.Namespace) -> int:
                 "auto_mapped": dict(rows.auto_mapped),
                 "unused_columns": list(rows.unused_columns),
                 **({"out": str(out_path)} if out_path else {}),
+                **({"preview": row_previews} if row_previews is not None else {}),
                 "quality": q_report,
             }
             print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -919,6 +1006,9 @@ def run(args: argparse.Namespace) -> int:
             )
         if out_path:
             print(f"  wrote {len(curated_rows)} curated row(s) to {out_path}")
+        if row_previews:
+            for line in format_row_previews(row_previews):
+                print(line)
         if args.model:
             _show_tokens(rows, args.model, args.method)
         return 0

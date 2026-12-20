@@ -1674,9 +1674,11 @@ def pipeline_artifact(report: Path) -> dict[str, Any] | None:
 def _phase_states(report: Path) -> dict[str, str]:
     """Each phase's latest state in ``report``'s ``phases.jsonl`` (``started``, ``done``,
     ``failed``)."""
+    from actuator.data.jsonl import iter_jsonl_lines
+
     states: dict[str, str] = {}
     try:
-        lines = (report / PHASES).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = list(iter_jsonl_lines((report / PHASES).read_text(encoding="utf-8", errors="replace")))
     except OSError:
         return states
     for line in lines:

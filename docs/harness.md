@@ -125,7 +125,7 @@ actuator train harbor:harness-hub/termgrade-train-harbor --model Qwen/Qwen3-4B \
 
 The task set is `harbor:<owner/name>` (optionally `@<commit>` to pin it) or a folder on your computer with one folder per task, each holding a `task.toml`. Add `--dry-run` to see the steps it wrote without running anything; save that output as a recipe to edit and rerun.
 
-`harbor:<owner/name>` **without** `--harness` is a different route: it trains the model as its own command-line agent, with no outside harness (see [Reinforcement Learning](rl.md#5-harbor-docker-container-sandboxes-harbor-experimental)).
+`harbor:<owner/name>` **without** `--harness` is a different route: it trains the model as its own command-line agent, with no outside harness (see [Reinforcement Learning](rl.md#harbor-docker-container-sandboxes-harbor)).
 
 ### The default task set
 

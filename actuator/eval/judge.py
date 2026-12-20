@@ -97,6 +97,7 @@ def _spec(
     device: str | None,
     dtype: str | None,
     batch_size: int | None = None,
+    kv_cache: str | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
     """The measurement's spec (``adapters.trl.measure``) for ``model`` with its own tokenizer:
@@ -114,6 +115,7 @@ def _spec(
         "device": device,
         "dtype": dtype,
         "profile": profile,
+        **({"kv_cache": kv_cache} if kv_cache is not None else {}),
         **(loads or {}),
         **scorers,
         **extra,
@@ -135,6 +137,7 @@ def measure_model(
     device: str | None = None,
     dtype: str | None = None,
     batch_size: int | None = None,
+    kv_cache: str | None = None,
 ) -> dict[str, Any]:
     """One model scored on ``evals``, by the gate's measurement: ``scores`` (each pack and
     lm-eval task as a ``PackScore`` dict), ``heldout`` (``metric``, ``n``, ``mean``,
@@ -145,7 +148,14 @@ def measure_model(
     resolved_model = _resolve_model_dir(model)
     packs, scorers = _scorers(evals, data)
     measured = run_measurement(
-        _spec(resolved_model, scorers, device=device, dtype=dtype, batch_size=batch_size),
+        _spec(
+            resolved_model,
+            scorers,
+            device=device,
+            dtype=dtype,
+            batch_size=batch_size,
+            kv_cache=kv_cache,
+        ),
         f"the model {resolved_model}",
     )
     scores, held = _scored(None, packs, scorers, measured)
@@ -160,6 +170,7 @@ def measure_model(
             "unscored": sum(1 for value in held.values if value is None),
         },
         "numerics": measured["numerics"],
+        **({"kv_cache": measured["kv_cache"]} if "kv_cache" in measured else {}),
     }
 
 
@@ -176,6 +187,7 @@ def judge_model(
     judge_max_items: int | None = None,
     mask_pii: bool = False,
     behavioral_audit: Mapping[str, Any] | None = None,
+    kv_cache: str | None = None,
 ) -> Path:
     """Judge ``model_dir`` against ``against`` (a model directory, or ``owner/repo@revision``)
     on ``evals``, the gate a run's trained model meets, and write ``out/receipt.json`` (and the
@@ -220,7 +232,8 @@ def judge_model(
 
     started = time.perf_counter()
     reference = run_measurement(
-        _spec(against, scorers, device=None, dtype=None), f"the original model {against}"
+        _spec(against, scorers, device=None, dtype=None, kv_cache=kv_cache),
+        f"the original model {against}",
     )
     device, dtype = reference["numerics"]
     stages = [
@@ -241,6 +254,7 @@ def judge_model(
             # The original's batch too, as its numerics: a placement that spills scores one row
             # at a time (measure.measure), and the two are compared at one batch.
             batch=reference["batch"],
+            kv_cache=kv_cache,
             **({"kl": {"against": against, "packs": kl}} if kl else {}),
         ),
         f"the model {model_dir}",

@@ -173,7 +173,7 @@ gradient corruption on post-norm models (for example OLMo 2/3)."""
 
 _CODE_FIELDS = ("co_code", "co_names", "co_varnames", "co_consts", "co_argcount", "co_flags")
 _TEMPLATE_SIGNATURES: list[tuple[tuple[Any, ...], float, bool]] | None = None
-_PROBED_CLASSES: dict[tuple[type, torch.dtype], tuple[float, bool] | None] = {}
+_PROBED_CLASSES: dict[tuple[Any, ...], tuple[float, bool] | None] = {}
 
 _KERNELS: tuple[Any, Any] | None = None
 """The forward and backward kernels, built on the first :func:`install` that replaces a norm."""
@@ -241,7 +241,20 @@ def _probe_norm_arithmetic(module: Any, eps_name: str) -> tuple[float, bool] | N
     distinguished from ``(0.0, False)`` (preserves ``x.dtype`` via ``(n * w).to(x.dtype)``).
     """
     weight = module.weight
-    cache_key = (type(module), weight.dtype)
+    if (
+        getattr(weight, "is_meta", False)
+        or getattr(getattr(weight, "device", None), "type", None) == "meta"
+        or weight.numel() == 0
+    ):
+        return None
+    inst_attrs = tuple(
+        sorted(
+            (k, v)
+            for k, v in vars(module).items()
+            if not k.startswith("_") and isinstance(v, (int, float, bool, str, type(None)))
+        )
+    )
+    cache_key = (type(module), weight.dtype, int(weight.shape[0]), inst_attrs)
     if cache_key in _PROBED_CLASSES:
         return _PROBED_CLASSES[cache_key]
     eps = float(getattr(module, eps_name))
@@ -285,6 +298,17 @@ def _probe_norm_arithmetic(module: Any, eps_name: str) -> tuple[float, bool] | N
     return matched
 
 
+def _is_grouped_norm(module: Any, width: int) -> bool:
+    """Whether ``module`` normalizes over sub-groups of ``width`` rather than the full width."""
+    group_size = getattr(module, "group_size", None)
+    if isinstance(group_size, int) and not isinstance(group_size, bool) and 0 < group_size < width:
+        return True
+    num_groups = getattr(module, "num_groups", None)
+    if isinstance(num_groups, int) and not isinstance(num_groups, bool) and num_groups > 1:
+        return True
+    return False
+
+
 def _classify_norm(module: Any) -> tuple[float, bool, str] | None:
     """Classify ``module`` by structural traits -> ``(offset, rounded_first, eps_attr)`` or ``None``."""
     weight = getattr(module, "weight", None)
@@ -293,6 +317,8 @@ def _classify_norm(module: Any) -> tuple[float, bool, str] | None:
     if getattr(module, "with_scale", True) is False:
         return None
     if getattr(module, "bias", None) is not None:
+        return None
+    if _is_grouped_norm(module, int(weight.shape[0])):
         return None
     eps_name = _eps_attr(module)
     if eps_name is None:
@@ -369,8 +395,12 @@ def _candidates(
         spec = _classify_norm(module)
         if spec is None:
             if "rmsnorm" in type(module).__name__.lower():
-                if getattr(module, "weight", None) is None or getattr(module, "with_scale", True) is False:
+                w = getattr(module, "weight", None)
+                if w is None or getattr(module, "with_scale", True) is False:
                     reason = "it has no weight to scale by"
+                    skipped[reason] = skipped.get(reason, 0) + 1
+                elif isinstance(w, torch.Tensor) and w.dim() == 1 and _is_grouped_norm(module, int(w.shape[0])):
+                    reason = "it normalizes in groups rather than across the full width"
                     skipped[reason] = skipped.get(reason, 0) + 1
             continue
         if "forward" in vars(module):

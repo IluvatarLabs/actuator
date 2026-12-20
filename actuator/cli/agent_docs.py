@@ -76,6 +76,8 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - Goals (`train`): `--goal {auto,sft,preference,distill,self-distill,sdft,opsd,reward,embed,rerank}` (`self-distill` / `sdft` / `opsd` learn from a hint or reference answer in each row (`hint`, `reference`, `demonstration`, `solution`, else `completion`/`answer`, or a conversation's answer) on one GPU, TRL's SDFT trainer, with `--teacher-model-kind {ema,base,live}` (default `ema`); `--teacher MODEL --teacher-weight FLOAT` add a frozen teacher's guidance to GRPO; `embed` / `rerank` train bi-encoder embeddings and cross-encoder rerankers via optional `[embed]` (`sentence-transformers>=6.0`) with `--embed-loss`, `--matryoshka-dims`, `--embed-mini-batch`, `--query-prefix`, `--document-prefix`, query-grouped splitting, and paired MRR@10 / NDCG@10 / Recall@k + Matryoshka Verdict).
 - RL & safety guards: `--allow-high-lr` (override QLoRA GRPO learning-rate ceiling), `--rubric-mode {veto,score}`, `--reward-normalization {group,batch,none,per_reward}`.
 - Hardware: `--gpus N` (1-GPU single-process fast path; 2+ GPUs DDP/FSDP2 via accelerate), `--fsdp-offload`, `--full-finetuning`.
+- Single-GPU colocated vLLM sharing: `--vllm-weight-sharing {none,auto,shared,sleep}` (`shared` aliases 1x full weights in zero-copy VRAM with KV release between rollout and backward; `sleep` puts colocated vLLM to sleep for LoRA/4-bit).
+- Low-memory full-weight training: `--optim actgra [--actgra-rank INT] [--actgra-remainder-bits {4,8}]` (CUDA BF16 full-weight training with projected Adam + stochastic rounding remainder; omits LoRA and exports `merged` by default).
 - Optional ML-native closed-loop control (strictly opt-in, zero calibration passes):
   - `--preserve-kl BETA`: Live-batch KL preservation anchor via LoRA `disable_adapter()`.
   - `--replay-mix PATH:RATIO`: Deterministic replay dataset mixing (`0 < ratio < 1`).
@@ -239,6 +241,8 @@ def agent_docs_data() -> dict[str, Any]:
         "export_modes": ["adapter", "merged"],
         "engines": ["actuator", "unsloth", "trl", "mlx"],
         "presets": ["fast", "balanced", "best", "low-memory"],
+        "vllm_weight_sharing_modes": ["none", "auto", "shared", "sleep"],
+        "custom_optimizers": ["actgra"],
         "control_flags": [
             "--preserve-kl",
             "--replay-mix",

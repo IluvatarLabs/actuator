@@ -342,10 +342,10 @@ def _read_calibration_texts_worker(
     suffix = cal_path.suffix.lower()
     raw_text = cal_path.read_text(encoding="utf-8")
     if suffix == ".jsonl":
-        for line in raw_text.splitlines():
-            stripped = line.strip()
-            if stripped:
-                rows.append(json.loads(stripped))
+        from actuator.data.jsonl import iter_jsonl_lines
+
+        for line in iter_jsonl_lines(raw_text):
+            rows.append(json.loads(line.strip()))
     elif suffix == ".json":
         parsed = json.loads(raw_text)
         rows = parsed if isinstance(parsed, list) else [parsed]

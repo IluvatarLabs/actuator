@@ -312,7 +312,7 @@ For full RL examples, see [recipes/catalog/rl/](../recipes/catalog/README.md#rei
 
 ---
 
-## 8. Alternative: Backpropagation-Free Evolution Strategies (`--goal es`)
+## 10. Alternative: Backpropagation-Free Evolution Strategies (`--goal es`)
 
 Want to train **full-parameter 7B models on a single 24 GB GPU**, run native RL on **Apple Silicon MLX**, or optimize black-box and sparse rewards without policy-gradient reward hacking? Actuator also includes **Evolution Strategies** (`--goal es` / `transform.kind: es`), which shares the exact same `env:*`, `vf:*`, `harbor:`, `judge:`, and `FILE.py:FUNCTION` reward ecosystem as GRPO:
 

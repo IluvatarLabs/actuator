@@ -1,0 +1,41 @@
+# Fast Frozen-Backbone Mixed Reward Specialist (Bradley-Terry + Pointwise BCE)
+# Extracts frozen hidden states in a single pass, unloads the backbone, and trains a fast
+# scalar Linear(H, 1) reward head jointly on pairwise preference rows (chosen vs rejected via
+# Bradley-Terry loss) and pointwise rubric-scored rows (scores[rubric] via BCEWithLogitsLoss).
+#
+# Calibrates temperature on select_fold, evaluates pairwise accuracy, AUROC, and ECE on an
+# untouched held-out report_fold for Ship-Gate certification, and writes a SHA-256 verified
+# bundle loadable via actuator.adapters.specialist.open_reward_head(...).
+#
+# Run:
+#   actuator run recipes/catalog/preference/reward-specialist.yaml --data reward-mixed.jsonl
+
+run:
+  id: reward-specialist
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+
+transform:
+  kind: reward_head
+  dataset: reward-mixed.jsonl
+  reward_head:
+    max_seq_len: 2048
+    epochs: 60
+    weight_decay: 0.01
+    select_fraction: 0.15
+    report_fraction: 0.15
+    pairwise_weight: 1.0
+    pointwise_weight: 1.0
+    min_pairwise_accuracy: 0.55
+    min_auroc: 0.55
+    max_ece: 0.25
+
+eval:
+  mode: fast
+  strict_gate: false
+
+export:
+  format: bundle
+
+report: runs/reward-specialist/

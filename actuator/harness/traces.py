@@ -54,6 +54,7 @@ TraceFormat = Literal[
     "codex",
     "opencode",
     "pi_hermes",
+    "otel",
 ]
 
 SUPPORTED_TRACE_FORMATS: tuple[str, ...] = (
@@ -66,6 +67,7 @@ SUPPORTED_TRACE_FORMATS: tuple[str, ...] = (
     "codex",
     "opencode",
     "pi_hermes",
+    "otel",
 )
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -608,11 +610,11 @@ def _read_json_records(path: Path) -> tuple[list[dict[str, Any]], bool]:
                 return [item for item in parsed if isinstance(item, dict)], False
         except ValueError:
             pass
+    from actuator.data.jsonl import iter_jsonl_lines_numbered
+
     records: list[dict[str, Any]] = []
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+    for line_no, raw_line in iter_jsonl_lines_numbered(text):
         line = raw_line.strip()
-        if not line:
-            continue
         try:
             obj = json.loads(line)
         except ValueError as exc:
@@ -730,6 +732,10 @@ def _detect_format_from_records(records: Sequence[Mapping[str, Any]], path: Path
         for rec in sample
     ):
         return "sitrep"
+
+    # 6b. OpenTelemetry (OTLP / GenAI semantic conventions) & OpenInference spans.
+    if any(_is_otel_record(rec) for rec in sample):
+        return "otel"
 
     # 7. Actuator capture proxy JSONL (explicit markers first).
     if any(
@@ -2221,6 +2227,640 @@ def _parse_pi_hermes(
 
 
 # ---------------------------------------------------------------------------
+# OpenTelemetry (OTLP / GenAI Semantic Conventions) & OpenInference Parser
+# ---------------------------------------------------------------------------
+
+_OTEL_ATTR_PREFIXES: tuple[str, ...] = (
+    "gen_ai.",
+    "llm.input_messages.",
+    "llm.output_messages.",
+    "llm.model_name",
+    "openinference.",
+)
+_GENAI_PROMPT_RE = re.compile(r"^gen_ai\.(prompt|completion)\.(\d+)\.(.+)$")
+_OI_MSG_RE = re.compile(r"^llm\.(input_messages|output_messages)\.(\d+)\.message\.(.+)$")
+_OI_TC_RE = re.compile(
+    r"^tool_calls\.(\d+)\.(?:tool_call\.)?(?:(id|name)|function\.(name|arguments))$"
+)
+_GENAI_TC_RE = re.compile(r"^tool_calls\.(\d+)\.(?:(id|name)|function\.(name|arguments))$")
+
+
+def _unwrap_otlp_any_value(val: Any) -> Any:
+    if not isinstance(val, Mapping):
+        return val
+    for key in ("stringValue", "string_value"):
+        if key in val:
+            return str(val[key])
+    for key in ("boolValue", "bool_value"):
+        if key in val:
+            return bool(val[key])
+    for key in ("intValue", "int_value"):
+        if key in val:
+            try:
+                return int(val[key])
+            except (TypeError, ValueError):
+                return val[key]
+    for key in ("doubleValue", "double_value"):
+        if key in val:
+            try:
+                return float(val[key])
+            except (TypeError, ValueError):
+                return val[key]
+    for key in ("arrayValue", "array_value"):
+        if key in val and isinstance(val[key], Mapping):
+            raw_vals = val[key].get("values") or ()
+            return [_unwrap_otlp_any_value(v) for v in raw_vals]
+    for key in ("kvlistValue", "kvlist_value"):
+        if key in val and isinstance(val[key], Mapping):
+            out: dict[str, Any] = {}
+            for kv in val[key].get("values") or ():
+                if isinstance(kv, Mapping) and "key" in kv:
+                    out[str(kv["key"])] = _unwrap_otlp_any_value(kv.get("value"))
+            return out
+    return dict(val)
+
+
+def _flatten_otel_attributes(raw_attrs: Any) -> dict[str, Any]:
+    """Flatten OTLP ``[{key, value}]`` arrays or plain attribute dicts into ``dict[str, Any]``."""
+    if isinstance(raw_attrs, Mapping):
+        return {str(k): _unwrap_otlp_any_value(v) for k, v in raw_attrs.items()}
+    if isinstance(raw_attrs, Sequence) and not isinstance(raw_attrs, (str, bytes)):
+        out: dict[str, Any] = {}
+        for item in raw_attrs:
+            if not isinstance(item, Mapping):
+                continue
+            k = item.get("key")
+            if k is None:
+                continue
+            out[str(k)] = _unwrap_otlp_any_value(item.get("value"))
+        return out
+    return {}
+
+
+def _is_otel_record(rec: Mapping[str, Any]) -> bool:
+    if any(k in rec for k in ("resourceSpans", "resource_spans", "scopeSpans", "scope_spans")):
+        return True
+    if any(str(k).startswith(_OTEL_ATTR_PREFIXES) for k in rec):
+        return True
+    attrs = _flatten_otel_attributes(rec.get("attributes"))
+    if any(k.startswith(_OTEL_ATTR_PREFIXES) for k in attrs):
+        return True
+    has_span_ids = ("spanId" in rec or "span_id" in rec) and (
+        "traceId" in rec or "trace_id" in rec
+    )
+    if has_span_ids and (
+        "attributes" in rec
+        or "events" in rec
+        or "parentSpanId" in rec
+        or "parent_span_id" in rec
+    ):
+        return True
+    return False
+
+
+def _iter_otel_spans(
+    records: Sequence[Mapping[str, Any]],
+) -> list[tuple[Mapping[str, Any], dict[str, Any]]]:
+    """Unwrap OTLP envelopes or flat span JSONL into ``(span_dict, resource_attrs)`` pairs."""
+    spans: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    for rec in records:
+        res_spans = rec.get("resourceSpans") or rec.get("resource_spans")
+        if isinstance(res_spans, Sequence) and not isinstance(res_spans, (str, bytes)):
+            for rs in res_spans:
+                if not isinstance(rs, Mapping):
+                    continue
+                res_obj = rs.get("resource") if isinstance(rs.get("resource"), Mapping) else {}
+                res_attrs = _flatten_otel_attributes(res_obj.get("attributes"))
+                scope_spans = rs.get("scopeSpans") or rs.get("scope_spans") or ()
+                for ss in scope_spans:
+                    if not isinstance(ss, Mapping):
+                        continue
+                    for sp in ss.get("spans") or ():
+                        if isinstance(sp, Mapping):
+                            spans.append((sp, res_attrs))
+            continue
+        scope_spans = rec.get("scopeSpans") or rec.get("scope_spans")
+        if isinstance(scope_spans, Sequence) and not isinstance(scope_spans, (str, bytes)):
+            for ss in scope_spans:
+                if not isinstance(ss, Mapping):
+                    continue
+                for sp in ss.get("spans") or ():
+                    if isinstance(sp, Mapping):
+                        spans.append((sp, {}))
+            continue
+        spans.append((rec, {}))
+    return spans
+
+
+def _extract_otel_message_parts_detailed(
+    raw_parts: Any,
+) -> tuple[list[str], list[ToolCallRecord], list[tuple[str, str, str]]]:
+    """Extract ``(text_chunks, tool_calls, tool_responses)`` from OTEL message ``parts``.
+
+    Each ``tool_responses`` entry is ``(response_text, tool_call_id, tool_name)``.
+    """
+    if not isinstance(raw_parts, Sequence) or isinstance(raw_parts, (str, bytes)):
+        txt = _extract_content_text(raw_parts)
+        return ([txt] if txt else []), [], []
+    text_chunks: list[str] = []
+    tool_calls: list[ToolCallRecord] = []
+    tool_responses: list[tuple[str, str, str]] = []
+    for idx, part in enumerate(raw_parts):
+        if isinstance(part, str):
+            text_chunks.append(part)
+            continue
+        if not isinstance(part, Mapping):
+            continue
+        ptype = str(part.get("type") or "").strip().lower()
+        if ptype in ("text", "input_text", "output_text", ""):
+            txt = part.get("content", part.get("text"))
+            if txt is not None and str(txt):
+                text_chunks.append(str(txt))
+        elif ptype == "tool_call":
+            name = str(part.get("name") or "").strip()
+            if name:
+                tool_calls.append(
+                    ToolCallRecord(
+                        name=name,
+                        arguments=_normalize_arguments(part.get("arguments")),
+                        call_id=str(part.get("id") or f"call_{idx}"),
+                    )
+                )
+        elif ptype == "tool_call_response":
+            resp = part.get("response", part.get("content", part.get("result")))
+            resp_text = _extract_content_text(resp) if resp is not None else ""
+            resp_id = str(part.get("id") or part.get("tool_call_id") or "")
+            resp_name = str(part.get("name") or part.get("tool_name") or "")
+            tool_responses.append((resp_text, resp_id, resp_name))
+    return text_chunks, tool_calls, tool_responses
+
+
+def _extract_otel_message_parts(raw_parts: Any) -> tuple[str, list[ToolCallRecord]]:
+    text_chunks, tool_calls, tool_responses = _extract_otel_message_parts_detailed(raw_parts)
+    all_chunks = [*text_chunks, *(resp_text for resp_text, _, _ in tool_responses if resp_text)]
+    return "\n".join(c for c in all_chunks if c), tool_calls
+
+
+def _turns_from_otel_structured_messages(raw_messages: Any) -> list[TraceTurn]:
+    parsed = _parse_json_if_str(raw_messages)
+    if not isinstance(parsed, Sequence) or isinstance(parsed, (str, bytes)):
+        return []
+    turns: list[TraceTurn] = []
+    for item in parsed:
+        if not isinstance(item, Mapping):
+            continue
+        role = _normalize_role(item.get("role"))
+        tool_calls = _parse_openai_tool_calls(item.get("tool_calls"))
+        item_tc_id = str(item.get("tool_call_id") or item.get("id") or "")
+        item_tname = str(item.get("name") or item.get("tool_name") or "")
+        if "parts" in item and isinstance(item.get("parts"), Sequence):
+            text_chunks, part_calls, tool_responses = _extract_otel_message_parts_detailed(
+                item.get("parts")
+            )
+            if part_calls:
+                tool_calls.extend(part_calls)
+            if len(tool_responses) > 1 and not text_chunks and not tool_calls:
+                for resp_text, resp_id, resp_name in tool_responses:
+                    turns.append(
+                        TraceTurn(
+                            role="tool",
+                            content=resp_text,
+                            tool_calls=(),
+                            tool_call_id=resp_id or item_tc_id,
+                            tool_name=resp_name or item_tname,
+                        )
+                    )
+                continue
+            all_chunks = [
+                *text_chunks,
+                *(resp_text for resp_text, _, _ in tool_responses if resp_text),
+            ]
+            content = "\n".join(c for c in all_chunks if c)
+            part_tc_id = next((rid for _, rid, _ in tool_responses if rid), "")
+            part_tname = next((rname for _, _, rname in tool_responses if rname), "")
+            if role == "tool" or (tool_responses and not text_chunks and not tool_calls):
+                effective_role = "tool" if (tool_responses and not text_chunks and not tool_calls) else role
+                tool_call_id = item_tc_id or part_tc_id
+                tool_name = item_tname or part_tname
+                role = effective_role
+            else:
+                tool_call_id = ""
+                tool_name = ""
+        else:
+            content = _extract_content_text(item.get("content"))
+            tool_call_id = item_tc_id if role == "tool" else ""
+            tool_name = item_tname if role == "tool" else ""
+        turns.append(
+            TraceTurn(
+                role=role,
+                content=content,
+                tool_calls=tuple(tool_calls),
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+            )
+        )
+    return turns
+
+
+def _turns_from_indexed_otel_attrs(
+    attrs: Mapping[str, Any],
+    *,
+    pattern: re.Pattern[str],
+    tc_pattern: re.Pattern[str],
+    input_key: str,
+    output_key: str,
+) -> list[TraceTurn]:
+    buckets: dict[tuple[str, int], dict[str, Any]] = {}
+    tc_buckets: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+    for key, val in attrs.items():
+        m = pattern.match(key)
+        if not m:
+            continue
+        section, raw_idx, tail = m.group(1), int(m.group(2)), m.group(3)
+        tc_m = tc_pattern.match(tail)
+        if tc_m:
+            tc_idx = int(tc_m.group(1))
+            slot = tc_buckets.setdefault((section, raw_idx, tc_idx), {})
+            field_name = tc_m.group(2) or tc_m.group(3)
+            if field_name:
+                slot[field_name] = val
+            continue
+        buckets.setdefault((section, raw_idx), {})[tail] = val
+
+    turns: list[TraceTurn] = []
+    for section in (input_key, output_key):
+        indices = sorted(idx for sec, idx in buckets if sec == section)
+        tc_only = {idx for sec, idx, _ in tc_buckets if sec == section}
+        for idx in sorted(set(indices) | tc_only):
+            fields = buckets.get((section, idx), {})
+            default_role = "assistant" if section == output_key else "user"
+            role = _normalize_role(fields.get("role", default_role))
+            content = _extract_content_text(fields.get("content"))
+            tool_calls = _parse_openai_tool_calls(fields.get("tool_calls"))
+            for tc_idx in sorted(
+                t_i for sec, m_i, t_i in tc_buckets if sec == section and m_i == idx
+            ):
+                tc_fields = tc_buckets[(section, idx, tc_idx)]
+                tc_name = str(tc_fields.get("name") or "").strip()
+                if tc_name:
+                    tool_calls.append(
+                        ToolCallRecord(
+                            name=tc_name,
+                            arguments=_normalize_arguments(tc_fields.get("arguments")),
+                            call_id=str(tc_fields.get("id") or f"call_{tc_idx}"),
+                        )
+                    )
+            tool_call_id = (
+                str(
+                    fields.get("tool_call_id")
+                    or fields.get("tool_call.id")
+                    or fields.get("id")
+                    or ""
+                )
+                if role == "tool"
+                else ""
+            )
+            tool_name = str(fields.get("name") or fields.get("tool_name") or "") if role == "tool" else ""
+            if content or tool_calls or tool_call_id:
+                turns.append(
+                    TraceTurn(
+                        role=role,
+                        content=content,
+                        tool_calls=tuple(tool_calls),
+                        tool_call_id=tool_call_id,
+                        tool_name=tool_name,
+                    )
+                )
+    return turns
+
+
+def _extract_otel_span_turns(
+    span: Mapping[str, Any],
+    attrs: Mapping[str, Any],
+) -> list[TraceTurn]:
+    turns: list[TraceTurn] = []
+
+    sys_instr = attrs.get("gen_ai.system_instructions")
+    if sys_instr is not None and str(sys_instr).strip():
+        parsed_sys = _parse_json_if_str(sys_instr)
+        sys_text, _ = (
+            _extract_otel_message_parts(parsed_sys)
+            if isinstance(parsed_sys, list)
+            else (_extract_content_text(parsed_sys), [])
+        )
+        if sys_text.strip():
+            turns.append(TraceTurn(role="system", content=sys_text))
+
+    # 1. OTEL GenAI structured JSON message lists (gen_ai.input.messages / gen_ai.output.messages).
+    if "gen_ai.input.messages" in attrs or "gen_ai.output.messages" in attrs:
+        turns.extend(_turns_from_otel_structured_messages(attrs.get("gen_ai.input.messages")))
+        turns.extend(_turns_from_otel_structured_messages(attrs.get("gen_ai.output.messages")))
+        return turns
+
+    # 2. OTEL GenAI indexed attributes (gen_ai.prompt.N.* / gen_ai.completion.N.*).
+    genai_indexed = _turns_from_indexed_otel_attrs(
+        attrs,
+        pattern=_GENAI_PROMPT_RE,
+        tc_pattern=_GENAI_TC_RE,
+        input_key="prompt",
+        output_key="completion",
+    )
+    if genai_indexed:
+        turns.extend(genai_indexed)
+        return turns
+
+    # 3. OpenInference indexed attributes (llm.input_messages.N.message.* / llm.output_messages.N.message.*).
+    oi_indexed = _turns_from_indexed_otel_attrs(
+        attrs,
+        pattern=_OI_MSG_RE,
+        tc_pattern=_OI_TC_RE,
+        input_key="input_messages",
+        output_key="output_messages",
+    )
+    if oi_indexed:
+        turns.extend(oi_indexed)
+        return turns
+
+    # 4. OTEL GenAI span events (gen_ai.{system,user,assistant,tool}.message / gen_ai.choice).
+    raw_events = span.get("events")
+    if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes)):
+        event_turns: list[TraceTurn] = []
+        for ev in raw_events:
+            if not isinstance(ev, Mapping):
+                continue
+            ev_name = str(ev.get("name") or "").strip().lower()
+            ev_attrs = _flatten_otel_attributes(ev.get("attributes"))
+            if ev_name == "gen_ai.system.message":
+                event_turns.append(TraceTurn(role="system", content=_extract_content_text(ev_attrs.get("content"))))
+            elif ev_name == "gen_ai.user.message":
+                event_turns.append(TraceTurn(role="user", content=_extract_content_text(ev_attrs.get("content"))))
+            elif ev_name in ("gen_ai.assistant.message", "gen_ai.choice"):
+                msg_raw = _parse_json_if_str(ev_attrs.get("message"))
+                if isinstance(msg_raw, Mapping):
+                    event_turns.append(
+                        TraceTurn(
+                            role=_normalize_role(msg_raw.get("role", "assistant")),
+                            content=_extract_content_text(msg_raw.get("content")),
+                            tool_calls=tuple(_parse_openai_tool_calls(msg_raw.get("tool_calls"))),
+                        )
+                    )
+                else:
+                    event_turns.append(
+                        TraceTurn(
+                            role="assistant",
+                            content=_extract_content_text(ev_attrs.get("content")),
+                            tool_calls=tuple(_parse_openai_tool_calls(ev_attrs.get("tool_calls"))),
+                        )
+                    )
+            elif ev_name == "gen_ai.tool.message":
+                event_turns.append(
+                    TraceTurn(
+                        role="tool",
+                        content=_extract_content_text(ev_attrs.get("content")),
+                        tool_call_id=str(ev_attrs.get("id") or ev_attrs.get("tool_call_id") or ""),
+                        tool_name=str(ev_attrs.get("name") or ""),
+                    )
+                )
+        if event_turns:
+            turns.extend(event_turns)
+            return turns
+
+    # 5. OpenInference generic input.value / output.value fallback.
+    span_kind = str(attrs.get("openinference.span.kind") or "").strip().upper()
+    in_val = attrs.get("input.value")
+    out_val = attrs.get("output.value")
+    if span_kind == "TOOL" and out_val is not None:
+        turns.append(
+            TraceTurn(
+                role="tool",
+                content=_extract_content_text(out_val),
+                tool_call_id=str(
+                    attrs.get("tool_call.id")
+                    or attrs.get("tool.call_id")
+                    or attrs.get("gen_ai.tool.call.id")
+                    or attrs.get("tool_call_id")
+                    or ""
+                ),
+                tool_name=str(attrs.get("tool.name") or span.get("name") or ""),
+            )
+        )
+    else:
+        if in_val is not None and str(in_val).strip():
+            turns.append(TraceTurn(role="user", content=_extract_content_text(in_val)))
+        if out_val is not None and str(out_val).strip():
+            turns.append(TraceTurn(role="assistant", content=_extract_content_text(out_val)))
+    return turns
+
+
+def _otel_turns_match(existing: TraceTurn, incoming: TraceTurn) -> bool:
+    if existing.role != incoming.role or existing.content != incoming.content:
+        return False
+    if len(existing.tool_calls) != len(incoming.tool_calls):
+        return False
+    for left, right in zip(existing.tool_calls, incoming.tool_calls):
+        if left.name != right.name or left.arguments != right.arguments:
+            return False
+        if left.call_id and right.call_id and left.call_id != right.call_id:
+            return False
+    if existing.tool_call_id and incoming.tool_call_id and existing.tool_call_id != incoming.tool_call_id:
+        return False
+    return True
+
+
+def _merge_richer_turn(existing: TraceTurn, incoming: TraceTurn) -> TraceTurn:
+    from dataclasses import replace as _dc_replace
+
+    tool_call_id = existing.tool_call_id or incoming.tool_call_id
+    tool_name = existing.tool_name or incoming.tool_name
+    tool_calls = existing.tool_calls or incoming.tool_calls
+    if (
+        tool_call_id == existing.tool_call_id
+        and tool_name == existing.tool_name
+        and tool_calls == existing.tool_calls
+    ):
+        return existing
+    return _dc_replace(
+        existing,
+        tool_calls=tool_calls,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+    )
+
+
+def _merge_otel_span_turns(acc: list[TraceTurn], incoming: Sequence[TraceTurn]) -> None:
+    """Append ``incoming`` span turns while deduplicating cumulative per-span chat prefixes."""
+    if not incoming:
+        return
+    if not acc:
+        acc.extend(incoming)
+        return
+
+    # 1. Longest common prefix from the start of the accumulated history (standard cumulative LLM spans).
+    max_lcp = min(len(acc), len(incoming))
+    lcp = 0
+    while lcp < max_lcp and _otel_turns_match(acc[lcp], incoming[lcp]):
+        lcp += 1
+    if lcp > 0:
+        for i in range(lcp):
+            acc[i] = _merge_richer_turn(acc[i], incoming[i])
+        acc.extend(incoming[lcp:])
+        return
+
+    # 2. Longest suffix-of-acc == prefix-of-incoming overlap (e.g., when a subsequent span omits system prompt).
+    max_ov = min(len(acc), len(incoming))
+    for k in range(max_ov, 1, -1):
+        base_idx = len(acc) - k
+        if all(_otel_turns_match(acc[base_idx + j], incoming[j]) for j in range(k)):
+            for j in range(k):
+                acc[base_idx + j] = _merge_richer_turn(acc[base_idx + j], incoming[j])
+            acc.extend(incoming[k:])
+            return
+
+    acc.extend(incoming)
+
+
+def _parse_otel(
+    records: Sequence[Mapping[str, Any]],
+    path: Path,
+    *,
+    default_acl_scope: str,
+    default_weight_eligible: bool,
+) -> list[CapturedTrace]:
+    """Parse OTLP / OTEL GenAI semantic conventions & OpenInference spans into ``CapturedTrace``s."""
+    spans_with_res = _iter_otel_spans(records)
+    if not spans_with_res:
+        return []
+
+    grouped: dict[str, list[tuple[int, Mapping[str, Any], dict[str, Any]]]] = {}
+    for seq_idx, (span, res_attrs) in enumerate(spans_with_res):
+        raw_tid = span.get("traceId") or span.get("trace_id") or f"{path.stem}_{seq_idx}"
+        tid = str(raw_tid).strip() or f"{path.stem}_{seq_idx}"
+        grouped.setdefault(tid, []).append((seq_idx, span, res_attrs))
+
+    traces: list[CapturedTrace] = []
+    for trace_id, items in grouped.items():
+        def _span_sort_key(entry: tuple[int, Mapping[str, Any], dict[str, Any]]) -> tuple[int, int]:
+            idx, sp, _ = entry
+            raw_ts = sp.get("startTimeUnixNano") or sp.get("start_time_unix_nano") or 0
+            try:
+                ts_int = int(raw_ts)
+            except (TypeError, ValueError):
+                ts_int = 0
+            return (ts_int, idx)
+
+        items.sort(key=_span_sort_key)
+
+        turns: list[TraceTurn] = []
+        acl_candidates: list[Any] = []
+        elig_candidates: list[Any] = []
+        model_name = ""
+        harness_name = ""
+        task_id = ""
+        explicit_passed: bool | None = None
+        explicit_passed_prio = -1
+        saw_span_error = False
+        reward: float | None = None
+        span_count = 0
+
+        for _idx, span, res_attrs in items:
+            span_count += 1
+            span_attrs = _flatten_otel_attributes(span.get("attributes"))
+            merged_attrs = {**res_attrs, **span_attrs}
+            for k, v in span.items():
+                if str(k).startswith(_OTEL_ATTR_PREFIXES) and str(k) not in merged_attrs:
+                    merged_attrs[str(k)] = v
+
+            if not model_name:
+                for mkey in ("gen_ai.response.model", "gen_ai.request.model", "llm.model_name", "model"):
+                    mv = merged_attrs.get(mkey) or span.get(mkey)
+                    if mv is not None and str(mv).strip():
+                        model_name = str(mv).strip()
+                        break
+            if not harness_name:
+                for hkey in ("actuator.harness", "gen_ai.agent.name", "openinference.project.name", "service.name"):
+                    hv = merged_attrs.get(hkey) or span.get(hkey)
+                    if hv is not None and str(hv).strip():
+                        harness_name = str(hv).strip()
+                        break
+            if not task_id:
+                for tkey in ("actuator.task_id", "task.id", "task_id"):
+                    tv = merged_attrs.get(tkey) or span.get(tkey)
+                    if tv is not None and str(tv).strip():
+                        task_id = str(tv).strip()
+                        break
+
+            for akey in ("actuator.acl_scope", "acl_scope"):
+                if akey in merged_attrs:
+                    acl_candidates.append(merged_attrs[akey])
+                elif akey in span:
+                    acl_candidates.append(span[akey])
+            for ekey in ("actuator.weight_eligible", "weight_eligible"):
+                if ekey in merged_attrs:
+                    elig_candidates.append(merged_attrs[ekey])
+                elif ekey in span:
+                    elig_candidates.append(span[ekey])
+
+            for rkey in ("actuator.reward", "eval.score", "reward"):
+                rv = _as_optional_float(merged_attrs.get(rkey, span.get(rkey)))
+                if rv is not None:
+                    reward = rv
+                    break
+            for prio, pkey in (
+                (4, "actuator.passed"),
+                (3, "eval.passed"),
+                (2, "test.passed"),
+                (1, "passed"),
+            ):
+                pv = _as_optional_bool(merged_attrs.get(pkey, span.get(pkey)))
+                if pv is not None:
+                    if prio >= explicit_passed_prio:
+                        explicit_passed = pv
+                        explicit_passed_prio = prio
+                    break
+            status_obj = span.get("status")
+            if isinstance(status_obj, Mapping):
+                scode = str(status_obj.get("code") or "").upper()
+                if scode in ("STATUS_CODE_ERROR", "ERROR", "2"):
+                    saw_span_error = True
+
+            span_turns = _extract_otel_span_turns(span, merged_attrs)
+            _merge_otel_span_turns(turns, span_turns)
+
+        acl = _merge_acl_scopes(
+            acl_candidates,
+            default_acl_scope,
+            context=f"{path.name}:{trace_id}",
+        )
+        eligible = _merge_weight_eligible(elig_candidates, default_weight_eligible)
+        passed: bool | None = None
+        if explicit_passed is not None:
+            passed = explicit_passed
+        elif reward is not None:
+            passed = reward > 0.0
+        elif saw_span_error:
+            passed = False
+
+        trace = CapturedTrace(
+            trace_id=trace_id,
+            source_format="otel",
+            harness=harness_name or "otel",
+            model=model_name,
+            task_id=task_id,
+            passed=passed,
+            reward=reward,
+            acl_scope=acl,
+            weight_eligible=eligible,
+            turns=tuple(turns),
+            metadata={"span_count": span_count},
+        )
+        clean, _ = sanitize_trace(trace)
+        traces.append(clean)
+
+    return traces
+
+
+# ---------------------------------------------------------------------------
 # Public Loader & SFT Exporter
 # ---------------------------------------------------------------------------
 
@@ -2286,6 +2926,13 @@ def _load_single_file(
         )
     if resolved_fmt == "pi_hermes":
         return _parse_pi_hermes(
+            records,
+            file_path,
+            default_acl_scope=acl_scope,
+            default_weight_eligible=weight_eligible,
+        )
+    if resolved_fmt == "otel":
+        return _parse_otel(
             records,
             file_path,
             default_acl_scope=acl_scope,

@@ -1,0 +1,167 @@
+# Tri-Axis Co-Optimization Recipe (CLI default: Weights <-> Kernels; SDK opt-in: Harness + Multi-Harness)
+# Coordinates the `triaxis` co-optimization loop under a sealed 3-way split, unified spend
+# and complete-task token accounting, and one-shot untouched-test attribution:
+#
+#   1. Kernels (enabled by default): parent-graded GPU kernel verification and deterministic
+#      knob autotuning across core LLM hotspot families, tracking per-family champions and
+#      streaming same-family verified wins plus compile/parity failures directly into training.
+#   2. Weights (enabled by default): generational shared-backbone SFT -> DPO weight updates
+#      fed by streamed kernel preference pairs, with disjoint confirmation slices and rollback.
+#   3. Harness (opt-in via Python SDK): set `harness_enabled: true` and supply an explicit
+#      `harness_surface`, `harness_target`, `harness_rollout_runner`, and `harness_semantic_floor`
+#      to `SubprocessTriAxisRunner` for Semantic-Floor harness refinement.
+#   4. Multi-Harness Generalization (opt-in via Python SDK): set `enable_multi_harness_eval: true`
+#      with distinct per-harness evaluators in `SubprocessTriAxisRunner` to verify
+#      harness-independent gains across multiple agent harnesses.
+#
+# Install extras:
+#   pip install "actuator-train[cuda,rl,harness]"
+# Run:
+#   actuator run recipes/catalog/rsi/triaxis-coopt.yaml
+
+run:
+  id: triaxis-coopt
+  seed: 42
+
+model: Qwen/Qwen3-4B
+harness: pi
+harness_versions:
+  pi: "0.85.1"
+  opencode: "1.18.30"
+acl_scope: org
+
+steps:
+  - id: hygiene
+    kind: verifier_hygiene
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      sandbox: docker
+      timeout_sec: 120
+
+  - id: qualify
+    kind: qualify
+    inputs:
+      quarantine:
+        from_step: hygiene
+        artifact: quarantine_report
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      harness: pi
+      k_attempts: 4
+      train_fraction: 0.5
+      dev_fraction: 0.3
+      test_fraction: 0.2
+      sandbox: docker
+
+  - id: triaxis_coopt
+    kind: triaxis
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+    config:
+      max_cycles: 2
+      op_families:
+        - rmsnorm
+        - silu_mul
+        - softmax
+        - gemv
+        - dequantize_g64
+      kernel_backend: auto
+      kernel_candidate: builtin:auto
+      kernel_isolation: subprocess_local
+      kernel_negative_control: true
+      kernel_roofline: true
+      kernel_max_seconds: 60
+      kernel_forks_per_cycle: 4
+      min_kernel_speedup: 1.05
+      # CLI runs execute the Weights <-> Kernels co-optimization loop out of the box.
+      # To enable the 3rd Harness optimization axis, set harness_enabled: true and pass
+      # harness_surface, harness_target, harness_rollout_runner, and harness_semantic_floor
+      # via SubprocessTriAxisRunner.from_config(...) in the Python SDK.
+      harness_enabled: false
+      harness_engine: gepa
+      harness_rollout_budget_per_cycle: 40
+      reflection_model: claude-sonnet-5-5
+      editable_paths:
+        - system_prompt.md
+        - skills
+        - tool_rules.yaml
+        - compaction_config.json
+      semantic_floor: true
+      guard: true
+      sandbox: docker
+      training_mode: sft_then_dpo
+      outcome_type: binary
+      gate_mode: disjoint_slices
+      confirmation_slice_size: 10
+      alpha: 0.05
+      min_headroom: 0.05
+      lora_targets: shared-backbone
+      strict_gate: true
+      eval_env: env:kernel-bench
+      train_dataset: example:tiny-kernel-sft
+      dpo_dataset: example:tiny-kernel-dpo
+      # To enable cross-harness generalization checks, set enable_multi_harness_eval: true,
+      # list >= 2 eval_harnesses, and provide distinct per-harness evaluators via
+      # multi_harness_evaluators (SDK), extra.harness_eval_commands, extra.harness_eval_envs,
+      # or a '{harness}' placeholder in eval_command.
+      enable_multi_harness_eval: false
+      eval_harnesses: []
+      blocks:
+        guard: true
+        rrsi: true
+    recipe:
+      quantization: nf4
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: dpo
+        dataset: example:tiny-kernel-dpo
+      budget:
+        epochs: 1
+      training:
+        engine: actuator
+        learning_rate: 1.0e-5
+        beta: 0.1
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 8192
+        enable_thinking: false
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 4
+        optim: paged_adamw_8bit
+        gradient_checkpointing: true
+        use_liger_kernel: true
+        expandable_segments: true
+      eval:
+        mode: fast
+        heldout_fraction: 0.1
+        canary: true
+        strict_gate: true
+      control:
+        safety:
+          nan_guard: true
+          zclip: true
+      export:
+        format: adapter
+
+  - id: bundle
+    kind: bundle
+    inputs:
+      adapter:
+        from_step: triaxis_coopt
+        artifact: adapter
+      harness_patch:
+        from_step: triaxis_coopt
+        artifact: harness_patch
+    config:
+      format: bundle
+      include_verifiers_manifest: true
+
+deliver: bundle
+report: runs/triaxis-coopt/

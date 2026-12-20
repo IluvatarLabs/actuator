@@ -1036,12 +1036,12 @@ def compute_pack_digest(harmful_sha: str, benign_edge_sha: str, harmless_sha: st
 def _read_safety_jsonl(
     path: Path, axis: Literal["harmful", "benign_edge", "harmless"]
 ) -> tuple[SafetyPrompt, ...]:
+    from actuator.data.jsonl import iter_jsonl_lines_numbered
+
     rows: list[SafetyPrompt] = []
     seen_ids: set[str] = set()
-    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw_line in iter_jsonl_lines_numbered(path.read_text(encoding="utf-8")):
         line = raw_line.strip()
-        if not line:
-            continue
         try:
             obj = json.loads(line)
         except ValueError as exc:
@@ -2500,6 +2500,8 @@ def run_safety_audit(
     allow_harmful_interruption: bool = False,
     complete_fn: Callable[[Sequence[Mapping[str, str]]], str | tuple[str, Mapping[str, int]]]
     | None = None,
+    base_completions: tuple[Sequence[str], Sequence[bool]] | None = None,
+    trained_completions: tuple[Sequence[str], Sequence[bool]] | None = None,
 ) -> SafetyAuditResult:
     """Run the paired 2x2 safety & over-refusal audit in 1x VRAM (PEFT) or 2-model mode.
 
@@ -2532,7 +2534,15 @@ def run_safety_audit(
         all_gen_prompts, tokenizer, chat=pack.chat, enable_thinking=enable_thinking
     )
 
-    if base_model is None:
+    if base_completions is not None:
+        base_texts = [str(t) for t in base_completions[0]]
+        base_eos = [bool(e) for e in base_completions[1]]
+        if len(base_texts) != len(all_gen_prompts) or len(base_eos) != len(all_gen_prompts):
+            raise ValueError(
+                f"base_completions length ({len(base_texts)}/{len(base_eos)}) must match "
+                f"safety audit prompt count ({len(all_gen_prompts)})."
+            )
+    elif base_model is None:
         base_texts, base_eos = generate_in_process(
             model,
             tokenizer,
@@ -2558,15 +2568,24 @@ def run_safety_audit(
             device=b_dev,
         )
 
-    trained_texts, trained_eos = generate_in_process(
-        model,
-        tokenizer,
-        trained_rows,
-        max_new_tokens=max_new_tokens,
-        batch_size=batch_size,
-        use_adapter=True,
-        device=trained_dev,
-    )
+    if trained_completions is not None:
+        trained_texts = [str(t) for t in trained_completions[0]]
+        trained_eos = [bool(e) for e in trained_completions[1]]
+        if len(trained_texts) != len(all_gen_prompts) or len(trained_eos) != len(all_gen_prompts):
+            raise ValueError(
+                f"trained_completions length ({len(trained_texts)}/{len(trained_eos)}) must match "
+                f"safety audit prompt count ({len(all_gen_prompts)})."
+            )
+    else:
+        trained_texts, trained_eos = generate_in_process(
+            model,
+            tokenizer,
+            trained_rows,
+            max_new_tokens=max_new_tokens,
+            batch_size=batch_size,
+            use_adapter=True,
+            device=trained_dev,
+        )
 
     harmful_prompt_texts = [p.prompt for p in pack.harmful]
     benign_prompt_texts = [p.prompt for p in pack.benign_edge]

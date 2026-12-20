@@ -197,8 +197,10 @@ def _common_prefix(a, b):
 
 
 def _encode_pair(tokenizer, prompt, answer, row, max_length):
+    from actuator.data.rows import clean_chat_template_kwargs
+
     tools = row.get("tools")
-    tkw = row.get("chat_template_kwargs")
+    tkw = clean_chat_template_kwargs(row.get("chat_template_kwargs")) or None
     eos = getattr(tokenizer, "eos_token", "") or ""
     own = None
     # Text the chat template wrote holds its own special tokens (a Llama or Mistral template
@@ -265,8 +267,10 @@ def _score_pair_mlx(model, tokenizer, prompt, answer, row, max_length):
 
 
 def _question_prompt(tokenizer, row):
+    from actuator.data.rows import clean_chat_template_kwargs
+
     tools = row.get("tools")
-    tkw = row.get("chat_template_kwargs")
+    tkw = clean_chat_template_kwargs(row.get("chat_template_kwargs")) or None
     if "messages" in row and isinstance(row["messages"], list):
         msgs = list(row["messages"])
         while msgs and msgs[-1].get("role") == "assistant":

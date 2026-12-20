@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import hashlib
 import json
 import math
@@ -28,6 +29,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from actuator.audit.spend import (
+    SpendError,
+    SpendLedger,
+    active_spend_ledger,
+)
 from actuator.eval.providers import (
     ParsedProvider,
     complete_text_with_usage,
@@ -41,10 +47,12 @@ from actuator.probes.judge import (
     JudgeUsage,
     TransportFn,
     _clamp_unit,
+    _estimate_payload_input_tokens,
     _extract_json_dict,
     _format_prompt_text,
     _HTTPErrorInfo,
     _parse_ratio_or_number,
+    _response_text_len,
     _stdlib_post_json,
     parse_judge_spec,
     render_rubric_prompt,
@@ -415,14 +423,25 @@ class GroupJudge:
         config: GroupJudgeConfig,
         *,
         transport: TransportFn | None = None,
+        spend_ledger: SpendLedger | None = None,
     ) -> None:
         self.config = config
         self._transport: TransportFn = transport or _stdlib_post_json
+        self._spend_ledger = spend_ledger
         self.accounting = JudgeAccounting()
 
     @classmethod
-    def from_spec(cls, spec: str, *, transport: TransportFn | None = None) -> GroupJudge:
-        return cls(parse_group_judge_spec(spec), transport=transport)
+    def from_spec(
+        cls,
+        spec: str,
+        *,
+        transport: TransportFn | None = None,
+        spend_ledger: SpendLedger | None = None,
+    ) -> GroupJudge:
+        return cls(parse_group_judge_spec(spec), transport=transport, spend_ledger=spend_ledger)
+
+    def _resolve_spend_ledger(self) -> SpendLedger | None:
+        return self._spend_ledger if self._spend_ledger is not None else active_spend_ledger()
 
     def build_messages(
         self,
@@ -502,7 +521,67 @@ class GroupJudge:
             estimated_cost_usd=cost,
         )
 
-    def _call_with_retries_sync(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    def _call_with_retries_sync(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        ledger: SpendLedger | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        active_ledger = ledger if ledger is not None else self._resolve_spend_ledger()
+        reservation = None
+        est_in = _estimate_payload_input_tokens(payload)
+        if active_ledger is not None:
+            est_out = max(1, int(payload.get("max_tokens") or self.config.max_tokens))
+            in_rate = (
+                self.config.prompt_cost_per_million
+                if self.config.prompt_cost_per_million > 0.0
+                else None
+            )
+            out_rate = (
+                self.config.completion_cost_per_million
+                if self.config.completion_cost_per_million > 0.0
+                else None
+            )
+            if in_rate is not None and out_rate is None:
+                out_rate = 0.0
+            elif out_rate is not None and in_rate is None:
+                in_rate = 0.0
+            reservation = active_ledger.reserve(
+                self.config.raw_spec or self.config.model,
+                max_input_tokens=est_in,
+                max_output_tokens=est_out,
+                is_local=self.config.provider_kind in ("ollama", "vllm", "cli"),
+                base_url=self.config.resolved_base_url(),
+                input_per_1m_usd=in_rate,
+                output_per_1m_usd=out_rate,
+            )
+
+        try:
+            response, retries = self._dispatch_call_sync(payload)
+        except Exception:
+            if active_ledger is not None and reservation is not None:
+                active_ledger.release(reservation)
+            raise
+
+        if active_ledger is not None and reservation is not None:
+            raw_usage = response.get("usage")
+            if isinstance(raw_usage, Mapping) and (
+                raw_usage.get("prompt_tokens") is not None
+                or raw_usage.get("completion_tokens") is not None
+            ):
+                act_in = int(raw_usage.get("prompt_tokens") or 0)
+                act_out = int(raw_usage.get("completion_tokens") or 0)
+            else:
+                act_in = est_in
+                act_out = max(1, math.ceil(_response_text_len(response) / 3.0))
+            active_ledger.settle(
+                reservation,
+                actual_input_tokens=act_in,
+                actual_output_tokens=act_out,
+            )
+        return response, retries
+
+    def _dispatch_call_sync(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
         if self.config.provider_kind == "anthropic" and self._transport is _stdlib_post_json:
             messages = payload.get("messages") or ()
             system_parts = [
@@ -578,8 +657,13 @@ class GroupJudge:
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
+        ledger = self._resolve_spend_ledger()
         try:
-            response, retries = await asyncio.to_thread(self._call_with_retries_sync, payload)
+            response, retries = await asyncio.to_thread(
+                self._call_with_retries_sync, payload, ledger=ledger
+            )
+        except SpendError:
+            raise
         except Exception as exc:  # noqa: BLE001
             usage = JudgeUsage()
             self.accounting.record(usage=usage, ok=False, retries=self.config.max_retries)
@@ -718,8 +802,9 @@ class GroupJudge:
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(coro)
+        ctx = contextvars.copy_context()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
+            return pool.submit(ctx.run, asyncio.run, coro).result()
 
     async def grade_groups(
         self,
@@ -752,8 +837,9 @@ class GroupJudge:
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(coro)
+        ctx = contextvars.copy_context()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
+            return pool.submit(ctx.run, asyncio.run, coro).result()
 
     def as_reward_func(
         self,
@@ -864,9 +950,12 @@ def group_judge_reward(
     transport: TransportFn | None = None,
     group_size: int | None = None,
     nan_on_error: bool = False,
+    spend_ledger: SpendLedger | None = None,
 ) -> Callable[..., list[float | None]]:
     """Construct a GRPO-compatible relative group reward callable from ``judge:group:<spec>``."""
-    return GroupJudge.from_spec(spec, transport=transport).as_reward_func(
+    return GroupJudge.from_spec(
+        spec, transport=transport, spend_ledger=spend_ledger
+    ).as_reward_func(
         group_size=group_size,
         nan_on_error=nan_on_error,
     )

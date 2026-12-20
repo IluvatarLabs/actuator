@@ -477,14 +477,18 @@ def _bind_hybrid_modules(
     fla_ready: bool,
     conv_ready: bool,
 ) -> dict[str, str]:
-    """Upgrade any already-loaded hybrid modeling module still pointing at pure-PyTorch fallbacks."""
+    """Upgrade any already-loaded hybrid modeling module still pointing at pure-PyTorch fallbacks.
+
+    Patches both module-level kernel globals (``torch_chunk_gated_delta_rule``,
+    ``torch_recurrent_gated_delta_rule``, ``causal_conv1d_*``) and per-module
+    ``transformers 5.26+`` ``_kernel_funcs[...].forward`` hooks via :class:`types.MethodType`.
+    """
     import importlib
+    import types
 
     if not (fla_ready or conv_ready) or not _model_uses_cuda(model):
         return {}
     modules = _candidate_hybrid_modules(model)
-    if not modules:
-        return {}
 
     bound: dict[str, str] = {}
     resolved_cache: dict[tuple[str, tuple[str, ...]], Any] = {}
@@ -530,6 +534,79 @@ def _bind_hybrid_modules(
                 continue
             setattr(mod, attr, _make_kernel_wrapper(current, impl))
             bound[f"{mod_name}.{attr}"] = f"{impl.__module__}.{impl.__qualname__}"
+
+    # transformers 5.26+ binds GatedDeltaNet kernels on instantiated modules via
+    # `sub.chunk_gated_delta_rule` and `sub._kernel_funcs["chunk_gated_delta_rule"].forward`.
+    # Patch those per-module hooks via MethodType so `use_kernels=True` and offline runs stay
+    # on local `fla` Triton kernels without falling back to pure-PyTorch chunk loops.
+    if fla_ready and model is not None:
+        modules_fn = getattr(model, "modules", None)
+        if callable(modules_fn):
+            gdn_specs = (
+                ("chunk_gated_delta_rule", ("chunk_gated_delta_rule",)),
+                (
+                    "recurrent_gated_delta_rule",
+                    ("recurrent_gated_delta_rule", "fused_recurrent_gated_delta_rule"),
+                ),
+                (
+                    "fused_recurrent_gated_delta_rule",
+                    ("fused_recurrent_gated_delta_rule", "recurrent_gated_delta_rule"),
+                ),
+            )
+            resolved_gdn = [
+                (name, impl)
+                for name, impl_names in gdn_specs
+                if (impl := _resolve_impl("fla.ops.gated_delta_rule", impl_names)) is not None
+            ]
+            if resolved_gdn:
+                patched_counts: dict[str, int] = {}
+                for sub in modules_fn():
+                    kf = getattr(sub, "_kernel_funcs", None)
+                    for name, impl in resolved_gdn:
+                        sub_hit = False
+                        cur_attr = getattr(sub, name, None)
+                        if (
+                            callable(cur_attr)
+                            and not _kernel_uses_package(cur_attr, "fla")
+                            and not hasattr(cur_attr, "actuator_replaced")
+                        ):
+                            setattr(sub, name, _make_kernel_wrapper(cur_attr, impl))
+                            sub_hit = True
+                        if isinstance(kf, dict) and name in kf:
+                            kf_obj = kf[name]
+                            cur_fwd = getattr(kf_obj, "forward", None)
+                            if (
+                                callable(cur_fwd)
+                                and not _kernel_uses_package(cur_fwd, "fla")
+                                and not hasattr(cur_fwd, "actuator_replaced")
+                            ):
+                                wrapped_fwd = _make_kernel_wrapper(cur_fwd, impl)
+
+                                def _make_method(fn: Any) -> Any:
+                                    def _bound_forward(_self: Any, *args: Any, **kwargs: Any) -> Any:
+                                        return fn(*args, **kwargs)
+
+                                    _bound_forward._actuator_kernel_bound = True  # type: ignore[attr-defined]
+                                    return _bound_forward
+
+                                kf_obj.forward = types.MethodType(_make_method(wrapped_fwd), kf_obj)
+                                sub_hit = True
+                            elif (
+                                cur_fwd is None
+                                and callable(kf_obj)
+                                and not _kernel_uses_package(kf_obj, "fla")
+                                and not hasattr(kf_obj, "actuator_replaced")
+                            ):
+                                kf[name] = _make_kernel_wrapper(kf_obj, impl)
+                                sub_hit = True
+                        if sub_hit:
+                            patched_counts[name] = patched_counts.get(name, 0) + 1
+                for name, count in patched_counts.items():
+                    impl = next(fn for spec_name, fn in resolved_gdn if spec_name == name)
+                    bound[f"model._kernel_funcs.{name}"] = (
+                        f"{impl.__module__}.{impl.__qualname__} ({count} modules)"
+                    )
+
     return bound
 
 

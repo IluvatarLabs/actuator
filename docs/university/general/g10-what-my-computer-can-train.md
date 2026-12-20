@@ -22,7 +22,7 @@ actuator doctor --json
 
 ## Hardware Fit Guide (Catalog Recipes Across 6 Tiers)
 
-All starter recipes below live in Actuator's 86-recipe catalog (`actuator recipes list`) and use Apache-2.0 or permissive default models unless marked as requiring a Hugging Face license acceptance (such as Llama).
+All starter recipes below live in Actuator's 97-recipe catalog across 12 categories (`actuator recipes list`) and use Apache-2.0 or permissive default models unless marked as requiring a Hugging Face license acceptance (such as Llama).
 
 ### 1. 8 GB NVIDIA GPU (RTX 3060 8 GB, RTX 4060, laptop GPUs)
 
@@ -32,6 +32,7 @@ All starter recipes below live in Actuator's 86-recipe catalog (`actuator recipe
   - `sft/gemma4-e2b-qlora` (`google/gemma-4-E2B-it`)
   - `sft/llama3.2-3b-qlora` (`meta-llama/Llama-3.2-3B-Instruct`)
   - `science/lit-qa-grounded-sft` (`Qwen/Qwen3-4B`)
+  - `sft/qwen4-35b-gguf-8gb` (35B MoE Packed-GGUF LoRA with 3-tier VRAM/RAM/SSD streaming in 8 GB; see [Packed-GGUF LoRA Guide](../compression/c4-packed-gguf-lora-8gb.md))
   - `compress/local-agent-8gb` (export and run compact quantized agents in 8 GB)
 
 ### 2. 12 GB NVIDIA GPU (RTX 3060 12 GB, RTX 4070)
@@ -50,6 +51,7 @@ All starter recipes below live in Actuator's 86-recipe catalog (`actuator recipe
 - **Sweet spot:** 4B–14B QLoRA SFT, 4B–8B DPO/ORPO/SimPO, 4B GRPO (`env:python-exec`, `math-verify`, `judge:`), Vision-Language QLoRA, Safe-SFT, and single-GPU Circuit Breakers.
 - **Starter recipes:**
   - `sft/qwen3-14b-qlora` (`Qwen/Qwen3-14B` on 16 GB)
+  - `sft/deepseek-v4.1-flash-gguf-16gb` (244 GiB MoE Packed-GGUF LoRA with 3-tier streaming & `--engram-offload` in 16 GB)
   - `vision/gemma4-e2b-vision-qlora`, `vision/qwen3.5-4b-vision-qlora`, `vision/qwen2.5-vl-7b-qlora`
   - `preference/dpo-qwen3-8b-qlora`, `preference/simpo-qwen3-8b-qlora`, `preference/orpo-mistral-7b-qlora`
   - `rl/grpo-qwen3-4b-math-1gpu`, `rl/grpo-python-code-exec`, `rl/grpo-llm-judge-rubric`

@@ -34,18 +34,20 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import gc
 import logging
 import math
 import os
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
 from actuator.adapters.trl.fastpath.frozen_tables import _available_host_ram_bytes
 from actuator.compress._gguf_contracts import TensorTierSpec, TierKind, is_packed_expert_param
+from actuator.errors import ActuatorRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +58,9 @@ __all__ = [
     "apply_vram_limit",
     "install_layer_stream",
     "is_layer_streamed",
+    "offload_resident_gpu_state",
     "plan_layer_stream",
+    "restore_resident_gpu_state",
     "uninstall_layer_stream",
 ]
 
@@ -621,7 +625,10 @@ def plan_layer_stream(
             free_b, total_b = torch.cuda.mem_get_info(idx_dev)
             if cap_bytes is not None:
                 allocated = int(torch.cuda.memory_allocated(idx_dev))
-                eff_cap = min(cap_bytes, int(total_b))
+                # Account for non-PyTorch CUDA driver/cuBLAS/Triton context (~0.85 GiB) omitted
+                # by memory_allocated() so real NVML process VRAM stays strictly under vram_limit_gb.
+                cuda_ctx_bytes = int(0.85 * 1024**3) if cap_bytes >= 12 * 1024**3 else 0
+                eff_cap = min(cap_bytes - cuda_ctx_bytes, int(total_b))
                 free_vram = max(0, min(int(free_b), eff_cap - allocated))
             else:
                 free_vram = int(free_b)
@@ -631,7 +638,8 @@ def plan_layer_stream(
     # Layers already sitting on CUDA will be freed if offloaded.
     vram_budget = free_vram + on_cuda_total
     if cap_bytes is not None:
-        vram_budget = min(vram_budget, int(cap_bytes))
+        cuda_ctx_cap = int(0.85 * 1024**3) if cap_bytes >= 12 * 1024**3 else 0
+        vram_budget = min(vram_budget, max(0, int(cap_bytes) - cuda_ctx_cap))
 
     # Reserve bytes: single-layer activations + adamw_8bit LoRA state (~10 B/param) + scratch headroom.
     trainable_params = int(lora_params)
@@ -641,9 +649,9 @@ def plan_layer_stream(
     hidden_size = _infer_hidden_size(model, layers)
     act_bytes = max(1, int(batch_size)) * max(1, int(seq_len)) * hidden_size * 2 * 16
     if vram_budget >= 4 * 1024**3:
-        # Reserve real CUDA caching allocator + eval/generate KV-cache + MoE scratch headroom
-        # (2.25 GiB on an 8 GiB card, up to 3.5 GiB on >=16 GiB cards).
-        scratch_margin = min(int(3.5 * 1024**3), max(int(2.25 * 1024**3), int(vram_budget * 0.28)))
+        # Reserve real CUDA caching allocator + eval/generate KV-cache + MoE/GRPO scratch headroom
+        # (2.25 GiB on an 8 GiB card, scaling at 28% up to 4.75 GiB on >=16 GiB cards).
+        scratch_margin = min(int(4.75 * 1024**3), max(int(2.25 * 1024**3), int(vram_budget * 0.28)))
     elif vram_budget > 0:
         scratch_margin = min(256 * 1024 * 1024, max(16 * 1024 * 1024, vram_budget // 16))
     else:
@@ -1153,6 +1161,11 @@ class _LayerStreamController:
         self.reader: DirectShardReader | None = None
         self._orig_layer_hooks: list[tuple[Any, bool, Any, bool, Any, bool, Any]] = []
         self._orig_gc_enable: tuple[bool, Any] | None = None
+        self._orig_generate_hooks: list[tuple[Any, bool, Any]] = []
+        self._paused: bool = False
+        self._pause_state: dict[str, Any] | None = None
+        self._saved_slot_count: int = 0
+        self._refuse_generate: bool = False
 
         self.stats: dict[str, int | bool] = {
             "forward_calls": 0,
@@ -1164,6 +1177,8 @@ class _LayerStreamController:
             "copy_stalls": 0,
             "promoted_depth": False,
             "slots_released": 0,
+            "pauses": 0,
+            "resumes": 0,
         }
 
         self._ensure_resident_params_on_device()
@@ -1653,10 +1668,168 @@ class _LayerStreamController:
     def active_resident_count(self) -> int:
         return sum(1 for slot in self.slots if slot.owner_pos is not None)
 
-    def restore_and_close(self) -> None:
+    def _allocate_slots(self) -> None:
         import torch
 
+        self.slots.clear()
+        if self.packs:
+            max_slab = max(p.slab_nbytes for p in self.packs)
+            n_slots = max(1, min(len(self.packs), max(self.depth + 1, self._saved_slot_count)))
+            for sid in range(n_slots):
+                buf = torch.empty(max_slab, dtype=torch.uint8, device=self.device)
+                self.slots.append(
+                    _GpuSlot(
+                        slot_id=sid,
+                        buf=buf,
+                        h2d_done=self._make_event(),
+                        compute_done=self._make_event(),
+                    )
+                )
+
+    def pause(self) -> dict[str, Any]:
+        """Non-destructively pause layer streaming and offload all resident GPU state to CPU.
+
+        Drains ``copy_stream`` and any in-flight Tier-3 SSD ``io_future``s, unbinds all
+        currently-bound GPU packs, offloads all resident GPU tensors (preserving
+        ``nn.Parameter`` identity, storage sharing, and frozen-table ``_gpu_bytes`` /
+        ``_weight_scale``) with atomic rollback on any failure, and only then releases GPU
+        streaming slot buffers and CUDA staging/scratch caches. Idempotent when already paused.
+        """
+        import torch
+
+        if self._paused:
+            return {
+                "paused": True,
+                "already_paused": True,
+                "slots_freed": 0,
+                "offloaded_params": 0,
+                "offloaded_buffers": 0,
+                "offloaded_bytes": 0,
+            }
+
+        # 1. Drain GPU streams and pending Tier-3 SSD I/O futures cleanly.
         if self.is_cuda:
+            if self.copy_stream is not None:
+                self.copy_stream.synchronize()
+            torch.cuda.synchronize(self.device)
+
+        for slot in self.slots:
+            if slot.io_future is not None:
+                with contextlib.suppress(Exception):
+                    slot.io_future.result()
+                slot.io_future = None
+
+        if self.reader is not None:
+            self.reader._ring_h2d_events = [None, None]
+
+        # 2. Unbind every pack BEFORE resident offload so bound slot views are never copied to
+        # CPU, while keeping self.slots allocated until offload succeeds cleanly.
+        for pack in self.packs:
+            self._unbind_pack(pack)
+        for slot in self.slots:
+            slot.owner_pos = None
+            slot.in_use = False
+            slot.pinned_turnaround = False
+
+        # 3. Offload all resident GPU tensors atomically (CPU-backed rollback; zero CUDA tensors retained).
+        pstate = offload_resident_gpu_state(self.model, grad_anchor=self.grad_anchor)
+
+        # 4. Release GPU streaming slot buffers, scratch caches, and CUDA memory cleanly,
+        # rolling back atomically on ANY exception or interruption before committing paused state.
+        slots_freed = len(self.slots)
+        self._saved_slot_count = max(self._saved_slot_count, slots_freed)
+        try:
+            self.slots.clear()
+            with contextlib.suppress(ImportError):
+                from actuator.adapters.trl.fastpath import checkpoint as fp_ckpt
+
+                fp_ckpt.clear_staging()
+            with contextlib.suppress(ImportError):
+                from actuator.adapters.trl.fastpath import gguf_kernels
+
+                gguf_kernels.clear_scratch_cache()
+
+            gc.collect()
+            if self.is_cuda:
+                torch.cuda.synchronize(self.device)
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+
+            result = {
+                "paused": True,
+                "already_paused": False,
+                "slots_freed": slots_freed,
+                "offloaded_params": len(pstate["params"]),
+                "offloaded_buffers": len(pstate["buffers"]),
+                "offloaded_bytes": int(pstate["offloaded_bytes"]),
+            }
+            self._pause_state = pstate
+            self._paused = True
+            self.stats["pauses"] = int(self.stats["pauses"]) + 1
+            return result
+        except BaseException:
+            self._pause_state = None
+            self._paused = False
+            with contextlib.suppress(Exception):
+                restore_resident_gpu_state(pstate, grad_anchor=self.grad_anchor)
+            with contextlib.suppress(Exception):
+                self._allocate_slots()
+            raise
+
+    def resume(self) -> dict[str, Any]:
+        """Restore resident GPU weights, LoRA parameters, and streaming slot buffers cleanly.
+
+        Preserves ``nn.Parameter`` object identity (keeping ``optimizer.state[param]`` keys and
+        gradients 100% intact), reallocates the GPU slot pool, and resets prefetch/turnaround
+        state so the very next forward/backward streams bit-identically. Idempotent when active.
+        """
+        import torch
+
+        if not self._paused:
+            return {
+                "resumed": True,
+                "already_resumed": True,
+                "slots_allocated": len(self.slots),
+                "restored_params": 0,
+            }
+
+        pstate = self._pause_state or {}
+        restored_params = restore_resident_gpu_state(pstate, grad_anchor=self.grad_anchor)
+
+        if self.reader is not None:
+            self.reader._ring_h2d_events = [None, None]
+
+        # Reallocate GPU slot pool cleanly with fresh events and reset prefetch state.
+        self._allocate_slots()
+
+        self._pause_state = None
+        self._paused = False
+        self.stats["resumes"] = int(self.stats["resumes"]) + 1
+
+        if self.is_cuda:
+            torch.cuda.synchronize(self.device)
+
+        return {
+            "resumed": True,
+            "already_resumed": False,
+            "slots_allocated": len(self.slots),
+            "restored_params": restored_params,
+        }
+
+    def restore_and_close(self, *, restore: bool = True) -> None:
+        import torch
+
+        pstate = self._pause_state
+        was_paused = self._paused
+        self._pause_state = None
+        self._paused = False
+
+        if restore and was_paused and pstate is not None:
+            with contextlib.suppress(Exception):
+                restore_resident_gpu_state(pstate, grad_anchor=self.grad_anchor)
+
+        if restore and self.is_cuda:
             torch.cuda.synchronize(self.device)
 
         # Cancel/drain any pending I/O futures first.
@@ -1735,13 +1908,20 @@ class _LayerStreamController:
                 self.model.__dict__.pop("gradient_checkpointing_enable", None)
             self._orig_gc_enable = None
 
+        for target_mod, had_gen, orig_gen in self._orig_generate_hooks:
+            if had_gen:
+                target_mod.generate = orig_gen
+            else:
+                target_mod.__dict__.pop("generate", None)
+        self._orig_generate_hooks.clear()
+
         if self.reader is not None:
             self.reader.close()
             self.reader = None
 
         self.slots.clear()
         self.packs.clear()
-        if self.is_cuda:
+        if restore and self.is_cuda:
             torch.cuda.empty_cache()
 
     @classmethod
@@ -1937,6 +2117,412 @@ def _get_streamed_checkpoint_cls() -> type:
     return _STREAMED_CKPT_CLS
 
 
+def _cuda_tensor_dedup_key(tensor: Any) -> tuple[Any, ...] | None:
+    try:
+        ptr = int(tensor.untyped_storage().data_ptr())
+        if ptr != 0:
+            return (
+                str(tensor.device),
+                ptr,
+                int(tensor.storage_offset()),
+                tuple(int(d) for d in tensor.shape),
+                tuple(int(s) for s in tensor.stride()),
+                tensor.dtype,
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def offload_resident_gpu_state(
+    model: Any,
+    *,
+    grad_anchor: Any = None,
+) -> dict[str, Any]:
+    """Atomically offload all resident CUDA tensors on ``model`` to CPU.
+
+    Preserves ``nn.Parameter`` object identity (keeping ``optimizer.state[param]`` keys intact),
+    preserves shared-storage deduplication, and covers packed experts, BNB ``quant_state``,
+    registered buffers, and frozen lookup tables (both ``_gpu_bytes`` and ``_weight_scale``).
+    Never retains original CUDA tensor references in any rollback structure so GPU memory is
+    freed immediately as tensors move to CPU; on any ``BaseException`` mid-offload, rolls back
+    all already-moved CPU tensors onto their original devices via :func:`restore_resident_gpu_state`.
+    """
+    import torch
+
+    offloaded_params: list[tuple[Any, Any, tuple[Any, ...] | None]] = []
+    offloaded_grads: list[tuple[Any, Any]] = []
+    offloaded_attrs: list[tuple[Any, str, Any]] = []
+    offloaded_buffers: list[tuple[Any, str, Any, tuple[Any, ...] | None]] = []
+    offloaded_frozen_tables: list[tuple[Any, str, Any]] = []
+    cpu_by_key: dict[tuple[Any, ...], Any] = {}
+    seen_mods: set[int] = set()
+    seen_params: set[int] = set()
+    offloaded_bytes = 0
+    anchor_orig_dev: Any = None
+
+    def _move_tensor_dedup(tensor: Any) -> tuple[Any, tuple[Any, ...] | None]:
+        nonlocal offloaded_bytes
+        dkey = _cuda_tensor_dedup_key(tensor)
+        if dkey is not None and dkey in cpu_by_key:
+            return cpu_by_key[dkey], dkey
+        cpu_t = tensor.detach().to("cpu", non_blocking=False)
+        offloaded_bytes += _tensor_nbytes(tensor)
+        if dkey is not None:
+            cpu_by_key[dkey] = cpu_t
+        return cpu_t, dkey
+
+    try:
+        for mod in model.modules():
+            mid = id(mod)
+            if mid in seen_mods:
+                continue
+            seen_mods.add(mid)
+
+            if _is_frozen_table_module(mod):
+                if callable(getattr(mod, "clear_recompute_cache", None)):
+                    mod.clear_recompute_cache()
+                for ft_attr in ("_gpu_bytes", "_weight_scale"):
+                    ft_t = getattr(mod, ft_attr, None)
+                    if isinstance(ft_t, torch.Tensor) and ft_t.is_cuda and ft_t.numel() > 0:
+                        orig_dev = ft_t.device
+                        nbytes = _tensor_nbytes(ft_t)
+                        cpu_ft = ft_t.detach().to("cpu", non_blocking=False)
+                        setattr(mod, ft_attr, cpu_ft)
+                        del ft_t
+                        offloaded_bytes += nbytes
+                        offloaded_frozen_tables.append((mod, ft_attr, orig_dev))
+                    else:
+                        del ft_t
+                continue
+
+            for _, param in list(mod.named_parameters(recurse=False)):
+                if param is None or param.is_meta or id(param) in seen_params:
+                    continue
+                seen_params.add(id(param))
+                if param.is_cuda and param.numel() > 0:
+                    orig_dev = param.device
+                    cpu_t, dkey = _move_tensor_dedup(param.data)
+                    # Mutate .data in place so nn.Parameter identity (optimizer.state[param]) never breaks.
+                    param.data = cpu_t
+                    offloaded_params.append((param, orig_dev, dkey))
+                if param.grad is not None and param.grad.is_cuda and param.grad.numel() > 0:
+                    orig_gdev = param.grad.device
+                    nbytes_g = _tensor_nbytes(param.grad)
+                    cpu_g = param.grad.detach().to("cpu", non_blocking=False)
+                    param.grad = cpu_g
+                    offloaded_bytes += nbytes_g
+                    offloaded_grads.append((param, orig_gdev))
+                if is_packed_expert_param(param):
+                    for comp_attr in (
+                        "scales",
+                        "packed_scales",
+                        "weight_scale",
+                        "scale",
+                        "extra_scales",
+                    ):
+                        comp = getattr(param, comp_attr, None)
+                        if isinstance(comp, torch.Tensor) and comp.is_cuda and comp.numel() > 0:
+                            orig_cdev = comp.device
+                            nbytes_c = _tensor_nbytes(comp)
+                            cpu_c = comp.detach().to("cpu", non_blocking=False)
+                            setattr(param, comp_attr, cpu_c)
+                            del comp
+                            offloaded_bytes += nbytes_c
+                            offloaded_attrs.append((param, comp_attr, orig_cdev))
+                        else:
+                            del comp
+                qstate = getattr(param, "quant_state", None)
+                if qstate is not None:
+                    for qobj in (qstate, getattr(qstate, "state2", None)):
+                        if qobj is None:
+                            continue
+                        for q_attr in ("absmax", "code", "offset"):
+                            qt = getattr(qobj, q_attr, None)
+                            if isinstance(qt, torch.Tensor) and qt.is_cuda and qt.numel() > 0:
+                                orig_qdev = qt.device
+                                nbytes_q = _tensor_nbytes(qt)
+                                cpu_q = qt.detach().to("cpu", non_blocking=False)
+                                setattr(qobj, q_attr, cpu_q)
+                                del qt
+                                offloaded_bytes += nbytes_q
+                                offloaded_attrs.append((qobj, q_attr, orig_qdev))
+                            else:
+                                del qt
+
+            buf_dict = getattr(mod, "_buffers", None)
+            if isinstance(buf_dict, dict):
+                for b_name in list(buf_dict.keys()):
+                    buf = buf_dict.get(b_name)
+                    if buf is not None and not buf.is_meta and buf.is_cuda and buf.numel() > 0:
+                        orig_bdev = buf.device
+                        cpu_b, dkey = _move_tensor_dedup(buf)
+                        buf_dict[b_name] = cpu_b
+                        del buf
+                        offloaded_buffers.append((mod, b_name, orig_bdev, dkey))
+                    else:
+                        del buf
+
+        if isinstance(grad_anchor, torch.Tensor) and grad_anchor.is_cuda:
+            anchor_orig_dev = grad_anchor.device
+            grad_anchor.data = grad_anchor.data.detach().to("cpu", non_blocking=False)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            restore_resident_gpu_state(
+                {
+                    "params": offloaded_params,
+                    "grads": offloaded_grads,
+                    "attrs": offloaded_attrs,
+                    "buffers": offloaded_buffers,
+                    "frozen_tables": offloaded_frozen_tables,
+                    "anchor_dev": anchor_orig_dev,
+                    "offloaded_bytes": offloaded_bytes,
+                },
+                grad_anchor=grad_anchor,
+            )
+        raise
+
+    return {
+        "params": offloaded_params,
+        "grads": offloaded_grads,
+        "attrs": offloaded_attrs,
+        "buffers": offloaded_buffers,
+        "frozen_tables": offloaded_frozen_tables,
+        "anchor_dev": anchor_orig_dev,
+        "offloaded_bytes": offloaded_bytes,
+    }
+
+
+def restore_resident_gpu_state(
+    pause_state: Mapping[str, Any],
+    *,
+    grad_anchor: Any = None,
+) -> int:
+    """Restore resident CUDA tensors previously offloaded by :func:`offload_resident_gpu_state`."""
+    import torch
+
+    gpu_by_key: dict[tuple[Any, ...], Any] = {}
+
+    def _restore_tensor_dedup(
+        cpu_tensor: Any, target_dev: Any, dkey: tuple[Any, ...] | None
+    ) -> Any:
+        if dkey is not None and dkey in gpu_by_key:
+            return gpu_by_key[dkey]
+        gpu_t = cpu_tensor.to(target_dev, non_blocking=False)
+        if dkey is not None:
+            gpu_by_key[dkey] = gpu_t
+        return gpu_t
+
+    restored_params = 0
+    for param, orig_dev, dkey in pause_state.get("params", ()):
+        param.data = _restore_tensor_dedup(param.data, orig_dev, dkey)
+        restored_params += 1
+
+    for param, orig_gdev in pause_state.get("grads", ()):
+        if param.grad is not None:
+            param.grad = param.grad.to(orig_gdev, non_blocking=False)
+
+    for owner_obj, attr_name, orig_dev in pause_state.get("attrs", ()):
+        cur_val = getattr(owner_obj, attr_name, None)
+        if isinstance(cur_val, torch.Tensor):
+            setattr(owner_obj, attr_name, cur_val.to(orig_dev, non_blocking=False))
+
+    for mod, b_name, orig_bdev, dkey in pause_state.get("buffers", ()):
+        cur_buf = mod._buffers.get(b_name)
+        if isinstance(cur_buf, torch.Tensor):
+            mod._buffers[b_name] = _restore_tensor_dedup(cur_buf, orig_bdev, dkey)
+
+    for ft_entry in pause_state.get("frozen_tables", ()):
+        if len(ft_entry) == 3:
+            mod, ft_attr, orig_dev = ft_entry
+        else:
+            mod, orig_dev = ft_entry
+            ft_attr = "_gpu_bytes"
+        cur_ft = getattr(mod, ft_attr, None)
+        if isinstance(cur_ft, torch.Tensor):
+            setattr(mod, ft_attr, cur_ft.to(orig_dev, non_blocking=False))
+
+    anchor_dev = pause_state.get("anchor_dev")
+    if anchor_dev is not None and isinstance(grad_anchor, torch.Tensor):
+        grad_anchor.data = grad_anchor.data.to(anchor_dev, non_blocking=False)
+
+    return restored_params
+
+
+def _install_generate_guards(model: Any, controller: Any) -> None:
+    """Guard ``model.generate()`` (and unwrapped ``base_model.generate()``) against naive
+    token-by-token HF decode during streamed GRPO or while paused."""
+    gen_targets: list[Any] = [model]
+    if hasattr(model, "get_base_model"):
+        with contextlib.suppress(Exception):
+            base_m = model.get_base_model()
+            if base_m is not None and base_m is not model:
+                gen_targets.append(base_m)
+    for target_m in gen_targets:
+        if not callable(getattr(target_m, "generate", None)):
+            continue
+        had_gen = "generate" in target_m.__dict__
+        orig_gen = target_m.__dict__.get("generate")
+        bound_gen = target_m.generate
+        controller._orig_generate_hooks.append((target_m, had_gen, orig_gen))
+
+        def _make_guarded_generate(
+            _bound: Any = bound_gen,
+            _ctrl: Any = controller,
+        ) -> Any:
+            def _guarded_generate(*args: Any, **kwargs: Any) -> Any:
+                if _ctrl._paused:
+                    raise RuntimeError(
+                        "LayerStreamHandle is paused; call handle.resume() before running generate()."
+                    )
+                if _ctrl._refuse_generate:
+                    raise ActuatorRefusal(
+                        "Naive token-by-token Hugging Face generate() through 3-tier "
+                        "layer_stream (~1.0 s/tok) is refused during streamed GRPO. "
+                        "Use Actuator's stop-and-swap SequentialGRPOTrainer with "
+                        "LlamaServerRolloutBackend (llama-server --lora --cpu-moe).",
+                        code="compat_conflict",
+                    )
+                return _bound(*args, **kwargs)
+
+            return _guarded_generate
+
+        target_m.generate = _make_guarded_generate()
+
+
+class _ResidentPauseController:
+    """Lightweight pause/resume + generate-guard controller when all layers fit in VRAM.
+
+    Installs zero decoder-layer streaming hooks or slot buffers, yet still offloads all
+    resident GPU weights/LoRA/buffers/frozen tables cleanly during stop-and-swap rollouts
+    and enforces ``set_refuse_generate()``.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: Any,
+        target_device: Any,
+        refuse_generate: bool = False,
+    ) -> None:
+        import torch
+
+        self.model = model
+        self.device = torch.device(target_device)
+        self.is_cuda = self.device.type == "cuda"
+        self._paused = False
+        self._pause_state: dict[str, Any] | None = None
+        self._refuse_generate = bool(refuse_generate)
+        self._orig_generate_hooks: list[tuple[Any, bool, Any]] = []
+        self.stats: dict[str, int | bool] = {
+            "pauses": 0,
+            "resumes": 0,
+            "resident_only": True,
+        }
+
+    def active_resident_count(self) -> int:
+        return 0
+
+    def pause(self) -> dict[str, Any]:
+        import torch
+
+        if self._paused:
+            return {
+                "paused": True,
+                "already_paused": True,
+                "slots_freed": 0,
+                "offloaded_params": 0,
+                "offloaded_buffers": 0,
+                "offloaded_bytes": 0,
+                "resident_only": True,
+            }
+
+        if self.is_cuda:
+            torch.cuda.synchronize(self.device)
+
+        pstate = offload_resident_gpu_state(self.model)
+
+        try:
+            with contextlib.suppress(ImportError):
+                from actuator.adapters.trl.fastpath import checkpoint as fp_ckpt
+
+                fp_ckpt.clear_staging()
+            with contextlib.suppress(ImportError):
+                from actuator.adapters.trl.fastpath import gguf_kernels
+
+                gguf_kernels.clear_scratch_cache()
+
+            gc.collect()
+            if self.is_cuda:
+                torch.cuda.synchronize(self.device)
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+
+            result = {
+                "paused": True,
+                "already_paused": False,
+                "slots_freed": 0,
+                "offloaded_params": len(pstate["params"]),
+                "offloaded_buffers": len(pstate["buffers"]),
+                "offloaded_bytes": int(pstate["offloaded_bytes"]),
+                "resident_only": True,
+            }
+            self._pause_state = pstate
+            self._paused = True
+            self.stats["pauses"] = int(self.stats["pauses"]) + 1
+            return result
+        except BaseException:
+            self._pause_state = None
+            self._paused = False
+            with contextlib.suppress(Exception):
+                restore_resident_gpu_state(pstate)
+            raise
+
+    def resume(self) -> dict[str, Any]:
+        import torch
+
+        if not self._paused:
+            return {
+                "resumed": True,
+                "already_resumed": True,
+                "slots_allocated": 0,
+                "restored_params": 0,
+                "resident_only": True,
+            }
+
+        pstate = self._pause_state or {}
+        restored_params = restore_resident_gpu_state(pstate)
+        self._pause_state = None
+        self._paused = False
+        self.stats["resumes"] = int(self.stats["resumes"]) + 1
+
+        if self.is_cuda:
+            torch.cuda.synchronize(self.device)
+
+        return {
+            "resumed": True,
+            "already_resumed": False,
+            "slots_allocated": 0,
+            "restored_params": restored_params,
+            "resident_only": True,
+        }
+
+    def restore_and_close(self, *, restore: bool = True) -> None:
+        if restore and self._paused and self._pause_state is not None:
+            with contextlib.suppress(Exception):
+                restore_resident_gpu_state(self._pause_state)
+        self._pause_state = None
+        self._paused = False
+
+        for target_mod, had_gen, orig_gen in self._orig_generate_hooks:
+            if had_gen:
+                target_mod.generate = orig_gen
+            else:
+                target_mod.__dict__.pop("generate", None)
+        self._orig_generate_hooks.clear()
+
+
 class LayerStreamHandle:
     """Handle returned by :func:`install_layer_stream` for inspection and clean teardown."""
 
@@ -1945,7 +2531,7 @@ class LayerStreamHandle:
         *,
         model: Any,
         plan: LayerStreamPlan,
-        controller: _LayerStreamController | None,
+        controller: _LayerStreamController | _ResidentPauseController | None,
     ) -> None:
         self._model = model
         self.plan = plan
@@ -1954,6 +2540,10 @@ class LayerStreamHandle:
     @property
     def active(self) -> bool:
         return self._controller is not None and self.plan.active
+
+    @property
+    def paused(self) -> bool:
+        return bool(self._controller is not None and self._controller._paused)
 
     @property
     def stats(self) -> dict[str, int | bool]:
@@ -1966,8 +2556,32 @@ class LayerStreamHandle:
             return 0
         return self._controller.active_resident_count()
 
-    def uninstall(self) -> None:
-        uninstall_layer_stream(self._model)
+    def pause(self) -> dict[str, Any]:
+        """Non-destructively pause layer streaming and offload resident GPU tensors to CPU."""
+        if self._controller is None:
+            return {"paused": False, "active": False}
+        return self._controller.pause()
+
+    def resume(self) -> dict[str, Any]:
+        """Restore resident GPU tensors and reallocate streaming slots cleanly."""
+        if self._controller is None:
+            return {"resumed": False, "active": False}
+        return self._controller.resume()
+
+    def set_refuse_generate(self, enabled: bool) -> bool:
+        """Toggle refusal of naive token-by-token HF ``generate()`` through ``layer_stream``."""
+        if self._controller is None:
+            return False
+        prev = bool(self._controller._refuse_generate)
+        self._controller._refuse_generate = bool(enabled)
+        return prev
+
+    def uninstall(self, *, restore: bool = True) -> None:
+        uninstall_layer_stream(self._model, restore=restore)
+
+    def discard(self) -> None:
+        """Detach hooks and discard pause state without moving offloaded weights back onto GPU."""
+        self.uninstall(restore=False)
 
     def __enter__(self) -> Self:
         return self
@@ -1991,6 +2605,7 @@ def install_layer_stream(
     batch_size: int = 1,
     lora_params: int = 0,
     prefetch_depth: str | int = "auto",
+    refuse_generate: bool = False,
     _free_vram_bytes: int | None = None,
     _avail_ram_bytes: int | None = None,
 ) -> LayerStreamHandle:
@@ -2006,7 +2621,7 @@ def install_layer_stream(
 
     from actuator.adapters.trl.fastpath.compile import _unwrapped_forward
 
-    if is_layer_streamed(model):
+    if getattr(model, _HANDLE_ATTR, None) is not None or is_layer_streamed(model):
         uninstall_layer_stream(model)
 
     target_dev = torch.device(device if device is not None else "cuda:0")
@@ -2027,7 +2642,14 @@ def install_layer_stream(
         _avail_ram_bytes=_avail_ram_bytes,
     )
     if not plan.active:
-        handle = LayerStreamHandle(model=model, plan=plan, controller=None)
+        resident_ctrl = _ResidentPauseController(
+            model=model,
+            target_device=target_dev,
+            refuse_generate=bool(refuse_generate),
+        )
+        _install_generate_guards(model, resident_ctrl)
+        handle = LayerStreamHandle(model=model, plan=plan, controller=resident_ctrl)
+        setattr(model, _HANDLE_ATTR, handle)
         return handle
 
     layers = _discover_decoder_layers(model)
@@ -2038,6 +2660,7 @@ def install_layer_stream(
         tier_specs=tier_specs,
         target_device=target_dev,
     )
+    controller._refuse_generate = bool(refuse_generate)
     ckpt_cls = _get_streamed_checkpoint_cls()
 
     for pos, layer_idx in enumerate(controller.streamed_indices):
@@ -2071,8 +2694,25 @@ def install_layer_stream(
             _ctrl: _LayerStreamController = controller,
         ) -> Any:
             def _streamed_forward(*args: Any, **kwargs: Any) -> Any:
+                if _ctrl._paused:
+                    raise RuntimeError(
+                        "LayerStreamHandle is paused; call handle.resume() before running "
+                        "forward or backward passes."
+                    )
                 # Lightweight forward-only streaming for eval() / generate() / torch.no_grad().
                 if not torch.is_grad_enabled() or not _layer.training:
+                    if _ctrl._refuse_generate and (
+                        kwargs.get("use_cache") is True
+                        or any(kwargs.get(k) is not None for k in _CACHE_KWARGS)
+                    ):
+                        raise ActuatorRefusal(
+                            "Naive token-by-token Hugging Face generate() through 3-tier "
+                            "layer_stream (~1.0 s/tok) is refused during streamed GRPO. "
+                            "Use Actuator's stop-and-swap SequentialGRPOTrainer with "
+                            "LlamaServerRolloutBackend (llama-server --lora --cpu-moe).",
+                            code="compat_conflict",
+                            facts={"offload_layers": str(_ctrl.plan.streamed_layers[:1])},
+                        )
                     slot = _ctrl.prepare_eval(_pos)
                     try:
                         return _raw_fn(*args, **kwargs)
@@ -2133,6 +2773,10 @@ def install_layer_stream(
 
         model.gradient_checkpointing_enable = _wrapped_gc_enable
 
+    # Guard model.generate() (and unwrapped base_model.generate()) against naive token-by-token
+    # HF decode through layer_stream during streamed GRPO.
+    _install_generate_guards(model, controller)
+
     handle = LayerStreamHandle(model=model, plan=plan, controller=controller)
     setattr(model, _HANDLE_ATTR, handle)
     return handle
@@ -2164,16 +2808,30 @@ def has_ssd_streamed_layers(model: Any) -> bool:
     return bool(handle is not None and handle.plan.ssd_layers)
 
 
-def uninstall_layer_stream(model: Any) -> None:
-    """Uninstall 3-tier layer streaming from ``model``, restoring weights, hooks, and I/O handles."""
-    handle = getattr(model, _HANDLE_ATTR, None)
-    if handle is None:
-        return
-    try:
-        ctrl = getattr(handle, "_controller", None)
-        if ctrl is not None:
-            ctrl.restore_and_close()
-            handle._controller = None
-    finally:
-        if hasattr(model, _HANDLE_ATTR):
-            delattr(model, _HANDLE_ATTR)
+def uninstall_layer_stream(model: Any, *, restore: bool = True) -> None:
+    """Uninstall 3-tier layer streaming from ``model`` (and its unwrapped base model if PEFT).
+
+    When ``restore=False`` (for example during shutdown/exit cleanup or after a failed
+    stop-and-swap GPU teardown), hooks and handles are released and pause state is discarded
+    WITHOUT moving offloaded weights back onto an unverified/dirty GPU.
+    """
+    targets: list[Any] = [model]
+    if hasattr(model, "get_base_model"):
+        try:
+            base = model.get_base_model()
+            if base is not None and base is not model:
+                targets.append(base)
+        except Exception:
+            pass
+    for target in targets:
+        handle = getattr(target, _HANDLE_ATTR, None)
+        if handle is None:
+            continue
+        try:
+            ctrl = getattr(handle, "_controller", None)
+            if ctrl is not None:
+                ctrl.restore_and_close(restore=restore)
+                handle._controller = None
+        finally:
+            if hasattr(target, _HANDLE_ATTR):
+                delattr(target, _HANDLE_ATTR)

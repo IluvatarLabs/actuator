@@ -420,11 +420,11 @@ def _load_jsonl_or_json(path: str | Path) -> list[dict[str, Any]]:
         if not isinstance(data, list) or not all(isinstance(r, Mapping) for r in data):
             raise ActuatorRefusal(f"{file_path} must be a JSON array of objects or JSONL.")
         return [dict(r) for r in data]
+    from actuator.data.jsonl import iter_jsonl_lines_numbered
+
     rows: list[dict[str, Any]] = []
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    for lineno, raw_line in iter_jsonl_lines_numbered(text):
         line = raw_line.strip()
-        if not line:
-            continue
         try:
             obj = json.loads(line)
         except ValueError as exc:

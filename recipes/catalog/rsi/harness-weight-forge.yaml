@@ -1,0 +1,145 @@
+# Combined Harness Refinement and Generational Weight Forge (Pi)
+# Pairs Actuator's behavioral harness refinement (instructions, skills, tool rules, and
+# compaction configuration guarded by the Semantic Floor) with generational online GRPO
+# weight updates inside the Forge orchestrator. Each generation is promoted strictly on a
+# fresh disjoint confirmation slice with per-family non-regression protection, hard rollback
+# into SIM rejected-attempt memory, and one-shot final evaluation on untouched test tasks.
+#
+# Install extras:
+#   pip install "actuator-train[cuda,rl,harness]"
+# Run:
+#   actuator run recipes/catalog/rsi/harness-weight-forge.yaml
+
+run:
+  id: harness-weight-forge
+  seed: 42
+
+model: Qwen/Qwen3-4B
+harness: pi
+harness_versions:
+  pi: "0.85.1"
+acl_scope: org
+
+steps:
+  - id: hygiene
+    kind: verifier_hygiene
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      sandbox: docker
+      timeout_sec: 120
+
+  - id: qualify
+    kind: qualify
+    inputs:
+      quarantine:
+        from_step: hygiene
+        artifact: quarantine_report
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      harness: pi
+      k_attempts: 4
+      train_fraction: 0.5
+      dev_fraction: 0.3
+      test_fraction: 0.2
+      sandbox: docker
+
+  - id: refine_harness
+    kind: harness_refine
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+    config:
+      engine: gepa
+      harness: pi
+      sandbox: docker
+      reflection_model: claude-sonnet-5-5
+      editable_paths:
+        - system_prompt.md
+        - skills
+        - tool_rules.yaml
+        - compaction_config.json
+      semantic_floor: true
+      guard: true
+      max_rollout_calls: 80
+
+  - id: weight_forge
+    kind: forge
+    inputs:
+      harness_patch:
+        from_step: refine_harness
+        artifact: harness_patch
+    config:
+      max_generations: 2
+      training_mode: online_grpo
+      outcome_type: continuous
+      gate_mode: disjoint_slices
+      confirmation_slice_size: 8
+      alpha: 0.05
+      family_regression_margin: 0.05
+      canary_regression_margin: 0.02
+      min_format_validity: 0.95
+      max_token_budget_ratio: 2.5
+      pass_k: 3
+      strict_gate: true
+      replay_mix_ratio: 0.2
+      replay_min_per_family: 3
+      lora_targets: shared-backbone
+      evaluate_final_test: true
+      # Built-in 32-task sandboxed Python coding evaluator (8 train, 2x8 conf, 8 test; continuous partial-credit pass_rate).
+      eval_env: env:sci-code
+    recipe:
+      quantization: nf4
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: grpo
+        environment: env:sci-code
+      budget:
+        steps: 60
+      training:
+        engine: actuator
+        learning_rate: 5.0e-6
+        beta: 0.02
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 16384
+        enable_thinking: false
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 4
+        optim: paged_adamw_8bit
+        gradient_checkpointing: true
+        use_liger_kernel: true
+        use_vllm: true
+        vllm_mode: server
+        expandable_segments: true
+      trainer_args:
+        num_generations: 4
+      eval:
+        mode: none
+        strict_gate: false
+      control:
+        safety:
+          nan_guard: true
+          zclip: true
+      export:
+        format: adapter
+
+  - id: bundle
+    kind: bundle
+    inputs:
+      adapter:
+        from_step: weight_forge
+        artifact: adapter
+      harness_patch:
+        from_step: refine_harness
+        artifact: harness_patch
+    config:
+      format: bundle
+
+deliver: bundle
+report: runs/harness-weight-forge/

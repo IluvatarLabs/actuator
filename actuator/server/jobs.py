@@ -1110,6 +1110,16 @@ CHOICE_WORDS: dict[str, dict[str, str]] = {
         "server": "on another graphics card",
         "async": "on another graphics card, while training goes on",
     },
+    "vllm_weight_sharing": {
+        "none": "Off",
+        "auto": "Automatic",
+        "shared": "Zero-copy shared",
+        "sleep": "Sleep between steps",
+    },
+    "actgra_remainder_bits": {
+        "4": "4-bit compact",
+        "8": "8-bit high precision",
+    },
     "teacher_model_kind": {
         "base": "the starting model",
         "ema": "a slow-moving copy of the model",

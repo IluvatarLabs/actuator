@@ -1,0 +1,66 @@
+# GPU Kernel Synthesis RL on Built-In 15-Family Benchmark (env:kernel-bench)
+# Trains a coding model with GRPO on 60 deterministic LLM-inference kernel tasks
+# across 15 bottleneck op families (dequantize_g64, quantize_g64, topk8, kv_append,
+# gemv, gemm, softmax, rope, causal_attn, gelu_tanh, scale_add, silu_mul, vec_dot,
+# rmsnorm, layernorm) using parent-graded 5-stage verification and physical HBM
+# roofline anti-cheat guards.
+#
+# Install RL extra:
+#   pip install "actuator-train[cuda,rl]"
+# Run:
+#   actuator run recipes/catalog/kernels/kernel-bench-rl.yaml
+
+run:
+  id: kernel-bench-rl
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  environment: env:kernel-bench
+
+budget:
+  steps: 200
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.01
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 4096
+  enable_thinking: true
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_vllm: false
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+
+eval:
+  mode: fast
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/kernel-bench-rl/

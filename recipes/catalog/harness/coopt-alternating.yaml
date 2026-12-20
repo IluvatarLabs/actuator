@@ -74,7 +74,11 @@ steps:
       guard: true
       switch_patience_steps: 20
       weight_steps_per_cycle: 50
-      harness_rollout_budget_per_cycle: 80
+      harness_rollout_budget_per_cycle: 280
+      k_dev_attempts: 2
+      baseline_noise_repeats: 2
+      max_dev_tasks: 20
+      max_wall_seconds: 3600
       evaluate_interaction_grid: true
       # Weights-only training given the same rollout budget: the comparison that decides whether
       # improving harness and model together beat improving either alone. Costs one extra

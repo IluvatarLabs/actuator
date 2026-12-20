@@ -856,17 +856,17 @@ def test_mopd_launch_commands_gpu_partition_probe_and_cleanup(
 # ---------------------------------------------------------------------------
 
 
-def test_all_89_catalog_recipes_validate_and_match_index() -> None:
+def test_all_catalog_recipes_validate_and_match_index() -> None:
     index_data = json.loads((CATALOG_ROOT / "index.json").read_text(encoding="utf-8"))
-    assert index_data["count"] == 89
-    assert len(index_data["recipes"]) == 89
-    assert len(index_data["categories"]) == 10
+    assert index_data["count"] >= 101
+    assert len(index_data["recipes"]) == index_data["count"]
+    assert len(index_data["categories"]) == 12
 
     yaml_files = sorted(p.relative_to(CATALOG_ROOT).as_posix() for p in CATALOG_ROOT.rglob("*.yaml"))
     indexed_files = sorted(
         str(entry["path"]).removeprefix("recipes/catalog/") for entry in index_data["recipes"]
     )
-    assert len(yaml_files) == 89
+    assert len(yaml_files) == index_data["count"]
     assert yaml_files == indexed_files
 
     two_gpu_hw = Machine("cuda", (48.0, 48.0), ("0", "1"), (48.0, 48.0))

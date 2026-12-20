@@ -1777,8 +1777,35 @@ def run(args: argparse.Namespace) -> int:
                     "audit": len(audit_benign),
                 },
             }
+        if validated["method"] == "spellbreaker":
+            harvest = summary.get("harvest") if isinstance(summary.get("harvest"), Mapping) else {}
+            pair_counts = {
+                "thinking_on_pairs": int(
+                    summary.get("thinking_on_pairs", harvest.get("thinking_on_pairs", 0))
+                ),
+                "thinking_off_pairs": int(
+                    summary.get("thinking_off_pairs", harvest.get("thinking_off_pairs", 0))
+                ),
+                "unclosed_rejected_dropped": int(
+                    summary.get(
+                        "unclosed_rejected_dropped", harvest.get("unclosed_rejected_dropped", 0)
+                    )
+                ),
+                "pass_b_failures": int(
+                    summary.get("pass_b_failures", harvest.get("pass_b_failures", 0))
+                ),
+            }
+            summary = {**summary, **pair_counts}
         saved = summary.get("artifact")
         print(f"  actuator surgery saved {validated['output']} artifact in {saved}")
+        if validated["method"] == "spellbreaker":
+            print(
+                f"  spellbreaker pairs: total={summary.get('n_pairs', 0)} "
+                f"(thinking_on={summary['thinking_on_pairs']}, "
+                f"thinking_off={summary['thinking_off_pairs']}, "
+                f"unclosed_rejected_dropped={summary['unclosed_rejected_dropped']}, "
+                f"pass_b_failures={summary['pass_b_failures']})"
+            )
 
     gc.collect()
     heal_block = normalize_surgery_heal(summary)

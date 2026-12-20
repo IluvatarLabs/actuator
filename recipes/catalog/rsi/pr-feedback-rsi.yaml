@@ -1,0 +1,96 @@
+# Git / Pull-Request & Compiler-Error Recovery RSI Loop (SFT -> DPO)
+# Mines verified bug-fix commits, pull-request review revisions (merged passing diff vs
+# changes-requested or failing diff), and agent compiler-error recovery trajectories into
+# PII-scrubbed, SHA-256 provenance-stamped SFT and DPO datasets, then runs a gated
+# generational Forge loop with cumulative family-stratified replay and hard rollback.
+#
+# Mine a repository or PR export first (optional standalone step):
+#   actuator forge mine --repo /path/to/repo --out runs/pr-feedback-rsi/mined
+#   actuator forge mine --pr-export ./pr_export.json --out runs/pr-feedback-rsi/mined
+#
+# Install extras:
+#   pip install "actuator-train[cuda,proxy]"   # Linux NVIDIA GPU
+#   pip install "actuator-train[mlx,proxy]"    # Apple Silicon Mac
+# Run:
+#   actuator run recipes/catalog/rsi/pr-feedback-rsi.yaml
+
+run:
+  id: pr-feedback-rsi
+  seed: 42
+
+model: Qwen/Qwen3-4B
+acl_scope: org
+
+steps:
+  - id: mine_pr_recovery
+    kind: forge
+    config:
+      action: mine
+      repo: .
+      max_commits: 200
+      scrub_pii: true
+      stamp_provenance: true
+
+  - id: pr_forge_loop
+    kind: forge
+    inputs:
+      mined_data:
+        from_step: mine_pr_recovery
+        artifact: traces
+    config:
+      max_generations: 2
+      training_mode: sft_then_dpo
+      outcome_type: binary
+      gate_mode: disjoint_slices
+      confirmation_slice_size: 10
+      alpha: 0.05
+      family_regression_margin: 0.05
+      canary_regression_margin: 0.02
+      min_format_validity: 0.95
+      max_token_budget_ratio: 2.5
+      strict_gate: true
+      replay_mix_ratio: 0.25
+      replay_min_per_family: 3
+      lora_targets: shared-backbone
+      evaluate_final_test: true
+      # Built-in 60-task kernel coding evaluator (15 train, 30 conf [10/gen], 15 test; high headroom for base models; override with eval_command for custom repo suites).
+      eval_env: env:kernel-bench
+    recipe:
+      quantization: nf4
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: sft
+        dataset: example:tiny-sft
+      budget:
+        epochs: 1
+      training:
+        engine: actuator
+        learning_rate: 5.0e-5
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 4096
+        enable_thinking: false
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 4
+        optim: paged_adamw_8bit
+        gradient_checkpointing: true
+        expandable_segments: true
+      eval:
+        mode: fast
+        heldout_fraction: 0.1
+        canary: true
+        strict_gate: true
+      control:
+        safety:
+          nan_guard: true
+          zclip: true
+      export:
+        format: adapter
+
+deliver: pr_forge_loop
+report: runs/pr-feedback-rsi/

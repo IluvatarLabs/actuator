@@ -19,13 +19,15 @@ ML imports at module import time).
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from actuator.errors import ActuatorRefusal
 from actuator.eval.stats import (
@@ -33,14 +35,25 @@ from actuator.eval.stats import (
     continuous_paired_test,
     continuous_significant_improvement,
     continuous_significant_regression,
+    is_binary_outcomes,
+    mcnemar_exact,
+    paired_bootstrap_ci,
+    paired_counts,
+    paired_delta_ci,
+    significant_improvement,
+    significant_regression,
 )
 from actuator.harness.contracts import (
     HarnessPatchArtifact,
+    HarnessSurface,
     QualifiedTaskSplit,
     StageRunnerProtocol,
     empty_split_refusal,
 )
 from actuator.harness.refine import BudgetExhaustedError, BudgetLedger
+
+if TYPE_CHECKING:
+    from actuator.harness.blocks import CooptBlocksConfig
 
 __all__ = [
     "ARM_BASELINE",
@@ -55,9 +68,11 @@ __all__ = [
     "CooptPhaseRecord",
     "CooptReport",
     "FrozenArmSpec",
+    "WeightPromotionDecision",
     "assert_three_way_split_hygiene",
     "compute_interaction_attribution",
     "coopt_plan",
+    "promote_weight_step",
     "run_alternating_coopt",
 ]
 
@@ -90,6 +105,10 @@ class CooptConfig:
     run_matched_budget_arm: bool = False
     min_train_improvement: float = 1e-4
     alpha: float = ALPHA
+    blocks: CooptBlocksConfig | None = None
+    gate_weight_promotion: bool = False
+    weight_promotion_noise_floor: float = 0.0
+    weight_promotion_require_improvement: bool = False
 
     def __post_init__(self) -> None:
         if self.schedule != "alternating":
@@ -102,6 +121,235 @@ class CooptConfig:
             raise ValueError("weight_steps_per_cycle must be >= 1")
         if self.min_train_improvement < 0.0:
             raise ValueError("min_train_improvement must be non-negative")
+        if not math.isfinite(self.weight_promotion_noise_floor) or self.weight_promotion_noise_floor < 0.0:
+            raise ValueError("weight_promotion_noise_floor must be finite and non-negative")
+
+
+@dataclass(frozen=True)
+class WeightPromotionDecision:
+    """Paired dev/confirmation promotion decision for one co-optimization weight step."""
+
+    promoted: bool
+    rolled_back: bool
+    champion_score: float
+    candidate_score: float
+    delta: float
+    p_regression: float
+    p_improvement: float
+    bootstrap_ci: tuple[float, float] | None
+    test_kind: Literal["mcnemar", "wilcoxon"]
+    statistics: dict[str, Any]
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "promoted": self.promoted,
+            "rolled_back": self.rolled_back,
+            "champion_score": round(self.champion_score, 4),
+            "candidate_score": round(self.candidate_score, 4),
+            "delta": round(self.delta, 4),
+            "p_regression": round(self.p_regression, 6),
+            "p_improvement": round(self.p_improvement, 6),
+            "bootstrap_ci": (
+                [round(self.bootstrap_ci[0], 4), round(self.bootstrap_ci[1], 4)]
+                if self.bootstrap_ci is not None
+                else None
+            ),
+            "test_kind": self.test_kind,
+            "statistics": dict(self.statistics),
+            "reason": self.reason,
+        }
+
+
+def promote_weight_step(
+    *,
+    champion_dev_scores: Mapping[str, float],
+    candidate_dev_scores: Mapping[str, float],
+    split: QualifiedTaskSplit,
+    alpha: float = ALPHA,
+    noise_floor: float = 0.0,
+    require_improvement: bool = False,
+) -> WeightPromotionDecision:
+    """Evaluate a weight-step candidate against the current champion on ``split.dev_ids`` only.
+
+    Reuses :mod:`actuator.eval.stats` directly (exact McNemar for binary 0/1 outcomes,
+    paired Wilcoxon signed-rank + seeded paired bootstrap CI for continuous scores) with
+    zero duplicate statistics code. Rolls back to champion on non-finite scores,
+    statistically significant regression, or mean drop exceeding ``noise_floor``.
+    """
+    dev_ids = tuple(split.dev_ids)
+    if not dev_ids:
+        raise ValueError("promote_weight_step requires non-empty split.dev_ids")
+    dev_set = set(dev_ids)
+    test_set = set(split.test_ids)
+    champ_keys = set(champion_dev_scores.keys())
+    cand_keys = set(candidate_dev_scores.keys())
+    leaked_test = (champ_keys | cand_keys) & test_set
+    if leaked_test:
+        raise ValueError(
+            f"test split task IDs must never enter promote_weight_step: {sorted(leaked_test)[:5]}"
+        )
+    for label, keys in (("champion_dev_scores", champ_keys), ("candidate_dev_scores", cand_keys)):
+        extra = keys - dev_set
+        if extra:
+            raise ValueError(
+                f"{label} contains task IDs outside split.dev_ids: {sorted(extra)[:5]}"
+            )
+
+    compared = [tid for tid in dev_ids if tid in champ_keys and tid in cand_keys]
+    if not compared:
+        return WeightPromotionDecision(
+            promoted=False,
+            rolled_back=True,
+            champion_score=0.0,
+            candidate_score=0.0,
+            delta=0.0,
+            p_regression=1.0,
+            p_improvement=1.0,
+            bootstrap_ci=None,
+            test_kind="wilcoxon",
+            statistics={"n_dev_compared": 0},
+            reason="rolled back to champion: no shared dev tasks were scored for both arms",
+        )
+
+    ref_vec = [float(champion_dev_scores[tid]) for tid in compared]
+    cand_vec = [float(candidate_dev_scores[tid]) for tid in compared]
+    champ_mean = math.fsum(ref_vec) / len(ref_vec)
+    eff_noise = max(0.0, float(noise_floor))
+
+    if any(not math.isfinite(v) for v in cand_vec):
+        return WeightPromotionDecision(
+            promoted=False,
+            rolled_back=True,
+            champion_score=champ_mean,
+            candidate_score=0.0,
+            delta=0.0,
+            p_regression=0.0,
+            p_improvement=1.0,
+            bootstrap_ci=None,
+            test_kind="wilcoxon",
+            statistics={"n_dev_compared": len(compared), "non_finite_candidate": True},
+            reason="rolled back to champion: candidate produced non-finite dev scores",
+        )
+
+    cand_mean = math.fsum(cand_vec) / len(cand_vec)
+    delta = cand_mean - champ_mean
+
+    if is_binary_outcomes(ref_vec, cand_vec):
+        both_hit, losses, gains, both_miss = paired_counts(ref_vec, cand_vec)
+        p_reg, p_two = mcnemar_exact(gains=gains, losses=losses)
+        p_imp, _ = mcnemar_exact(gains=losses, losses=gains)
+        ci_lo, ci_hi = paired_delta_ci(
+            both_hit=both_hit,
+            ref_only=losses,
+            cand_only=gains,
+            both_miss=both_miss,
+            alpha=alpha,
+        )
+        boot_lo, boot_hi = paired_bootstrap_ci(ref_vec, cand_vec, higher_is_better=True, alpha=alpha)
+        boot_ci = (boot_lo, boot_hi) if (boot_lo is not None and boot_hi is not None) else (ci_lo, ci_hi)
+        sig_reg = significant_regression(better=gains, worse=losses, alpha=alpha)
+        sig_imp = significant_improvement(better=gains, worse=losses, alpha=alpha)
+        stats: dict[str, Any] = {
+            "n_dev_compared": len(compared),
+            "gains": gains,
+            "losses": losses,
+            "discordant": gains + losses,
+            "p_regression": p_reg,
+            "p_improvement": p_imp,
+            "p_two_sided": p_two,
+            "delta_ci": [ci_lo, ci_hi],
+            "bootstrap_ci": [boot_ci[0], boot_ci[1]],
+            "alpha": alpha,
+        }
+        test_kind: Literal["mcnemar", "wilcoxon"] = "mcnemar"
+    else:
+        cont = continuous_paired_test(ref_vec, cand_vec, higher_is_better=True, alpha=alpha)
+        wilc = cont["wilcoxon"]
+        p_reg = float(wilc["p_regression"])
+        p_imp = float(wilc["p_improvement"])
+        raw_ci = cont.get("bootstrap_ci")
+        boot_ci = (
+            (float(raw_ci[0]), float(raw_ci[1]))
+            if isinstance(raw_ci, (list, tuple)) and len(raw_ci) == 2 and raw_ci[0] is not None
+            else None
+        )
+        sig_reg = continuous_significant_regression(cont, alpha=alpha)
+        sig_imp = continuous_significant_improvement(cont, alpha=alpha)
+        stats = {**cont, "n_dev_compared": len(compared)}
+        test_kind = "wilcoxon"
+
+    if sig_reg:
+        return WeightPromotionDecision(
+            promoted=False,
+            rolled_back=True,
+            champion_score=champ_mean,
+            candidate_score=cand_mean,
+            delta=delta,
+            p_regression=p_reg,
+            p_improvement=p_imp,
+            bootstrap_ci=boot_ci,
+            test_kind=test_kind,
+            statistics=stats,
+            reason=(
+                f"rolled back to champion: statistically significant dev regression "
+                f"({champ_mean:.4f} -> {cand_mean:.4f}, delta={delta:+.4f}, "
+                f"{test_kind} p_reg={p_reg:.4g} <= {alpha:g})"
+            ),
+        )
+
+    if delta < -eff_noise - 1e-12:
+        return WeightPromotionDecision(
+            promoted=False,
+            rolled_back=True,
+            champion_score=champ_mean,
+            candidate_score=cand_mean,
+            delta=delta,
+            p_regression=p_reg,
+            p_improvement=p_imp,
+            bootstrap_ci=boot_ci,
+            test_kind=test_kind,
+            statistics=stats,
+            reason=(
+                f"rolled back to champion: dev score dropped {champ_mean:.4f} -> {cand_mean:.4f} "
+                f"(delta={delta:+.4f} < -noise_floor={-eff_noise:+.4f})"
+            ),
+        )
+
+    if require_improvement and (delta <= max(1e-9, eff_noise) or not sig_imp):
+        return WeightPromotionDecision(
+            promoted=False,
+            rolled_back=True,
+            champion_score=champ_mean,
+            candidate_score=cand_mean,
+            delta=delta,
+            p_regression=p_reg,
+            p_improvement=p_imp,
+            bootstrap_ci=boot_ci,
+            test_kind=test_kind,
+            statistics=stats,
+            reason=(
+                f"rolled back to champion: dev delta {delta:+.4f} did not achieve required "
+                f"significant improvement ({test_kind} p_imp={p_imp:.4g}, noise_floor={eff_noise:.4f})"
+            ),
+        )
+
+    return WeightPromotionDecision(
+        promoted=True,
+        rolled_back=False,
+        champion_score=champ_mean,
+        candidate_score=cand_mean,
+        delta=delta,
+        p_regression=p_reg,
+        p_improvement=p_imp,
+        bootstrap_ci=boot_ci,
+        test_kind=test_kind,
+        statistics=stats,
+        reason=(
+            f"promoted weight step: dev score {champ_mean:.4f} -> {cand_mean:.4f} "
+            f"(delta={delta:+.4f}, {test_kind} p_reg={p_reg:.4g}, p_imp={p_imp:.4g})"
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -144,10 +392,10 @@ class CooptArmMetrics:
 
 @dataclass(frozen=True)
 class CooptPhaseRecord:
-    """Audit record for one executed harness-refinement or weight-training step."""
+    """Audit record for one executed harness-refinement, weight-training, ablation, or hygiene step."""
 
     cycle: int
-    kind: Literal["harness_refine", "weight_step"]
+    kind: Literal["harness_refine", "weight_step", "edg_ablation", "hygiene_audit"]
     train_signal: float | None
     promoted: bool
     artifact_path: Path | None
@@ -241,6 +489,8 @@ class CooptReport:
     model_changed: bool = False
     excluded_task_ids: tuple[str, ...] = ()
     matched_budget: dict[str, Any] | None = None
+    blocks_summary: dict[str, Any] = field(default_factory=dict)
+    token_accounting: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -248,6 +498,8 @@ class CooptReport:
             "model_changed": self.model_changed,
             "excluded_task_ids": list(self.excluded_task_ids),
             "matched_budget": dict(self.matched_budget) if self.matched_budget else None,
+            "blocks_summary": dict(self.blocks_summary),
+            "token_accounting": dict(self.token_accounting) if self.token_accounting else None,
             "schedule": self.schedule,
             "cycles_completed": self.cycles_completed,
             "stopped_reason": self.stopped_reason,
@@ -485,6 +737,81 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _is_actuator_patch_manifest(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, Mapping) and "patch_id" in raw and "base_surface_sha256" in raw
+
+
+def _assert_patch_dir_clean(patch_dir: Path | None, split: QualifiedTaskSplit) -> None:
+    """Unconditionally check active harness patch tree for grader verdict leaks."""
+    if patch_dir is None:
+        return
+    p = Path(patch_dir)
+    if not p.is_dir():
+        return
+    from actuator.harness.blocks.coevo_router import (
+        assert_no_grader_verdicts,
+        ignored_actuator_manifest_files,
+    )
+
+    ignore_root = ignored_actuator_manifest_files(p)
+    assert_no_grader_verdicts(p, split=split, ignore_root_files=ignore_root)
+
+
+def _read_allowlisted_files_from_dir(root_dir: Path, surface: HarnessSurface) -> dict[str, str]:
+    from actuator.harness.refine import _TEXT_SUFFIXES
+
+    root = Path(root_dir).resolve()
+    texts: dict[str, str] = {}
+    for entry in surface.allowlisted_paths:
+        norm = str(entry).replace("\\", "/").lstrip("./").rstrip("/")
+        target = root / norm
+        if target.is_file():
+            texts[norm] = target.read_text(encoding="utf-8", errors="replace")
+        elif target.is_dir():
+            for child in sorted(target.rglob("*")):
+                if child.is_file() and child.suffix.lower() in _TEXT_SUFFIXES:
+                    rel = child.relative_to(root).as_posix()
+                    texts[rel] = child.read_text(encoding="utf-8", errors="replace")
+    return dict(sorted(texts.items()))
+
+
+def _call_harness_refiner(
+    harness_refiner: Callable[..., HarnessPatchArtifact],
+    *,
+    cycle: int,
+    model_or_adapter: str,
+    current_patch_dir: Path | None,
+    split: QualifiedTaskSplit,
+    engine: str,
+    out_dir: Path,
+    ledger: BudgetLedger | None,
+    blocks: CooptBlocksConfig | None,
+) -> HarnessPatchArtifact:
+    kwargs: dict[str, Any] = {
+        "cycle": cycle,
+        "model_or_adapter": model_or_adapter,
+        "current_patch_dir": current_patch_dir,
+        "split": split,
+        "engine": engine,
+        "out_dir": out_dir,
+        "ledger": ledger,
+    }
+    try:
+        sig = inspect.signature(harness_refiner)
+        params = sig.parameters
+        if "blocks" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["blocks"] = blocks
+    except (TypeError, ValueError):
+        pass
+    return harness_refiner(**kwargs)
+
+
 def run_alternating_coopt(
     *,
     config: CooptConfig,
@@ -499,26 +826,36 @@ def run_alternating_coopt(
     out_dir: Path,
     initial_harness_patch_dir: Path | None = None,
     ledger: BudgetLedger | None = None,
+    weight_dev_evaluator: Callable[[str, Path | None, tuple[str, ...]], Mapping[str, float]] | None = None,
+    train_trace_collector: Callable[..., Sequence[Any]] | None = None,
+    edg_surface: HarnessSurface | None = None,
+    edg_dev_evaluator: Callable[[Mapping[str, str], tuple[str, ...]], float | Mapping[str, float]] | None = None,
 ) -> CooptReport:
     """Execute adapted-WHALE alternating ``harness_refine <-> weight_step`` co-optimization.
 
     1. Refuses loudly on any 3-way split-hygiene violation before spending compute.
-    2. Alternates bounded ``harness_refine`` (train reflection + dev gate +
-       Behavioral Semantic Floor) and ``weight_step`` (via
-       ``stage_runner.run_weight_step`` on ``split.train_ids`` only) for up to
-       ``config.max_cycles``, stopping early when training-signal patience is
-       exhausted (never peeking at ``dev`` or ``test`` for patience).
-    3. Invokes ``final_test_evaluator`` **exactly once** on ``split.test_ids``
+    2. Unconditionally checks active harness patch trees with
+       :func:`~actuator.harness.blocks.coevo_router.assert_no_grader_verdicts`
+       before every refinement cycle so grader verdicts can never leak.
+    3. Alternates bounded ``harness_refine`` and ``weight_step`` (optionally
+       routed by CoEvo-RSI failure attribution, gated against champion rollback
+       via :func:`promote_weight_step`, and followed by HarnessMM EDG minimal
+       scaffolding ablation when enabled).
+    4. Invokes ``final_test_evaluator`` **exactly once** on ``split.test_ids``
        across all frozen arms, records ``test_reads = 1``, computes path
        attribution and the 2x2 interaction term, writes ``coopt_report.json``,
        and returns :class:`CooptReport`.
     """
+    from actuator.harness.blocks.edg_adapter import CompleteTaskTokenAccount
+
     assert_three_way_split_hygiene(split)
     if not str(base_model).strip():
         raise ValueError("base_model must be non-empty")
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    blocks = config.blocks
+    token_account = CompleteTaskTokenAccount()
 
     current_model = str(base_model)
     initial_patch_path: Path | None = (
@@ -537,52 +874,160 @@ def run_alternating_coopt(
     total_weight_steps_run = 0
     stopped_reason = f"max_cycles_reached ({config.max_cycles})"
 
+    prior_harness_delta = 0.0
+    prior_weight_delta = 0.0
+    last_train_traces: list[Any] = []
+    coevo_routing_history: list[dict[str, Any]] = []
+    weight_promotion_history: list[dict[str, Any]] = []
+    edg_ablation_history: list[dict[str, Any]] = []
+    champion_dev_cache: dict[tuple[str, str | None], dict[str, float]] = {}
+
+    def _get_champion_dev_scores() -> dict[str, float] | None:
+        if weight_dev_evaluator is None:
+            return None
+        key = (
+            current_model,
+            str(current_patch_dir.resolve()) if current_patch_dir is not None else None,
+        )
+        if key not in champion_dev_cache:
+            raw = weight_dev_evaluator(current_model, current_patch_dir, tuple(split.dev_ids))
+            champion_dev_cache[key] = {str(k): float(v) for k, v in raw.items()}
+        return champion_dev_cache[key]
+
     for cycle in range(1, config.max_cycles + 1):
         if ledger is not None and ledger.exhausted():
             stopped_reason = f"budget_exhausted ({ledger.exhaustion_reason()})"
             break
 
+        # Unconditional grader-verdict leak guard before every cycle's reflection/refinement.
+        _assert_patch_dir_clean(current_patch_dir, split)
+
         cycle_dir = out_path / f"cycle_{cycle:02d}"
         cycle_dir.mkdir(parents=True, exist_ok=True)
 
+        # Optional CoEvo-RSI failure attribution routing (train-only traces).
+        run_harness_leg = True
+        run_weight_leg = True
+        if blocks is not None and blocks.coevo.enabled:
+            from actuator.harness.blocks.coevo_router import attribute_failure_batch
+
+            traces_for_routing: Sequence[Any] = ()
+            if train_trace_collector is not None:
+                traces_for_routing = train_trace_collector(
+                    cycle=cycle,
+                    model_or_adapter=current_model,
+                    current_patch_dir=current_patch_dir,
+                    train_ids=split.train_ids,
+                )
+            elif last_train_traces:
+                traces_for_routing = last_train_traces
+
+            if traces_for_routing:
+                attribution_res = attribute_failure_batch(
+                    traces_for_routing,
+                    split=split,
+                    prior_harness_delta=prior_harness_delta,
+                    prior_weight_delta=prior_weight_delta,
+                    verifier_suspect_threshold=blocks.coevo.verifier_suspect_threshold,
+                    delta_momentum=blocks.coevo.delta_momentum,
+                )
+                coevo_routing_history.append({"cycle": cycle, **attribution_res.to_dict()})
+                if attribution_res.recommended_action == "hygiene_audit":
+                    phases.append(
+                        CooptPhaseRecord(
+                            cycle=cycle,
+                            kind="hygiene_audit",
+                            train_signal=None,
+                            promoted=False,
+                            artifact_path=None,
+                            rollouts_used=0,
+                            reason=attribution_res.reason,
+                        )
+                    )
+                    cycles_completed = cycle
+                    stopped_reason = f"verifier_hygiene_quarantine ({attribution_res.reason})"
+                    break
+                if attribution_res.recommended_action == "weight_train":
+                    run_harness_leg = False
+                elif attribution_res.recommended_action == "harness_refine":
+                    run_weight_leg = False
+
         # Stage A: Harness refinement (strictly train reflection + dev gate + Semantic Floor).
-        rollouts_before_harness = ledger.rollout_calls if ledger is not None else 0
-        patch_artifact = harness_refiner(
-            cycle=cycle,
-            model_or_adapter=current_model,
-            current_patch_dir=current_patch_dir,
-            split=split,
-            engine=config.harness_engine,
-            out_dir=cycle_dir / "harness_refine",
-            ledger=ledger,
-        )
-        rollouts_harness = (
-            max(0, ledger.rollout_calls - rollouts_before_harness)
-            if ledger is not None
-            else 0
-        )
-        if patch_artifact.promoted:
-            current_patch_dir = Path(patch_artifact.patch_dir)
-            latest_patch = patch_artifact
-            if first_harness_patch_dir is None:
-                first_harness_patch_dir = current_patch_dir
-
-        phases.append(
-            CooptPhaseRecord(
+        if run_harness_leg:
+            rollouts_before_harness = ledger.rollout_calls if ledger is not None else 0
+            harness_out_dir = cycle_dir / "harness_refine"
+            patch_artifact = _call_harness_refiner(
+                harness_refiner,
                 cycle=cycle,
-                kind="harness_refine",
-                train_signal=None,
-                promoted=bool(patch_artifact.promoted),
-                artifact_path=Path(patch_artifact.patch_dir) if patch_artifact.promoted else None,
-                rollouts_used=rollouts_harness,
-                reason=patch_artifact.reason,
+                model_or_adapter=current_model,
+                current_patch_dir=current_patch_dir,
+                split=split,
+                engine=config.harness_engine,
+                out_dir=harness_out_dir,
+                ledger=ledger,
+                blocks=blocks,
             )
-        )
+            rollouts_harness = (
+                max(0, ledger.rollout_calls - rollouts_before_harness)
+                if ledger is not None
+                else 0
+            )
+            # Merge token accounting from EVERY harness leg (accepted AND rejected).
+            merged_harness_tokens = False
+            if patch_artifact.promoted:
+                prior_harness_delta = float(
+                    patch_artifact.dev_score_after - patch_artifact.dev_score_before
+                )
+                current_patch_dir = Path(patch_artifact.patch_dir)
+                latest_patch = patch_artifact
+                if first_harness_patch_dir is None:
+                    first_harness_patch_dir = current_patch_dir
+                manifest_path = current_patch_dir / "manifest.json"
+                if manifest_path.is_file():
+                    try:
+                        m_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        if isinstance(m_payload, Mapping) and isinstance(
+                            m_payload.get("token_accounting"), Mapping
+                        ):
+                            token_account.merge(m_payload["token_accounting"])
+                            merged_harness_tokens = True
+                    except (OSError, ValueError):
+                        pass
+            if not merged_harness_tokens:
+                tok_path = harness_out_dir / "token_accounting.json"
+                if tok_path.is_file():
+                    try:
+                        t_payload = json.loads(tok_path.read_text(encoding="utf-8"))
+                        if isinstance(t_payload, Mapping):
+                            token_account.merge(t_payload)
+                            merged_harness_tokens = True
+                    except (OSError, ValueError):
+                        pass
+            if not merged_harness_tokens:
+                inline_tok = getattr(patch_artifact, "token_accounting", None)
+                if isinstance(inline_tok, Mapping):
+                    token_account.merge(inline_tok)
 
-        if ledger is not None and ledger.exhausted():
+            phases.append(
+                CooptPhaseRecord(
+                    cycle=cycle,
+                    kind="harness_refine",
+                    train_signal=None,
+                    promoted=bool(patch_artifact.promoted),
+                    artifact_path=Path(patch_artifact.patch_dir) if patch_artifact.promoted else None,
+                    rollouts_used=rollouts_harness,
+                    reason=patch_artifact.reason,
+                )
+            )
+
+            if ledger is not None and ledger.exhausted():
+                cycles_completed = cycle
+                stopped_reason = f"budget_exhausted ({ledger.exhaustion_reason()})"
+                break
+
+        if not run_weight_leg:
             cycles_completed = cycle
-            stopped_reason = f"budget_exhausted ({ledger.exhaustion_reason()})"
-            break
+            continue
 
         # Stage B: Bounded weight/adapter training on train_ids ONLY (never dev or test).
         weight_result = stage_runner.run_weight_step(
@@ -594,12 +1039,93 @@ def run_alternating_coopt(
             out_dir=cycle_dir / "weight_step",
         )
         total_weight_steps_run += config.weight_steps_per_cycle
+        if isinstance(weight_result.get("token_accounting"), Mapping):
+            token_account.merge(weight_result["token_accounting"])
+        elif isinstance(weight_result.get("tokens_used"), int):
+            token_account.record(weight_train=max(0, int(weight_result["tokens_used"])))
+        if isinstance(weight_result.get("train_traces"), Sequence) and not isinstance(
+            weight_result.get("train_traces"), (str, bytes)
+        ):
+            last_train_traces = list(weight_result["train_traces"])
+
         adapter_raw = weight_result.get("adapter_path")
-        if adapter_raw:
-            current_model = str(adapter_raw)
-            if first_weight_adapter is None:
-                first_weight_adapter = current_model
-                first_weight_harness_dir = current_patch_dir
+        weight_promoted = False
+        weight_reason = str(weight_result.get("reason") or "")
+
+        if adapter_raw and weight_result.get("promoted") is not False:
+            has_inline_dev = isinstance(weight_result.get("dev_scores"), Mapping) or (
+                isinstance(weight_result.get("champion_dev_scores"), Mapping)
+                and isinstance(weight_result.get("candidate_dev_scores"), Mapping)
+            )
+            must_gate = bool(
+                config.gate_weight_promotion or weight_dev_evaluator is not None or has_inline_dev
+            )
+            if must_gate:
+                champ_scores: Mapping[str, float] | None = None
+                cand_scores: Mapping[str, float] | None = None
+                if isinstance(weight_result.get("champion_dev_scores"), Mapping) and isinstance(
+                    weight_result.get("candidate_dev_scores"), Mapping
+                ):
+                    champ_scores = weight_result["champion_dev_scores"]
+                    cand_scores = weight_result["candidate_dev_scores"]
+                elif weight_dev_evaluator is not None:
+                    champ_scores = _get_champion_dev_scores()
+                    raw_cand = weight_dev_evaluator(
+                        str(adapter_raw), current_patch_dir, tuple(split.dev_ids)
+                    )
+                    cand_scores = {str(k): float(v) for k, v in raw_cand.items()}
+                elif isinstance(weight_result.get("dev_scores"), Mapping):
+                    champ_scores = _get_champion_dev_scores()
+                    cand_scores = {
+                        str(k): float(v) for k, v in weight_result["dev_scores"].items()
+                    }
+
+                if champ_scores is None or cand_scores is None:
+                    # Fail closed when strict weight promotion gating is enabled without dev scores.
+                    weight_promoted = False
+                    weight_reason = (
+                        "rolled back to champion: weight promotion gate enabled but no "
+                        "dev/confirmation scores were available"
+                    )
+                    weight_promotion_history.append(
+                        {"cycle": cycle, "promoted": False, "rolled_back": True, "reason": weight_reason}
+                    )
+                else:
+                    w_decision = promote_weight_step(
+                        champion_dev_scores=champ_scores,
+                        candidate_dev_scores=cand_scores,
+                        split=split,
+                        alpha=config.alpha,
+                        noise_floor=config.weight_promotion_noise_floor,
+                        require_improvement=config.weight_promotion_require_improvement,
+                    )
+                    weight_promotion_history.append({"cycle": cycle, **w_decision.to_dict()})
+                    weight_promoted = w_decision.promoted
+                    weight_reason = w_decision.reason
+                    if w_decision.promoted:
+                        prior_weight_delta = w_decision.delta
+                        current_model = str(adapter_raw)
+                        cache_key = (
+                            current_model,
+                            str(current_patch_dir.resolve())
+                            if current_patch_dir is not None
+                            else None,
+                        )
+                        champion_dev_cache[cache_key] = {
+                            str(k): float(v) for k, v in cand_scores.items()
+                        }
+                        if first_weight_adapter is None:
+                            first_weight_adapter = current_model
+                            first_weight_harness_dir = current_patch_dir
+            else:
+                weight_promoted = True
+                current_model = str(adapter_raw)
+                if first_weight_adapter is None:
+                    first_weight_adapter = current_model
+                    first_weight_harness_dir = current_patch_dir
+        elif adapter_raw and weight_result.get("promoted") is False:
+            weight_promoted = False
+            weight_reason = weight_reason or "weight step marked promoted=False; kept champion"
 
         train_signal = _extract_train_signal(weight_result)
         weight_rollouts = int(weight_result.get("rollouts_used") or 0)
@@ -625,12 +1151,99 @@ def run_alternating_coopt(
                 cycle=cycle,
                 kind="weight_step",
                 train_signal=train_signal,
-                promoted=bool(adapter_raw),
-                artifact_path=Path(str(adapter_raw)) if adapter_raw else None,
+                promoted=weight_promoted,
+                artifact_path=Path(str(adapter_raw)) if weight_promoted and adapter_raw else None,
                 rollouts_used=weight_rollouts,
-                reason=str(weight_result.get("reason") or ""),
+                reason=weight_reason,
             )
         )
+
+        # Stage C (opt-in HarnessMM EDG): post-weight-training scaffolding ablation.
+        if (
+            weight_promoted
+            and blocks is not None
+            and blocks.edg.enabled
+            and edg_surface is not None
+            and edg_dev_evaluator is not None
+            and (ledger is None or not ledger.exhausted())
+        ):
+            from actuator.harness.blocks.edg_adapter import ablate_minimal_harness
+
+            src_dir = (
+                current_patch_dir
+                if current_patch_dir is not None and current_patch_dir.is_dir()
+                else Path(edg_surface.editable_root)
+            )
+            active_files = _read_allowlisted_files_from_dir(src_dir, edg_surface)
+            if active_files:
+                edg_accepts_model = False
+                try:
+                    edg_sig = inspect.signature(edg_dev_evaluator)
+                    edg_accepts_model = "model_or_adapter" in edg_sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in edg_sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    edg_accepts_model = False
+
+                def _bound_edg_eval(
+                    files_map: Mapping[str, str],
+                    dev_ids: tuple[str, ...],
+                    *,
+                    _model: str = current_model,
+                    _pass_model: bool = edg_accepts_model,
+                ) -> float | Mapping[str, float]:
+                    if _pass_model:
+                        return edg_dev_evaluator(files_map, dev_ids, model_or_adapter=_model)  # type: ignore[call-arg]
+                    return edg_dev_evaluator(files_map, dev_ids)
+
+                base_edg_raw = _bound_edg_eval(active_files, tuple(split.dev_ids))
+                if isinstance(base_edg_raw, Mapping):
+                    vals = [float(v) for v in base_edg_raw.values()]
+                    base_edg_score = math.fsum(vals) / max(1, len(vals))
+                else:
+                    base_edg_score = float(base_edg_raw)
+                edg_report = ablate_minimal_harness(
+                    active_files,
+                    _bound_edg_eval,
+                    split=split,
+                    surface=edg_surface,
+                    baseline_score=base_edg_score,
+                    noise_floor=blocks.edg.noise_floor,
+                    max_regression=blocks.edg.max_regression,
+                    budget=ledger,
+                    protected_sections=blocks.edg.preserve_headings,
+                    min_section_tokens=blocks.edg.min_section_tokens,
+                )
+                edg_ablation_history.append({"cycle": cycle, **edg_report.to_dict()})
+                ablated_promoted = bool(edg_report.removed_section_ids)
+                ablated_dir: Path | None = None
+                if ablated_promoted:
+                    ablated_dir = cycle_dir / "edg_ablated_patch"
+                    if ablated_dir.exists():
+                        shutil.rmtree(ablated_dir)
+                    shutil.copytree(src_dir, ablated_dir, ignore=shutil.ignore_patterns(".git"))
+                    for rel_path, minimal_content in edg_report.minimal_files.items():
+                        dest = ablated_dir / rel_path
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(minimal_content, encoding="utf-8")
+                    current_patch_dir = ablated_dir
+                phases.append(
+                    CooptPhaseRecord(
+                        cycle=cycle,
+                        kind="edg_ablation",
+                        train_signal=None,
+                        promoted=ablated_promoted,
+                        artifact_path=ablated_dir,
+                        rollouts_used=edg_report.dev_evals_run * len(split.dev_ids),
+                        reason=(
+                            f"EDG removed {len(edg_report.removed_section_ids)} section(s), "
+                            f"saved {edg_report.tokens_saved} token(s)"
+                            if ablated_promoted
+                            else "EDG kept all scaffolding sections"
+                        ),
+                    )
+                )
+
         cycles_completed = cycle
 
         if budget_hit_reason is not None:
@@ -791,6 +1404,12 @@ def run_alternating_coopt(
     coopt_beats_baseline = continuous_significant_improvement(paired_stats, alpha=config.alpha)
     coopt_regressed = continuous_significant_regression(paired_stats, alpha=config.alpha)
 
+    blocks_summary: dict[str, Any] = {
+        "config": blocks.to_dict() if blocks is not None else {"enabled_blocks": []},
+        "coevo_routing": coevo_routing_history,
+        "weight_promotions": weight_promotion_history,
+        "edg_ablations": edg_ablation_history,
+    }
     final_adapter_path = Path(current_model) if current_model != str(base_model) else None
     report = CooptReport(
         schedule=config.schedule,
@@ -810,6 +1429,8 @@ def run_alternating_coopt(
         model_changed=model_changed,
         excluded_task_ids=excluded_ids,
         matched_budget=matched_budget,
+        blocks_summary=blocks_summary,
+        token_accounting=token_account.to_dict(),
     )
     _write_json_atomic(out_path / "coopt_report.json", report.to_dict())
     return report

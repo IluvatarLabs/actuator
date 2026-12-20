@@ -334,10 +334,10 @@ def _rows_from_local_file(path: Path) -> tuple[list[BehavioralPromptRow], str]:
     records: list[Mapping[str, Any]] = []
 
     if suffix == ".jsonl":
-        for lineno, line in enumerate(text.splitlines(), 1):
+        from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+        for lineno, line in iter_jsonl_lines_numbered(text):
             stripped = line.strip()
-            if not stripped:
-                continue
             try:
                 obj = json.loads(stripped)
             except ValueError as exc:
@@ -1555,10 +1555,10 @@ def _load_calibration_rows(source: str | Path | Sequence[Mapping[str, Any]]) -> 
                 raise ActuatorRefusal(f"{path} must be a JSON array of hand-graded rows.")
             rows = [dict(r) for r in parsed if isinstance(r, Mapping)]
         else:
-            for lineno, line in enumerate(text.splitlines(), 1):
+            from actuator.data.jsonl import iter_jsonl_lines_numbered
+
+            for lineno, line in iter_jsonl_lines_numbered(text):
                 stripped = line.strip()
-                if not stripped:
-                    continue
                 try:
                     obj = json.loads(stripped)
                 except ValueError as exc:

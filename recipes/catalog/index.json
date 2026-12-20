@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 89,
+  "count": 101,
   "categories": [
     "sft",
     "vision",
@@ -11,7 +11,9 @@
     "science",
     "compress",
     "safety",
-    "harness"
+    "harness",
+    "rsi",
+    "kernels"
   ],
   "recipes": [
     {
@@ -180,6 +182,17 @@
       "description": "Fine-tune DeepSeek-V4.1-Flash directly from packed GGUF shards using 3-tier VRAM/RAM/SSD layer streaming, SSD-mmapped Engram tables, and direct Q8_0 llama.cpp --lora GGUF export."
     },
     {
+      "id": "sft/qwen2.5-7b-actgra-1gpu",
+      "category": "sft",
+      "title": "Qwen2.5-7B-Instruct Full-Weight ActGRA SFT (24 GB GPU)",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "method": "sft",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB+ CUDA GPU (Ampere or newer: RTX 3090, RTX 4090, RTX 5090, 24 GB L4)",
+      "path": "recipes/catalog/sft/qwen2.5-7b-actgra-1gpu.yaml",
+      "description": "1-GPU full-weight BF16 supervised fine-tuning of Qwen2.5-7B-Instruct on FineTome-100k using ActGRA rank-128 projected Adam and 4-bit stochastic rounding remainders."
+    },
+    {
       "id": "vision/gemma4-e2b-vision-qlora",
       "category": "vision",
       "title": "Gemma 4 E2B Vision-Language QLoRA SFT",
@@ -288,6 +301,17 @@
       "hardware": "1x 15-24 GB CUDA GPU (free Colab 15 GB GPU, RTX 3090, 24 GB L4)",
       "path": "recipes/catalog/rl/grpo-qwen3-4b-math-1gpu.yaml",
       "description": "Single-GPU 4-bit QLoRA GRPO using ActuatorGRPOTrainer, zero-advantage drop, and math-verify accuracy rewards on DeepMath-103K."
+    },
+    {
+      "id": "rl/grpo-qwen2.5-7b-actgra-1gpu",
+      "category": "rl",
+      "title": "1-GPU Full-Weight Math GRPO (ActGRA + Zero-Copy Shared vLLM)",
+      "model": "Qwen/Qwen2.5-Math-7B",
+      "method": "grpo",
+      "min_vram_gb": 24,
+      "hardware": "1x 24-32 GB+ CUDA GPU (Ampere or newer: RTX 3090, RTX 4090, RTX 5090)",
+      "path": "recipes/catalog/rl/grpo-qwen2.5-7b-actgra-1gpu.yaml",
+      "description": "Single-GPU full-weight BF16 math RLVR on Qwen2.5-Math-7B with ActGRA (rank-128, 4-bit remainder) and zero-copy colocated vLLM weight sharing with KV release between rollout and backward."
     },
     {
       "id": "rl/grpo-qwen3-8b-async-2gpu",
@@ -1123,6 +1147,116 @@
       "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
       "path": "recipes/catalog/sft/cost-quality-model-router.yaml",
       "description": "Trains a masked multi-label BCE MLP router on an intermediate-layer truncated frozen backbone, calibrates per-candidate temperatures, solves the exact piecewise-linear upper-envelope lambda within max_quality_drop, and enforces counterfactual Ship-Gate certification."
+    },
+    {
+      "id": "distill/context-cartridge",
+      "category": "distill",
+      "title": "Context Cartridge Soft-Prompt Prefix Distillation (Frozen Backbone)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "cartridge",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/distill/context-cartridge.yaml",
+      "description": "Compresses a reusable context document into trainable soft-prompt prefix embeddings via forward Top-K KL distillation against the frozen causal LM with SHA-256 verified bundle integrity and held-out KL Ship-Gate."
+    },
+    {
+      "id": "distill/cspd-qwen3-4b-rl-expert",
+      "category": "distill",
+      "title": "CSPD Composable 256-Token Soft-Prompt RL Expert (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "cartridge",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB+ CUDA GPU",
+      "path": "recipes/catalog/distill/cspd-qwen3-4b-rl-expert.yaml",
+      "description": "Distills verified RL teacher responses into a composable 256-token soft-prompt cartridge on a frozen Qwen3-4B backbone using length-normalized NLL, system_start injection, and 50% randomized same-domain Prefix-Robust Training (HF inputs_embeds serving only)."
+    },
+    {
+      "id": "distill/cspd-compose-qwen3-4b",
+      "category": "distill",
+      "title": "CSPD Multi-Expert Soft-Prompt Composition Pipeline (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "soft_prompt_compose",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB+ CUDA GPU",
+      "path": "recipes/catalog/distill/cspd-compose-qwen3-4b.yaml",
+      "description": "Independently distills two domain RL experts into 256-token prefix-robust soft-prompt cartridges and concatenates them via soft_prompt_compose with zero joint retraining, fail-closed base_model_fingerprint checks, and context-budget guards."
+    },
+    {
+      "id": "preference/reward-specialist",
+      "category": "preference",
+      "title": "Mixed Reward Specialist (Frozen Backbone Bradley-Terry + Pointwise BCE)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "reward_head",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/preference/reward-specialist.yaml",
+      "description": "Extracts frozen hidden states once, trains a calibrated scalar Linear(H, 1) reward head jointly on pairwise preference and pointwise rubric rows, and certifies pairwise accuracy, AUROC, and ECE on untouched held-out splits."
+    },
+    {
+      "id": "kernels/kernel-bench-rl",
+      "category": "kernels",
+      "title": "GPU Kernel Synthesis RL on env:kernel-bench (15 Op Families)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "grpo",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-24 GB CUDA GPU",
+      "path": "recipes/catalog/kernels/kernel-bench-rl.yaml",
+      "description": "Trains a coding model with GRPO across 60 deterministic LLM-inference kernel tasks spanning 15 bottleneck op families using parent-graded 5-stage verification and physical HBM roofline anti-cheat guards."
+    },
+    {
+      "id": "kernels/kernel-opt-triton",
+      "category": "kernels",
+      "title": "Custom Triton GPU Kernel Optimization & Verified Serving-Kit",
+      "model": "Qwen/Qwen3-8B",
+      "method": "pipeline",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU",
+      "path": "recipes/catalog/kernels/kernel-opt-triton.yaml",
+      "description": "Profiles model hotspots with Amdahl priority tiers, calibrates dual-denominator HBM roofline floors, runs deterministic autotuning and Fork-and-Flush verification, and exports a SHA-256 sealed vLLM serving-kit."
+    },
+    {
+      "id": "rsi/harness-weight-forge",
+      "category": "rsi",
+      "title": "Combined Harness Refinement & Generational Weight Forge (Pi)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "pipeline",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB+ CUDA GPU (Linux + Docker >= 28.0)",
+      "path": "recipes/catalog/rsi/harness-weight-forge.yaml",
+      "description": "Pairs Semantic-Floor harness refinement with generational online GRPO weight updates inside the Forge orchestrator using disjoint confirmation slices, per-family non-regression floors, and hard rollback into SIM memory."
+    },
+    {
+      "id": "rsi/pr-feedback-rsi",
+      "category": "rsi",
+      "title": "Git / PR & Compiler-Error Recovery RSI Loop (SFT -> DPO)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "pipeline",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-24 GB CUDA GPU or Apple Silicon",
+      "path": "recipes/catalog/rsi/pr-feedback-rsi.yaml",
+      "description": "Mines PII-scrubbed bug-fix commits, PR review revisions, and compiler-error recovery traces into SFT/DPO datasets, then runs a gated generational Forge loop with cumulative family-stratified replay and rollback."
+    },
+    {
+      "id": "rsi/selfforge-kernel-rsi",
+      "category": "rsi",
+      "title": "SelfForge Generational Kernel Optimization (SFT -> Execution DPO)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "pipeline",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU",
+      "path": "recipes/catalog/rsi/selfforge-kernel-rsi.yaml",
+      "description": "Runs multi-generation Envelope-Matched SFT followed by Execution-Outcome DPO on shared-backbone LoRA targets with family-stratified replay, disjoint confirmation slices, and automatic rollback to prior champions."
+    },
+    {
+      "id": "rsi/triaxis-coopt",
+      "category": "rsi",
+      "title": "Tri-Axis Co-Optimization (Weights <-> Kernels CLI; Harness + Multi-Harness SDK)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "pipeline",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB+ CUDA GPU (Linux + Docker >= 28.0)",
+      "path": "recipes/catalog/rsi/triaxis-coopt.yaml",
+      "description": "Runs parent-graded GPU kernel optimization and generational shared-backbone SFT -> DPO weight updates under a sealed 3-way split and unified spend accounting out of the box, with Semantic-Floor harness refinement and multi-harness generalization opt-in via the Python SDK."
     }
   ]
 }

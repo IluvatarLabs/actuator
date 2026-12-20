@@ -2611,3 +2611,1361 @@ def test_rc_fixes_qualify_coopt_lora_names_eval_run_dir_and_docker_runtime(
     assert q_disk["train_ids"] and q_disk["dev_ids"]
     assert set(q_disk["all_fail_ids"]) == set(q_disk["train_ids"]) | set(q_disk["dev_ids"])
 
+
+def test_run_training_step_with_launch_shared_vllm_forces_subprocess_and_narrows_gpus(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Shared-vLLM steps on >=2 GPUs force subprocess isolation on cards[:-1] and restore env."""
+    import os
+    import sys
+    import types
+
+    import yaml
+
+    from actuator.cli import launch
+    from actuator.recipes import pipeline
+    from actuator.recipes.pipeline import _compile_pipeline_step_recipe
+    from actuator.recipes.schema import load_recipe_or_pipeline, parse_recipe
+
+    repo_root = Path(__file__).resolve().parents[2]
+    loaded = load_recipe_or_pipeline(repo_root / "recipes/catalog/harness/coopt-alternating.yaml")
+    assert isinstance(loaded, PipelineRecipe)
+    coopt_step = next(s for s in loaded.steps if s.id == "coopt")
+    coopt_step = coopt_step.model_copy(
+        update={
+            "config": {
+                **coopt_step.config,
+                "execution_mode": "shared_vllm_async",
+                "max_concurrent_containers": 4,
+            }
+        }
+    )
+    patch_dir = tmp_path / "patch"
+    patch_dir.mkdir()
+    init_adapter_dir = tmp_path / "init_adapter"
+    init_adapter_dir.mkdir()
+    compiled = _compile_pipeline_step_recipe(
+        loaded,
+        coopt_step,
+        parent_out=tmp_path / "coopt_step",
+        task_ids=("task_01", "task_02"),
+        harness_patch_dir=patch_dir,
+        init_adapter_path=init_adapter_dir,
+        vllm_lora_name_override="actuator-pi-leg1-abc123",
+    )
+    assert compiled.budget is not None
+    compiled = compiled.model_copy(
+        update={"budget": compiled.budget.model_copy(update={"steps": 12})}
+    )
+
+    two_cards = [("GPU-aaa-0", 96 * 1024**3), ("GPU-bbb-1", 96 * 1024**3)]
+    monkeypatch.setattr(launch, "visible_gpus", lambda: list(two_cards))
+    monkeypatch.setattr(launch, "remove_task_containers", lambda *_a, **_k: None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaa-0,GPU-bbb-1")
+    monkeypatch.delenv(launch.SERVER_ENV, raising=False)
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+
+    observed: list[dict[str, object]] = []
+
+    def _forbid_single_process(*_a: object, **_k: object) -> int:
+        raise AssertionError("_run_single_process must not run for narrowed 2-GPU shared vLLM")
+
+    def _spy_relaunch(args: object, recipe: object) -> int:
+        observed.append(
+            {
+                "force_subprocess": getattr(args, "force_subprocess", None),
+                "gpus": getattr(args, "gpus", None),
+                "eval_mode": getattr(args, "eval_mode", None),
+                "export_mode": getattr(args, "export_mode", None),
+                "cuda_visible": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                "server_env": os.environ.get(launch.SERVER_ENV),
+                "vllm_host_ip": os.environ.get("VLLM_HOST_IP"),
+                "needs_subprocess": launch.needs_subprocess(recipe, args),
+                "serves": launch._serves(recipe),
+                "inside_launch": launch.inside_launch(),
+            }
+        )
+        return 0
+
+    monkeypatch.setattr(launch, "_run_single_process", _forbid_single_process)
+    monkeypatch.setattr(launch, "_relaunch", _spy_relaunch)
+
+    for requested_gpus in (None, 2):
+        step_dir = tmp_path / f"step-gpus-{requested_gpus}"
+        rc = launch.run_training_step_with_launch(
+            compiled,
+            step_dir,
+            gpus=requested_gpus,
+            shared_vllm_url="http://127.0.0.1:41234/v1",
+        )
+        assert rc == 0
+        # Parent env must be restored cleanly after every call.
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "GPU-aaa-0,GPU-bbb-1"
+        assert launch.SERVER_ENV not in os.environ
+        assert "VLLM_HOST_IP" not in os.environ
+
+    assert len(observed) == 2
+    for item in observed:
+        assert item["force_subprocess"] is True
+        assert item["needs_subprocess"] is True
+        assert item["gpus"] == 1
+        assert item["eval_mode"] == "none"
+        assert item["export_mode"] == "adapter"
+        assert item["cuda_visible"] == "GPU-aaa-0"
+        assert item["server_env"] == "http://127.0.0.1:41234"
+        assert item["vllm_host_ip"] == launch.VLLM_HOST
+        assert item["serves"] is False
+        assert item["inside_launch"] is True
+
+    # Verify step-recipe.yaml preserved all harness / coopt fields on round-trip.
+    reloaded = parse_recipe(
+        yaml.safe_load((tmp_path / "step-gpus-None" / "step-recipe.yaml").read_text("utf-8")),
+        source="step-recipe.yaml",
+    )
+    assert reloaded.transform.harness_patch_dir == str(patch_dir)
+    assert reloaded.transform.init_adapter_path == str(init_adapter_dir)
+    assert reloaded.transform.vllm_lora_name == "actuator-pi-leg1-abc123"
+    assert reloaded.transform.task_ids == ("task_01", "task_02")
+    assert reloaded.transform.max_concurrent_containers == 4
+    assert reloaded.transform.execution_mode == "shared_vllm_async"
+    assert reloaded.transform.guard is True
+    assert reloaded.budget is not None and reloaded.budget.steps == 12
+
+    # Trace real _relaunch end-to-end (mocking only child execution & pre-spend hooks).
+    monkeypatch.undo()
+    monkeypatch.setattr(launch, "visible_gpus", lambda: list(two_cards))
+    monkeypatch.setattr(launch, "remove_task_containers", lambda *_a, **_k: None)
+    monkeypatch.setattr(launch, "check_before_download", lambda *_a, **_k: {"fit": "fits"})
+    monkeypatch.setattr(launch, "_refuse_before_spending", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        launch,
+        "_vllm_server",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not start second vLLM")),
+    )
+    monkeypatch.setattr(pipeline, "download_phase", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        pipeline,
+        "measure_reference",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("eval=none skips reference")),
+    )
+    monkeypatch.setattr(pipeline, "after_training", lambda *_a, **_k: 0)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-aaa-0,GPU-bbb-1")
+    monkeypatch.delenv(launch.SERVER_ENV, raising=False)
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+
+    child_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_call(command: list[str], *, env: dict[str, str] | None = None, **_k: object) -> int:
+        child_calls.append((list(command), dict(env or {})))
+        return 0
+
+    monkeypatch.setattr(launch, "_call", _fake_call)
+    real_step_dir = tmp_path / "real-relaunch-step"
+    rc_real = launch.run_training_step_with_launch(
+        compiled,
+        real_step_dir,
+        gpus=2,
+        shared_vllm_url="http://127.0.0.1:41234/v1",
+    )
+    assert rc_real == 0
+    assert len(child_calls) == 1
+    cmd, child_env = child_calls[0]
+    assert cmd[:4] == [sys.executable, "-m", "actuator.cli", "run"]
+    assert "--eval" in cmd and cmd[cmd.index("--eval") + 1] == "none"
+    assert "--export" in cmd and cmd[cmd.index("--export") + 1] == "adapter"
+    assert "--overwrite" in cmd
+    assert child_env["CUDA_VISIBLE_DEVICES"] == "GPU-aaa-0"
+    assert child_env[launch.SERVER_ENV] == "http://127.0.0.1:41234"
+    assert child_env["VLLM_HOST_IP"] == launch.VLLM_HOST
+    assert child_env[pipeline.TRAINING_STAGE_ENV] == str(real_step_dir)
+    assert os.environ.get("CUDA_VISIBLE_DEVICES") == "GPU-aaa-0,GPU-bbb-1"
+    assert launch.SERVER_ENV not in os.environ
+
+    # Single-GPU host keeps force_subprocess=False so 1-GPU sleep/wake stays unchanged.
+    monkeypatch.setattr(launch, "visible_gpus", lambda: [("GPU-aaa-0", 24 * 1024**3)])
+    single_seen: list[bool] = []
+    monkeypatch.setattr(
+        launch,
+        "_run_single_process",
+        lambda args, _rec: (single_seen.append(bool(getattr(args, "force_subprocess", False))) or 0),
+    )
+    rc_1gpu = launch.run_training_step_with_launch(
+        compiled,
+        tmp_path / "one-gpu-step",
+        gpus=1,
+        shared_vllm_url="http://127.0.0.1:41234/v1",
+    )
+    assert rc_1gpu == 0
+    assert single_seen == [False]
+    # Also verify needs_subprocess directly honors force_subprocess=True.
+    assert launch.needs_subprocess(compiled, types.SimpleNamespace(gpus=1, force_subprocess=True))
+
+
+def test_after_training_eval_none_export_adapter_exports_adapter_dir(tmp_path: Path) -> None:
+    """Subprocess after_training with eval=none and export=adapter exports export-adapter/."""
+    import json
+    import types
+
+    from actuator.recipes import pipeline
+    from actuator.recipes.schema import parse_recipe
+
+    recipe = parse_recipe(
+        {
+            "run": {"id": "adapter-subproc", "seed": 42},
+            "model": "Qwen/Qwen3-4B",
+            "lora": {"r": 16, "alpha": 16},
+            "transform": {
+                "kind": "grpo",
+                "environment": "harbor:unit/tasks",
+                "harness": "pi",
+            },
+            "budget": {"steps": 4},
+            "training": {"use_vllm": True, "vllm_mode": "async"},
+            "eval": {"mode": "none", "strict_gate": False},
+            "export": {"format": "adapter"},
+        },
+        source="<unit>",
+    )
+    run_dir = tmp_path / "run"
+    adapter_dir = run_dir / pipeline.ADAPTER_DIR
+    adapter_dir.mkdir(parents=True)
+    (adapter_dir / "adapter_config.json").write_text('{"r": 16}\n', encoding="utf-8")
+    (adapter_dir / "adapter_model.safetensors").write_bytes(b"stub")
+    stale_scored = run_dir / pipeline.SCORED_EXPORT
+    stale_scored.mkdir()
+    (stale_scored / "config.json").write_text("{}\n", encoding="utf-8")
+    (run_dir / pipeline.TRAINED_FILE).write_text(
+        json.dumps(
+            {
+                "training": {"steps": 4, "reward": 0.5},
+                "staged": {
+                    "path": str(stale_scored),
+                    "format": "huggingface",
+                    "exporter": "save_model_and_tokenizer",
+                    "files": ["config.json"],
+                    "bytes": 3,
+                    "digest": None,
+                },
+                "merge": {"dtype": "bfloat16"},
+                "stages": [],
+                "control_summary": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = types.SimpleNamespace(
+        eval_mode="none",
+        no_eval=False,
+        export_mode="adapter",
+        strict_gate=False,
+        verbose=False,
+    )
+    rc = pipeline.after_training(recipe, run_dir, args)
+    assert rc == 0
+    receipt = json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))
+    assert receipt["export"]["performed"] is True
+    assert receipt["export"]["formats"] == ["adapter"]
+    exported = Path(receipt["export"]["path"])
+    assert exported == run_dir / pipeline.EXPORT_ADAPTER_DIR
+    assert (exported / "adapter_config.json").is_file()
+    assert not stale_scored.exists()
+
+
+def test_resolve_async_grpo_dtype_avoids_float32_default() -> None:
+    """AsyncGRPOConfig dtype resolves to bf16/fp16 instead of TRL's float32 default on CUDA."""
+    from actuator.adapters.trl.methods import _resolve_async_grpo_dtype
+    from actuator.recipes.schema import parse_recipe
+
+    def _make_recipe(
+        *,
+        training_dtype: str | None = None,
+        trainer_args: dict[str, object] | None = None,
+    ) -> object:
+        training: dict[str, object] = {"use_vllm": True, "vllm_mode": "async"}
+        if training_dtype is not None:
+            training["device"] = "cuda"
+            training["dtype"] = training_dtype
+        return parse_recipe(
+            {
+                "run": {"id": "async-dtype", "seed": 42},
+                "model": "Qwen/Qwen3-4B",
+                "lora": {"r": 16, "alpha": 16},
+                "transform": {
+                    "kind": "grpo",
+                    "environment": "harbor:unit/tasks",
+                    "harness": "pi",
+                },
+                "budget": {"steps": 4},
+                "training": training,
+                "trainer_args": dict(trainer_args or {}),
+            },
+            source="<unit>",
+        )
+
+    rec_default = _make_recipe()
+    # Explicit autocast flags in common
+    assert _resolve_async_grpo_dtype(rec_default, {"bf16": True}) == "bfloat16"
+    assert _resolve_async_grpo_dtype(rec_default, {"fp16": True}) == "float16"
+    # Typical CUDA trainer_arguments() output omits bf16/fp16 when training.dtype is unset
+    assert (
+        _resolve_async_grpo_dtype(rec_default, {}, cuda_available=True, bf16_supported=True)
+        == "bfloat16"
+    )
+    assert (
+        _resolve_async_grpo_dtype(rec_default, {}, cuda_available=True, bf16_supported=False)
+        == "float16"
+    )
+    assert (
+        _resolve_async_grpo_dtype(rec_default, {}, cuda_available=False, bf16_supported=False)
+        == "float32"
+    )
+    # Explicit opt-out of mixed precision stays float32
+    assert (
+        _resolve_async_grpo_dtype(
+            rec_default,
+            {"bf16": False, "fp16": False},
+            cuda_available=True,
+            bf16_supported=True,
+        )
+        == "float32"
+    )
+    # Explicit training.dtype and trainer_args.dtype take precedence
+    assert (
+        _resolve_async_grpo_dtype(
+            _make_recipe(training_dtype="float16"),
+            {"bf16": True},
+            cuda_available=True,
+            bf16_supported=True,
+        )
+        == "float16"
+    )
+    assert (
+        _resolve_async_grpo_dtype(
+            _make_recipe(training_dtype="bfloat16", trainer_args={"dtype": "float32"}),
+            {"bf16": True},
+            cuda_available=True,
+            bf16_supported=True,
+        )
+        == "float32"
+    )
+
+
+def test_managed_vllm_and_training_step_gpu_uuid_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """managed_vllm_server and run_training_step_with_launch partition visible GPU UUIDs disjointly."""
+    import contextlib
+
+    from actuator.cli import launch
+    from actuator.recipes.schema import parse_recipe
+
+    # Pre-narrowed 2-GPU subset on a 4-GPU host (physical GPUs 2 & 3).
+    prenarrowed_cards = [("GPU-ccc-2", 96 * 1024**3), ("GPU-ddd-3", 96 * 1024**3)]
+    monkeypatch.setattr(launch, "visible_gpus", lambda: list(prenarrowed_cards))
+
+    seen_vllm_cards: list[str] = []
+
+    @contextlib.contextmanager
+    def _spy_vllm(_recipe, card, **_kwargs):
+        seen_vllm_cards.append(str(card))
+        yield "http://127.0.0.1:41235"
+
+    monkeypatch.setattr(launch, "_vllm_server", _spy_vllm)
+
+    with launch.managed_vllm_server("Qwen/Qwen3-4B", gpu_index=None) as url:
+        assert url == "http://127.0.0.1:41235"
+    with launch.managed_vllm_server("Qwen/Qwen3-4B", gpu_index=1) as url:
+        assert url == "http://127.0.0.1:41235"
+    # Both default (None) and explicit relative index 1 resolve to GPU-ddd-3 UUID, never raw "1".
+    assert seen_vllm_cards == ["GPU-ddd-3", "GPU-ddd-3"]
+
+    compiled = parse_recipe(
+        {
+            "run": {"id": "uuid-parity-test", "seed": 42},
+            "model": "Qwen/Qwen3-4B",
+            "lora": {"r": 16, "alpha": 16, "targets": "all-linear"},
+            "transform": {
+                "kind": "grpo",
+                "environment": f"harbor:{tmp_path}",
+                "harness": "pi",
+                "execution_mode": "shared_vllm_async",
+            },
+            "budget": {"steps": 1},
+            "training": {"use_vllm": True, "vllm_mode": "async"},
+            "eval": {"mode": "none"},
+            "export": {"format": "adapter"},
+        }
+    )
+
+    observed: list[tuple[str | None, int | None]] = []
+
+    def _spy_relaunch(args, _recipe):
+        observed.append((os.environ.get("CUDA_VISIBLE_DEVICES"), getattr(args, "gpus", None)))
+        return 0
+
+    monkeypatch.setattr(launch, "_relaunch", _spy_relaunch)
+    monkeypatch.setattr(launch, "remove_task_containers", lambda *_a, **_k: None)
+
+    rc = launch.run_training_step_with_launch(
+        compiled,
+        tmp_path / "step-2gpu-clamped",
+        gpus=2,
+        shared_vllm_url="http://127.0.0.1:41235/v1",
+    )
+    assert rc == 0
+    assert observed[-1] == ("GPU-ccc-2", 1)
+    assert "GPU-ccc-2" != seen_vllm_cards[-1]
+    assert "Reserving 1 of 2 visible GPUs" in capsys.readouterr().err
+
+    # 3-GPU host with gpus=2: vLLM gets GPU-ccc-2, training gets DDP over GPU-aaa-0,GPU-bbb-1.
+    three_cards = [
+        ("GPU-aaa-0", 96 * 1024**3),
+        ("GPU-bbb-1", 96 * 1024**3),
+        ("GPU-ccc-2", 96 * 1024**3),
+    ]
+    monkeypatch.setattr(launch, "visible_gpus", lambda: list(three_cards))
+    with launch.managed_vllm_server("Qwen/Qwen3-4B", gpu_index=None):
+        pass
+    assert seen_vllm_cards[-1] == "GPU-ccc-2"
+    rc3 = launch.run_training_step_with_launch(
+        compiled,
+        tmp_path / "step-3gpu-ddp",
+        gpus=2,
+        shared_vllm_url="http://127.0.0.1:41235/v1",
+    )
+    assert rc3 == 0
+    assert observed[-1] == ("GPU-aaa-0,GPU-bbb-1", 2)
+
+
+def test_packed_gguf_resident_grpo_allowed_and_streamed_grpo_refused_all_three_entrypoints() -> None:
+    from actuator.recipes.compat import (
+        CompatContext,
+        ModelTraits,
+        check_recipe_compatibility,
+        validate_block,
+        validate_recipe_compatibility,
+    )
+
+    gpu = Machine("cuda", (16.0,), ("GPU-0",), (16.0,))
+    gguf_traits = ModelTraits(
+        source="Qwen/Qwen3-14B-GGUF",
+        artifact_kind="gguf",
+    )
+
+    def _recipe_incompat(rep) -> set[str]:
+        return {f.code for f in rep.findings if f.state == "incompatible"}
+
+    # 1. Resident packed-GGUF GRPO (offload_layers: none or omitted) is ALLOWED on all 3 entry points.
+    for offload_val in (None, "none"):
+        training_dict: dict[str, object] = {"use_vllm": False}
+        if offload_val is not None:
+            training_dict["offload_layers"] = offload_val
+        raw_resident = {
+            "model": "model.gguf",
+            "lora": {"r": 16},
+            "training": training_dict,
+            "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+            "budget": {"steps": 4},
+        }
+        rep_val = validate_recipe_compatibility(raw_resident, host_kind="cuda")
+        assert rep_val.ok and "gguf_grpo_incompatible" not in _recipe_incompat(rep_val), rep_val.blocking
+
+        blk_val = validate_block(
+            "train",
+            gguf_traits,
+            options={"method": "grpo", "lora": {"r": 16}, "training": training_dict},
+            machine=gpu,
+        )
+        assert not [i for i in blk_val.issues if i.state == "incompatible"], blk_val.issues
+
+        chk_val = check_recipe_compatibility(raw_resident, context=CompatContext(hardware=gpu))
+        assert not any(
+            f.rule_id == "gguf_grpo_incompatible" and f.blocks_run for f in chk_val.findings
+        ), chk_val.findings
+
+    # 2. Streamed packed-GGUF GRPO (offload_layers: auto or int > 0, use_vllm=False) is ALLOWED
+    # on all 3 entry points (routes to SequentialGRPOTrainer + LlamaServerRolloutBackend).
+    for offload_val in ("auto", 4):
+        raw_streamed = {
+            "model": "model.gguf",
+            "lora": {"r": 16},
+            "training": {
+                "use_vllm": False,
+                "offload_layers": offload_val,
+                "gradient_checkpointing": True,
+            },
+            "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+            "budget": {"steps": 4},
+        }
+        rep_st = validate_recipe_compatibility(raw_streamed, host_kind="cuda")
+        assert rep_st.ok and "gguf_grpo_incompatible" not in _recipe_incompat(rep_st), rep_st.blocking
+
+        blk_st = validate_block(
+            "train",
+            gguf_traits,
+            options={
+                "method": "grpo",
+                "lora": {"r": 16},
+                "training": {
+                    "use_vllm": False,
+                    "offload_layers": offload_val,
+                    "gradient_checkpointing": True,
+                },
+            },
+            machine=gpu,
+        )
+        assert not [i for i in blk_st.issues if i.state == "incompatible"], blk_st.issues
+
+        chk_st = check_recipe_compatibility(raw_streamed, context=CompatContext(hardware=gpu))
+        assert not any(f.blocks_run for f in chk_st.findings), chk_st.findings
+
+    # 2b. Streamed packed-GGUF GRPO + rollout_kv_cache stays refused on all 3 entry points.
+    raw_streamed_kv = {
+        "model": "model.gguf",
+        "lora": {"r": 16},
+        "training": {
+            "use_vllm": False,
+            "offload_layers": "auto",
+            "gradient_checkpointing": True,
+            "rollout_kv_cache": "int4",
+        },
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "budget": {"steps": 4},
+    }
+    assert "gguf_streamed_grpo_rollout_kv_incompatible" in _recipe_incompat(
+        validate_recipe_compatibility(raw_streamed_kv, host_kind="cuda")
+    )
+    assert any(
+        f.rule_id == "gguf_streamed_grpo_rollout_kv_incompatible" and f.blocks_run
+        for f in check_recipe_compatibility(raw_streamed_kv, context=CompatContext(hardware=gpu)).findings
+    )
+    blk_st_kv = validate_block(
+        "train",
+        gguf_traits,
+        options={
+            "method": "grpo",
+            "lora": {"r": 16},
+            "training": {
+                "use_vllm": False,
+                "offload_layers": "auto",
+                "gradient_checkpointing": True,
+                "rollout_kv_cache": "int4",
+            },
+        },
+        machine=gpu,
+    )
+    assert any(
+        i.state == "incompatible" and i.facts.get("rollout_kv_cache") == "int4"
+        for i in blk_st_kv.issues
+    )
+
+    # 3. gguf_vllm_incompatible and gguf_vlm_incompatible remain refused across all 3 entry points.
+    raw_vllm = {
+        "model": "model.gguf",
+        "lora": {"r": 16},
+        "training": {"use_vllm": True},
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "budget": {"steps": 4},
+    }
+    assert "gguf_vllm_incompatible" in _recipe_incompat(
+        validate_recipe_compatibility(raw_vllm, host_kind="cuda")
+    )
+    assert any(
+        f.rule_id == "gguf_vllm_incompatible" and f.blocks_run
+        for f in check_recipe_compatibility(raw_vllm, context=CompatContext(hardware=gpu)).findings
+    )
+    blk_vllm = validate_block(
+        "train",
+        gguf_traits,
+        options={"method": "grpo", "lora": {"r": 16}, "training": {"use_vllm": True}},
+        machine=gpu,
+    )
+    assert any(i.state == "incompatible" and i.facts.get("use_vllm") is True for i in blk_vllm.issues)
+
+    vlm_traits = ModelTraits(source="vlm.gguf", artifact_kind="gguf", has_processor=True)
+    raw_vlm = {
+        "model": "vlm.gguf",
+        "lora": {"r": 16},
+        "training": {"use_vllm": False},
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "budget": {"steps": 4},
+    }
+    assert "gguf_vlm_incompatible" in _recipe_incompat(
+        validate_recipe_compatibility(raw_vlm, model_traits={"is_vlm": True}, host_kind="cuda")
+    )
+    blk_vlm = validate_block(
+        "train",
+        vlm_traits,
+        options={"method": "grpo", "lora": {"r": 16}},
+        machine=gpu,
+    )
+    assert any(i.code == "images_unsupported" and i.state == "incompatible" for i in blk_vlm.issues)
+
+    # 4. rollout_kv_cache + use_vllm refused across all 3 entry points; HF rollout allowed.
+    raw_kv_vllm = {
+        "model": "Qwen/Qwen3-4B",
+        "lora": {"r": 16},
+        "training": {"use_vllm": True, "rollout_kv_cache": "int4"},
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "budget": {"steps": 4},
+    }
+    assert "rollout_kv_cache_vllm_incompatible" in _recipe_incompat(
+        validate_recipe_compatibility(raw_kv_vllm, host_kind="cuda")
+    )
+    assert any(
+        f.rule_id == "rollout_kv_cache_vllm_incompatible" and f.blocks_run
+        for f in check_recipe_compatibility(
+            raw_kv_vllm, context=CompatContext(hardware=gpu)
+        ).findings
+    )
+    blk_kv_vllm = validate_block(
+        "train",
+        ModelTraits(source="Qwen/Qwen3-4B", artifact_kind="hf-16bit"),
+        options={
+            "method": "grpo",
+            "lora": {"r": 16},
+            "training": {"use_vllm": True, "rollout_kv_cache": "int4"},
+        },
+        machine=gpu,
+    )
+    assert any(
+        i.state == "incompatible" and i.facts.get("rollout_kv_cache") == "int4"
+        for i in blk_kv_vllm.issues
+    )
+
+
+def test_cspd_cartridge_refusals_across_all_entry_points_and_catalog_101() -> None:
+    """Upfront GGUF/Ollama/MLX/vLLM refusals across schema + all 3 compat entry points + all 101 catalog recipes."""
+    import json
+    import yaml
+
+    from actuator.recipes.compat import (
+        CompatContext,
+        ModelTraits,
+        check_recipe_compatibility,
+        validate_block,
+        validate_export_compatibility,
+        validate_recipe_compatibility,
+    )
+    from actuator.recipes.schema import CartridgeSection, load_recipe_or_pipeline
+
+    # CartridgeSection mode defaults: context -> 64/prepend, rl_expert -> 256/system_start
+    ctx_sec = CartridgeSection()
+    assert ctx_sec.num_prefix_tokens == 64
+    assert ctx_sec.insert_position == "prepend"
+    rl_sec = CartridgeSection(mode="rl_expert")
+    assert rl_sec.num_prefix_tokens == 256
+    assert rl_sec.insert_position == "system_start"
+    assert rl_sec.prefix_robust_prob == 0.5
+    assert rl_sec.prefix_robust_max_tokens == 256
+
+    gpu = Machine("cuda", (24.0,), ("RTX-3090",), (24.0,))
+    hf_traits = ModelTraits(source="Qwen/Qwen3-4B", artifact_kind="hf-16bit")
+    cart_traits = ModelTraits(source="runs/cspd/cartridge_bundle", artifact_kind="cartridge-bundle")
+
+    # 1. All unsupported targets refused across schema, validate_block, validate_recipe_compatibility, check_recipe_compatibility
+    for bad_fmt in ("gguf", "lora-gguf", "ollama", "mlx", "vllm"):
+        raw = {
+            "model": "Qwen/Qwen3-4B",
+            "transform": {
+                "kind": "cartridge",
+                "dataset": "teacher.jsonl",
+                "cartridge": {"mode": "rl_expert"},
+            },
+            "budget": {"steps": 20},
+            "export": {"format": bad_fmt},
+        }
+        with pytest.raises(ValueError, match="inputs_embeds"):
+            ApplianceRecipe.model_validate(raw)
+
+        rep_rc = validate_recipe_compatibility(raw, host_kind="cuda")
+        assert not rep_rc.ok
+        assert any(
+            f.code == "cartridge_unsupported_target" and f.state == "incompatible"
+            for f in rep_rc.findings
+        )
+
+        chk_rc = check_recipe_compatibility(raw, context=CompatContext(hardware=gpu))
+        assert any(
+            f.rule_id == "cartridge_unsupported_target" and f.blocks_run for f in chk_rc.findings
+        )
+
+        blk_train = validate_block(
+            "train",
+            hf_traits,
+            options={"method": "cartridge", "export_mode": bad_fmt},
+            machine=gpu,
+        )
+        assert any(i.code == "cartridge_unsupported_target" for i in blk_train.issues)
+
+        blk_sp = validate_block(
+            "soft_prompt_compose",
+            cart_traits,
+            options={"format": bad_fmt},
+            machine=gpu,
+        )
+        assert any(i.code == "cartridge_unsupported_target" for i in blk_sp.issues)
+
+        exp_rep = validate_export_compatibility(
+            format=bad_fmt,
+            model_traits={"artifact_kind": "cartridge-bundle"},
+            host_kind="cuda",
+        )
+        assert any(
+            f.code == "cartridge_unsupported_target" and f.state == "incompatible"
+            for f in exp_rep.findings
+        )
+
+    # 2. Direct export-gguf/export-vllm/export-mlx on a cartridge-bundle artifact refused upfront
+    for exp_blk in ("export-gguf", "export-lora-gguf", "export-vllm", "export-mlx"):
+        blk = validate_block(exp_blk, cart_traits, machine=gpu)
+        assert any(i.code == "cartridge_unsupported_target" for i in blk.issues)
+
+    # 3. use_vllm: true on cartridge refused upfront across schema + all 3 compat entry points
+    raw_vllm = {
+        "model": "Qwen/Qwen3-4B",
+        "transform": {
+            "kind": "cartridge",
+            "dataset": "teacher.jsonl",
+            "cartridge": {"mode": "rl_expert"},
+        },
+        "training": {"use_vllm": True},
+        "budget": {"steps": 20},
+        "export": {"format": "bundle"},
+    }
+    with pytest.raises(ValueError, match="use_vllm|vLLM"):
+        ApplianceRecipe.model_validate(raw_vllm)
+    assert any(
+        f.code == "cartridge_vllm_unsupported" and f.state == "incompatible"
+        for f in validate_recipe_compatibility(raw_vllm, host_kind="cuda").findings
+    )
+    assert any(
+        f.rule_id == "cartridge_vllm_unsupported" and f.blocks_run
+        for f in check_recipe_compatibility(raw_vllm, context=CompatContext(hardware=gpu)).findings
+    )
+    assert any(
+        i.code == "cartridge_vllm_unsupported"
+        for i in validate_block(
+            "train", hf_traits, options={"method": "cartridge", "training": {"use_vllm": True}}, machine=gpu
+        ).issues
+    )
+
+    # 4. Pipeline soft_prompt_compose + downstream gguf export refused upfront
+    bad_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+            StepSpec(id="p2", kind="cartridge", config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+            StepSpec(
+                id="cmp",
+                kind="soft_prompt_compose",
+                inputs={
+                    "e1": StageArtifactRef(from_step="p1", artifact="cartridge_bundle"),
+                    "e2": StageArtifactRef(from_step="p2", artifact="cartridge_bundle"),
+                },
+            ),
+            StepSpec(id="exp", kind="export", config={"format": "gguf"}),
+        ),
+    )
+    pipe_rep = check_compatibility(bad_pipe, hardware=gpu)
+    assert not pipe_rep.ok
+    assert "cartridge_unsupported_target" in _incompat_codes(pipe_rep)
+
+    # 5. All 101 catalog recipes parse and pass compat cleanly with zero blockers
+    repo_root = Path(__file__).resolve().parents[2]
+    idx = json.loads((repo_root / "recipes/catalog/index.json").read_text(encoding="utf-8"))
+    assert idx["count"] == 101
+    assert len(idx["recipes"]) == 101
+    for entry in idx["recipes"]:
+        p = repo_root / entry["path"]
+        assert p.is_file(), f"Missing catalog recipe {p}"
+        raw_doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+        # Verify the 2 new CSPD recipes pass strict load + compat checks with zero blockers
+        if entry["id"] in ("distill/cspd-qwen3-4b-rl-expert", "distill/cspd-compose-qwen3-4b"):
+            parsed = load_recipe_or_pipeline(p)
+            c_rep = check_compatibility(parsed, hardware=gpu)
+            assert c_rep.ok, f"{entry['id']} failed check_compatibility: {c_rep.incompatible}"
+            if isinstance(parsed, ApplianceRecipe):
+                r_rep = validate_recipe_compatibility(parsed, host_kind="cuda")
+                assert r_rep.ok, f"{entry['id']} failed validate_recipe_compatibility: {r_rep.incompatible}"
+                k_rep = check_recipe_compatibility(parsed, context=CompatContext(hardware=gpu))
+                assert not any(f.blocks_run for f in k_rep.findings), f"{entry['id']} blocked: {k_rep.findings}"
+        else:
+            assert isinstance(raw_doc, dict)
+
+
+def test_w1b_fix_b_streamed_gguf_and_cspd_compat_contracts() -> None:
+    """Regression coverage for streamed packed-GGUF GRPO and CSPD compat, schema, and pipeline preflight guards."""
+    from typing import Any
+
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.compat import (
+        CompatContext,
+        ModelTraits,
+        _canonicalize_blocks,
+        check_recipe_compatibility,
+        validate_block,
+        validate_export_compatibility,
+        validate_recipe_compatibility,
+    )
+    from actuator.recipes.pipeline import _compile_pipeline_step_recipe, validate_document
+    from actuator.recipes.schema import CartridgeSection, TransformSection, load_recipe_or_pipeline
+
+    gpu = Machine("cuda", (24.0,), ("RTX-3090",), (24.0,))
+    gguf_traits = ModelTraits(source="model.gguf", artifact_kind="gguf")
+
+    def _recipe_incompat(rep: Any) -> set[str]:
+        return {f.code for f in rep.findings if f.state == "incompatible"}
+
+    # 1. Streamed packed-GGUF GRPO refuses per_reward / gdpo / normalize_then_sum across all 3 entry points.
+    for rn_cfg, ta_cfg in (
+        ({"reward_normalization": "per_reward"}, {}),
+        ({"reward_normalization": "gdpo"}, {}),
+        ({}, {"multi_objective_aggregation": "normalize_then_sum"}),
+    ):
+        raw_pr = {
+            "model": "model.gguf",
+            "lora": {"r": 16},
+            "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+            "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify", **rn_cfg},
+            "trainer_args": ta_cfg,
+            "budget": {"steps": 4},
+        }
+        assert "gguf_streamed_grpo_per_reward_unsupported" in _recipe_incompat(
+            validate_recipe_compatibility(raw_pr, host_kind="cuda")
+        )
+        assert any(
+            f.rule_id == "gguf_streamed_grpo_per_reward_unsupported" and f.blocks_run
+            for f in check_recipe_compatibility(raw_pr, context=CompatContext(hardware=gpu)).findings
+        )
+        blk_pr = validate_block(
+            "train",
+            gguf_traits,
+            options={
+                "method": "grpo",
+                "lora": {"r": 16},
+                "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+                "transform": rn_cfg,
+                "trainer_args": ta_cfg,
+            },
+            machine=gpu,
+        )
+        assert any(i.code == "gguf_streamed_grpo_per_reward_unsupported" for i in blk_pr.issues)
+
+    # 2. Streamed packed-GGUF GRPO refuses non-neutral sampling controls and allows neutral ones.
+    for bad_sampling in (
+        {"top_k": 50},
+        {"top_p": 0.95},
+        {"min_p": 0.05},
+        {"repetition_penalty": 1.1},
+    ):
+        raw_samp = {
+            "model": "model.gguf",
+            "lora": {"r": 16},
+            "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+            "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+            "trainer_args": bad_sampling,
+            "budget": {"steps": 4},
+        }
+        assert "gguf_streamed_grpo_sampling_unsupported" in _recipe_incompat(
+            validate_recipe_compatibility(raw_samp, host_kind="cuda")
+        )
+        assert any(
+            f.rule_id == "gguf_streamed_grpo_sampling_unsupported" and f.blocks_run
+            for f in check_recipe_compatibility(raw_samp, context=CompatContext(hardware=gpu)).findings
+        )
+        blk_samp = validate_block(
+            "train",
+            gguf_traits,
+            options={
+                "method": "grpo",
+                "lora": {"r": 16},
+                "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+                "trainer_args": bad_sampling,
+            },
+            machine=gpu,
+        )
+        assert any(i.code == "gguf_streamed_grpo_sampling_unsupported" for i in blk_samp.issues)
+
+    raw_neutral = {
+        "model": "model.gguf",
+        "lora": {"r": 16},
+        "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "trainer_args": {"top_k": 0, "top_p": 1.0, "min_p": 0.0, "repetition_penalty": 1.0},
+        "budget": {"steps": 4},
+    }
+    assert "gguf_streamed_grpo_sampling_unsupported" not in _recipe_incompat(
+        validate_recipe_compatibility(raw_neutral, host_kind="cuda")
+    )
+
+    # 3. Built-in multi-turn environment env:tool-call refused upfront on streamed GGUF GRPO across all 3 entry points.
+    raw_mt = {
+        "model": "model.gguf",
+        "lora": {"r": 16},
+        "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+        "transform": {"kind": "grpo", "environment": "env:tool-call"},
+        "budget": {"steps": 4},
+    }
+    assert "gguf_streamed_grpo_multiturn_unsupported" in _recipe_incompat(
+        validate_recipe_compatibility(raw_mt, host_kind="cuda")
+    )
+    assert any(
+        f.rule_id == "gguf_streamed_grpo_multiturn_unsupported" and f.blocks_run
+        for f in check_recipe_compatibility(raw_mt, context=CompatContext(hardware=gpu)).findings
+    )
+    blk_mt = validate_block(
+        "train",
+        gguf_traits,
+        options={
+            "method": "grpo",
+            "lora": {"r": 16},
+            "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+            "transform": {"environment": "env:tool-call"},
+        },
+        machine=gpu,
+    )
+    assert any(i.state == "incompatible" and "multi-turn" in i.message for i in blk_mt.issues)
+
+    # 4. soft_prompt_compose canonicalizes cleanly without KeyError on Stage 3 ("merge_adapter").
+    assert _canonicalize_blocks(["soft_prompt_compose", "cartridge"]) == ("cartridge", "soft_prompt_compose")
+
+    # 5. Unsupported-output refusals agree across underscore/hyphen artifact kinds, nested options, raw mapping refs, and export_mode.
+    exp_underscore = validate_export_compatibility(
+        format="lora-gguf", model_traits={"artifact_kind": "cartridge_bundle"}, host_kind="cuda"
+    )
+    assert any(f.code == "cartridge_unsupported_target" and f.state == "incompatible" for f in exp_underscore.findings)
+
+    cart_traits = ModelTraits(source="runs/cspd/cartridge_bundle", artifact_kind="cartridge-bundle")
+    blk_nested = validate_block(
+        "soft_prompt_compose",
+        cart_traits,
+        options={"export": {"format": "lora-gguf"}, "training": {"use_vllm": True}},
+        machine=gpu,
+    )
+    assert any(i.code == "cartridge_unsupported_target" for i in blk_nested.issues)
+    assert any(i.code == "cartridge_vllm_unsupported" for i in blk_nested.issues)
+
+    raw_dict_pipe = {
+        "model": "Qwen/Qwen3-4B",
+        "steps": [
+            {"id": "p1", "kind": "cartridge", "config": {"mode": "rl_expert", "dataset": "a.jsonl"}},
+            {"id": "p2", "kind": "cartridge", "config": {"mode": "rl_expert", "dataset": "b.jsonl"}},
+            {
+                "id": "cmp",
+                "kind": "soft_prompt_compose",
+                "inputs": {
+                    "e1": {"from_step": "p1", "artifact": "cartridge_bundle"},
+                    "e2": {"from_step": "p2", "artifact": "cartridge_bundle"},
+                },
+            },
+            {
+                "id": "exp",
+                "kind": "export",
+                "inputs": {"b": {"from_step": "cmp", "artifact": "cartridge_bundle"}},
+                "config": {"format": "lora-gguf"},
+            },
+        ],
+    }
+    assert "cartridge_unsupported_target" in _incompat_codes(check_compatibility(raw_dict_pipe, hardware=gpu))
+
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_pipe = load_recipe_or_pipeline(repo_root / "recipes/catalog/distill/cspd-compose-qwen3-4b.yaml")
+    with pytest.raises(ActuatorRefusal, match="cartridge|inputs_embeds"):
+        validate_document(compose_pipe, export_mode="lora-gguf")
+
+    # 6. CartridgeSection mode/temperature/insert_position & explicit cartridge_tokens override.
+    assert CartridgeSection(mode="context").temperature == 1.0
+    assert CartridgeSection(mode="rl_expert").temperature == 0.0
+    assert CartridgeSection(mode="rl_expert", temperature=1.0).temperature == 1.0
+    with pytest.raises(ValueError, match="insert_position"):
+        CartridgeSection(mode="context", insert_position="system_start")
+    ts_compat = TransformSection(
+        kind="cartridge",
+        dataset="teacher.jsonl",
+        cartridge_tokens=96,
+        cartridge={"mode": "rl_expert"},
+    )
+    assert ts_compat.cartridge is not None
+    assert ts_compat.cartridge.num_prefix_tokens == 96
+
+    # 7. Config-only cartridge step with teacher_model & temperature=0.0 compiles cleanly without leaking to transform.*
+    cfg_only_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(
+                id="p1",
+                kind="cartridge",
+                config={
+                    "dataset": "example:tiny-sft",
+                    "mode": "rl_expert",
+                    "teacher_model": "Qwen/Qwen3-32B",
+                    "temperature": 0.0,
+                    "steps": 10,
+                },
+            ),
+        ),
+    )
+    compiled = _compile_pipeline_step_recipe(cfg_only_pipe, cfg_only_pipe.steps[0], parent_out=Path("runs/test"))
+    assert compiled.transform.teacher_model is None
+    assert compiled.transform.temperature is None
+    assert compiled.transform.cartridge is not None
+    assert compiled.transform.cartridge.teacher_model == "Qwen/Qwen3-32B"
+    assert compiled.transform.cartridge.temperature == 0.0
+    validate_document(cfg_only_pipe)
+
+    bad_cfg_only_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(
+                id="bad_ctx",
+                kind="cartridge",
+                config={
+                    "dataset": "example:tiny-sft",
+                    "mode": "context",
+                    "context_text": "hello",
+                    "insert_position": "system_start",
+                },
+            ),
+        ),
+    )
+    with pytest.raises((ValueError, ActuatorRefusal), match="insert_position"):
+        validate_document(bad_cfg_only_pipe)
+
+    # 8. cspd-compose-qwen3-4b child steps default to export_mode="bundle" & pass child validate_document.
+    compose_pipe_full = load_recipe_or_pipeline(repo_root / "recipes/catalog/distill/cspd-compose-qwen3-4b.yaml")
+    validate_document(compose_pipe_full)
+    for st in compose_pipe_full.enabled_steps():
+        if st.kind == "cartridge":
+            child = _compile_pipeline_step_recipe(compose_pipe_full, st, parent_out=Path("runs/test"))
+            assert child.export_mode == "bundle"
+            validate_document(child)
+
+    # 9. probe_scores refused upfront on streamed packed-GGUF GRPO across all 3 entry points.
+    raw_ps = {
+        "model": "model.gguf",
+        "lora": {"r": 16},
+        "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "probe_scores": {"every": 5},
+        "budget": {"steps": 10},
+    }
+    assert "gguf_streamed_grpo_probe_scores_unsupported" in _recipe_incompat(
+        validate_recipe_compatibility(raw_ps, host_kind="cuda")
+    )
+    assert any(
+        f.rule_id == "gguf_streamed_grpo_probe_scores_unsupported" and f.blocks_run
+        for f in check_recipe_compatibility(raw_ps, context=CompatContext(hardware=gpu)).findings
+    )
+    assert any(
+        i.code == "gguf_streamed_grpo_probe_scores_unsupported"
+        for i in validate_block(
+            "train",
+            gguf_traits,
+            options={
+                "method": "grpo",
+                "lora": {"r": 16},
+                "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+                "probe_scores": {"every": 5},
+            },
+            machine=gpu,
+        ).issues
+    )
+
+    # 10. Quoted non-neutral & invalid sampling controls refused on streamed packed-GGUF GRPO.
+    for bad_q in ({"top_p": "0.9"}, {"top_k": "50"}, {"min_p": "0.05"}, {"repetition_penalty": "1.1"}, {"top_p": "bogus"}):
+        raw_qs = {
+            "model": "model.gguf",
+            "lora": {"r": 16},
+            "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+            "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+            "trainer_args": bad_q,
+            "budget": {"steps": 4},
+        }
+        assert "gguf_streamed_grpo_sampling_unsupported" in _recipe_incompat(
+            validate_recipe_compatibility(raw_qs, host_kind="cuda")
+        )
+    raw_q_neutral = {
+        "model": "model.gguf",
+        "lora": {"r": 16},
+        "training": {"use_vllm": False, "offload_layers": "auto", "gradient_checkpointing": True},
+        "transform": {"kind": "grpo", "dataset": "prompts.jsonl", "reward": "env:math-verify"},
+        "trainer_args": {"top_p": "1.0", "top_k": "0", "min_p": "0.0", "repetition_penalty": "1.0"},
+        "budget": {"steps": 4},
+    }
+    assert "gguf_streamed_grpo_sampling_unsupported" not in _recipe_incompat(
+        validate_recipe_compatibility(raw_q_neutral, host_kind="cuda")
+    )
+
+    # 11. SDK export_mode forwarded on PipelineRecipe; torchao & masked merged refused everywhere.
+    import actuator
+    from actuator.recipes.pipeline import run_pipeline
+
+    with pytest.raises(ActuatorRefusal, match="cartridge|inputs_embeds"):
+        actuator.run(compose_pipe_full, export_mode="lora-gguf", dry_run=True)
+    with pytest.raises(ActuatorRefusal, match="cartridge|inputs_embeds"):
+        run_pipeline(compose_pipe_full, export_mode="torchao", dry_run=True)
+
+    # Nested export.format: bundle MUST NOT mask explicit export_mode: merged!
+    masked_doc = {
+        "model": "Qwen/Qwen3-4B",
+        "transform": {"kind": "cartridge", "dataset": "teacher.jsonl", "cartridge": {"mode": "rl_expert"}},
+        "export": {"format": "bundle"},
+        "export_mode": "merged",
+        "budget": {"steps": 10},
+    }
+    with pytest.raises(ValueError, match="merged"):
+        ApplianceRecipe.model_validate(masked_doc)
+    assert "cartridge_unsupported_target" in _recipe_incompat(
+        validate_recipe_compatibility(masked_doc, host_kind="cuda")
+    )
+    assert any(
+        f.rule_id == "cartridge_unsupported_target" and f.blocks_run
+        for f in check_recipe_compatibility(masked_doc, context=CompatContext(hardware=gpu)).findings
+    )
+    assert "cartridge_unsupported_target" in _recipe_incompat(
+        validate_export_compatibility(format="torchao", model_traits={"artifact_kind": "cartridge_bundle"}, host_kind="cuda")
+    )
+
+    # 12. validate_block canonicalizes underscore vs hyphen cartridge_bundle spelling cleanly.
+    blk_under = validate_block(
+        "soft_prompt_compose",
+        ModelTraits(source="runs/cspd/cartridge_bundle", artifact_kind="cartridge_bundle"),
+        machine=gpu,
+    )
+    assert blk_under.state == "compatible"
+
+    # 13. Invalid soft_prompt_compose inputs (0 inputs, 1 input w/ 2 prior cartridges, disabled ref) fail upfront!
+    for bad_cmp_pipe in (
+        PipelineRecipe(
+            model="Qwen/Qwen3-4B",
+            steps=(StepSpec(id="cmp", kind="soft_prompt_compose"),),
+        ),
+        PipelineRecipe(
+            model="Qwen/Qwen3-4B",
+            steps=(
+                StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+                StepSpec(id="p2", kind="cartridge", config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+                StepSpec(
+                    id="cmp",
+                    kind="soft_prompt_compose",
+                    inputs={"e1": StageArtifactRef(from_step="p1", artifact="cartridge_bundle")},
+                ),
+            ),
+        ),
+        PipelineRecipe(
+            model="Qwen/Qwen3-4B",
+            steps=(
+                StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+                StepSpec(id="p2", kind="cartridge", enabled=False, config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+                StepSpec(
+                    id="cmp",
+                    kind="soft_prompt_compose",
+                    inputs={
+                        "e1": StageArtifactRef(from_step="p1", artifact="cartridge_bundle"),
+                        "e2": StageArtifactRef(from_step="p2", artifact="cartridge_bundle"),
+                    },
+                ),
+            ),
+        ),
+    ):
+        rep_bad_cmp = check_compatibility(bad_cmp_pipe, hardware=gpu)
+        assert not rep_bad_cmp.ok
+        assert _incompat_codes(rep_bad_cmp) & {
+            "soft_prompt_compose_too_few_bundles",
+            "soft_prompt_compose_invalid_input",
+        }
+
+
+def test_w1b_r3_soft_prompt_compose_preflight_validates_producers_and_literal_bundles(
+    tmp_path: Path,
+) -> None:
+    """Refuse non-cartridge producers and missing/invalid literal bundle paths upfront in soft_prompt_compose preflight."""
+    import json
+
+    import numpy as np
+    import safetensors.numpy as st_np
+
+    from actuator.adapters.specialist.cartridge import (
+        CARTRIDGE_CONFIG_FILENAME,
+        CARTRIDGE_KIND,
+        CARTRIDGE_SUPPORTED_OUTPUTS,
+        CARTRIDGE_WEIGHTS_FILENAME,
+        compute_base_model_arch_fingerprint,
+        compute_base_model_fingerprint,
+        compute_tokenizer_fingerprint,
+        write_cartridge_bundle_manifest,
+    )
+
+    gpu = Machine("cuda", (24.0,), ("RTX-3090",), (24.0,))
+
+    # 1. Preceding enabled SFT step does NOT produce cartridge_bundle -> MUST be refused upfront!
+    sft_producer_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(id="train_sft", kind="sft", config={"dataset": "a.jsonl"}),
+            StepSpec(id="p2", kind="cartridge", config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+            StepSpec(
+                id="cmp",
+                kind="soft_prompt_compose",
+                inputs={
+                    "e1": StageArtifactRef(from_step="train_sft", artifact="cartridge_bundle"),
+                    "e2": StageArtifactRef(from_step="p2", artifact="cartridge_bundle"),
+                },
+            ),
+        ),
+    )
+    rep_sft = check_compatibility(sft_producer_pipe, hardware=gpu)
+    assert not rep_sft.ok
+    assert "soft_prompt_compose_invalid_input" in _incompat_codes(rep_sft)
+
+    # 2. Requesting non-cartridge artifact from a cartridge step -> refused upfront!
+    wrong_art_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+            StepSpec(id="p2", kind="cartridge", config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+            StepSpec(
+                id="cmp",
+                kind="soft_prompt_compose",
+                inputs={
+                    "e1": StageArtifactRef(from_step="p1", artifact="adapter"),
+                    "e2": StageArtifactRef(from_step="p2", artifact="cartridge_bundle"),
+                },
+            ),
+        ),
+    )
+    rep_art = check_compatibility(wrong_art_pipe, hardware=gpu)
+    assert not rep_art.ok
+    assert "soft_prompt_compose_invalid_input" in _incompat_codes(rep_art)
+
+    # 3. Nonexistent literal paths in inputs or config.bundles -> refused upfront!
+    missing_path = str(tmp_path / "does_not_exist_bundle")
+    non_bundle_dir = tmp_path / "empty_dir"
+    non_bundle_dir.mkdir()
+    for bad_lit_pipe in (
+        PipelineRecipe(
+            model="Qwen/Qwen3-4B",
+            steps=(
+                StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+                StepSpec(
+                    id="cmp",
+                    kind="soft_prompt_compose",
+                    inputs={
+                        "e1": StageArtifactRef(from_step="p1", artifact="cartridge_bundle"),
+                        "e2": missing_path,
+                    },
+                ),
+            ),
+        ),
+        PipelineRecipe(
+            model="Qwen/Qwen3-4B",
+            steps=(
+                StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+                StepSpec(
+                    id="cmp",
+                    kind="soft_prompt_compose",
+                    inputs={"e1": StageArtifactRef(from_step="p1", artifact="cartridge_bundle")},
+                    config={"bundles": [str(non_bundle_dir)]},
+                ),
+            ),
+        ),
+    ):
+        rep_lit = check_compatibility(bad_lit_pipe, hardware=gpu)
+        assert not rep_lit.ok
+        assert "soft_prompt_compose_invalid_input" in _incompat_codes(rep_lit)
+
+    # 4. Real verified literal cartridge bundle + cartridge step -> passes cleanly!
+    valid_b = tmp_path / "valid_bundle"
+    valid_b.mkdir()
+    m_cfg = {"model_type": "qwen3", "hidden_size": 16, "num_hidden_layers": 2, "num_attention_heads": 4, "max_position_embeddings": 2048}
+    tok_fp = compute_tokenizer_fingerprint({"vocab_size": 100, "eos_token_id": 2, "bos_token_id": 1})
+    bm_fp = compute_base_model_fingerprint(m_cfg, tokenizer_fingerprint=tok_fp, base_model_revision="rev-1")
+    st_np.save_file({"prefix_embeddings": np.zeros((8, 16), dtype=np.float32)}, str(valid_b / CARTRIDGE_WEIGHTS_FILENAME))
+    (valid_b / CARTRIDGE_CONFIG_FILENAME).write_text(
+        json.dumps(
+            {
+                "format": "cartridge_bundle",
+                "format_version": 1,
+                "cartridge_kind": CARTRIDGE_KIND,
+                "mode": "rl_expert",
+                "insert_position": "system_start",
+                "base_model": "Qwen/Qwen3-4B",
+                "base_model_revision": "rev-1",
+                "tokenizer_fingerprint": tok_fp,
+                "base_model_arch_fingerprint": compute_base_model_arch_fingerprint(m_cfg),
+                "base_model_fingerprint": bm_fp,
+                "num_prefix_tokens": 8,
+                "hidden_size": 16,
+                "max_position_embeddings": 2048,
+                "weights_file": CARTRIDGE_WEIGHTS_FILENAME,
+                "supported_outputs": list(CARTRIDGE_SUPPORTED_OUTPUTS),
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_cartridge_bundle_manifest(
+        valid_b,
+        eval_report_filename=None,
+        split_manifest_sha256="a" * 64,
+        base_model="Qwen/Qwen3-4B",
+        base_model_revision="rev-1",
+        tokenizer_fingerprint=tok_fp,
+        base_model_fingerprint=bm_fp,
+    )
+    ok_lit_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+            StepSpec(
+                id="cmp",
+                kind="soft_prompt_compose",
+                inputs={"e1": StageArtifactRef(from_step="p1", artifact="cartridge_bundle")},
+                config={"bundles": [str(valid_b)]},
+            ),
+        ),
+    )
+    assert check_compatibility(ok_lit_pipe, hardware=gpu).ok
+
+    # 5. Step labeled kind="cartridge" whose inline recipe overrides transform.kind="sft"
+    #    does NOT produce a cartridge_bundle -> MUST be refused upfront!
+    disguised_sft_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(
+                id="fake_cart",
+                kind="cartridge",
+                recipe={"transform": {"kind": "sft", "dataset": "a.jsonl"}, "budget": {"steps": 4}},
+            ),
+            StepSpec(id="p2", kind="cartridge", config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+            StepSpec(
+                id="cmp",
+                kind="soft_prompt_compose",
+                inputs={
+                    "e1": StageArtifactRef(from_step="fake_cart", artifact="cartridge_bundle"),
+                    "e2": StageArtifactRef(from_step="p2", artifact="cartridge_bundle"),
+                },
+            ),
+        ),
+    )
+    rep_disguised = check_compatibility(disguised_sft_pipe, hardware=gpu)
+    assert not rep_disguised.ok
+    assert "soft_prompt_compose_invalid_input" in _incompat_codes(rep_disguised)
+
+    # 6. Shared parse_step_input_ref parses "$step.cartridge_bundle" & "$step" consistently!
+    dollar_ok_pipe = PipelineRecipe(
+        model="Qwen/Qwen3-4B",
+        steps=(
+            StepSpec(id="p1", kind="cartridge", config={"mode": "rl_expert", "dataset": "a.jsonl"}),
+            StepSpec(id="p2", kind="cartridge", config={"mode": "rl_expert", "dataset": "b.jsonl"}),
+            StepSpec(
+                id="cmp",
+                kind="soft_prompt_compose",
+                inputs={"e1": "$p1.cartridge_bundle", "e2": "$p2"},
+            ),
+        ),
+    )
+    assert check_compatibility(dollar_ok_pipe, hardware=gpu).ok
+

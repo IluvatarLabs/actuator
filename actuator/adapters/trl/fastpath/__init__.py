@@ -46,6 +46,7 @@ package imports on a machine with no CUDA, triton or bitsandbytes.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,18 @@ if (_HERE / "ste_qat.py").is_file():
             "convert_ste_qat",
             "prepare_ste_qat",
             "toggle_ste_qat",
+        )
+    )
+if (_HERE / "actgra.py").is_file():
+    __all__.extend(
+        (
+            "ActGRAConfig",
+            "ActGRAOptimizer",
+            "RoundingRemainder",
+            "make_actgra_trainer_class",
+            "prepare_actgra_model",
+            "uninstall_actgra",
+            "unwrap_actgra_optimizer",
         )
     )
 __all__.sort()
@@ -258,6 +271,13 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         return "disabled while GRAFT gradient routing wraps MLPs with split-moment backward"
     if part == "compile_layers" and _is_streamed(recipe, model):
         return "disabled while training.offload_layers streams decoder layers across memory tiers"
+    from actuator.adapters.trl.vllm_placement import is_sequential_vllm
+
+    if part == "compile_layers" and is_sequential_vllm(
+        getattr(getattr(recipe, "trainer_settings", None), "vllm_mode", None),
+        use_vllm=getattr(getattr(recipe, "trainer_settings", None), "use_vllm", False),
+    ):
+        return "disabled while training.vllm_mode: sequential offloads policy weights between CPU and GPU"
     if part == "fused_lora" and _is_packed_gguf(recipe, model):
         return "disabled on packed GGUF base linears (ActuatorGGUFLinear runs Triton packed kernels)"
     if part == "fused_nf4" and _is_packed_gguf(recipe, model):
@@ -267,6 +287,19 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
     ):
         return "disabled while training.moe_chunk_size chunked MoE MLP is active"
     settings = getattr(recipe, "trainer_settings", None)
+    if part == "compile_layers" and settings is not None and bool(
+        getattr(settings, "cpu_offload_activations", False)
+    ):
+        return (
+            "disabled while training.cpu_offload_activations is active "
+            "(saved_tensors_hooks does not trace cleanly under torch.compile)"
+        )
+    if settings is not None and part in ("fused_lora", "compile_layers", "fused_nf4"):
+        from actuator.recipes.optimizers import get_custom_optimizer
+
+        custom_opt = get_custom_optimizer(getattr(settings, "optim", None))
+        if custom_opt is not None and custom_opt.uses_linear_hooks:
+            return f"disabled for custom linear-hook optimizer ({custom_opt.name})"
     # ``fused_loss`` stays active under QAT / FP8 training because ``_qat_prepare``,
     # ``prepare_ste_qat``, ``_fp8_training_prepare``, and ``quantize.torchao`` all keep
     # the output head (``lm_head`` / ``get_output_embeddings()``) in 16 bits.
@@ -547,10 +580,33 @@ def _checkpoint_skip_context(trainer: Any, recipe: Any) -> dict[str, Any]:
 
     settings = getattr(recipe, "trainer_settings", None)
     args = getattr(trainer, "args", None)
+    qat_scheme = getattr(settings, "qat_scheme", None)
+    qat_warmup_steps = int(getattr(settings, "qat_warmup_steps", 0) or 0)
+    if qat_scheme and qat_warmup_steps > 0:
+        skip_setting = 0
     use_vllm = bool(getattr(settings, "use_vllm", False) or getattr(args, "use_vllm", False))
     vllm_mode = getattr(settings, "vllm_mode", None) or getattr(args, "vllm_mode", None)
-    vllm_colocate = (vllm_mode == "colocate") or (
-        use_vllm and vllm_mode not in ("server", "async")
+    raw_sharing = getattr(settings, "vllm_weight_sharing", None)
+    sharing_active = (
+        raw_sharing is not None
+        and raw_sharing is not False
+        and str(raw_sharing).strip().lower() not in ("", "none", "false", "off")
+    )
+    shared_handle_active = False
+    model = getattr(trainer, "model", None)
+    if model is not None:
+        try:
+            from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
+
+            shared_handle_active = get_shared_vllm_handle(model) is not None
+        except Exception:  # noqa: BLE001
+            shared_handle_active = False
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+
+    vllm_colocate = (
+        is_colocated_vllm(use_vllm, vllm_mode)
+        or sharing_active
+        or shared_handle_active
     )
     max_seq_len = (
         getattr(settings, "max_length", None)
@@ -565,8 +621,190 @@ def _checkpoint_skip_context(trainer: Any, recipe: Any) -> dict[str, Any]:
     }
 
 
+def _planned_microbatches(trainer: Any) -> int | None:
+    """Estimate planned training micro-batches for cold-compile break-even checks, or ``None``
+    when the training length cannot be determined upfront."""
+    args = getattr(trainer, "args", None)
+    if args is None:
+        return None
+    grad_accum = max(1, int(getattr(args, "gradient_accumulation_steps", 1) or 1))
+    max_steps = getattr(args, "max_steps", None)
+    if isinstance(max_steps, int) and max_steps > 0:
+        return max_steps * grad_accum
+    dataset = getattr(trainer, "train_dataset", None)
+    epochs = getattr(args, "num_train_epochs", None)
+    if dataset is None or epochs is None or float(epochs) <= 0:
+        return None
+    try:
+        num_rows = len(dataset)
+    except TypeError:
+        return None
+    if num_rows <= 0:
+        return None
+    per_dev_bs = max(1, int(getattr(args, "per_device_train_batch_size", 1) or 1))
+    world_size = max(
+        1,
+        int(getattr(getattr(trainer, "accelerator", None), "num_processes", 1) or 1),
+    )
+    global_micro = per_dev_bs * world_size
+    micro_per_epoch = math.ceil(num_rows / global_micro)
+    return max(1, int(math.ceil(micro_per_epoch * float(epochs))))
+
+
+def _install_checkpoint(trainer: Any, recipe: Any) -> dict[str, Any]:
+    """Install Actuator's host-offloaded activation checkpointing and adaptive ``checkpoint_skip``
+    planner independently of ``compile_layers`` so OOM protection and replay skipping stay active
+    even when layer compilation is disabled or skipped."""
+    from actuator.adapters.trl.appliance import launch_engine
+
+    model = trainer.model
+    sharded = launch_engine()
+    if sharded is not None:
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": (
+                f"not installed under {sharded}: reentrant offloaded checkpointing conflicts "
+                f"with sharded launches"
+            ),
+        }
+    if _is_streamed(recipe, model):
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "disabled while training.offload_layers owns layer streaming checkpointing",
+        }
+    if _uses_agem_projection(recipe):
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "disabled while A-GEM gradient conflict projection runs two backward passes",
+        }
+    if _uses_graft_routing(recipe):
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "disabled while GRAFT gradient routing wraps MLPs with split-moment backward",
+        }
+    settings = getattr(recipe, "trainer_settings", None)
+    if settings is not None:
+        from actuator.recipes.optimizers import get_custom_optimizer
+
+        custom_opt = get_custom_optimizer(getattr(settings, "optim", None))
+        if custom_opt is not None and custom_opt.uses_linear_hooks:
+            return {
+                "active": False,
+                "modules": 0,
+                "why_not": f"disabled for custom linear-hook optimizer ({custom_opt.name})",
+            }
+    args = getattr(trainer, "args", None)
+    if args is not None and not bool(getattr(args, "gradient_checkpointing", True)):
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "gradient checkpointing is off",
+        }
+
+    from actuator.adapters.trl.fastpath import checkpoint
+    from actuator.adapters.trl.fastpath import compile as compiling
+
+    gc_kwargs = getattr(args, "gradient_checkpointing_kwargs", None) if args is not None else None
+    cpu_offload_on = bool(settings is not None and getattr(settings, "cpu_offload_activations", False))
+    if cpu_offload_on or (
+        isinstance(gc_kwargs, dict)
+        and ((checkpoint._TORCH_ONLY & set(gc_kwargs)) or gc_kwargs.get("use_reentrant") is False)
+    ):
+        prior_layers = [
+            layer for layer_list in compiling._find_layer_lists(model) for layer in layer_list
+        ]
+        if prior_layers:
+            checkpoint.unregister(prior_layers)
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": (
+                "disabled while training.cpu_offload_activations owns non-reentrant activation offload"
+                if cpu_offload_on
+                else "non-reentrant gradient_checkpointing_kwargs are active"
+            ),
+        }
+
+    layer_lists = compiling._find_layer_lists(model)
+    seen: set[int] = set()
+    layers: list[Any] = []
+    for layer_list in layer_lists:
+        for layer in layer_list:
+            if id(layer) not in seen:
+                seen.add(id(layer))
+                layers.append(layer)
+    if not layers:
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "no decoder layer stack was found for offloaded checkpointing",
+        }
+    first_param = next(layers[0].parameters(), None)
+    if first_param is None or first_param.device.type != "cuda":
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "the model is not on a CUDA device",
+        }
+    if checkpoint.uses_kv_sharing(model) or checkpoint.uses_kv_sharing(layers):
+        return {
+            "active": False,
+            "modules": 0,
+            "why_not": "cross-layer KV sharing",
+            "checkpoint_skip": {
+                "kept_layers": 0,
+                "total_layers": len(layers),
+                "skipped_replays": 0,
+                "budget_mib": 0.0,
+                "why_off": "cross-layer KV sharing",
+                "mode": "off",
+                "dynamic_fallbacks": 0,
+            },
+        }
+
+    skip_ctx = _checkpoint_skip_context(trainer, recipe)
+    trainer.actuator_checkpoint_counts = dict(checkpoint.counts())
+    planner = checkpoint.register(
+        layers,
+        model=model,
+        skip_layers=skip_ctx["checkpoint_skip_layers"],
+        world_size=skip_ctx["world_size"],
+        vllm_colocate=skip_ctx["vllm_colocate"],
+        max_seq_len=skip_ctx["max_seq_len"],
+    )
+    checkpoint.install(layers, model=model)
+    live_skip = (
+        planner.live_summary()
+        if planner is not None
+        else {
+            "kept_layers": 0,
+            "total_layers": len(layers),
+            "skipped_replays": 0,
+            "budget_mib": 0.0,
+            "why_off": "cross-layer KV sharing",
+            "mode": "off",
+            "dynamic_fallbacks": 0,
+        }
+    )
+    return {
+        "active": True,
+        "modules": len(layers),
+        "why_not": None,
+        "checkpoint_skip": live_skip,
+    }
+
+
 def _install_part(
-    part: str, trainer: Any, reports: dict[str, dict[str, Any]], recipe: Any = None
+    part: str,
+    trainer: Any,
+    reports: dict[str, dict[str, Any]],
+    recipe: Any = None,
+    *,
+    checkpoint_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One part's own ``install`` on the trainer's model (the PEFT model once TRL has applied the
     adapter, or the base model of a full-weight run), or on the trainer for ``lean_step`` and
@@ -613,7 +851,15 @@ def _install_part(
                 "why_not": "fast_qsa module is not present in this installation",
             }
 
-        return qwen4_qsa.patch_qwen4_qsa_fastpath(model)
+        engine_args = getattr(recipe, "engine_args", None) or {}
+        raw_chunk = engine_args.get("qsa_attn_q_chunk", "auto")
+        if raw_chunk is False or raw_chunk == 0 or raw_chunk is None:
+            eff_attn_q_chunk: Any = None
+        elif isinstance(raw_chunk, str) and raw_chunk.strip().lower() == "auto":
+            eff_attn_q_chunk = "auto"
+        else:
+            eff_attn_q_chunk = int(raw_chunk)
+        return qwen4_qsa.patch_qwen4_qsa_fastpath(model, attn_q_chunk=eff_attn_q_chunk)
     if part == "fused_norm":
         from actuator.adapters.trl.fastpath import norm
 
@@ -628,13 +874,28 @@ def _install_part(
         from actuator.adapters.trl.fastpath import compile as compiling
 
         attending = reports["fast_attention"]
-        skip_ctx = _checkpoint_skip_context(trainer, recipe)
+        live_skip = (
+            checkpoint_report.get("checkpoint_skip")
+            if isinstance(checkpoint_report, dict)
+            else None
+        )
+        compile_context = {
+            "fused_lora": bool(reports.get("fused_lora", {}).get("active")),
+            "fused_nf4": bool(reports.get("fused_nf4", {}).get("active")),
+            "fast_attention": bool(attending.get("active")),
+            "fused_norm": bool(reports.get("fused_norm", {}).get("active")),
+        }
+        engine_args = getattr(recipe, "engine_args", None) or {}
+        force_compile = engine_args.get("compile_layers") is True
         return compiling.install(
             model,
             packed_rows=bool(getattr(trainer.data_collator, "padding_free", False)),
             packed_lengths=attending["active"] and attending.get("varlen_why_not") is None,
             liger_rotary=_liger_rotary(trainer) and not _preference(trainer),
-            **skip_ctx,
+            checkpoint_skip=live_skip,
+            compile_context=compile_context,
+            planned_microbatches=_planned_microbatches(trainer),
+            force_compile=force_compile,
         )
     if part == "fused_loss":
         from actuator.adapters.trl.fastpath import loss
@@ -669,7 +930,8 @@ def _checked(part: str, report: Any) -> dict[str, Any]:
 def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
     """Install the fast path on ``trainer`` (built by the method's TRL trainer for ``recipe`` on the
     actuator engine) and return each part's report, which is also stamped on the trainer as
-    ``actuator_fast_path``, keyed in ``FAST_PATH_PARTS``' order, for the receipt
+    ``actuator_fast_path``, keyed in ``FAST_PATH_PARTS``' order (plus ``"checkpoint"`` for
+    decoupled host-offloaded activation checkpointing), for the receipt
     (``readback.read_back``). The parts are installed in :data:`_ORDER`; one that is switched off,
     or that cannot be installed here (:func:`_why_not`), reports why and is not called.
 
@@ -719,7 +981,10 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
             f"the fast path installs {_ORDER} and the recipe's switches are {FAST_PATH_PARTS}"
         )
     reports: dict[str, dict[str, Any]] = {}
+    ckpt_report: dict[str, Any] | None = None
     for part in _ORDER:
+        if part == "compile_layers" and ckpt_report is None:
+            ckpt_report = _checked("checkpoint", _install_checkpoint(trainer, recipe))
         why_not = _why_not(recipe, part, model=trainer.model)
         if why_not is not None:
             reports[part] = {"active": False, "modules": 0, "why_not": why_not}
@@ -736,11 +1001,12 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
             from actuator.adapters.trl.fastpath import nf4
 
             trainer.actuator_nf4_counts = dict(nf4.counts())
-        elif part == "compile_layers":
-            from actuator.adapters.trl.fastpath import checkpoint
-
-            trainer.actuator_checkpoint_counts = dict(checkpoint.counts())
-        reports[part] = _checked(part, _install_part(part, trainer, reports, recipe))
+        reports[part] = _checked(
+            part,
+            _install_part(part, trainer, reports, recipe, checkpoint_report=ckpt_report),
+        )
+    if ckpt_report is None:
+        ckpt_report = _checked("checkpoint", _install_checkpoint(trainer, recipe))
     off = {}
     if reports["fused_lora"].get("mlp", 0) > 0:
         from actuator.adapters.trl.fastpath import lora
@@ -762,7 +1028,10 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
 
         trainer.actuator_liger_kernel_config = {**kernels, **off}
         apply_liger_kernel(trainer.model, dict(trainer.actuator_liger_kernel_config))
-    trainer.actuator_fast_path = {part: reports[part] for part in FAST_PATH_PARTS}
+    trainer.actuator_fast_path = {
+        **{part: reports[part] for part in FAST_PATH_PARTS},
+        "checkpoint": ckpt_report,
+    }
     return trainer.actuator_fast_path
 
 
@@ -801,4 +1070,16 @@ def __getattr__(name: str) -> Any:
         from actuator.adapters.trl.fastpath import ste_qat
 
         return getattr(ste_qat, name)
+    if name in (
+        "ActGRAConfig",
+        "ActGRAOptimizer",
+        "RoundingRemainder",
+        "make_actgra_trainer_class",
+        "prepare_actgra_model",
+        "uninstall_actgra",
+        "unwrap_actgra_optimizer",
+    ):
+        from actuator.adapters.trl.fastpath import actgra
+
+        return getattr(actgra, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

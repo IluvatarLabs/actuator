@@ -147,9 +147,13 @@ def render_plan(
     export_mode = getattr(recipe, "export_mode", "adapter")
     settings = getattr(recipe, "trainer_settings", None)
     engine = getattr(settings, "engine", None)
+    from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+
     vllm_serves = (
-        bool(getattr(settings, "use_vllm", False))
-        and getattr(settings, "vllm_mode", None) in ("server", "async")
+        is_dedicated_vllm_server(
+            getattr(settings, "vllm_mode", None),
+            use_vllm=getattr(settings, "use_vllm", False),
+        )
         and (
             kind == "grpo"
             or (kind == "distill" and bool(getattr(settings, "distill_on_policy", False)))

@@ -66,6 +66,7 @@ from actuator.actuators.export import (
     export_backend_native,
     export_harness_bundle,
     export_harness_patch,
+    export_kernel_kit,
     export_lora_gguf,
 )
 from actuator.actuators.quantize import (
@@ -169,6 +170,15 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
             "verifiers manifest, verdict, and SHA-256 bundle_manifest.json"
         ),
     )
+    form.add_argument(
+        "--kernel-kit",
+        dest="kernel_kit",
+        action="store_true",
+        help=(
+            "a self-contained GPU kernel serving-kit (<out>/serving-kit/) with verified kernels, "
+            "modes.json, vLLM custom-op plugin, preflight launcher, and SHA-256 manifest.json"
+        ),
+    )
     parser.add_argument(
         "--lora-dtype",
         default=None,
@@ -194,6 +204,16 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "with --bundle or --harness-patch: ACL scope tag "
             "(public, org, tenant:<id>, or group:<id>)"
+        ),
+    )
+    parser.add_argument(
+        "--parity-receipt",
+        dest="parity_receipt",
+        default=None,
+        metavar="PATH",
+        help=(
+            "with --kernel-kit: JSON file declaring measured full-model prompt parity "
+            "(token_identical or within_dtype_tol with num_prompts >= 1)"
         ),
     )
     parser.add_argument(
@@ -944,11 +964,153 @@ def export(args: Any) -> int:
         return _export(args)
 
 
+def _export_kernel_kit_cli(args: Any, candidate: Path) -> int:
+    """Export a SHA-256 verified GPU kernel ``serving-kit/`` into ``<out>/serving-kit/``."""
+    out = Path(args.out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ActuatorRefusal(
+            f"--out {out} already exists and is not an empty directory; export writes a "
+            f"new one and never replaces an artifact. Pass a new --out."
+        )
+    if not candidate.is_dir():
+        raise ActuatorRefusal(
+            f"--kernel-kit requires a kernel-opt run directory or serving-kit directory, "
+            f"and {candidate} does not exist. Nothing was exported."
+        )
+
+    # Support either a direct serving-kit directory or a run directory containing kernel_opt_result.json.
+    src_kit = candidate / "serving-kit" if (candidate / "serving-kit" / "manifest.json").is_file() else candidate
+    meta_doc: dict[str, Any] | None = None
+    kernels: dict[str, str] = {}
+
+    if (src_kit / "manifest.json").is_file() and (src_kit / "receipt.json").is_file():
+        from actuator.kernels.serving_kit import verify_serving_kit
+
+        ok, problems = verify_serving_kit(src_kit)
+        if not ok:
+            raise ActuatorRefusal(
+                f"Source serving-kit {src_kit} failed SHA-256 verification: {'; '.join(problems)}. "
+                "Nothing was exported."
+            )
+        meta_doc = _read_json_mapping(src_kit / "receipt.json") or {}
+        modes_doc = _read_json_mapping(src_kit / "modes.json") or {}
+        meta_doc["modes"] = modes_doc.get("modes")
+        kernels_dir = src_kit / "kernels"
+        if kernels_dir.is_dir():
+            for py_file in sorted(kernels_dir.glob("*.py")):
+                if py_file.name in ("__init__.py", "registry.py"):
+                    continue
+                kernels[py_file.stem] = py_file.read_text(encoding="utf-8")
+    elif (candidate / "kernel_opt_result.json").is_file():
+        meta_doc = _read_json_mapping(candidate / "kernel_opt_result.json") or {}
+        kernels_dir = candidate / "kernels"
+        if kernels_dir.is_dir():
+            for py_file in sorted(kernels_dir.glob("*.py")):
+                if py_file.name in ("__init__.py", "registry.py"):
+                    continue
+                kernels[py_file.stem] = py_file.read_text(encoding="utf-8")
+        if not kernels and isinstance(meta_doc.get("kernels"), dict):
+            kernels = {str(k): str(v) for k, v in meta_doc["kernels"].items()}
+
+    if meta_doc is None or not kernels:
+        raise ActuatorRefusal(
+            f"--kernel-kit requires a verified kernel-opt run (kernel_opt_result.json + kernels/) "
+            f"or serving-kit/ directory under {candidate}. Nothing was exported."
+        )
+
+    import hashlib
+
+    receipts = meta_doc.get("verification_receipts") or []
+    if not isinstance(receipts, list) or not receipts:
+        raise ActuatorRefusal(
+            f"--kernel-kit source {candidate} has no parent-graded verification receipts. "
+            "Nothing was exported."
+        )
+    passing_by_sha: dict[str, dict[str, Any]] = {}
+    for idx, rec in enumerate(receipts):
+        if not isinstance(rec, dict) or rec.get("status") != "PASS" or not rec.get("correct"):
+            raise ActuatorRefusal(
+                f"--kernel-kit source {candidate} contains a non-PASS verification receipt at index {idx}. "
+                "Nothing was exported."
+            )
+        r_sha = str(rec.get("kernel_sha256") or "").strip().lower()
+        if len(r_sha) != 64 or any(ch not in "0123456789abcdef" for ch in r_sha):
+            raise ActuatorRefusal(
+                f"--kernel-kit source {candidate} receipt[{idx}] is missing a valid kernel_sha256 binding. "
+                "Nothing was exported."
+            )
+        passing_by_sha[r_sha] = rec
+
+    for k_name, k_src in sorted(kernels.items()):
+        k_sha = hashlib.sha256(k_src.encode("utf-8")).hexdigest()
+        if k_sha not in passing_by_sha:
+            raise ActuatorRefusal(
+                f"--kernel-kit kernel {k_name!r} (sha256={k_sha[:16]}...) has no matching passing "
+                f"verification receipt in {candidate}. Nothing was exported."
+            )
+
+    parity = meta_doc.get("parity")
+    parity_receipt_arg = getattr(args, "parity_receipt", None)
+    if parity_receipt_arg:
+        p_path = Path(str(parity_receipt_arg)).expanduser()
+        loaded_parity = _read_json_mapping(p_path)
+        if not isinstance(loaded_parity, dict):
+            raise ActuatorRefusal(
+                f"Could not read parity receipt JSON from {p_path}. Nothing was exported."
+            )
+        if "mode" not in loaded_parity and isinstance(loaded_parity.get("parity"), dict):
+            loaded_parity = dict(loaded_parity["parity"])
+        if isinstance(parity, dict) and parity.get("mode") != "unverified":
+            merged_parity = dict(parity)
+            merged_parity.update(loaded_parity)
+            parity = merged_parity
+        else:
+            parity = loaded_parity
+
+    if not isinstance(parity, dict) or parity.get("mode") == "unverified":
+        raise ActuatorRefusal(
+            f"--kernel-kit source {candidate} is missing a measured parity declaration "
+            "(token_identical or within_dtype_tol with num_prompts >= 1; pass --parity-receipt). "
+            "Nothing was exported."
+        )
+
+    try:
+        artifact = export_kernel_kit(
+            out,
+            model_id=str(meta_doc.get("model_id") or "unknown-model"),
+            gpu_arch=str(meta_doc.get("gpu_arch") or "sm_90"),
+            kernels=kernels,
+            verification_receipts=receipts,
+            parity=parity,
+            optimization_class=str(meta_doc.get("optimization_class") or "parity_preserving"),
+            quality_gate_receipt=meta_doc.get("quality_gate_receipt"),
+            modes=meta_doc.get("modes"),
+            roofline=meta_doc.get("roofline"),
+        )
+    except ExportRefused as exc:
+        raise ActuatorRefusal(f"{exc}. Nothing was exported.") from exc
+
+    then = f"python3 {Path(artifact.path) / 'vllm' / 'launch.py'} --model {artifact.metadata.get('model_id')} --dry-run"
+    if args.verbose:
+        print(f"  wrote {artifact.path}")
+        print(f"    {artifact.format}, {len(artifact.files)} files, {artifact.digest}")
+        print(f"    manifest: {Path(artifact.path) / 'manifest.json'}")
+        print(f"  next: {then}")
+    else:
+        for line in [
+            *labelled("Saved", [f"{artifact.path} (your verified GPU kernel serving-kit)"]),
+            *labelled("Next", [then]),
+        ]:
+            print(line)
+    return 0
+
+
 def _export(args: Any) -> int:
     from actuator.actuators import quantize
 
     want_bundle = bool(getattr(args, "bundle", False))
     want_patch = bool(getattr(args, "harness_patch", False))
+    want_kernel_kit = bool(getattr(args, "kernel_kit", False))
     acl_scope = getattr(args, "acl_scope", None)
     raw_artifact = str(args.artifact)
     target_vram = getattr(args, "target_vram", None)
@@ -1119,6 +1281,8 @@ def _export(args: Any) -> int:
             candidate,
             format_name="harness_patch" if want_patch else "bundle",
         )
+    if want_kernel_kit:
+        return _export_kernel_kit_cli(args, candidate)
 
     if args.ollama:
         quantize.refuse_without_ollama()

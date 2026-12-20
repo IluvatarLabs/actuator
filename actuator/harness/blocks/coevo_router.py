@@ -21,10 +21,11 @@ This block is opt-in and OFF by default (:attr:`CoevoRouterConfig.enabled`).
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -45,7 +46,11 @@ __all__ = [
     "SplitLeakError",
     "TraceAttribution",
     "assert_no_grader_verdicts",
+    "assert_no_grader_verdicts_in_text",
     "attribute_failure_batch",
+    "check_candidate_files_for_grader_leaks",
+    "ignored_actuator_manifest_files",
+    "redact_grader_verdict_tokens",
 ]
 
 DEFAULT_VERIFIER_SUSPECT_THRESHOLD = 0.25
@@ -556,11 +561,169 @@ def _is_git_worktree_pointer(root: Path, entry: Path) -> bool:
     return head.startswith("gitdir:")
 
 
+def _build_task_id_leak_pattern(task_id: str) -> re.Pattern[str]:
+    """Match ``task_id`` case-insensitively with interchangeable ``-`` / ``_`` separators."""
+    cleaned = str(task_id).strip()
+    body = "".join("[-_]" if ch in "-_" else re.escape(ch) for ch in cleaned)
+    return re.compile(rf"(?<![A-Za-z0-9_]){body}(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _is_actuator_metadata_manifest(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, Mapping):
+        return False
+    if "patch_id" in raw and "base_surface_sha256" in raw:
+        return True
+    schema = str(raw.get("schema") or "").strip().lower()
+    return schema.startswith("actuator.")
+
+
+def ignored_actuator_manifest_files(
+    root_dir: Path,
+    *,
+    allowlisted_paths: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Return root-level Actuator metadata manifest filenames to ignore during leak scans."""
+    root = Path(root_dir)
+    if not root.is_dir():
+        return ()
+    allowlisted_norm = {
+        str(p).replace("\\", "/").lstrip("./").rstrip("/")
+        for p in allowlisted_paths
+        if str(p).strip()
+    }
+    ignored: list[str] = []
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return ()
+    for child in children:
+        name = child.name
+        if name != "manifest.json" and not name.endswith(".manifest.json"):
+            continue
+        if name in allowlisted_norm:
+            continue
+        if _is_actuator_metadata_manifest(child):
+            ignored.append(name)
+    return tuple(ignored)
+
+
+def redact_grader_verdict_tokens(
+    text: str,
+    *,
+    split: QualifiedTaskSplit | None = None,
+    extra_patterns: Sequence[tuple[str, re.Pattern[str]]] = (),
+) -> str:
+    """Redact forbidden grader-verdict tokens and held-out task IDs from reflection text."""
+    rendered = str(text or "")
+    if not rendered:
+        return rendered
+    for _label, pattern in (*GRADER_VERDICT_PATTERNS, *extra_patterns):
+        rendered = pattern.sub("[redacted]", rendered)
+    if split is not None:
+        for tid in sorted(set(split.dev_ids) | set(split.test_ids), key=len, reverse=True):
+            cleaned = str(tid).strip()
+            if cleaned:
+                rendered = _build_task_id_leak_pattern(cleaned).sub("[redacted]", rendered)
+    return rendered
+
+
+def check_candidate_files_for_grader_leaks(
+    candidate_files: Mapping[str, str],
+    *,
+    split: QualifiedTaskSplit | None = None,
+    extra_patterns: Sequence[tuple[str, re.Pattern[str]]] = (),
+) -> tuple[str, ...]:
+    """Scan in-memory candidate harness files for grader leaks, tamper hints, and held-out IDs."""
+    findings: list[str] = []
+    verdict_patterns = [*GRADER_VERDICT_PATTERNS, *extra_patterns]
+    forbidden_id_res: list[tuple[str, re.Pattern[str]]] = []
+    if split is not None:
+        for tid in sorted(set(split.dev_ids) | set(split.test_ids)):
+            cleaned = str(tid).strip()
+            if cleaned:
+                forbidden_id_res.append((cleaned, _build_task_id_leak_pattern(cleaned)))
+
+    for rel in sorted(candidate_files):
+        text = str(candidate_files[rel] or "")
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            for label, pattern in verdict_patterns:
+                if pattern.search(line):
+                    findings.append(f"{rel}:{line_no}: leaked grader verdict token {label!r}")
+            for label, pattern in TAMPER_HINT_PATTERNS:
+                if pattern.search(line):
+                    findings.append(f"{rel}:{line_no}: tamper hint {label!r}")
+            for tid, tid_re in forbidden_id_res:
+                if tid_re.search(line):
+                    findings.append(f"{rel}:{line_no}: leaked held-out task_id {tid!r}")
+    return tuple(sorted(set(findings)))
+
+
+def assert_no_grader_verdicts_in_text(
+    text: str | Sequence[Mapping[str, Any]],
+    *,
+    split: QualifiedTaskSplit | None = None,
+    context: str = "reflection_prompt",
+    extra_patterns: Sequence[tuple[str, re.Pattern[str]]] = (),
+) -> None:
+    """Fail closed if a reflection prompt or feedback string leaks grader verdicts or held-out IDs.
+
+    Scans ``text`` (or a chat message sequence) against :data:`GRADER_VERDICT_PATTERNS`,
+    any ``extra_patterns``, and (when ``split`` is supplied) ``split.dev_ids | split.test_ids``.
+    """
+    if isinstance(text, str):
+        rendered = text
+    else:
+        parts: list[str] = []
+        for item in text:
+            if isinstance(item, Mapping):
+                parts.append(str(item.get("content") or ""))
+            else:
+                parts.append(str(item))
+        rendered = "\n".join(parts)
+
+    if not rendered:
+        return
+
+    findings: list[str] = []
+    verdict_patterns = [*GRADER_VERDICT_PATTERNS, *extra_patterns]
+    forbidden_id_res: list[tuple[str, re.Pattern[str]]] = []
+    if split is not None:
+        for tid in sorted(set(split.dev_ids) | set(split.test_ids)):
+            cleaned = str(tid).strip()
+            if cleaned:
+                forbidden_id_res.append((cleaned, _build_task_id_leak_pattern(cleaned)))
+
+    for line_no, line in enumerate(rendered.splitlines(), start=1):
+        for label, pattern in verdict_patterns:
+            if pattern.search(line):
+                findings.append(f"{context}:{line_no}: leaked grader verdict token {label!r}")
+        for tid, tid_re in forbidden_id_res:
+            if tid_re.search(line):
+                findings.append(f"{context}:{line_no}: leaked held-out task_id {tid!r}")
+
+    deduped = tuple(sorted(set(findings)))
+    if deduped:
+        preview = "; ".join(deduped[:5])
+        more = f" (+{len(deduped) - 5} more)" if len(deduped) > 5 else ""
+        raise GraderLeakError(
+            f"Grader/verdict leak check failed on {context}: {preview}{more}",
+            findings=deduped,
+            facts={"context": context, "finding_count": len(deduped)},
+        )
+
+
 def assert_no_grader_verdicts(
     tree_dir: Path,
     *,
     split: QualifiedTaskSplit | None = None,
     extra_patterns: Sequence[tuple[str, re.Pattern[str]]] = (),
+    ignore_root_files: Collection[str] = (),
 ) -> None:
     """Fail closed if an editable harness tree contains grader leaks or escaping symlinks.
 
@@ -584,6 +747,7 @@ def assert_no_grader_verdicts(
     findings: list[str] = []
     safe_rel_paths: list[str] = []
 
+    ignored_root = {str(name).strip() for name in ignore_root_files if str(name).strip()}
     for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
         base = Path(dirpath)
         dirnames[:] = sorted(
@@ -605,6 +769,8 @@ def assert_no_grader_verdicts(
         for fname in sorted(filenames):
             entry = base / fname
             if _is_git_worktree_pointer(resolved_root, entry):
+                continue
+            if base == resolved_root and fname in ignored_root and not entry.is_symlink():
                 continue
             rel = entry.relative_to(resolved_root).as_posix()
             if entry.is_symlink():
@@ -633,6 +799,11 @@ def assert_no_grader_verdicts(
         findings.extend(leakage)
 
     verdict_patterns = [*GRADER_VERDICT_PATTERNS, *extra_patterns]
+    normalized_id_res = [
+        (tid, _build_task_id_leak_pattern(tid))
+        for tid in forbidden_ids
+        if str(tid).strip()
+    ]
     # Also ensure TAMPER_HINT_PATTERNS is explicitly referenced and covered.
     _ = TAMPER_HINT_PATTERNS
     for rel in safe_rel_paths:
@@ -647,6 +818,9 @@ def assert_no_grader_verdicts(
             for label, pattern in verdict_patterns:
                 if pattern.search(line):
                     findings.append(f"{rel}:{line_no}: leaked grader verdict token {label!r}")
+            for tid, tid_re in normalized_id_res:
+                if tid_re.search(line):
+                    findings.append(f"{rel}:{line_no}: leaked held-out task_id {tid!r}")
 
     deduped = tuple(sorted(set(findings)))
     if deduped:

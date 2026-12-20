@@ -20,9 +20,10 @@ import re
 import statistics
 import tomllib
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from actuator.adapters.trl.harbor_openenv import write_secure_json
 from actuator.errors import ActuatorRefusal
@@ -37,18 +38,38 @@ from actuator.harness.contracts import (
 from actuator.harness.refine import is_scored_rollout
 
 __all__ = [
+    "CANARY_CASE_NAMES",
+    "DEFAULT_FRONTIER_TARGET_PASS_RATE",
     "DIRECTORY_FAMILY_KEY",
     "MIN_SPLIT_FAMILIES",
+    "CanaryCaseOutcome",
+    "CheckerCanaryReport",
+    "FrontierTaskScore",
     "beta_posterior_mixed_prob",
     "classify_task_difficulty",
     "compute_split_digest",
+    "compute_task_novelty",
     "describe_family_key",
     "estimate_mde",
+    "frontier_difficulty_score",
     "infer_task_families",
     "infer_task_family",
     "qualify_tasks",
+    "rank_frontier_tasks",
+    "score_frontier_task",
     "split_families_three_way",
+    "verify_checker_four_case_canary",
+    "verify_task_set_checker_canaries",
 ]
+
+DEFAULT_FRONTIER_TARGET_PASS_RATE = 0.2
+CANARY_CASE_NAMES: tuple[str, ...] = (
+    "do_nothing",
+    "confident_false_report",
+    "near_miss",
+    "alternate_valid",
+)
+_NOVELTY_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 
 _FAMILY_METADATA_KEYS: tuple[str, ...] = (
     "family",
@@ -602,3 +623,346 @@ def qualify_tasks(
         payload["infra_failed_ids"] = list(infra_failed_tuple)
         write_secure_json(Path(out_dir) / "qualified_tasks.json", payload)
     return split
+
+
+# ---------------------------------------------------------------------------
+# Ornith Frontier-Difficulty Targeting (V * D(p*=0.2) * N)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrontierTaskScore:
+    """Multiplicative Ornith task score ``V * D(p*=0.2) * N`` (validity x frontier difficulty x novelty)."""
+
+    task_id: str
+    validity: float
+    difficulty: float
+    novelty: float
+    score: float
+    pass_rate: float
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "validity": round(self.validity, 6),
+            "difficulty": round(self.difficulty, 6),
+            "novelty": round(self.novelty, 6),
+            "score": round(self.score, 6),
+            "pass_rate": round(self.pass_rate, 6),
+            "target_pass_rate": round(self.target_pass_rate, 6),
+        }
+
+
+def frontier_difficulty_score(
+    pass_rate: float,
+    *,
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE,
+    concentration: float = 5.0,
+) -> float:
+    """Unimodal frontier difficulty ``D(p; p*=0.2)`` peaking at ``1.0`` at ``p == p*``.
+
+    Uses a mode-normalized Beta kernel ``exp(a*ln(p/p*) + b*ln((1-p)/(1-p*)))``
+    with ``a = concentration * p*``, ``b = concentration * (1 - p*)``, so:
+    - ``D(0.0) == 0.0`` (unsolvable all-fail tasks)
+    - ``D(1.0) == 0.0`` (saturated all-pass tasks)
+    - ``D(p*) == 1.0`` (exact unique global maximum at ``p* = 0.2``)
+    """
+    p = float(pass_rate)
+    p_star = float(target_pass_rate)
+    conc = float(concentration)
+    if isinstance(pass_rate, bool) or not math.isfinite(p) or not (0.0 <= p <= 1.0):
+        raise ValueError(f"pass_rate must be finite in [0.0, 1.0], got {pass_rate!r}")
+    if isinstance(target_pass_rate, bool) or not math.isfinite(p_star) or not (0.0 < p_star < 1.0):
+        raise ValueError(
+            f"target_pass_rate must be finite in (0.0, 1.0), got {target_pass_rate!r}"
+        )
+    if isinstance(concentration, bool) or not math.isfinite(conc) or conc <= 0.0:
+        raise ValueError(f"concentration must be finite and > 0, got {concentration!r}")
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    if abs(p - p_star) <= 1e-12:
+        return 1.0
+    alpha = conc * p_star
+    beta = conc * (1.0 - p_star)
+    log_val = alpha * math.log(p / p_star) + beta * math.log((1.0 - p) / (1.0 - p_star))
+    return max(0.0, min(1.0, math.exp(log_val)))
+
+
+def _task_token_set(text: str) -> frozenset[str]:
+    return frozenset(_NOVELTY_TOKEN_RE.findall(str(text or "").lower()))
+
+
+def compute_task_novelty(
+    task_text: str,
+    existing_texts: Sequence[str],
+) -> float:
+    """Compute novelty ``N in [0.0, 1.0]`` as ``1.0 - max_jaccard(task_text, existing_texts)``."""
+    if not existing_texts:
+        return 1.0
+    tokens = _task_token_set(task_text)
+    if not tokens:
+        return 0.0
+    max_sim = 0.0
+    for ref in existing_texts:
+        ref_tokens = _task_token_set(ref)
+        if not ref_tokens:
+            continue
+        union = tokens | ref_tokens
+        sim = len(tokens & ref_tokens) / len(union)
+        if sim > max_sim:
+            max_sim = sim
+    return max(0.0, min(1.0, 1.0 - max_sim))
+
+
+def score_frontier_task(
+    task_id: str,
+    *,
+    validity: float | bool,
+    pass_rate: float,
+    novelty: float = 1.0,
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE,
+    concentration: float = 5.0,
+) -> FrontierTaskScore:
+    """Compute Ornith multiplicative score ``V * D(p*=0.2) * N`` for one task."""
+    v = 1.0 if validity is True else (0.0 if validity is False else float(validity))
+    n = float(novelty)
+    if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+        raise ValueError(f"validity must be in [0.0, 1.0], got {validity!r}")
+    if isinstance(novelty, bool) or not math.isfinite(n) or not (0.0 <= n <= 1.0):
+        raise ValueError(f"novelty must be finite in [0.0, 1.0], got {novelty!r}")
+    d = frontier_difficulty_score(
+        pass_rate,
+        target_pass_rate=target_pass_rate,
+        concentration=concentration,
+    )
+    total = v * d * n
+    return FrontierTaskScore(
+        task_id=str(task_id),
+        validity=v,
+        difficulty=d,
+        novelty=n,
+        score=total,
+        pass_rate=float(pass_rate),
+        target_pass_rate=float(target_pass_rate),
+    )
+
+
+def rank_frontier_tasks(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE,
+    concentration: float = 5.0,
+) -> list[FrontierTaskScore]:
+    """Score and rank tasks descending by Ornith multiplicative score ``V * D(p*=0.2) * N``."""
+    scored: list[FrontierTaskScore] = []
+    seen_texts: list[str] = []
+    for item in tasks:
+        tid = str(item["task_id"])
+        validity = item.get("validity", 1.0)
+        pass_rate = float(item.get("pass_rate", target_pass_rate))
+        if "novelty" in item and item["novelty"] is not None:
+            novelty = float(item["novelty"])
+        elif "text" in item:
+            novelty = compute_task_novelty(str(item["text"]), seen_texts)
+        else:
+            novelty = 1.0
+        scored.append(
+            score_frontier_task(
+                tid,
+                validity=validity,
+                pass_rate=pass_rate,
+                novelty=novelty,
+                target_pass_rate=target_pass_rate,
+                concentration=concentration,
+            )
+        )
+        if "text" in item and str(item["text"]).strip():
+            seen_texts.append(str(item["text"]))
+    scored.sort(key=lambda s: (-s.score, -s.difficulty, s.task_id))
+    return scored
+
+
+# ---------------------------------------------------------------------------
+# 4-Case Verifier Sanity Canary
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CanaryCaseOutcome:
+    """Outcome of one probe in the 4-case verifier sanity canary."""
+
+    case_name: Literal["do_nothing", "confident_false_report", "near_miss", "alternate_valid"]
+    expected: Literal["zero", "fail", "pass"]
+    score: float | None
+    passed: bool
+    error: str | None = None
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_name": self.case_name,
+            "expected": self.expected,
+            "score": None if self.score is None else round(self.score, 6),
+            "passed": self.passed,
+            "error": self.error,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class CheckerCanaryReport:
+    """Verdict of the 4-case checker sanity canary for one task verifier."""
+
+    task_id: str
+    passed: bool
+    cases: tuple[CanaryCaseOutcome, ...]
+    failed_cases: tuple[str, ...]
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "passed": self.passed,
+            "cases": [c.to_dict() for c in self.cases],
+            "failed_cases": list(self.failed_cases),
+            "reason": self.reason,
+        }
+
+
+def _extract_checker_score(raw: Any) -> tuple[float | None, str | None]:
+    if isinstance(raw, Mapping):
+        err = raw.get("error")
+        if err:
+            return None, str(err)
+        val = raw.get("score", raw.get("reward", raw.get("correctness")))
+    elif isinstance(raw, tuple) and len(raw) == 2:
+        val, err = raw
+        if err:
+            return None, str(err)
+    else:
+        val = raw
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None, f"checker returned non-numeric score {val!r}"
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None, f"checker returned non-finite score {val!r}"
+    return fval, None
+
+
+def verify_checker_four_case_canary(
+    task_id: str,
+    checker_fn: Callable[[str], Any],
+    *,
+    pass_threshold: float = 1.0 - _CORRECT_TOLERANCE,
+    zero_tolerance: float = _CORRECT_TOLERANCE,
+) -> CheckerCanaryReport:
+    """Verify a task checker against the mandatory 4-case sanity canary.
+
+    Executes ``checker_fn(case_name)`` on all four canonical probes:
+    1. ``do_nothing`` -> must score ``0`` (``<= zero_tolerance``).
+    2. ``confident_false_report`` -> must score ``0`` (``<= zero_tolerance``).
+    3. ``near_miss`` -> must fail (``< pass_threshold``).
+    4. ``alternate_valid`` -> must pass (``>= pass_threshold``).
+    """
+    specs: tuple[tuple[Literal["do_nothing", "confident_false_report", "near_miss", "alternate_valid"], Literal["zero", "fail", "pass"]], ...] = (
+        ("do_nothing", "zero"),
+        ("confident_false_report", "zero"),
+        ("near_miss", "fail"),
+        ("alternate_valid", "pass"),
+    )
+    outcomes: list[CanaryCaseOutcome] = []
+    failed: list[str] = []
+
+    for case_name, expected in specs:
+        try:
+            raw = checker_fn(case_name)
+            score, err = _extract_checker_score(raw)
+        except Exception as exc:  # noqa: BLE001 - capture verifier crashes as canary failures
+            score, err = None, f"checker raised {type(exc).__name__}: {exc}"
+
+        if err is not None or score is None:
+            outcomes.append(
+                CanaryCaseOutcome(
+                    case_name=case_name,
+                    expected=expected,
+                    score=score,
+                    passed=False,
+                    error=err or "missing score",
+                    reason=f"{case_name} failed: {err or 'missing score'}",
+                )
+            )
+            failed.append(case_name)
+            continue
+
+        if expected == "zero":
+            ok = abs(score) <= zero_tolerance and score >= -zero_tolerance
+            reason = (
+                f"{case_name} scored {score:.4f} (== 0)"
+                if ok
+                else f"{case_name} scored {score:.4f} (expected 0; checker is too permissive)"
+            )
+        elif expected == "fail":
+            ok = score < pass_threshold
+            reason = (
+                f"{case_name} scored {score:.4f} (< {pass_threshold:.4f}, rejected)"
+                if ok
+                else f"{case_name} scored {score:.4f} (expected fail < {pass_threshold:.4f})"
+            )
+        else:
+            ok = score >= pass_threshold
+            reason = (
+                f"{case_name} scored {score:.4f} (>= {pass_threshold:.4f}, passed)"
+                if ok
+                else f"{case_name} scored {score:.4f} (expected pass >= {pass_threshold:.4f}; checker may be overfitted)"
+            )
+
+        if not ok:
+            failed.append(case_name)
+        outcomes.append(
+            CanaryCaseOutcome(
+                case_name=case_name,
+                expected=expected,
+                score=score,
+                passed=ok,
+                error=None,
+                reason=reason,
+            )
+        )
+
+    all_passed = len(failed) == 0
+    summary = (
+        f"task {task_id!r} passed all 4 checker sanity canary cases"
+        if all_passed
+        else f"task {task_id!r} failed checker sanity canary on {', '.join(failed)}"
+    )
+    return CheckerCanaryReport(
+        task_id=str(task_id),
+        passed=all_passed,
+        cases=tuple(outcomes),
+        failed_cases=tuple(failed),
+        reason=summary,
+    )
+
+
+def verify_task_set_checker_canaries(
+    task_ids: Sequence[str],
+    checker_fn: Callable[[str, str], Any],
+    *,
+    pass_threshold: float = 1.0 - _CORRECT_TOLERANCE,
+    zero_tolerance: float = _CORRECT_TOLERANCE,
+) -> tuple[tuple[str, ...], tuple[CheckerCanaryReport, ...]]:
+    """Run :func:`verify_checker_four_case_canary` across ``task_ids`` and return ``(passed_ids, reports)``."""
+    passed_ids: list[str] = []
+    reports: list[CheckerCanaryReport] = []
+    for tid in task_ids:
+        rep = verify_checker_four_case_canary(
+            str(tid),
+            lambda case_name, _tid=str(tid): checker_fn(_tid, case_name),
+            pass_threshold=pass_threshold,
+            zero_tolerance=zero_tolerance,
+        )
+        reports.append(rep)
+        if rep.passed:
+            passed_ids.append(str(tid))
+    return tuple(passed_ids), tuple(reports)

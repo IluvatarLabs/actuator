@@ -721,12 +721,14 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         p_text = f", p=`{float(p_one):.3g}`" if isinstance(p_one, (int, float)) else ""
         out += ["## General capability canary", ""]
         if canary.get("regressed") or canary.get("significant_regression"):
+            remedy = _forgetting_remedy({"training": brief.training})
             out += [
                 (
                     f"> **WARNING (canary regressed):** "
                     f"{orig.get('hits', 0)}/{orig.get('n', 0)} → "
                     f"{trained.get('hits', 0)}/{trained.get('n', 0)} "
-                    f"({100.0 * float(canary.get('delta', 0.0)):+.1f}%{p_text})."
+                    f"({100.0 * float(canary.get('delta', 0.0)):+.1f}%{p_text}). "
+                    f"{remedy}"
                 ),
                 "",
             ]
@@ -1014,6 +1016,23 @@ def _task_improved(document: Mapping[str, Any]) -> bool:
     return False
 
 
+def _forgetting_remedy(document: Mapping[str, Any]) -> str:
+    """Plain-English remediation advice when general/canary evaluation drops significantly."""
+    training = document.get("training")
+    lr = training.get("learning_rate") if isinstance(training, Mapping) else None
+    lr_note = (
+        f" (this run trained at lr={float(lr):.3g})"
+        if isinstance(lr, (int, float)) and not isinstance(lr, bool) and float(lr) > 0.0
+        else ""
+    )
+    return (
+        f"To reduce general-skill forgetting{lr_note}, retry with a lower learning rate "
+        "(--learning-rate 5e-5), automatic batch-scaled learning rate "
+        "(--lr-mode auto on `actuator train`, or `training.lr_mode: auto` in YAML / `actuator run`), "
+        "or KL preservation (--preserve-kl 2.0)."
+    )
+
+
 def plain_canary(document: Mapping[str, Any]) -> str | None:
     """One plain-English summary line for the optional general-capability canary, when present."""
     canary = document.get("canary")
@@ -1022,12 +1041,13 @@ def plain_canary(document: Mapping[str, Any]) -> str | None:
     if canary_regressed(document):
         clause = _canary_score_clause(document)
         detail = f": {clause}" if clause else ""
+        remedy = _forgetting_remedy(document)
         if _task_improved(document):
             return (
                 f"WARNING: Better on your examples, but forgot general skills "
-                f"(canary regressed{detail})."
+                f"(canary regressed{detail}). {remedy}"
             )
-        return f"WARNING: General skills regressed significantly (canary{detail})."
+        return f"WARNING: General skills regressed significantly (canary{detail}). {remedy}"
     if canary.get("summary"):
         return str(canary["summary"])
     orig = canary.get("original")
@@ -1048,19 +1068,21 @@ def plain_canary(document: Mapping[str, Any]) -> str | None:
     return None
 
 
-def plain_science_canary(document: Mapping[str, Any]) -> str | None:
+def plain_science_canary(
+    document: Mapping[str, Any], *, include_flags: bool = True
+) -> str | None:
     """One plain-English summary line for the optional scientific-retention canary."""
     block = document.get("science_canary")
     if not isinstance(block, Mapping):
         return None
     if block.get("summary"):
-        prefix = (
-            "WARNING: "
-            if block.get("regressed") or block.get("significant_regression")
-            else ""
-        )
+        regressed = bool(block.get("regressed") or block.get("significant_regression"))
+        prefix = "WARNING: " if regressed else ""
         text = str(block["summary"]).strip()
-        return f"{prefix}{text}" if prefix and not text.startswith("WARNING") else text
+        line = f"{prefix}{text}" if prefix and not text.startswith("WARNING") else text
+        if regressed and include_flags and "--preserve-kl" not in line:
+            line = f"{line} {_forgetting_remedy(document)}"
+        return line
     return None
 
 
@@ -1740,6 +1762,7 @@ def plain_gate(document: Mapping[str, Any]) -> str:
     if canary_regressed(document):
         clause = _canary_score_clause(document)
         detail = f": {clause}" if clause else ""
+        remedy = _forgetting_remedy(document)
         lead = (
             f"Warning: better on your examples, but forgot general skills (canary regressed{detail})"
             if _task_improved(document)
@@ -1751,10 +1774,10 @@ def plain_gate(document: Mapping[str, Any]) -> str:
                 if kept_path(document)
                 else "it is not exported"
             )
-            return f"{lead}, so {held_msg}."
+            return f"{lead}, so {held_msg}. {remedy}"
         return (
             f"{lead}, so it is not certified; export proceeded in advisory mode so you can "
-            f"inspect the artifact."
+            f"inspect the artifact. {remedy}"
         )
     if gate["status"] == "certified":
         sentence = (
@@ -2132,17 +2155,20 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
                 sentences.append(
                     f"Actuator compared your model with the original on {tr_n} general-skills "
                     f"questions: it dropped from {orig_hits} of {orig_n} to {tr_hits} of {tr_n}, "
-                    f"which is more than chance explains, so it forgot general skills."
+                    f"which is more than chance explains, so it forgot general skills. "
+                    f"To reduce forgetting, try a lower learning rate, automatic learning-rate "
+                    f"scaling, or KL preservation."
                 )
             else:
                 sentences.append(
                     "Actuator compared your model with the original on general-skills questions, "
-                    "and it forgot general skills."
+                    "and it forgot general skills. To reduce forgetting, try a lower learning rate, "
+                    "automatic learning-rate scaling, or KL preservation."
                 )
             continue
         elif probe == "canary:science":
             sentences.append(
-                plain_science_canary(document)
+                plain_science_canary(document, include_flags=False)
                 or "Actuator compared your model with the original on scientific questions, "
                 "and scientific reasoning regressed."
             )

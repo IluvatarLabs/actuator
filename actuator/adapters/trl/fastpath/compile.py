@@ -147,18 +147,43 @@ epilogue fusion and shape padding on, CUDA graphs and max-autotune off
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
 import importlib
 import inspect
 import os
+from collections.abc import Iterator
 from types import MethodType
 from typing import Any
 
-from actuator.adapters.trl.fastpath import checkpoint, lora
+from actuator.adapters.trl.fastpath import checkpoint, compile_cache, lora
 from actuator.adapters.trl.fastpath.families import ASIDE, family
 from actuator.errors import ActuatorDefect
 
-__all__ = ["_BLOCKLIST", "_find_layer_lists", "install"]
+__all__ = ["COLD_COMPILE_MIN_MICROBATCHES", "_BLOCKLIST", "_find_layer_lists", "install"]
+
+COLD_COMPILE_MIN_MICROBATCHES = 200
+"""Minimum planned micro-batches before cold-miss ``torch.compile`` pays back its compilation
+overhead over Actuator's decoupled-checkpoint eager fast path.
+
+Derived from measured cold-start break-even on Qwen3-4B (RTX PRO 6000 Blackwell, bs=1, ga=4:
+QLoRA cold overhead 18.5s / 0.041s/mb = 454 mb; BF16 LoRA cold overhead 13.3s / 0.039-0.053s/mb
+= 252-346 mb; larger batches/longer sequences halve the break-even to ~160-240 mb). Only applies
+on a cold Mega-cache miss when the user did not explicitly set ``engine_args.compile_layers: true``
+and is overridable via ``ACTUATOR_COMPILE_MIN_MICROBATCHES`` (``0`` disables)."""
+
+_MIN_MICROBATCHES_ENV = "ACTUATOR_COMPILE_MIN_MICROBATCHES"
+
+
+def _resolve_cold_min_microbatches() -> int:
+    raw = os.environ.get(_MIN_MICROBATCHES_ENV, "").strip()
+    if not raw:
+        return COLD_COMPILE_MIN_MICROBATCHES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return COLD_COMPILE_MIN_MICROBATCHES
 
 _TOWER_SEGMENTS = (
     "vision",
@@ -350,24 +375,54 @@ def _supports_skip_down(key: str | None, group: list[Any]) -> bool:
     return False
 
 
+def _layer_structure_fingerprint(by_class: dict[type, list[Any]]) -> str:
+    """Deterministic SHA-256 over layer 0's sorted parameter/buffer shapes, dtypes, and
+    quantization layout for each eligible layer class so distinct sizes/LoRA ranks/targets/quants
+    within one model family never collide in Mega-cache."""
+    h = hashlib.sha256()
+    for cls in sorted(by_class, key=lambda c: f"{c.__module__}.{c.__qualname__}"):
+        sample = by_class[cls][0]
+        h.update(f"cls:{cls.__module__}.{cls.__qualname__}\n".encode("utf-8"))
+        items: list[tuple[str, tuple[int, ...], str]] = []
+        for name, param in sample.named_parameters():
+            items.append((f"p:{name}", tuple(int(d) for d in param.shape), str(param.dtype)))
+        for name, buf in sample.named_buffers():
+            items.append((f"b:{name}", tuple(int(d) for d in buf.shape), str(buf.dtype)))
+        items.sort()
+        for name, shape, dtype in items:
+            h.update(f"{name}:{shape}:{dtype}\n".encode("utf-8"))
+        for mod_name, mod in sorted(sample.named_modules()):
+            qs = getattr(mod, "quant_state", None)
+            if qs is not None:
+                qtype = getattr(qs, "quant_type", None)
+                bsize = getattr(qs, "blocksize", None)
+                h.update(f"q:{mod_name}:{qtype}:{bsize}\n".encode("utf-8"))
+            gguf_w = getattr(mod, "_actuator_gguf_weight", None)
+            if gguf_w is not None:
+                qtype = getattr(gguf_w, "qtype", type(gguf_w).__name__)
+                h.update(f"g:{mod_name}:{qtype}\n".encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
 def install(
     model: Any,
     *,
     packed_rows: bool,
     packed_lengths: bool,
     liger_rotary: bool,
-    checkpoint_skip_layers: Any = "auto",
-    world_size: int = 1,
-    vllm_colocate: bool = False,
-    max_seq_len: int | None = None,
+    checkpoint_skip: dict[str, Any] | None = None,
+    compile_context: dict[str, Any] | None = None,
+    planned_microbatches: int | None = None,
+    force_compile: bool = False,
 ) -> dict[str, Any]:
     """Give every eligible decoder layer of ``model`` a compiled region for its training forward.
 
     Discovers decoder stacks generically via :func:`_find_layer_lists`, guarded by the small
     explicit :data:`_BLOCKLIST` (and heterogeneous-window check for ``GptOssDecoderLayer``).
     Allows ``batch_size == 1`` (marking sequence length dynamic before call 1) rather than
-    unconditionally de-optimizing single-row runs. Registers compiled layers with
-    ``fastpath.checkpoint`` only when the model does not use cross-layer KV sharing."""
+    unconditionally de-optimizing single-row runs. Pre-loads persisted compile artifacts via
+    :mod:`~actuator.adapters.trl.fastpath.compile_cache` before compiling. Activation
+    checkpointing and ``checkpoint_skip`` are installed independently by ``fastpath``."""
     config = getattr(model, "config", None)
     key = None if config is None else family(config)
     layer_lists = _find_layer_lists(model)
@@ -458,7 +513,12 @@ def install(
     running: dict[str, Any] = {
         "compiled_calls": 0,
         "graphs_compiled": 0,
-        "uncompiled_calls": {"not_training": 0, "kv_cache": 0, "one_row_batch": 0},
+        "uncompiled_calls": {
+            "not_training": 0,
+            "kv_cache": 0,
+            "one_row_batch": 0,
+            "checkpoint_warmup": 0,
+        },
         "stopped_compiling": None,
         "calls_after_stop": 0,
         "replays": 0,
@@ -466,10 +526,51 @@ def install(
     }
     inductor = lookup_backend("inductor")
 
+    layer_names = [cls.__name__ for cls in by_class]
+    has_quantized = any(
+        getattr(mod, "quant_state", None) is not None
+        or hasattr(mod, "_actuator_gguf_weight")
+        for mod in layers[0].modules()
+    )
+    cache_options: dict[str, Any] = {
+        "region": "decoder_layer",
+        "layers": sorted(layer_names),
+        "layer_signature": _layer_structure_fingerprint(by_class),
+        "fullgraph": True,
+        "fallback_random": True,
+        "force_non_lazy_backward_lowering": True,
+        "static_alignment_only": True,
+        "packed_rows": bool(packed_rows),
+        "packed_lengths": bool(packed_lengths),
+        "liger_rotary": bool(liger_rotary),
+        "dtype": str(first_param.dtype),
+        "quantized": has_quantized,
+        "skip_down": {cls.__name__: _supports_skip_down(key, group) for cls, group in by_class.items()},
+        **(compile_context or {}),
+    }
+    cache_model_key = key or layer_names[0]
+    min_microbatches = _resolve_cold_min_microbatches()
+    if (
+        not force_compile
+        and min_microbatches > 0
+        and planned_microbatches is not None
+        and planned_microbatches < min_microbatches
+        and not compile_cache.has_cached_bundle(cache_model_key, cache_options)
+    ):
+        return _inactive(
+            f"short cold run ({planned_microbatches} planned micro-batches < {min_microbatches} "
+            f"cold break-even with no cached compile bundle; set engine_args.compile_layers: true "
+            f"or {_MIN_MICROBATCHES_ENV}=0 to force compilation)"
+        )
+
+    compile_cache.load(cache_model_key, cache_options)
+    cache_state = compile_cache.status()
+
     def compile_graph(graph: Any, example_inputs: Any) -> Any:
         with (
             torch._functorch.config.patch(force_non_lazy_backward_lowering=True),
             torch._inductor.config.patch(fallback_random=True),
+            _no_symbolic_alignment_guard(),
         ):
             compiled_graph = inductor(graph, example_inputs)
         running["graphs_compiled"] += 1
@@ -504,40 +605,17 @@ def install(
         )
         for layer in group:
             layer.forward = regions.forward_for(layer)
-    if not checkpoint.uses_kv_sharing(model) and not checkpoint.uses_kv_sharing(layers):
-        planner = checkpoint.register(
-            layers,
-            model=model,
-            skip_layers=checkpoint_skip_layers,
-            world_size=world_size,
-            vllm_colocate=vllm_colocate,
-            max_seq_len=max_seq_len,
-        )
-        checkpoint.install()
-        checkpoint_skip = (
-            planner.summary()
-            if planner is not None
-            else {
-                "kept_layers": 0,
-                "total_layers": len(layers),
-                "skipped_replays": 0,
-                "budget_mib": 0.0,
-                "why_off": "cross-layer KV sharing",
-                "mode": "off",
-                "dynamic_fallbacks": 0,
-            }
-        )
-    else:
-        checkpoint_skip = {
+    live_skip = checkpoint_skip if checkpoint_skip is not None else checkpoint.live_summary_for(model)
+    if live_skip is None:
+        live_skip = {
             "kept_layers": 0,
             "total_layers": len(layers),
             "skipped_replays": 0,
             "budget_mib": 0.0,
-            "why_off": "cross-layer KV sharing",
+            "why_off": "checkpoint step inactive",
             "mode": "off",
             "dynamic_fallbacks": 0,
         }
-    layer_names = [cls.__name__ for cls in by_class]
     return {
         "active": True,
         "modules": len(layers),
@@ -550,7 +628,12 @@ def install(
             "masks from the same seed."
         ),
         "running": running,
-        "checkpoint_skip": checkpoint_skip,
+        "checkpoint_skip": live_skip,
+        "compile_cache": {
+            "enabled": cache_state["enabled"],
+            "hit": cache_state["hit"],
+            "key": cache_state["key"],
+        },
     }
 
 
@@ -643,6 +726,9 @@ class _Regions:
             return self.eager(layer, *args, **kwargs)
         if any(kwargs.get(name) is not None for name in _CACHE_KWARGS):
             uncompiled["kv_cache"] += 1
+            return self.eager(layer, *args, **kwargs)
+        if checkpoint.in_warmup(layer):
+            uncompiled["checkpoint_warmup"] += 1
             return self.eager(layer, *args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
         if hidden_states.dim() == 3 and hidden_states.shape[1] > 1:
@@ -865,6 +951,46 @@ def _materialise_mask(
     if mask.untyped_storage().nbytes() <= _MATERIALISED_KEEP_BYTES:
         _MATERIALISED[0] = (key, mask)
     return mask
+
+
+@contextlib.contextmanager
+def _no_symbolic_alignment_guard() -> Iterator[None]:
+    """Prevent Inductor's SDPA alignment probe (``ir.is_aligned_realized_tensor``) from emitting
+    a dynamic ``(seq_len % 8) == 0`` guard when the first compiled batch happens to have a
+    multiple-of-8 length (which otherwise forces an unnecessary full-layer recompile on the first
+    unaligned length). Statically aligned strides still take Inductor's fast path; symbolic strides
+    not statically known divisible take Inductor's universal stride path with zero guard."""
+    try:
+        import sympy
+        import torch._inductor.ir as inductor_ir
+        from torch._inductor.virtualized import V
+    except Exception:  # noqa: BLE001
+        yield
+        return
+    orig = getattr(inductor_ir, "is_aligned_realized_tensor", None)
+    if not callable(orig):
+        yield
+        return
+
+    def _static_only_is_aligned(x: Any, alignment: int) -> bool:
+        if not isinstance(x, inductor_ir.IRNode):
+            return False
+        strides = x.maybe_get_stride()
+        if strides is None:
+            return False
+        for stride in strides[:-1]:
+            if isinstance(stride, sympy.Expr) and stride.free_symbols:
+                if not V.graph.sizevars.statically_known_true(
+                    sympy.Eq(sympy.Mod(stride, alignment), 0)
+                ):
+                    return False
+        return orig(x, alignment)
+
+    inductor_ir.is_aligned_realized_tensor = _static_only_is_aligned
+    try:
+        yield
+    finally:
+        inductor_ir.is_aligned_realized_tensor = orig
 
 
 def _inactive(why_not: str) -> dict[str, Any]:

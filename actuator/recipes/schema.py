@@ -36,6 +36,11 @@ from actuator.control import ControlConfig
 from actuator.errors import ActuatorRefusal
 from actuator.eval.runtime import RuntimeProfile
 from actuator.eval.spec import normalize_canary_suites
+from actuator.recipes.optimizers import (
+    get_custom_optimizer,
+    is_actgra_optimizer,
+    is_custom_optimizer,
+)
 from actuator.recipes.stages import (
     PipelineRecipe,
     is_pipeline_document,
@@ -69,6 +74,7 @@ __all__ = [
     "GRPO_NUM_ITERATIONS",
     "SDPO_NUM_GENERATIONS",
     "HARBOR",
+    "INIT_ADAPTER_ALLOWED_KINDS",
     "LORA_DEFAULTS_WHY",
     "MANAGED_ENV_PREFIXES",
     "MLX_HARD_UNSUPPORTED",
@@ -82,9 +88,11 @@ __all__ = [
     "VERIFIERS",
     "ApplianceRecipe",
     "BudgetSection",
+    "CartridgeSection",
     "ESSection",
     "DecisionSection",
     "EmbedSection",
+    "RewardHeadSection",
     "RouterSection",
     "EvalMode",
     "EvalSection",
@@ -115,10 +123,12 @@ __all__ = [
     "parse_recipe",
     "recipe_config_dict",
     "resolve_distill_teacher",
+    "rollout_kv_cache_mode",
     "run_dtype",
     "steps_for_epochs",
     "trainer_args_problem",
     "training_defaults",
+    "vllm_weight_sharing_active",
 ]
 
 # ---------------------------------------------------------------------------
@@ -126,8 +136,8 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 EvalMode = Literal["fast", "strict", "none"]
-ExportMode = Literal["adapter", "merged", "lora-gguf"]
-EXPORT_MODES: tuple[str, ...] = ("adapter", "merged", "lora-gguf")
+ExportMode = Literal["adapter", "merged", "lora-gguf", "bundle"]
+EXPORT_MODES: tuple[str, ...] = ("adapter", "merged", "lora-gguf", "bundle")
 EXPORT_FORMATS: tuple[str, ...] = (
     "adapter",
     "merged",
@@ -138,6 +148,7 @@ EXPORT_FORMATS: tuple[str, ...] = (
     "torchao",
     "bundle",
     "harness_patch",
+    "kernel-kit",
 )
 
 HARBOR = "harbor:"
@@ -213,6 +224,22 @@ _TRL_GRPO_LOSSES = ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo",
 trains the other GRPO modes."""
 
 _BETA_KINDS = ("dpo", "kto", "orpo", "simpo", "grpo")
+INIT_ADAPTER_ALLOWED_KINDS: frozenset[str] = frozenset(
+    {
+        "sft",
+        "dpo",
+        "simpo",
+        "kto",
+        "orpo",
+        "grpo",
+        "self_distill",
+        "sdft",
+        "sdpo",
+        "trace_sft",
+        "trace_repair",
+    }
+)
+"""Transform/step kinds that support zero-merge adapter continuation via ``transform.init_adapter_path``."""
 _LORA_KINDS = (
     "sft",
     "dpo",
@@ -246,10 +273,11 @@ FAST_PATH_PARTS = (
 )
 """Boolean switches accepted in ``engine_args`` when ``training.engine == "actuator"``."""
 
-FAST_PATH_OPTIONS = ("checkpoint_skip_layers",)
+FAST_PATH_OPTIONS = ("checkpoint_skip_layers", "actgra_refresh", "actgra_min_sketch_tokens")
 """Additional non-boolean tuning options accepted in ``engine_args`` when
 ``training.engine == "actuator"``: ``checkpoint_skip_layers`` accepts ``"auto"``, ``"max"``,
-``bool``, or an integer ``>= 0``."""
+``bool``, or an integer ``>= 0``; ``actgra_refresh`` and ``actgra_min_sketch_tokens`` accept
+positive integers when ``training.optim == "actgra"``."""
 
 
 def _valid_checkpoint_skip(value: Any) -> bool:
@@ -298,12 +326,32 @@ TOGGLE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
         ("grpo", "distill", "sdpo", "mopd"),
         "only GRPO, SDPO, MOPD, and on-policy distillation generate completions during training",
     ),
+    "stop_after_round": (
+        ("grpo",),
+        "sequential round stop-and-checkpoint applies to GRPO with training.vllm_mode: sequential",
+    ),
+    "sequential_judge_model": (
+        ("grpo",),
+        "sequential non-same-family judge applies to GRPO with training.vllm_mode: sequential",
+    ),
+    "sequential_judge_reasoning_effort": (
+        ("grpo",),
+        "sequential judge reasoning_effort applies to GRPO with training.vllm_mode: sequential",
+    ),
+    "vllm_weight_sharing": (
+        ("grpo", "distill", "sdpo"),
+        "single-GPU colocated vLLM weight sharing applies only to GRPO, SDPO, and on-policy distillation",
+    ),
     "select_best": (
         ("sft", "dpo", "grpo"),
         "best-checkpoint evaluation is wired for SFT, DPO and GRPO",
     ),
     "moe_router": (("grpo",), "MoE router freeze/train control applies to GRPO"),
     "lora_merge_aware": (("grpo",), "merge-aware BF16 LoRA applies to GRPO"),
+    "rollout_kv_cache": (
+        ("grpo",),
+        "compressed rollout KV cache applies to Hugging Face GRPO rollouts",
+    ),
 }
 
 _SET_BY_LORA = {
@@ -492,6 +540,62 @@ def _normalize_engram_offload(value: Any) -> Any:
     raise ValueError(
         f"training.engram_offload must be 'auto', 'gpu', 'ram', 'ssd', or 'none', got {value!r}"
     )
+
+
+def _normalize_vllm_weight_sharing(value: Any) -> Any:
+    """Normalize ``training.vllm_weight_sharing`` safely under PyYAML 1.1 (where unquoted ``off`` parses as ``False``)."""
+    if value is None:
+        return None
+    if value is False:
+        return "none"
+    if value is True:
+        raise ValueError(  # noqa: TRY004
+            "training.vllm_weight_sharing cannot be boolean true; use 'none', 'auto', 'shared', or 'sleep'"
+        )
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "off":
+            return "none"
+        if low in ("none", "auto", "shared", "sleep"):
+            return low
+    raise ValueError(
+        f"training.vllm_weight_sharing must be 'none', 'auto', 'shared', or 'sleep', got {value!r}"
+    )
+
+
+def vllm_weight_sharing_active(value: Any) -> bool:
+    """Return True when ``training.vllm_weight_sharing`` enables colocated sharing or sleep mode."""
+    return value in ("auto", "shared", "sleep")
+
+
+def _normalize_rollout_kv_cache(value: Any) -> Any:
+    """Normalize ``training.rollout_kv_cache`` safely under PyYAML 1.1 (where ``off`` parses as ``False``)."""
+    if value is None:
+        return None
+    if value is False:
+        return "none"
+    if value is True:
+        raise ValueError(  # noqa: TRY004
+            "training.rollout_kv_cache cannot be boolean true; use 'none', 'int4', or 'int3'"
+        )
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("none", "off", "false", ""):
+            return "none"
+        if low in ("int4", "int3"):
+            return low
+    raise ValueError(
+        f"training.rollout_kv_cache must be 'none', 'int4', or 'int3', got {value!r}"
+    )
+
+
+def rollout_kv_cache_mode(value: Any) -> str | None:
+    """Return ``'int4'`` or ``'int3'`` when compressed HF rollout KV cache is active, else ``None``."""
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("int4", "int3"):
+            return low
+    return None
 
 
 def _reject_bool_vram_limit_gb(value: Any) -> Any:
@@ -1025,6 +1129,207 @@ class RouterSection(_Strict):
         return self
 
 
+class CartridgeSection(_Strict):
+    """Optional ``transform.cartridge`` parameters for ``transform.kind: cartridge``.
+
+    Supports two modes sharing one unified ``cartridge_bundle`` container:
+    - ``mode: "context"`` (default): ``num_prefix_tokens=64``, ``insert_position="prepend"``,
+      Top-K KL distillation of ``context_text`` / ``context_file``.
+    - ``mode: "rl_expert"`` (CSPD, ``arXiv:2611.27376``): ``num_prefix_tokens=256``,
+      ``insert_position="system_start"``, length-normalized NLL over RL teacher responses with
+      50% randomized same-domain Prefix-Robust Training for plug-and-play concatenation.
+    """
+
+    mode: Literal["context", "rl_expert"] = "context"
+    """Cartridge distillation mode: ``context`` (Top-K KL over context_text) or ``rl_expert`` (CSPD)."""
+
+    context_text: str | None = Field(default=None, min_length=1)
+    """Inline reusable context text compressed into the soft-prompt prefix cartridge (``mode: context``)."""
+
+    context_file: str | None = Field(default=None, min_length=1)
+    """Path to a reusable context document compressed into the soft-prompt prefix cartridge (``mode: context``)."""
+
+    num_prefix_tokens: int | None = Field(default=None, ge=1, le=4096)
+    """Number of trainable soft-prompt prefix tokens (defaults to ``64`` for ``context``, ``256`` for ``rl_expert``)."""
+
+    insert_position: Literal["prepend", "system_start"] | None = None
+    """Where prefix embeddings are inserted: ``prepend`` (default for ``context``) or ``system_start`` (default for ``rl_expert``)."""
+
+    prefix_robust_prob: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+    """CSPD Prefix-Robust Training probability (default ``0.5``): fraction of examples prepended with a random same-domain prefix."""
+
+    prefix_robust_max_tokens: int = Field(default=256, ge=1, le=4096)
+    """Maximum token length of randomized same-domain prefixes sampled from ``[1, prefix_robust_max_tokens]``."""
+
+    teacher_model: str | None = Field(default=None, min_length=1)
+    """Optional RL teacher checkpoint or LoRA adapter path for live completion generation (``mode: rl_expert``)."""
+
+    teacher_completions_path: str | None = Field(default=None, min_length=1)
+    """Optional JSONL/JSON path of offline/cached RL teacher completions (``mode: rl_expert``)."""
+
+    batch_size: int = Field(default=4, ge=1, le=256)
+    """Micro-batch size for ``mode: rl_expert`` CSPD training."""
+
+    grad_accum_steps: int = Field(default=1, ge=1, le=256)
+    """Gradient accumulation steps per optimizer update for ``mode: rl_expert``."""
+
+    warmup_ratio: float = Field(default=0.05, ge=0.0, lt=1.0, allow_inf_nan=False)
+    """Linear LR warmup ratio for ``mode: rl_expert``."""
+
+    weight_decay: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    """Weight decay on soft-prompt parameters for ``mode: rl_expert``."""
+
+    optimizer: Literal["adamw", "muon"] = "adamw"
+    """Soft-prompt optimizer for ``mode: rl_expert`` (``adamw`` or ``muon``)."""
+
+    max_completion_tokens: int = Field(default=1024, ge=16, le=16384)
+    """Maximum generated tokens per prompt when sampling live completions from ``teacher_model``."""
+
+    enable_thinking: bool = False
+    """Chat-template thinking toggle for ``mode: rl_expert`` prompt formatting."""
+
+    system_prompt: str | None = Field(default=None, min_length=1)
+    """Optional default system prompt prepended when ``mode: rl_expert`` rows omit a system turn."""
+
+    top_k: int = Field(default=20, ge=1, le=2048)
+    """Top-K teacher logits matched during forward KL distillation (``mode: context``)."""
+
+    temperature: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    """Distillation softmax temperature (defaults to ``1.0`` for ``mode: context``, which requires
+    ``> 0``; defaults to ``0.0`` greedy for ``mode: rl_expert`` live generation, where ``> 0``
+    enables sampling)."""
+
+    lr: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Optional override for soft-prompt optimizer learning rate."""
+
+    steps: int | None = Field(default=None, gt=0)
+    """Optional override for cartridge distillation step count."""
+
+    max_seq_len: int = Field(default=2048, ge=16, le=32768)
+    """Maximum sequence length for teacher and student prompts."""
+
+    report_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Untouched held-out report fraction for paired Ship-Gate certification."""
+
+    min_eval_items: int = Field(default=6, ge=1)
+    """Minimum held-out examples required for Ship-Gate certification (6 gives exact one-sided sign-test power p < 0.05)."""
+
+    strict_context: bool = False
+    """If True, refuse when context_text exceeds the available teacher sequence window instead of truncating."""
+
+    @field_validator(
+        "num_prefix_tokens",
+        "prefix_robust_prob",
+        "prefix_robust_max_tokens",
+        "batch_size",
+        "grad_accum_steps",
+        "warmup_ratio",
+        "weight_decay",
+        "max_completion_tokens",
+        "top_k",
+        "temperature",
+        "lr",
+        "steps",
+        "max_seq_len",
+        "report_fraction",
+        "min_eval_items",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bools(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("transform.cartridge numeric fields must be numbers, not booleans")
+        return value
+
+    @model_validator(mode="after")
+    def _apply_mode_defaults(self) -> CartridgeSection:
+        if self.num_prefix_tokens is None:
+            object.__setattr__(
+                self, "num_prefix_tokens", 256 if self.mode == "rl_expert" else 64
+            )
+        if self.insert_position is None:
+            object.__setattr__(
+                self,
+                "insert_position",
+                "system_start" if self.mode == "rl_expert" else "prepend",
+            )
+        if self.mode == "context" and self.insert_position != "prepend":
+            raise ValueError(
+                f"transform.cartridge.insert_position: {self.insert_position!r} is not supported "
+                "for mode: context (context distillation always prepends soft-prompt embeddings); "
+                "use insert_position: prepend or switch to mode: rl_expert"
+            )
+        if self.temperature is None:
+            object.__setattr__(
+                self,
+                "temperature",
+                0.0 if self.mode == "rl_expert" else 1.0,
+            )
+        if self.mode == "context" and self.temperature <= 0.0:
+            raise ValueError("transform.cartridge.temperature must be > 0 for mode: context")
+        return self
+
+
+class RewardHeadSection(_Strict):
+    """Optional ``transform.reward_head`` parameters for ``transform.kind: reward_head``."""
+
+    rubric: str | None = Field(default=None, min_length=1)
+    """Optional rubric score key for pointwise rows."""
+
+    max_seq_len: int = Field(default=2048, ge=16, le=32768)
+    """Maximum token length for frozen-backbone feature extraction."""
+
+    epochs: int = Field(default=60, ge=1, le=2000)
+    """Training epochs for the scalar ``Linear(H, 1)`` head."""
+
+    weight_decay: float = Field(default=0.01, ge=0.0, allow_inf_nan=False)
+    """L2 regularization strength for the scalar reward head."""
+
+    select_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Grouped selection fold fraction for temperature calibration."""
+
+    report_fraction: float = Field(default=0.15, gt=0.0, lt=0.5, allow_inf_nan=False)
+    """Untouched grouped report fold fraction for Ship-Gate certification."""
+
+    min_eval_items: int = Field(default=8, ge=1)
+    """Minimum held-out items required for Ship-Gate certification."""
+
+    min_pairwise_accuracy: float = Field(default=0.55, ge=0.0, le=1.0, allow_inf_nan=False)
+    """Minimum held-out pairwise accuracy threshold."""
+
+    min_auroc: float = Field(default=0.55, ge=0.0, le=1.0, allow_inf_nan=False)
+    """Minimum held-out AUROC threshold."""
+
+    max_ece: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+    """Maximum held-out Expected Calibration Error threshold."""
+
+    pairwise_weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    """Loss weight on Bradley-Terry pairwise preference rows."""
+
+    pointwise_weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    """Loss weight on pointwise rubric BCE rows."""
+
+    @field_validator(
+        "max_seq_len",
+        "epochs",
+        "weight_decay",
+        "select_fraction",
+        "report_fraction",
+        "min_eval_items",
+        "min_pairwise_accuracy",
+        "min_auroc",
+        "max_ece",
+        "pairwise_weight",
+        "pointwise_weight",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bools(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("transform.reward_head numeric fields must be numbers, not booleans")
+        return value
+
+
 class PreFlightSection(_Strict):
     """The run's first step, before anything loads to train: the environment check, the choice of
     examples, and the override of the learning-rate safety checks."""
@@ -1128,10 +1433,12 @@ class TransformSection(_Strict):
         "decision",
         "router",
         "reward",
+        "reward_head",
+        "cartridge",
         "abliterate",
         "circuit_breaker",
     ]
-    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``embed``, ``rerank``, ``decision``, ``router``, ``reward``, ``distill``, ``self_distill``, ``sdpo``, ``mopd``, ``abliterate``, or ``circuit_breaker``."""
+    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``embed``, ``rerank``, ``decision``, ``router``, ``reward``, ``reward_head``, ``cartridge``, ``distill``, ``self_distill``, ``sdpo``, ``mopd``, ``abliterate``, or ``circuit_breaker``."""
 
     dataset: str | None = Field(default=None, min_length=1)
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
@@ -1197,7 +1504,19 @@ class TransformSection(_Strict):
     """Maximum agent tool steps per episode for external-harness rollouts."""
 
     init_adapter_path: str | None = Field(default=None, min_length=1)
-    """Optional path to an initial LoRA adapter directory to continue training from."""
+    """Optional path to an initial LoRA adapter directory to continue training from without merging."""
+
+    allow_init_adapter_mismatch: bool = False
+    """Opt-in override allowing non-fatal ``init_adapter_path`` envelope parity mismatches."""
+
+    cartridge_tokens: int = Field(default=256, gt=0)
+    """Number of trainable virtual KV-cache prefix tokens for ``transform.kind: cartridge``."""
+
+    cartridge_context_path: str | None = Field(default=None, min_length=1)
+    """Path to the context corpus/document compressed into a KV-cache cartridge (``transform.kind: cartridge``)."""
+
+    reward_loss: Literal["bradley_terry", "bce", "mixed"] = "bradley_terry"
+    """Reward-model loss objective for ``transform.kind: reward``: ``bradley_terry`` (default), ``bce``, or ``mixed``."""
 
     acl_scope: str = "org"
     """Immutable access-control scope tag (``public``, ``org``, ``tenant:<id>``, or ``group:<id>``)."""
@@ -1217,10 +1536,11 @@ class TransformSection(_Strict):
     teacher_server_urls: dict[str, str] | None = None
     """Pre-started external vLLM teacher server URLs ``{teacher_id: 'http://host:port'}`` for ``mopd``."""
 
-    teacher_model_kind: Literal["base", "ema", "live"] | None = None
+    teacher_model_kind: Literal["base", "ema", "live", "init_adapter"] | None = None
     """Which weights score the model's answers on ``self_distill`` or ``sdpo``: ``ema`` (the
     default for standalone runs) a moving average of the trained weights, ``base`` the original
-    weights, ``live`` the trained weights themselves."""
+    base weights (adapter disabled), ``live`` the trained weights themselves, or ``init_adapter``
+    a frozen copy of ``transform.init_adapter_path``."""
 
     trsd_trust_region: bool = False
     """Opt-in sample-wise trust-region stabilizer for on-policy distillation."""
@@ -1245,6 +1565,18 @@ class TransformSection(_Strict):
 
     skald_advantage_gate: bool = False
     """Opt-in positive-advantage distillation mask for ``sdpo``."""
+
+    ssd_jsd_threshold: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Opt-in Jensen-Shannon divergence token-switching threshold (> 0) for ``self_distill`` / ``sdft``."""
+
+    antidoom_enabled: bool = False
+    """Opt-in Antidoom / FTPO doom-loop detection and token-masked loop suppression."""
+
+    graceful_abstention: bool = False
+    """Opt-in GracefulRL group-normalized abstention reward wrapper."""
+
+    boost_weighting_enabled: bool = False
+    """Opt-in BOOST validation-guided synthetic trajectory weighting with ESS floor."""
 
     uni_mopd_init_adapters: tuple[str, ...] = ()
     """Two or more compatible specialist LoRA adapters merged as a warm-start before on-policy ``distill`` or ``mopd``."""
@@ -1301,6 +1633,12 @@ class TransformSection(_Strict):
 
     router: RouterSection | None = None
     """Optional frozen-backbone cost-quality router settings for ``transform.kind: router``."""
+
+    cartridge: CartridgeSection | None = None
+    """Optional frozen-backbone soft-prompt context cartridge settings for ``transform.kind: cartridge``."""
+
+    reward_head: RewardHeadSection | None = None
+    """Optional frozen-backbone mixed reward specialist settings for ``transform.kind: reward_head``."""
 
     backend: Literal["trl"] = "trl"
     """Local training backend."""
@@ -1375,11 +1713,19 @@ class TransformSection(_Strict):
             cleaned.append(text)
         return tuple(cleaned)
 
-    @field_validator("trsd_epsilon", "skald_max_chars", "skald_tilt_init", "uni_mopd_target_rank", mode="before")
+    @field_validator(
+        "trsd_epsilon",
+        "skald_max_chars",
+        "skald_tilt_init",
+        "ssd_jsd_threshold",
+        "uni_mopd_target_rank",
+        "cartridge_tokens",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_numbers(cls, value: Any) -> Any:
         if isinstance(value, bool):
-            raise ValueError("numeric distillation setting must be a number, not a boolean")
+            raise ValueError("numeric transform setting must be a number, not a boolean")
         return value
 
     @field_validator("circuit_breaker_layers")
@@ -1417,14 +1763,14 @@ class TransformSection(_Strict):
             raise ValueError("transform.harness must be a non-empty harness name")
         return cleaned
 
-    @field_validator("harness_patch_dir", "vllm_lora_name", "init_adapter_path")
+    @field_validator("harness_patch_dir", "vllm_lora_name", "init_adapter_path", "cartridge_context_path")
     @classmethod
     def _harness_str_not_blank(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("harness runtime string field must be non-empty when provided")
+            raise ValueError("transform path/string field must be non-empty when provided")
         return cleaned
 
     @field_validator("task_ids", "guard_plugins", "harnesses", "allow_task_env")
@@ -1464,16 +1810,21 @@ class TransformSection(_Strict):
             raise ValueError(f"transform.decision applies only to decision, not {self.kind!r}")
         if self.kind != "router" and self.router is not None:
             raise ValueError(f"transform.router applies only to router, not {self.kind!r}")
+        if self.kind != "cartridge" and self.cartridge is not None:
+            raise ValueError(f"transform.cartridge applies only to cartridge, not {self.kind!r}")
+        if self.kind != "reward_head" and self.reward_head is not None:
+            raise ValueError(
+                f"transform.reward_head applies only to reward_head, not {self.kind!r}"
+            )
         if self.kind != "circuit_breaker":
             for cb_key in ("circuit_breaker_layers", "retain_dataset"):
                 if cb_key in self.model_fields_set and getattr(self, cb_key) is not None:
                     raise ValueError(
                         f"transform.{cb_key} applies only to circuit_breaker, not {self.kind!r}"
                     )
+        _env_or_harness_runtime_fields = ("task_ids", "harness_patch_dir")
         _harness_runtime_fields = (
             "harnesses",
-            "task_ids",
-            "harness_patch_dir",
             "execution_mode",
             "vllm_sleep_level",
             "vllm_lora_name",
@@ -1485,8 +1836,25 @@ class TransformSection(_Strict):
             "allow_task_env",
             "agent_timeout_sec",
             "agent_step_limit",
-            "init_adapter_path",
         )
+        for key in _env_or_harness_runtime_fields:
+            if key not in self.model_fields_set:
+                continue
+            val = getattr(self, key)
+            if val is None:
+                continue
+            if not (
+                self.kind in ("grpo", "sdpo")
+                and (
+                    self.environment is not None
+                    or self.harness is not None
+                    or bool(self.harnesses)
+                )
+            ):
+                raise ValueError(
+                    f"transform.{key} applies only to transform.kind: grpo/sdpo with "
+                    f"transform.environment or transform.harness set, not {self.kind!r}"
+                )
         for key in _harness_runtime_fields:
             if key not in self.model_fields_set:
                 continue
@@ -1498,6 +1866,89 @@ class TransformSection(_Strict):
                     f"transform.{key} applies only to transform.kind: grpo with "
                     f"transform.harness set, not {self.kind!r}"
                 )
+        if self.init_adapter_path is not None and self.kind not in INIT_ADAPTER_ALLOWED_KINDS:
+            allowed = ", ".join(sorted(INIT_ADAPTER_ALLOWED_KINDS))
+            raise ValueError(
+                f"transform.init_adapter_path applies only to {allowed}, not {self.kind!r}"
+            )
+        if self.allow_init_adapter_mismatch and self.init_adapter_path is None:
+            raise ValueError(
+                "transform.allow_init_adapter_mismatch requires transform.init_adapter_path to be set"
+            )
+        if self.teacher_model_kind == "init_adapter" and self.init_adapter_path is None:
+            raise ValueError(
+                "transform.teacher_model_kind: 'init_adapter' requires transform.init_adapter_path to be set"
+            )
+        if self.kind != "cartridge":
+            if "cartridge_tokens" in self.model_fields_set:
+                raise ValueError(
+                    f"transform.cartridge_tokens applies only to cartridge, not {self.kind!r}"
+                )
+            if self.cartridge_context_path is not None:
+                raise ValueError(
+                    f"transform.cartridge_context_path applies only to cartridge, not {self.kind!r}"
+                )
+        else:
+            cart = self.cartridge
+            cart_mode = cart.mode if cart is not None else "context"
+            if (
+                cart is not None
+                and "cartridge_tokens" in self.model_fields_set
+                and "num_prefix_tokens" in cart.model_fields_set
+                and int(self.cartridge_tokens) != int(cart.num_prefix_tokens or 0)
+            ):
+                raise ValueError(
+                    f"transform.cartridge_tokens ({self.cartridge_tokens}) conflicts with "
+                    f"transform.cartridge.num_prefix_tokens ({cart.num_prefix_tokens}); specify one"
+                )
+            if (
+                cart is not None
+                and "cartridge_tokens" in self.model_fields_set
+                and "num_prefix_tokens" not in cart.model_fields_set
+            ):
+                object.__setattr__(cart, "num_prefix_tokens", int(self.cartridge_tokens))
+            if (
+                cart is not None
+                and self.cartridge_context_path is not None
+                and cart.context_file is not None
+                and str(self.cartridge_context_path) != str(cart.context_file)
+            ):
+                raise ValueError(
+                    f"transform.cartridge_context_path ({self.cartridge_context_path!r}) conflicts with "
+                    f"transform.cartridge.context_file ({cart.context_file!r}); specify one"
+                )
+            if (
+                cart is not None
+                and self.cartridge_context_path is not None
+                and "context_file" not in cart.model_fields_set
+                and cart.context_file is None
+            ):
+                object.__setattr__(cart, "context_file", str(self.cartridge_context_path))
+            if cart_mode == "rl_expert":
+                has_rl_source = self.dataset is not None or (
+                    cart is not None and cart.teacher_completions_path is not None
+                )
+                if not has_rl_source:
+                    raise ValueError(
+                        "transform.kind: cartridge (mode: rl_expert) requires transform.dataset "
+                        "or transform.cartridge.teacher_completions_path"
+                    )
+            elif (
+                self.dataset is None
+                and self.cartridge_context_path is None
+                and not (
+                    cart is not None
+                    and (cart.context_file is not None or cart.context_text is not None)
+                )
+            ):
+                raise ValueError(
+                    "transform.kind: cartridge requires transform.cartridge_context_path, "
+                    "transform.cartridge.context_file/context_text, or transform.dataset"
+                )
+        if self.kind != "reward" and "reward_loss" in self.model_fields_set:
+            raise ValueError(
+                f"transform.reward_loss applies only to reward, not {self.kind!r}"
+            )
         if self.kind == "abliterate":
             return self
         if self.external_agent is not None:  # the agentic-RL lane's check
@@ -1526,7 +1977,28 @@ class TransformSection(_Strict):
                         "(transform.harness), not transform.external_agent"
                     )
             managed_env = True
-        if self.dataset is None and not managed_env and self.kind != "circuit_breaker":
+        if (
+            self.dataset is None
+            and not managed_env
+            and self.kind != "circuit_breaker"
+            and not (
+                self.kind == "cartridge"
+                and (
+                    self.cartridge_context_path is not None
+                    or (
+                        self.cartridge is not None
+                        and (
+                            self.cartridge.context_file is not None
+                            or self.cartridge.context_text is not None
+                            or (
+                                self.cartridge.mode == "rl_expert"
+                                and self.cartridge.teacher_completions_path is not None
+                            )
+                        )
+                    )
+                )
+            )
+        ):
             raise ValueError(
                 "transform.dataset is required unless transform.environment names a managed "
                 "environment (env:, vf:, harbor:, or openenv:)"
@@ -1565,6 +2037,34 @@ class TransformSection(_Strict):
         if self.kind not in ("self_distill", "sdpo") and self.teacher_model_kind is not None:
             raise ValueError(
                 f"transform.teacher_model_kind applies only to self_distill or sdpo, not {self.kind!r}"
+            )
+        if self.kind != "self_distill" and self.ssd_jsd_threshold is not None:
+            raise ValueError(
+                f"transform.ssd_jsd_threshold applies only to self_distill (sdft), not {self.kind!r}"
+            )
+        if self.graceful_abstention and self.kind != "grpo":
+            raise ValueError(
+                f"transform.graceful_abstention applies only to grpo, not {self.kind!r}"
+            )
+        if self.antidoom_enabled and self.kind not in ("sft", "dpo", "simpo", "orpo", "kto"):
+            raise ValueError(
+                "transform.antidoom_enabled applies only to sft, dpo, simpo, orpo, or kto, "
+                f"not {self.kind!r}"
+            )
+        if self.boost_weighting_enabled and self.kind not in (
+            "sft",
+            "dpo",
+            "simpo",
+            "orpo",
+            "kto",
+            "grpo",
+            "self_distill",
+            "distill",
+            "sdpo",
+            "reward",
+        ):
+            raise ValueError(
+                f"transform.boost_weighting_enabled is not supported on transform.kind: {self.kind!r}"
             )
         if self.kind not in ("distill", "mopd") and self.teacher_models is not None:
             raise ValueError(
@@ -1651,6 +2151,19 @@ class BudgetSection(_Strict):
 
     epochs: int | None = Field(default=None, gt=0)
     """Passes over the training rows (compiled to a fixed step count before training)."""
+
+    max_cost_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Optional maximum training spend cap in USD."""
+
+    gpu_hourly_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Optional hourly GPU rate in USD/hr used for cost tracking and capping."""
+
+    @field_validator("max_cost_usd", "gpu_hourly_usd", mode="before")
+    @classmethod
+    def _reject_bool_cost(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("budget cost fields must be positive numbers, not booleans")
+        return value
 
     @model_validator(mode="after")
     def _one_length(self) -> BudgetSection:
@@ -1822,6 +2335,9 @@ class TrainingSettings(_Strict):
     learning_rate: float | None = Field(default=None, ge=0)
     """Optimizer learning rate. Omitted values resolve from method-aware defaults."""
 
+    lr_mode: Literal["fixed", "auto"] = "fixed"
+    """Learning-rate mode: ``fixed`` (default) or ``auto`` (opt-in automatic LR scaling)."""
+
     max_length: int | None = Field(default=None, gt=0)
     """Maximum tokens per example (or max completion length on GRPO)."""
 
@@ -1862,7 +2378,13 @@ class TrainingSettings(_Strict):
     """Pack multiple short SFT sequences into one context window."""
 
     optim: str | None = Field(default=None, min_length=1)
-    """Optimizer name (for example ``adamw_torch_fused`` or ``paged_adamw_8bit``)."""
+    """Optimizer name (for example ``adamw_torch_fused``, ``paged_adamw_8bit``, or ``actgra``)."""
+
+    actgra_rank: int | None = Field(default=None, ge=1)
+    """Projection basis rank for the ActGRA low-memory full-weight optimizer (default 128)."""
+
+    actgra_remainder_bits: Literal[4, 8] | None = None
+    """Compact stochastic rounding remainder precision in bits for ActGRA (``4`` or ``8``, default ``4``)."""
 
     gradient_checkpointing: bool | None = None
     """Recompute activations in backward pass to save memory (on by default in TRL)."""
@@ -1882,8 +2404,29 @@ class TrainingSettings(_Strict):
     use_vllm: bool | None = None
     """Use vLLM for fast rollout generation during GRPO or on-policy distillation."""
 
-    vllm_mode: Literal["colocate", "server", "async"] | None = None
-    """vLLM execution mode: ``colocate``, ``server``, or ``async``."""
+    vllm_mode: Literal["colocate", "server", "async", "sequential"] | None = None
+    """vLLM execution mode: ``colocate``, ``server``, ``async``, or ``sequential``."""
+
+    stop_after_round: int | None = Field(default=None, gt=0)
+    """In ``vllm_mode: sequential``, stop cleanly after completing this 1-indexed round and save an atomic resumable checkpoint."""
+
+    sequential_judge_model: str | None = Field(default=None, min_length=1)
+    """Optional non-same-family judge model served sequentially on the same GPU between vLLM rollout shutdown and trainer resume in ``vllm_mode: sequential``."""
+
+    sequential_judge_reasoning_effort: str | None = Field(default=None, min_length=1)
+    """Optional ``reasoning_effort`` forwarded to ``training.sequential_judge_model`` (for example ``low``)."""
+
+    vllm_weight_sharing: Annotated[
+        Literal["none", "auto", "shared", "sleep"] | None,
+        BeforeValidator(_normalize_vllm_weight_sharing),
+    ] = None
+    """Single-GPU colocated vLLM weight sharing mode (``none``, ``auto``, ``shared``, or ``sleep``)."""
+
+    rollout_kv_cache: Annotated[
+        Literal["none", "int4", "int3"] | None,
+        BeforeValidator(_normalize_rollout_kv_cache),
+    ] = None
+    """Compress full-attention KV cache during Hugging Face GRPO rollouts (``none``, ``int4``, or ``int3``)."""
 
     microbatch_tokens: int | None = Field(default=None, gt=0)  # the agentic-RL lane's field
     """Most padded tokens (rows x longest row) one forward pass takes on ``vllm_mode: async``;
@@ -1964,6 +2507,10 @@ class TrainingSettings(_Strict):
     ple_cpu_offload: bool | None = None
     """Keep frozen per-layer / n-gram embedding tables in host CPU RAM during CUDA training."""
 
+    cpu_offload_activations: bool = False
+    """Offload large forward-saved activations to pinned host RAM via forward-scoped
+    ``torch.autograd.graph.saved_tensors_hooks`` (CUDA; auto-forces ``use_reentrant=False``)."""
+
     gguf_packed: Annotated[Literal["auto"] | bool, BeforeValidator(_normalize_gguf_packed)] = "auto"
     """Load packed GGUF weights directly on CUDA without 16-bit inflation (``auto``, ``true``, or ``false``)."""
 
@@ -2019,6 +2566,24 @@ class TrainingSettings(_Strict):
             )
         return value
 
+    @field_validator("actgra_rank", mode="before")
+    @classmethod
+    def _reject_bool_actgra_rank(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                f"training.actgra_rank must be a positive integer, not {value!r}"
+            )
+        return value
+
+    @field_validator("actgra_remainder_bits", mode="before")
+    @classmethod
+    def _reject_bool_actgra_remainder_bits(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                f"training.actgra_remainder_bits must be 4 or 8, not {value!r}"
+            )
+        return value
+
 
 def run_dtype(declared: str | None, device: str, *, fast_bfloat16: bool) -> str | None:
     """The precision a run's model loads, trains and is judged in, with no bf16 or fp16
@@ -2056,8 +2621,8 @@ class LoRASettings(_Strict):
     dropout: float = Field(default=0.0, ge=0, lt=1)
     """LoRA dropout probability (default 0.0 for fastest fused kernels)."""
 
-    targets: Literal["all-linear"] | tuple[str, ...] = "all-linear"
-    """Target modules for LoRA (default ``all-linear`` across attention and MLP projections)."""
+    targets: Literal["all-linear", "shared-backbone"] | tuple[str, ...] = "all-linear"
+    """Target modules for LoRA (``all-linear`` across attention and MLP projections, ``shared-backbone`` for attention/linear-attention/shared-expert MLPs while freezing routed MoE experts and routers, or explicit module names)."""
 
 
 LORA_DEFAULTS_WHY: dict[str, str] = {
@@ -2114,7 +2679,7 @@ def training_defaults(
         batch, accum = 16, 1
         max_len = 512
         warmup = 0.1
-    elif kind in ("decision", "router"):
+    elif kind in ("decision", "router", "reward_head"):
         lr = (1e-3, f"cached-feature frozen-backbone {kind} head rate (swept on select_fold)")
         batch, accum = 64, 1
         max_len = 4096
@@ -2123,6 +2688,11 @@ def training_defaults(
         lr = (1e-4, "LoRA reward-model rate") if lora else (1e-5, "full-parameter reward rate")
         batch, accum = 2, 4
         max_len = 1024
+        warmup = 0.05
+    elif kind == "cartridge":
+        lr = (1e-2, "KV-cache cartridge virtual-prefix optimization rate")
+        batch, accum = 2, 4
+        max_len = 2048
         warmup = 0.05
     elif kind == "distill":
         if on_policy:
@@ -2482,14 +3052,29 @@ class ApplianceRecipe(_Strict):
                 payload["export_mode"] = "merged" if es_param_space == "full" else "adapter"
             if es_param_space == "lora" and payload.get("lora") is None:
                 payload["lora"] = {}
-        if isinstance(raw_transform, Mapping) and raw_transform.get("kind") in ("decision", "router"):
+        if isinstance(raw_transform, Mapping) and raw_transform.get("kind") == "cartridge":
+            if "export_mode" not in payload:
+                payload["export_mode"] = "bundle"
+        elif isinstance(raw_transform, Mapping) and raw_transform.get("kind") in (
+            "decision",
+            "router",
+            "reward_head",
+        ):
             if "export_mode" not in payload:
                 payload["export_mode"] = "merged"
+        raw_training_for_export = payload.get("training")
+        if isinstance(raw_training_for_export, Mapping) and "export_mode" not in payload:
+            opt_spec = get_custom_optimizer(raw_training_for_export.get("optim"))
+            if opt_spec is not None and opt_spec.default_export_mode in EXPORT_MODES:
+                payload["export_mode"] = opt_spec.default_export_mode
         return payload
 
     @model_validator(mode="after")
     def _validate_recipe(self) -> ApplianceRecipe:
-        if self.transform.kind not in ("abliterate", "decision", "router") and self.budget is None:
+        if (
+            self.transform.kind not in ("abliterate", "decision", "router", "cartridge", "reward_head")
+            and self.budget is None
+        ):
             raise ValueError("budget is required (declare budget.steps or budget.epochs)")
         self._validate_training_settings()
         self._validate_passthroughs()
@@ -2531,14 +3116,238 @@ class ApplianceRecipe(_Strict):
             )
 
         settings = self.trainer_settings
+        from actuator.adapters.trl.vllm_placement import is_non_colocated_vllm
+
         if settings.vllm_mode is not None and not settings.use_vllm:
             raise ValueError(
                 f"training.vllm_mode: {settings.vllm_mode} requires training.use_vllm: true"
             )
+        if kind == "cartridge":
+            from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
+
+            exp_extra = getattr(self.export, "model_extra", None) or {}
+            exp_fmt = (
+                getattr(self.export, "format", None) if self.export is not None else None
+            )
+            exp_ollama = bool(exp_extra.get("ollama"))
+            bad_targets = unsupported_cartridge_export_targets(
+                exp_fmt,
+                self.export_mode,
+                ollama=exp_ollama,
+            )
+            if bad_targets:
+                target_label = bad_targets[0]
+                raise ValueError(
+                    f"transform.kind: cartridge does not support export/serving target "
+                    f"{target_label!r}. Soft-prompt cartridges support Hugging Face inputs_embeds "
+                    "serving only (set export.format: bundle and load via actuator.load_cartridge)."
+                )
+            if settings.use_vllm or settings.vllm_mode is not None:
+                raise ValueError(
+                    "transform.kind: cartridge does not support vLLM serving or rollouts "
+                    "(training.use_vllm: true). Soft-prompt cartridges support Hugging Face "
+                    "inputs_embeds serving only; set training.use_vllm: false and omit vllm_mode."
+                )
+        elif self.export_mode == "bundle" and kind not in ("decision", "router", "reward_head"):
+            raise ValueError(
+                f"export_mode: 'bundle' applies only to cartridge/specialist recipes, not {kind!r}; "
+                "use 'adapter', 'merged', or 'lora-gguf'."
+            )
+        if rollout_kv_cache_mode(settings.rollout_kv_cache) is not None:
+            if settings.use_vllm:
+                raise ValueError(
+                    f"training.rollout_kv_cache: {settings.rollout_kv_cache} applies to "
+                    "Hugging Face GRPO rollouts and cannot combine with training.use_vllm: true"
+                )
+            if self.transform.harness is not None and str(self.transform.harness).strip():
+                raise ValueError(
+                    f"training.rollout_kv_cache: {settings.rollout_kv_cache} is not supported "
+                    "with external transform.harness runs"
+                )
+        if vllm_weight_sharing_active(settings.vllm_weight_sharing):
+            if kind == "distill" and not settings.distill_on_policy:
+                raise ValueError(
+                    "training.vllm_weight_sharing on distill requires training.distill_on_policy: true"
+                )
+            if self.transform.harness is not None and str(self.transform.harness).strip():
+                raise ValueError(
+                    "training.vllm_weight_sharing is not supported with external transform.harness "
+                    "runs (which use managed HTTP vLLM servers)"
+                )
+            if settings.use_vllm is False:
+                raise ValueError(
+                    f"training.vllm_weight_sharing: {settings.vllm_weight_sharing} cannot combine "
+                    "with training.use_vllm: false"
+                )
+            if is_non_colocated_vllm(settings.vllm_mode, use_vllm=True):
+                raise ValueError(
+                    f"training.vllm_weight_sharing: {settings.vllm_weight_sharing} applies to "
+                    f"single-GPU colocated vLLM, not training.vllm_mode: {settings.vllm_mode}"
+                )
+            if settings.engine in ("mlx", "unsloth"):
+                raise ValueError(
+                    f"training.vllm_weight_sharing: {settings.vllm_weight_sharing} requires "
+                    f"training.engine: actuator or trl, not {settings.engine!r}"
+                )
+            if settings.vllm_weight_sharing == "shared":
+                if self.trainer_args.get("vllm_enable_sleep_mode") is True:
+                    raise ValueError(
+                        "training.vllm_weight_sharing: shared cannot combine with "
+                        "trainer_args.vllm_enable_sleep_mode: true; use vllm_weight_sharing: sleep instead"
+                    )
+                if self.trainer_args.get("cast_lm_head_to_fp32") is True:
+                    raise ValueError(
+                        "training.vllm_weight_sharing: shared cannot combine with "
+                        "trainer_args.cast_lm_head_to_fp32: true (casting lm_head breaks zero-copy vLLM weight aliasing)"
+                    )
+        if (
+            settings.actgra_rank is not None or settings.actgra_remainder_bits is not None
+        ) and not is_actgra_optimizer(settings.optim):
+            raise ValueError(
+                "training.actgra_rank and training.actgra_remainder_bits require training.optim: actgra"
+            )
+        custom_opt = get_custom_optimizer(settings.optim)
+        if custom_opt is not None:
+            if kind not in custom_opt.supported_kinds:
+                raise ValueError(
+                    f"training.optim: {custom_opt.name} supports transform.kind in "
+                    f"{custom_opt.supported_kinds}, not {kind!r}"
+                )
+            if self.transform.harness is not None and str(self.transform.harness).strip():
+                raise ValueError(
+                    f"training.optim: {custom_opt.name} is not supported with external "
+                    "transform.harness runs (agent-harness GRPO uses its own trainer loop); "
+                    "use training.optim: adamw_torch or train without transform.harness"
+                )
+            if settings.engine in ("mlx", "unsloth"):
+                raise ValueError(
+                    f"training.optim: {custom_opt.name} is not supported on training.engine: "
+                    f"{settings.engine}; use training.engine: actuator or trl"
+                )
+            if custom_opt.uses_linear_hooks and settings.vllm_mode == "sequential":
+                raise ValueError(
+                    f"training.optim: {custom_opt.name} uses linear autograd hooks and cannot "
+                    "combine with training.vllm_mode: sequential; use training.vllm_mode: colocate "
+                    "with training.vllm_weight_sharing: shared, or switch training.optim to "
+                    "adamw_torch"
+                )
         if settings.vllm_mode == "async" and kind not in ("grpo", "mopd"):
             raise ValueError(
                 f"training.vllm_mode: async applies only to grpo or mopd, not {kind!r}"
             )
+        if settings.vllm_mode == "sequential" and kind != "grpo":
+            raise ValueError(
+                f"training.vllm_mode: sequential applies only to grpo, not {kind!r}"
+            )
+        is_streamed_gguf_grpo = bool(
+            kind == "grpo"
+            and not settings.use_vllm
+            and settings.gguf_packed is not False
+            and is_gguf_source(self.model, self.gguf_file)
+            and offload_layers_active(settings.offload_layers)
+        )
+        if (
+            settings.stop_after_round is not None
+            and settings.vllm_mode != "sequential"
+            and not is_streamed_gguf_grpo
+        ):
+            raise ValueError(
+                "training.stop_after_round applies only to training.vllm_mode: sequential "
+                "or streamed packed-GGUF GRPO"
+            )
+        if settings.sequential_judge_model is not None:
+            if settings.vllm_mode != "sequential":
+                raise ValueError(
+                    "training.sequential_judge_model applies only to training.vllm_mode: sequential"
+                )
+            from actuator.eval.providers import validate_judge_against_policy
+
+            try:
+                validate_judge_against_policy(
+                    settings.sequential_judge_model,
+                    self.model,
+                    allow_smaller_judge=True,
+                    context="training.sequential_judge_model",
+                )
+            except ActuatorRefusal as exc:
+                raise ValueError(str(exc)) from exc
+        if settings.sequential_judge_reasoning_effort is not None and not settings.sequential_judge_model:
+            raise ValueError(
+                "training.sequential_judge_reasoning_effort requires training.sequential_judge_model"
+            )
+        if settings.vllm_mode == "sequential":
+            if offload_layers_active(settings.offload_layers):
+                raise ValueError(
+                    "training.vllm_mode: sequential cannot combine with training.offload_layers; "
+                    "set training.offload_layers: none or disable vLLM (training.use_vllm: false)"
+                )
+            env_spec = str(self.transform.environment or "").strip()
+            builtin_multiturn = False
+            if env_spec.lower().startswith(BUILTIN_ENV):
+                from actuator.probes.envs import _REGISTRY
+
+                env_cls = _REGISTRY.get(env_spec.lower().removeprefix(BUILTIN_ENV).strip())
+                builtin_multiturn = bool(getattr(env_cls, "multi_turn", False))
+            has_multiturn_env = bool(
+                builtin_multiturn
+                or (env_spec and not env_spec.startswith((BUILTIN_ENV, VERIFIERS)))
+                or self.transform.tools
+                or (self.transform.harness is not None and str(self.transform.harness).strip())
+            )
+            if has_multiturn_env:
+                raise ValueError(
+                    "training.vllm_mode: sequential does not support multi-turn "
+                    "environment_factory, harbor:, openenv:, tool-calling, or external harness "
+                    "recipes; use training.vllm_mode: async or training.vllm_mode: colocate"
+                )
+            if (
+                settings.select_best
+                or settings.early_stopping_patience is not None
+                or self.trainer_args.get("load_best_model_at_end") is True
+            ):
+                raise ValueError(
+                    "training.vllm_mode: sequential does not support training.select_best, "
+                    "training.early_stopping_patience, or trainer_args.load_best_model_at_end; "
+                    "remove them or switch to training.vllm_mode: colocate or server"
+                )
+            if (
+                self.trainer_args.get("use_adaptive_entropy") is True
+                or self.trainer_args.get("adaptive_entropy") is True
+            ):
+                raise ValueError(
+                    "training.vllm_mode: sequential does not support adaptive entropy "
+                    "(trainer_args.use_adaptive_entropy); set fixed trainer_args.entropy_coef "
+                    "or switch to training.vllm_mode: colocate or server"
+                )
+            if settings.route_flagged is not None:
+                raise ValueError(
+                    "training.vllm_mode: sequential cannot combine with training.route_flagged "
+                    "(GRAFT); disable vLLM (training.use_vllm: false) to run GRAFT"
+                )
+            seq_ctrl = self.control_config()
+            if (
+                seq_ctrl.enabled
+                and seq_ctrl.preserve is not None
+                and seq_ctrl.preserve.project_conflicts
+            ):
+                raise ValueError(
+                    "training.vllm_mode: sequential does not support A-GEM gradient projection "
+                    "(control.preserve.project_conflicts); disable project_conflicts on GRPO"
+                )
+        if kind == "grpo" and settings.vllm_mode == "sequential" and not self.trainer_args.get(
+            "vllm_importance_sampling_correction", True
+        ):
+            raise ValueError(
+                "training.vllm_mode: sequential requires vllm_importance_sampling_correction enabled"
+            )
+        if (
+            kind == "grpo"
+            and (settings.vllm_mode == "sequential" or is_streamed_gguf_grpo)
+            and "loss_type" in self.trainer_args
+        ):
+            unrun = async_loss_problem(self.trainer_args["loss_type"])
+            if unrun is not None:
+                raise ValueError(unrun)
         if kind == "mopd" and (not settings.use_vllm or settings.vllm_mode != "async"):
             raise ValueError(
                 "transform.kind: mopd requires training.use_vllm: true and "
@@ -2739,6 +3548,10 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 f"training.ple_cpu_offload is CUDA-only and cannot run on {settings.device!r}"
             )
+        if settings.cpu_offload_activations is True and settings.device not in (None, "cuda"):
+            raise ValueError(
+                f"training.cpu_offload_activations is CUDA-only and cannot run on {settings.device!r}"
+            )
         if offload_layers_active(settings.offload_layers):
             if settings.device not in (None, "cuda"):
                 raise ValueError(
@@ -2833,6 +3646,23 @@ class ApplianceRecipe(_Strict):
             )
         if self.lora is not None and kind not in _LORA_KINDS:
             raise ValueError(f"lora is supported for {_LORA_KINDS}, not {kind!r}")
+        if self.transform.init_adapter_path is not None and self.lora is None:
+            raise ValueError(
+                "transform.init_adapter_path continues an existing LoRA adapter and requires a "
+                "lora: block matching the Stage-1 adapter"
+            )
+        if self.lora is not None and self.lora.targets == "shared-backbone":
+            if kind in ("embed", "rerank", "es") or settings.engine == "es":
+                raise ValueError(
+                    f"lora.targets: shared-backbone is not supported for transform.kind: {kind!r} "
+                    "(embed, rerank, and Evolution Strategies do not use shared-backbone MoE LoRA); "
+                    "use lora.targets: all-linear or explicit module names"
+                )
+            if settings.moe_router == "train":
+                raise ValueError(
+                    "lora.targets: shared-backbone freezes MoE routers and cannot combine with "
+                    "training.moe_router: train"
+                )
         if kind == "kto" and (settings.per_device_train_batch_size or 0) < 2:
             raise ValueError("KTO requires per_device_train_batch_size >= 2")
         if "dpo_loss_type" in declared and self.training and self.training.dpo_loss_type is not None:
@@ -2910,6 +3740,21 @@ class ApplianceRecipe(_Strict):
         engine, kind = settings.engine, self.transform.kind
         if engine in (None, "trl", "actuator"):
             return
+        if is_custom_optimizer(settings.optim):
+            raise ValueError(
+                f"training.optim: {settings.optim} is not supported on training.engine: "
+                f"{engine}; use training.engine: actuator or trl"
+            )
+        if vllm_weight_sharing_active(settings.vllm_weight_sharing):
+            raise ValueError(
+                f"training.vllm_weight_sharing: {settings.vllm_weight_sharing} is not supported on "
+                f"training.engine: {engine}; use training.engine: actuator or trl"
+            )
+        if rollout_kv_cache_mode(settings.rollout_kv_cache) is not None:
+            raise ValueError(
+                f"training.rollout_kv_cache: {settings.rollout_kv_cache} is not supported on "
+                f"training.engine: {engine}; use training.engine: actuator or trl"
+            )
         kinds, why = ENGINE_KINDS[engine]
         if kind not in kinds:
             raise ValueError(f"training.engine: {engine} does not support {kind!r}; {why}")
@@ -2921,7 +3766,7 @@ class ApplianceRecipe(_Strict):
         if engine == "unsloth":
             unsloth_unsupported = [
                 f"training.{k}"
-                for k in ("experts_in_4bit", "ple_cpu_offload")
+                for k in ("experts_in_4bit", "ple_cpu_offload", "cpu_offload_activations")
                 if getattr(settings, k, None) is True
             ]
             if offload_layers_active(settings.offload_layers):
@@ -2932,6 +3777,12 @@ class ApplianceRecipe(_Strict):
                 settings.gguf_packed is not False and is_gguf_source(self.model, self.gguf_file)
             ):
                 unsloth_unsupported.append("training.gguf_packed")
+            if self.lora is not None and self.lora.targets == "shared-backbone":
+                unsloth_unsupported.append(
+                    "lora.targets: shared-backbone (unsloth adapts routed MoE experts via leaf matching)"
+                )
+            if self.transform.init_adapter_path is not None:
+                unsloth_unsupported.append("transform.init_adapter_path")
             if unsloth_unsupported:
                 raise ValueError(
                     f"training.engine: unsloth cannot run with {', '.join(unsloth_unsupported)}; "
@@ -2945,13 +3796,33 @@ class ApplianceRecipe(_Strict):
             ]
             if offload_layers_active(settings.offload_layers):
                 hard.append("training.offload_layers")
+            if settings.cpu_offload_activations is True:
+                hard.append("training.cpu_offload_activations")
             if settings.engram_offload not in (None, "none"):
                 hard.append("training.engram_offload")
             if settings.gguf_packed is True or is_gguf_source(self.model, self.gguf_file):
                 hard.append("packed GGUF training")
             if self.quantization == "nf4":
                 hard.append("quantization: nf4 (use quantization: affine4 on Apple Silicon MLX)")
-            if self.lora is not None and self.lora.targets != "all-linear":
+            if self.transform.init_adapter_path is not None:
+                hard.append("transform.init_adapter_path")
+            if self.transform.antidoom_enabled:
+                hard.append(
+                    "transform.antidoom_enabled (supported on the PyTorch/TRL engine only, not mlx)"
+                )
+            if self.transform.graceful_abstention:
+                hard.append(
+                    "transform.graceful_abstention (supported on the PyTorch/TRL engine only, not mlx)"
+                )
+            if self.transform.boost_weighting_enabled:
+                hard.append(
+                    "transform.boost_weighting_enabled (supported on the PyTorch/TRL engine only, not mlx)"
+                )
+            if self.lora is not None and self.lora.targets == "shared-backbone":
+                hard.append(
+                    "lora.targets: shared-backbone (mlx-lm adapts all-linear layers; use training.engine: actuator or trl)"
+                )
+            elif self.lora is not None and self.lora.targets != "all-linear":
                 hard.append("lora.targets (mlx-lm adapts all-linear layers)")
             if hard:
                 raise ValueError(
@@ -2977,12 +3848,30 @@ class ApplianceRecipe(_Strict):
                 elif k == "checkpoint_skip_layers":
                     if not _valid_checkpoint_skip(v):
                         wrong.append(f"engine_args.{k}: {v!r}")
+                elif k == "qsa_attn_q_chunk":
+                    valid_qsa = (
+                        v is None
+                        or v is False
+                        or (isinstance(v, str) and v.strip().lower() == "auto")
+                        or (isinstance(v, int) and not isinstance(v, bool) and v >= 0)
+                    )
+                    if not valid_qsa:
+                        wrong.append(f"engine_args.{k}: {v!r}")
+                elif k in ("actgra_refresh", "actgra_min_sketch_tokens"):
+                    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                        wrong.append(f"engine_args.{k}: {v!r}")
+                    elif not is_actgra_optimizer(settings.optim):
+                        raise ValueError(
+                            f"engine_args.{k} requires training.optim: actgra"
+                        )
                 else:
                     wrong.append(f"engine_args.{k}: {v!r}")
             if wrong:
                 raise ValueError(
                     f"{', '.join(wrong)}: beside engine 'actuator', engine_args takes booleans "
-                    f"from {FAST_PATH_PARTS} or checkpoint_skip_layers ('auto', 'max', bool, or int >= 0)"
+                    f"from {FAST_PATH_PARTS}, checkpoint_skip_layers ('auto', 'max', bool, or int >= 0), "
+                    f"qsa_attn_q_chunk ('auto', false, 0, or int > 0), "
+                    f"or positive integer ActGRA options ('actgra_refresh', 'actgra_min_sketch_tokens')"
                 )
         owned_model = dict(OWNED_MODEL_ARGS)
         if engine == "actuator" and self.engine_args.get("fast_attention", True):
@@ -3092,9 +3981,12 @@ class ApplianceRecipe(_Strict):
             values["save_steps"] = None
             values["save_total_limit"] = None
 
-        # Auto-enable gradient checkpointing when layer streaming is active (unless explicitly False,
-        # which _validate_training_settings refuses).
-        if offload_layers_active(values.get("offload_layers")) and values.get("gradient_checkpointing") is None:
+        # Auto-enable gradient checkpointing when layer streaming or CPU activation offload is
+        # active (unless explicitly set to False).
+        if (
+            offload_layers_active(values.get("offload_layers"))
+            or values.get("cpu_offload_activations") is True
+        ) and values.get("gradient_checkpointing") is None:
             values["gradient_checkpointing"] = True
 
         # Backward compatibility: ple_cpu_offload: true aliases engram_offload: "ram" when unset.

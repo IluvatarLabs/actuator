@@ -4,9 +4,9 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 86-Recipe Production Catalog
+## 1. Using the 89-Recipe Production Catalog
 
-Actuator ships 86 ready-to-run YAML recipes across **10 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Embeddings & Rerankers, Safety, Science, Distillation, Modular Compression, and Agent Harnesses** in [recipes/catalog/](../recipes/catalog/README.md) (64 training, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines, including single-GPU 8–16 GB packed-GGUF 3-tier streaming, the local [Company Brain](company-brain.md) safe-split and `SDFT + SKALD` consolidation starters, verifiable `SDPO`, local multi-teacher / `Uni-MOPD` distillation, async multi-server `MOPD`, trace-to-task synthesis, localized trace repair, offline SkillOpt-Sleep, native Apple Silicon MLX harness GRPO, and Spellbreaker reasoning-model uncensoring) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge), while refusal removal (`actuator abliterate`) and quantized export (`actuator export`) take CLI flags directly.
+Actuator ships 89 ready-to-run YAML recipes across **10 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Embeddings & Rerankers, Safety, Science, Distillation, Modular Compression, and Agent Harnesses** in [recipes/catalog/](../recipes/catalog/README.md) (67 training, decision/router specialist, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines, including single-GPU 8–16 GB packed-GGUF 3-tier streaming, the local [Company Brain](company-brain.md) safe-split and `SDFT + SKALD` consolidation starters, verifiable `SDPO`, local multi-teacher / `Uni-MOPD` distillation, async multi-server `MOPD`, trace-to-task synthesis, localized trace repair, offline SkillOpt-Sleep, native Apple Silicon MLX harness GRPO, and Spellbreaker reasoning-model uncensoring) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge), while refusal removal (`actuator abliterate`) and quantized export (`actuator export`) take CLI flags directly.
 
 ```bash
 # List all catalog recipes (or filter by category: sft, vision, preference, rl, embed, safety, science, distill, compress, harness)
@@ -93,7 +93,7 @@ lora:
   targets: all-linear        # or explicit list: [q_proj, k_proj, v_proj, o_proj]
 
 transform:
-  kind: sft                  # sft | dpo | kto | orpo | simpo | grpo | es | circuit_breaker | distill | self_distill | sdpo | mopd | embed | rerank | reward
+  kind: sft                  # sft | dpo | kto | orpo | simpo | grpo | es | circuit_breaker | distill | self_distill | sdpo | mopd | embed | rerank | reward | decision | router
   dataset: my-data.jsonl     # local file or Hugging Face dataset ID
   # Optional RL / on-policy distillation blocks:
   # environment: openenv:https://...  # env:<name> | vf:<env> | harbor:<tasks> | openenv:<url>
@@ -308,7 +308,7 @@ training:
   early_stopping_patience: 3 # stop early on dev-loss plateau (--early-stop)
 ```
 
-- **Token-weighted step-mean KL & damped Adaptive KL:** `step_mean: true` (default) accumulates token-weighted KL across gradient-accumulation microbatches and all-reduces across DDP/FSDP2 ranks before updating the multiplicative dual controller (`ema_alpha: 0.25`, `factor: 1.15`, `warmup_steps: 4`). *Honest note:* these damped Adaptive KL defaults have not yet been re-benchmarked head-to-head against the 2-seed `ifeval` plain-lower-LR baseline in [Catastrophic Forgetting Study](forgetting-study.md).
+- **Token-weighted step-mean KL & damped Adaptive KL:** `step_mean: true` (default) accumulates token-weighted KL across gradient-accumulation microbatches and all-reduces across DDP/FSDP2 ranks before updating the multiplicative dual controller (`ema_alpha: 0.25`, `factor: 1.15`, `warmup_steps: 4`). See [Catastrophic Forgetting Study](forgetting-study.md) for the 3-seed `Qwen2.5-7B-Instruct` `ifeval` benchmark comparing static Triton Fused KL, damped Adaptive KL, and plain lower LR.
 - **Opt-in A-GEM orthogonal gradient projection (`--agem` / `control.preserve.project_conflicts: true`):** Requires an active KL/retain anchor (`kl_coef > 0` or `adaptive_kl`). Runs two native `.backward()` passes per microbatch (cleanly standing `compile_layers` and `fused_lora` aside) to project task gradients orthogonal to conflicting retain gradients when `dot(g_task, g_retain) < 0`. Supported on single-GPU CUDA/PyTorch only — refused cleanly pre-load on Apple Silicon MLX and multi-GPU DDP/FSDP/DeepSpeed.
 - **Early stopping:** Set `training.select_best: true` and `training.early_stopping_patience: 3` (or pass `--early-stop` to `actuator train`).
 

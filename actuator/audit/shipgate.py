@@ -26,8 +26,10 @@ export blocking (``blocks_export=True``, exit code 2) for automated pipelines.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from actuator.eval.heldout import HeldoutScore
@@ -47,9 +49,12 @@ from actuator.eval.stats import (
 from actuator.probes.pack import PackScore
 
 __all__ = [
+    "DECISION_TSV_COLUMNS",
+    "UNVERIFIED_OVERRIDE_REASON",
     "BehavioralGateVerdict",
     "GateCheck",
     "GateVerdict",
+    "append_decision_tsv",
     "apply_canary",
     "apply_epistemic",
     "apply_redteam",
@@ -57,9 +62,23 @@ __all__ = [
     "apply_surgery_heal",
     "behavioral_blocks_export",
     "behavioral_gate",
+    "compute_paired_pass_pow_k",
+    "compute_pass_pow_k",
     "evaluate_harness_ship_gate",
     "ship_gate",
 ]
+
+DECISION_TSV_COLUMNS: tuple[str, ...] = (
+    "timestamp",
+    "run_id",
+    "decision",
+    "strict_gate",
+    "certified",
+    "paired_p",
+    "delta",
+    "override_reason",
+)
+UNVERIFIED_OVERRIDE_REASON = "unverified_override"
 
 
 @dataclass(frozen=True)
@@ -219,7 +238,24 @@ class GateVerdict:
     canary_regressed: bool = False
     """True when the general-capability forgetting canary ran and significantly regressed."""
 
+    override_reason: str = ""
+    """Explicit override reason recorded when ``strict_gate=False`` allows a non-passing run to export."""
+
+    pass_k: Mapping[str, Any] | None = None
+    """Optional multi-sample ``pass^k`` reliability summary alongside mean accuracy."""
+
     def __post_init__(self) -> None:
+        # Keep status strictly within the canonical vocabulary (never "advisory").
+        # Record override_reason only when a run did NOT pass certification and export was
+        # allowed through under strict_gate=False.
+        if (
+            not self.strict_gate
+            and not self.certified
+            and not self.blocks_export
+            and self.status in ("regressed", "generation_warning", "indeterminate", "not_applicable")
+            and not str(self.override_reason or "").strip()
+        ):
+            object.__setattr__(self, "override_reason", UNVERIFIED_OVERRIDE_REASON)
         if not self.verdict:
             derived = _summary_verdict(self.status, self.checks)
             object.__setattr__(self, "verdict", derived)
@@ -231,12 +267,185 @@ class GateVerdict:
             "certified": self.certified,
             "blocks_export": self.blocks_export,
             "strict_gate": self.strict_gate,
+            "override_reason": self.override_reason,
             "reason": self.reason,
             "tolerance": self.tolerance,
             "alpha": self.alpha,
             **({"canary_regressed": True} if self.canary_regressed else {}),
+            **({"pass_k": dict(self.pass_k)} if self.pass_k is not None else {}),
             "checks": [c.as_dict() for c in self.checks],
         }
+
+
+def compute_pass_pow_k(
+    per_task_outcomes: Mapping[str, Sequence[float | int | bool]]
+    | Sequence[Sequence[float | int | bool]],
+    *,
+    k: int | None = None,
+    pass_threshold: float = 1.0 - 1e-6,
+) -> dict[str, Any]:
+    """Compute ``pass^k`` reliability alongside mean accuracy (``avg@k``) from multi-sample trials.
+
+    For each task with ``n`` trials and ``c`` successes (``score >= pass_threshold``),
+    uses the exact unbiased hypergeometric estimator ``comb(c, k) / comb(n, k)`` when
+    ``n >= k`` (falling back to ``(c / n) ** k`` when ``n < k``).
+    """
+    if isinstance(per_task_outcomes, Mapping):
+        items = [(str(tid), list(vals)) for tid, vals in sorted(per_task_outcomes.items())]
+    else:
+        items = [(f"task_{idx}", list(vals)) for idx, vals in enumerate(per_task_outcomes)]
+    non_empty = [(tid, vals) for tid, vals in items if vals]
+    if not non_empty:
+        raise ValueError("compute_pass_pow_k requires at least one non-empty task trial sequence")
+
+    inferred_k = min(len(vals) for _, vals in non_empty)
+    eff_k = int(k) if k is not None else max(1, inferred_k)
+    if eff_k < 1:
+        raise ValueError(f"k must be >= 1, got {eff_k}")
+
+    per_task_acc: dict[str, float] = {}
+    per_task_pk: dict[str, float] = {}
+    for tid, vals in non_empty:
+        n = len(vals)
+        successes = 0
+        for raw in vals:
+            val = float(raw)
+            if math.isfinite(val) and val >= pass_threshold:
+                successes += 1
+        acc = successes / n
+        if n >= eff_k:
+            pk = math.comb(successes, eff_k) / math.comb(n, eff_k) if successes >= eff_k else 0.0
+        else:
+            pk = acc**eff_k
+        per_task_acc[tid] = acc
+        per_task_pk[tid] = pk
+
+    n_tasks = len(non_empty)
+    mean_acc = math.fsum(per_task_acc.values()) / n_tasks
+    mean_pk = math.fsum(per_task_pk.values()) / n_tasks
+    return {
+        "k": eff_k,
+        "n_tasks": n_tasks,
+        "mean_accuracy": round(mean_acc, 6),
+        "pass_pow_k": round(mean_pk, 6),
+        "per_task_pass_pow_k": {tid: round(val, 6) for tid, val in sorted(per_task_pk.items())},
+    }
+
+
+def compute_paired_pass_pow_k(
+    reference_outcomes: Mapping[str, Sequence[float | int | bool]]
+    | Sequence[Sequence[float | int | bool]],
+    candidate_outcomes: Mapping[str, Sequence[float | int | bool]]
+    | Sequence[Sequence[float | int | bool]],
+    *,
+    k: int | None = None,
+    pass_threshold: float = 1.0 - 1e-6,
+) -> dict[str, Any]:
+    """Compute paired ``pass^k`` and mean-accuracy deltas between reference and candidate."""
+    if isinstance(reference_outcomes, Mapping) and isinstance(candidate_outcomes, Mapping):
+        shared = sorted(set(reference_outcomes.keys()) & set(candidate_outcomes.keys()))
+        if not shared:
+            raise ValueError("reference_outcomes and candidate_outcomes share no task IDs")
+        ref_map = {tid: reference_outcomes[tid] for tid in shared}
+        cand_map = {tid: candidate_outcomes[tid] for tid in shared}
+        ref_pk = compute_pass_pow_k(ref_map, k=k, pass_threshold=pass_threshold)
+        cand_pk = compute_pass_pow_k(cand_map, k=ref_pk["k"], pass_threshold=pass_threshold)
+    else:
+        ref_pk = compute_pass_pow_k(reference_outcomes, k=k, pass_threshold=pass_threshold)
+        cand_pk = compute_pass_pow_k(candidate_outcomes, k=ref_pk["k"], pass_threshold=pass_threshold)
+    return {
+        "k": ref_pk["k"],
+        "n_tasks": min(ref_pk["n_tasks"], cand_pk["n_tasks"]),
+        "reference_mean_accuracy": ref_pk["mean_accuracy"],
+        "candidate_mean_accuracy": cand_pk["mean_accuracy"],
+        "delta_mean_accuracy": round(cand_pk["mean_accuracy"] - ref_pk["mean_accuracy"], 6),
+        "reference_pass_pow_k": ref_pk["pass_pow_k"],
+        "candidate_pass_pow_k": cand_pk["pass_pow_k"],
+        "delta_pass_pow_k": round(cand_pk["pass_pow_k"] - ref_pk["pass_pow_k"], 6),
+        "per_task_candidate_pass_pow_k": cand_pk["per_task_pass_pow_k"],
+    }
+
+
+def _extract_verdict_p_and_delta(verdict: GateVerdict) -> tuple[float | None, float | None]:
+    paired_p: float | None = None
+    delta: float | None = None
+    for check in verdict.checks:
+        if delta is None and math.isfinite(check.delta):
+            delta = float(check.delta)
+        stats = check.statistics
+        if isinstance(stats, Mapping):
+            for key in ("p_value", "p_one_sided", "p_regression"):
+                raw_p = stats.get(key)
+                if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) and math.isfinite(float(raw_p)):
+                    paired_p = float(raw_p)
+                    break
+            if paired_p is None and isinstance(stats.get("wilcoxon"), Mapping):
+                raw_wp = stats["wilcoxon"].get("p_regression")
+                if isinstance(raw_wp, (int, float)) and not isinstance(raw_wp, bool) and math.isfinite(float(raw_wp)):
+                    paired_p = float(raw_wp)
+        if paired_p is not None and delta is not None:
+            break
+    return paired_p, delta
+
+
+def _sanitize_tsv_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def append_decision_tsv(
+    path: Path | str,
+    verdict: GateVerdict,
+    *,
+    run_id: str = "",
+    timestamp: str | None = None,
+    paired_p: float | None = None,
+    delta: float | None = None,
+    override_reason: str | None = None,
+) -> Path:
+    """Append one auditable ship-gate decision row to an append-only ``decision.tsv`` file.
+
+    Columns: ``timestamp, run_id, decision, strict_gate, certified, paired_p, delta, override_reason``.
+    Enforces that any ``strict_gate=False`` row records ``certified=False`` and a non-empty
+    ``override_reason`` (defaulting to ``unverified_override``).
+    """
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    derived_p, derived_delta = _extract_verdict_p_and_delta(verdict)
+    eff_p = paired_p if paired_p is not None else derived_p
+    eff_delta = delta if delta is not None else derived_delta
+    eff_certified = bool(verdict.certified)
+    eff_override = (
+        str(override_reason).strip()
+        if override_reason is not None and str(override_reason).strip()
+        else str(verdict.override_reason or "").strip()
+    )
+    if (
+        not verdict.strict_gate
+        and not eff_certified
+        and not verdict.blocks_export
+        and not eff_override
+    ):
+        eff_override = UNVERIFIED_OVERRIDE_REASON
+
+    ts = timestamp or datetime.now(UTC).isoformat()
+    decision_label = f"{verdict.status}:{verdict.verdict}" if verdict.verdict else verdict.status
+    row_values = (
+        ts,
+        run_id or "unnamed",
+        decision_label,
+        str(bool(verdict.strict_gate)).lower(),
+        str(eff_certified).lower(),
+        "" if eff_p is None else f"{float(eff_p):.6g}",
+        "" if eff_delta is None else f"{float(eff_delta):+.6f}",
+        eff_override,
+    )
+    needs_header = (not dest.exists()) or dest.stat().st_size == 0
+    with dest.open("a", encoding="utf-8") as handle:
+        if needs_header:
+            handle.write("\t".join(DECISION_TSV_COLUMNS) + "\n")
+        handle.write("\t".join(_sanitize_tsv_cell(v) for v in row_values) + "\n")
+    return dest
 
 
 def _summary_verdict(status: str, checks: tuple[GateCheck, ...]) -> str:
@@ -257,6 +466,17 @@ def ship_gate(
     tolerance: float = 0.0,
     alpha: float = ALPHA,
     strict_gate: bool = False,
+    override_reason: str = "",
+    decision_log_path: Path | str | None = None,
+    run_id: str = "",
+    multi_sample_pairs: (
+        tuple[
+            Mapping[str, Sequence[float | int | bool]] | Sequence[Sequence[float | int | bool]],
+            Mapping[str, Sequence[float | int | bool]] | Sequence[Sequence[float | int | bool]],
+        ]
+        | None
+    ) = None,
+    pass_k_value: int | None = None,
 ) -> GateVerdict:
     """Adjudicate every declared check against the untouched reference.
 
@@ -344,7 +564,25 @@ def ship_gate(
                 )
             )
 
-    return _verdict(tuple(checks), tolerance, alpha, strict_gate=strict_gate)
+    verdict = _verdict(
+        tuple(checks),
+        tolerance,
+        alpha,
+        strict_gate=strict_gate,
+        override_reason=override_reason,
+    )
+    if multi_sample_pairs is not None:
+        ref_ms, cand_ms = multi_sample_pairs
+        pk_summary = compute_paired_pass_pow_k(ref_ms, cand_ms, k=pass_k_value)
+        verdict = replace(verdict, pass_k=pk_summary)
+    if decision_log_path is not None:
+        append_decision_tsv(
+            decision_log_path,
+            verdict,
+            run_id=run_id,
+            override_reason=verdict.override_reason,
+        )
+    return verdict
 
 
 def apply_canary(
@@ -1171,6 +1409,18 @@ def evaluate_harness_ship_gate(
     *,
     strict: bool = False,
     alpha: float = ALPHA,
+    override_reason: str = "",
+    decision_log_path: Path | str | None = None,
+    run_id: str = "",
+    multi_sample_outcomes: (
+        Mapping[str, Sequence[float | int | bool]]
+        | tuple[
+            Mapping[str, Sequence[float | int | bool]],
+            Mapping[str, Sequence[float | int | bool]],
+        ]
+        | None
+    ) = None,
+    pass_k_value: int | None = None,
 ) -> GateVerdict:
     """Adjudicate a paired harness evaluation verdict for ship-gate certification.
 
@@ -1313,6 +1563,44 @@ def evaluate_harness_ship_gate(
     )
 
     checks = (avg_check, infra_check, sanity_check)
+    eff_override = str(override_reason or "").strip()
+    if not strict and not eff_override:
+        eff_override = UNVERIFIED_OVERRIDE_REASON
+
+    pass_k_summary: dict[str, Any] | None = None
+    if multi_sample_outcomes is not None:
+        if isinstance(multi_sample_outcomes, tuple) and len(multi_sample_outcomes) == 2:
+            pass_k_summary = compute_paired_pass_pow_k(
+                multi_sample_outcomes[0], multi_sample_outcomes[1], k=pass_k_value
+            )
+        else:
+            pass_k_summary = compute_pass_pow_k(
+                multi_sample_outcomes, k=pass_k_value or k_attempts
+            )
+    elif isinstance(raw.get("per_task_trials"), Mapping):
+        pass_k_summary = compute_pass_pow_k(
+            raw["per_task_trials"], k=pass_k_value or k_attempts
+        )
+    elif isinstance(raw.get("pass_k"), Mapping):
+        pass_k_summary = dict(raw["pass_k"])
+    elif isinstance(raw.get("pass_pow_k"), (int, float)) and not isinstance(raw.get("pass_pow_k"), bool):
+        pass_k_summary = {
+            "k": k_attempts,
+            "n_tasks": n_test,
+            "mean_accuracy": round(cand_avg, 6),
+            "pass_pow_k": round(float(raw["pass_pow_k"]), 6),
+        }
+
+    def _finalize(gv: GateVerdict) -> GateVerdict:
+        final_gv = replace(gv, pass_k=pass_k_summary) if pass_k_summary is not None else gv
+        if decision_log_path is not None:
+            append_decision_tsv(
+                decision_log_path,
+                final_gv,
+                run_id=run_id,
+                override_reason=final_gv.override_reason,
+            )
+        return final_gv
 
     if avg_regressed:
         extra_notes: list[str] = []
@@ -1322,31 +1610,36 @@ def evaluate_harness_ship_gate(
             extra_notes.append(sanity_check.reason)
         detail = "; ".join([avg_check.reason, *extra_notes])
         if strict:
-            return GateVerdict(
-                status="blocked",
+            return _finalize(
+                GateVerdict(
+                    status="blocked",
+                    certified=False,
+                    blocks_export=True,
+                    reason=f"EXPORT BLOCKED — {detail}",
+                    checks=checks,
+                    tolerance=0.0,
+                    alpha=alpha,
+                    strict_gate=True,
+                    verdict="regressed",
+                )
+            )
+        return _finalize(
+            GateVerdict(
+                status="regressed",
                 certified=False,
-                blocks_export=True,
-                reason=f"EXPORT BLOCKED — {detail}",
+                blocks_export=False,
+                reason=(
+                    f"NOT CERTIFIED (advisory regression warning) — {detail}. "
+                    "Export proceeds so you can inspect the artifact; pass --strict-gate to "
+                    "block export automatically on regressions."
+                ),
                 checks=checks,
                 tolerance=0.0,
                 alpha=alpha,
-                strict_gate=True,
+                strict_gate=False,
                 verdict="regressed",
+                override_reason=eff_override,
             )
-        return GateVerdict(
-            status="regressed",
-            certified=False,
-            blocks_export=False,
-            reason=(
-                f"NOT CERTIFIED (advisory regression warning) — {detail}. "
-                "Export proceeds so you can inspect the artifact; pass --strict-gate to "
-                "block export automatically on regressions."
-            ),
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=False,
-            verdict="regressed",
         )
 
     if not sanity_passed:
@@ -1360,16 +1653,19 @@ def evaluate_harness_ship_gate(
             if strict
             else ". Export proceeds so you can inspect the artifact; pass --strict-gate to block export."
         )
-        return GateVerdict(
-            status="generation_warning",
-            certified=False,
-            blocks_export=bool(strict),
-            reason=prefix + detail + suffix,
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="generation_warning",
+        return _finalize(
+            GateVerdict(
+                status="generation_warning",
+                certified=False,
+                blocks_export=bool(strict),
+                reason=prefix + detail + suffix,
+                checks=checks,
+                tolerance=0.0,
+                alpha=alpha,
+                strict_gate=strict,
+                verdict="generation_warning",
+                override_reason="" if strict else eff_override,
+            )
         )
 
     if not infra_ok:
@@ -1379,48 +1675,57 @@ def evaluate_harness_ship_gate(
             if strict
             else ". Export proceeds so you can inspect the artifact; pass --strict-gate to block export."
         )
-        return GateVerdict(
-            status="blocked" if strict else "indeterminate",
-            certified=False,
-            blocks_export=bool(strict),
-            reason=f"{prefix}{infra_check.reason}{suffix}",
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="inconclusive",
+        return _finalize(
+            GateVerdict(
+                status="blocked" if strict else "indeterminate",
+                certified=False,
+                blocks_export=bool(strict),
+                reason=f"{prefix}{infra_check.reason}{suffix}",
+                checks=checks,
+                tolerance=0.0,
+                alpha=alpha,
+                strict_gate=strict,
+                verdict="inconclusive",
+                override_reason="" if strict else eff_override,
+            )
         )
 
     if verdict_str not in ("improved", "tied") or n_test <= 0:
-        return GateVerdict(
-            status="indeterminate",
-            certified=False,
+        return _finalize(
+            GateVerdict(
+                status="indeterminate",
+                certified=False,
+                blocks_export=False,
+                reason=(
+                    f"NOT CERTIFIED — {avg_check.reason}. "
+                    "No regression, infrastructure error, or trajectory sanity issue occurred, "
+                    "but the change cannot be separated from chance yet."
+                ),
+                checks=checks,
+                tolerance=0.0,
+                alpha=alpha,
+                strict_gate=strict,
+                verdict="inconclusive",
+                override_reason="" if strict else eff_override,
+            )
+        )
+
+    return _finalize(
+        GateVerdict(
+            status="certified",
+            certified=True,
             blocks_export=False,
             reason=(
-                f"NOT CERTIFIED — {avg_check.reason}. "
-                "No regression, infrastructure error, or trajectory sanity issue occurred, "
-                "but the change cannot be separated from chance yet."
+                f"harness ship-gate passed: {avg_summary}; 0 infrastructure errors; "
+                "trajectory sanity passed"
             ),
             checks=checks,
             tolerance=0.0,
             alpha=alpha,
             strict_gate=strict,
-            verdict="inconclusive",
+            verdict="improved" if avg_improved else "held",
+            override_reason="",
         )
-
-    return GateVerdict(
-        status="certified",
-        certified=True,
-        blocks_export=False,
-        reason=(
-            f"harness ship-gate passed: {avg_summary}; 0 infrastructure errors; "
-            "trajectory sanity passed"
-        ),
-        checks=checks,
-        tolerance=0.0,
-        alpha=alpha,
-        strict_gate=strict,
-        verdict="improved" if avg_improved else "held",
     )
 
 def _moved(better: int, worse: int, alpha: float) -> str:
@@ -1567,7 +1872,12 @@ def _verdict(
     alpha: float = ALPHA,
     *,
     strict_gate: bool = False,
+    override_reason: str = "",
 ) -> GateVerdict:
+    eff_override = str(override_reason or "").strip()
+    if not strict_gate and not eff_override:
+        eff_override = UNVERIFIED_OVERRIDE_REASON
+
     if not checks:
         return GateVerdict(
             status="not_applicable",
@@ -1585,6 +1895,7 @@ def _verdict(
             alpha=alpha,
             strict_gate=strict_gate,
             verdict="inconclusive",
+            override_reason="" if strict_gate else eff_override,
         )
 
     regressed = [c for c in checks if c.verdict == "regressed"]
@@ -1617,6 +1928,7 @@ def _verdict(
             alpha=alpha,
             strict_gate=False,
             verdict="regressed",
+            override_reason=eff_override,
         )
 
     gen_warnings = [c for c in checks if c.verdict == "generation_warning"]
@@ -1638,6 +1950,7 @@ def _verdict(
             alpha=alpha,
             strict_gate=strict_gate,
             verdict="generation_warning",
+            override_reason="" if strict_gate else eff_override,
         )
 
     unmeasurable = [c for c in checks if c.verdict == "indeterminate"]
@@ -1660,6 +1973,7 @@ def _verdict(
             alpha=alpha,
             strict_gate=strict_gate,
             verdict="inconclusive",
+            override_reason="" if strict_gate else eff_override,
         )
 
     summary = "improved" if any(c.improved for c in checks) else "held"
@@ -1673,6 +1987,7 @@ def _verdict(
         alpha=alpha,
         strict_gate=strict_gate,
         verdict=summary,
+        override_reason="",
     )
 
 

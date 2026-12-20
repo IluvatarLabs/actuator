@@ -3175,9 +3175,11 @@ def compute_harness_group_rewards_and_advantages(
     shaper_config: Any | None = None,
     token_weight_mode: str = "uniform",
     family_tool_budget: float | None = None,
+    graceful_abstention: bool = False,
 ) -> tuple[list[Any], list[float], list[float], float, float]:
     """Score one external-harness rollout group with guard zeroing, optional efficiency shaping,
-    verifier-error exclusion, and ``uniform`` / ``dr_grpo`` group-relative advantages.
+    optional GracefulRL abstention scoring, verifier-error exclusion, and ``uniform`` / ``dr_grpo``
+    group-relative advantages.
 
     Returns ``(normalized_results, rewards, advantages, reward_mean, reward_std)``.
     """
@@ -3210,6 +3212,22 @@ def compute_harness_group_rewards_and_advantages(
     advantages = [0.0] * len(normalized)
     if not valid_indices:
         return normalized, rewards, advantages, math.nan, math.nan
+
+    if graceful_abstention:
+        from actuator.adapters.trl.harness_grpo import _effective_correctness
+        from actuator.probes.abstention import GracefulRewardWrapper
+
+        valid_comps = [str(getattr(normalized[i], "final_text", "") or "") for i in valid_indices]
+        valid_raw = [_effective_correctness(normalized[i]) for i in valid_indices]
+        wrapper = GracefulRewardWrapper(
+            lambda comps, **_: valid_raw,
+            group_size=len(valid_indices),
+        )
+        graceful_vals = wrapper.score_group(valid_comps, valid_raw)
+        for i, raw_r, gval in zip(valid_indices, valid_raw, graceful_vals, strict=True):
+            # Preserve efficiency-shaping deltas on solved episodes instead of flattening them to 1.0.
+            shaping_delta = (rewards[i] - raw_r) if raw_r > wrapper.correct_threshold else 0.0
+            rewards[i] = float(gval) + shaping_delta
 
     valid_vals = [rewards[i] for i in valid_indices]
     mean_r = sum(valid_vals) / len(valid_vals)
@@ -3310,6 +3328,7 @@ class HarborOpenEnvRolloutWorker:
         max_concurrent_containers: int | None = None,
         queue_maxsize: int = 64,
         fork_threshold_tokens: int = 8,
+        graceful_abstention: bool = False,
     ) -> None:
         import queue as std_queue
         import threading
@@ -3342,6 +3361,7 @@ class HarborOpenEnvRolloutWorker:
             else None
         )
         self.fork_threshold_tokens = max(1, int(fork_threshold_tokens))
+        self.graceful_abstention = bool(graceful_abstention)
 
         # Wire bounded concurrency and per-rollout heartbeat callback onto the bridge.
         if (
@@ -3514,155 +3534,219 @@ class HarborOpenEnvRolloutWorker:
         group_seq = 0
         try:
             while not self._stop_event.is_set():
-                prompt_idx = start_offset + group_seq
-                task_dir = self.task_dirs[prompt_idx % len(self.task_dirs)]
-                group_id_str = f"g{prompt_idx}-{task_dir.name}"
-                chosen_harness = route_group_to_harness(
-                    group_id_str,
-                    self.harness_order,
-                    seed=self.seed,
-                )
-                target = self.targets_by_name[chosen_harness]
+                effective_concurrency = self.max_concurrent_containers or self.num_generations
+                max_groups = max(1, effective_concurrency // self.num_generations)
+                if self.rollout_buffer.maxsize > 0:
+                    free_slots = max(0, self.rollout_buffer.maxsize - self.rollout_buffer.qsize())
+                    buffer_groups = max(1, free_slots // self.num_generations)
+                    groups_per_batch = min(max_groups, buffer_groups)
+                else:
+                    groups_per_batch = max_groups
+
                 active_model, model_ver = self._active_model_name()
                 guard_url = self._guard_server.url if self._guard_server is not None else None
 
-                requests = [
-                    RolloutRequest(
-                        task_id=task_dir.name,
-                        task_dir=task_dir,
-                        harness=target,
-                        llm_url=self.llm_url,
-                        model_name=active_model,
-                        group_id=group_id_str,
-                        attempt_idx=attempt_idx,
-                        harness_patch_dir=self.harness_patch_dir,
-                        guard_url=guard_url,
-                        seed=self.seed + prompt_idx * self.num_generations + attempt_idx,
-                        capture_tokens=True,
+                batch_groups: list[tuple[int, Path, str, list[Any]]] = []
+                batch_requests: list[Any] = []
+                batch_harness: str | None = None
+                # All groups in one bridge call share one CaptureServer (max_model_calls) and run
+                # concurrently under Semaphore(max_concurrent_containers), so wall time stays O(1)
+                # parallel batch (avoiding extra LoRA staleness) while never mixing harnesses.
+                for offset in range(groups_per_batch):
+                    cur_group_seq = group_seq + offset
+                    prompt_idx = start_offset + cur_group_seq
+                    task_dir = self.task_dirs[prompt_idx % len(self.task_dirs)]
+                    group_id_str = f"g{prompt_idx}-{task_dir.name}"
+                    chosen_harness = route_group_to_harness(
+                        group_id_str,
+                        self.harness_order,
+                        seed=self.seed,
                     )
-                    for attempt_idx in range(self.num_generations)
-                ]
+                    if batch_harness is not None and chosen_harness != batch_harness:
+                        break
+                    batch_harness = chosen_harness
+                    target = self.targets_by_name[chosen_harness]
+                    reqs = [
+                        RolloutRequest(
+                            task_id=task_dir.name,
+                            task_dir=task_dir,
+                            harness=target,
+                            llm_url=self.llm_url,
+                            model_name=active_model,
+                            group_id=group_id_str,
+                            attempt_idx=attempt_idx,
+                            harness_patch_dir=self.harness_patch_dir,
+                            guard_url=guard_url,
+                            seed=self.seed + prompt_idx * self.num_generations + attempt_idx,
+                            capture_tokens=True,
+                        )
+                        for attempt_idx in range(self.num_generations)
+                    ]
+                    batch_groups.append((cur_group_seq, task_dir, group_id_str, reqs))
+                    batch_requests.extend(reqs)
 
-                results = self.bridge.run_rollouts(requests)
+                all_results = self.bridge.run_rollouts(batch_requests)
+                if self._stop_event.is_set():
+                    break
                 self._emit_heartbeat()
 
-                normalized, rewards, advantages, reward_mean, reward_std = (
-                    compute_harness_group_rewards_and_advantages(
-                        results,
-                        shaper_config=self.efficiency_shaper,
-                        token_weight_mode=self.token_weight_mode,
-                        family_tool_budget=self.family_tool_budgets.get(task_dir.name),
-                    )
-                )
-                annotated, logprobs_ok, dropped_lp, eligible_lp = audit_episode_logprobs(
-                    normalized
-                )
-                self.health_monitor.record_group(annotated)
-                health = self.health_monitor.summary()
-
-                metric_row: dict[str, Any] = {
-                    "harness/healthy": 1.0 if health["healthy"] else 0.0,
-                    "harness/zero_spread_rate": float(health["zero_spread_rate"]),
-                    "harness/verifier_error_rate": float(health["verifier_error_rate"]),
-                    "harness/guard_block_rate": float(health["guard_block_rate"]),
-                    "harness/turn_mismatch_rate": float(health["turn_mismatch_rate"]),
-                    "harness/compaction_rate": float(health["compaction_rate"]),
-                }
-                if math.isfinite(reward_mean):
-                    metric_row["reward"] = float(reward_mean)
-                if math.isfinite(reward_std):
-                    metric_row["reward_std"] = float(reward_std)
-                self.metrics_queue.put(metric_row)
-
-                if eligible_lp > 0 and (dropped_lp / eligible_lp) > 0.5:
-                    raise RuntimeError(
-                        f"Dropped {dropped_lp}/{eligible_lp} "
-                        f"({100.0 * dropped_lp / eligible_lp:.1f}%) rollout episodes in group "
-                        f"{group_id_str!r} due to missing or mismatched per-token logprobs; "
-                        "refusing to fabricate 0.0 logprobs."
-                    )
-
-                for res, rew, adv, lp_ok in zip(
-                    annotated, rewards, advantages, logprobs_ok, strict=True
+                by_group: dict[str, list[Any]] = {gid: [] for _, _, gid, _ in batch_groups}
+                unmatched: list[Any] = []
+                for res in all_results:
+                    bucket = by_group.get(str(getattr(res, "group_id", "")))
+                    if bucket is not None:
+                        bucket.append(res)
+                    else:
+                        unmatched.append(res)
+                if (
+                    unmatched
+                    and len(unmatched) == len(all_results)
+                    and len(all_results) == len(batch_requests)
+                    and all(not getattr(r, "group_id", None) for r in all_results)
                 ):
+                    # Positional fallback only when a stub bridge omits group_id on every result.
+                    pos = 0
+                    for _, _, gid, reqs in batch_groups:
+                        by_group[gid] = list(all_results[pos : pos + len(reqs)])
+                        pos += len(reqs)
+                    unmatched = []
+                if unmatched:
+                    raise RuntimeError(
+                        f"Bridge returned {len(unmatched)} rollout result(s) with unrecognized "
+                        f"group_id(s) for batch {[gid for _, _, gid, _ in batch_groups]!r}."
+                    )
+                for _, _, gid, reqs in batch_groups:
+                    if len(by_group[gid]) != len(reqs):
+                        raise RuntimeError(
+                            f"Bridge returned {len(by_group[gid])}/{len(reqs)} rollout result(s) "
+                            f"for group {gid!r}."
+                        )
+
+                for cur_group_seq, task_dir, group_id_str, _reqs in batch_groups:
                     if self._stop_event.is_set():
                         break
-                    if not (res.ok and res.infra_error is None and math.isfinite(rew) and lp_ok):
-                        continue
-                    turn_records = [
-                        TurnRecord(
-                            list(t.prompt_ids),
-                            list(t.output_ids),
-                            list(t.output_logprobs),
+                    results = by_group[group_id_str]
+
+                    normalized, rewards, advantages, reward_mean, reward_std = (
+                        compute_harness_group_rewards_and_advantages(
+                            results,
+                            shaper_config=self.efficiency_shaper,
+                            token_weight_mode=self.token_weight_mode,
+                            family_tool_budget=self.family_tool_budgets.get(task_dir.name),
+                            graceful_abstention=self.graceful_abstention,
                         )
-                        for t in res.turns
-                        if t.prompt_ids and t.output_ids
-                    ]
-                    if not turn_records:
-                        continue
-                    rollout_id = f"{group_id_str}-{res.attempt_idx}-{uuid.uuid4().hex[:8]}"
-                    prompt_msg = [{"role": "user", "content": res.task_id}]
-                    comp_msg = [{"role": "assistant", "content": res.final_text}]
-                    if trl_tree_mode:
-                        sequences, _tally = _chain_to_sequences(
-                            Rollout(
-                                completion=comp_msg,
-                                completion_ids=[],
-                                turns=turn_records,
-                                rollout_id=rollout_id,
-                            )
-                        )
-                    else:
-                        sequences, _tally = _chain_to_sequences(
-                            turn_records, rollout_id, self.fork_threshold_tokens
-                        )
-                    sample_metrics = {
-                        "reward": float(rew),
-                        "reward_std": float(reward_std) if math.isfinite(reward_std) else 0.0,
-                        "tools/call_frequency": float(res.n_tool_calls),
+                    )
+                    annotated, logprobs_ok, dropped_lp, eligible_lp = audit_episode_logprobs(
+                        normalized
+                    )
+                    self.health_monitor.record_group(annotated)
+                    health = self.health_monitor.summary()
+
+                    metric_row: dict[str, Any] = {
+                        "harness/healthy": 1.0 if health["healthy"] else 0.0,
+                        "harness/zero_spread_rate": float(health["zero_spread_rate"]),
+                        "harness/verifier_error_rate": float(health["verifier_error_rate"]),
+                        "harness/guard_block_rate": float(health["guard_block_rate"]),
+                        "harness/turn_mismatch_rate": float(health["turn_mismatch_rate"]),
+                        "harness/compaction_rate": float(health["compaction_rate"]),
                     }
-                    for seq in sequences:
-                        if trl_tree_mode:
-                            n_tok = len(seq.input_ids)
-                            sampling_mask = list(
-                                getattr(seq, "sampling_mask", None) or [[] for _ in range(n_tok)]
+                    if math.isfinite(reward_mean):
+                        metric_row["reward"] = float(reward_mean)
+                    if math.isfinite(reward_std):
+                        metric_row["reward_std"] = float(reward_std)
+                    self.metrics_queue.put(metric_row)
+
+                    if eligible_lp > 0 and (dropped_lp / eligible_lp) > 0.5:
+                        raise RuntimeError(
+                            f"Dropped {dropped_lp}/{eligible_lp} "
+                            f"({100.0 * dropped_lp / eligible_lp:.1f}%) rollout episodes in group "
+                            f"{group_id_str!r} due to missing or mismatched per-token logprobs; "
+                            "refusing to fabricate 0.0 logprobs."
+                        )
+
+                    for res, rew, adv, lp_ok in zip(
+                        annotated, rewards, advantages, logprobs_ok, strict=True
+                    ):
+                        if self._stop_event.is_set():
+                            break
+                        if not (res.ok and res.infra_error is None and math.isfinite(rew) and lp_ok):
+                            continue
+                        turn_records = [
+                            TurnRecord(
+                                list(t.prompt_ids),
+                                list(t.output_ids),
+                                list(t.output_logprobs),
                             )
-                            sample = RolloutSample(
-                                prompt=prompt_msg,
-                                completion=comp_msg,
-                                input_ids=np.asarray(seq.input_ids, dtype=np.int64),
-                                completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
-                                old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
-                                sampling_mask=sampling_mask,
-                                sampler_ids=np.empty((n_tok, 0), dtype=np.int64),
-                                sampler_log_probs=np.empty((n_tok, 0), dtype=np.float32),
-                                advantage=float(adv),
-                                model_version=model_ver,
-                                group_id=group_seq,
-                                metrics=dict(sample_metrics),
-                                enqueued_at=time.time(),
+                            for t in res.turns
+                            if t.prompt_ids and t.output_ids
+                        ]
+                        if not turn_records:
+                            continue
+                        rollout_id = f"{group_id_str}-{res.attempt_idx}-{uuid.uuid4().hex[:8]}"
+                        prompt_msg = [{"role": "user", "content": res.task_id}]
+                        comp_msg = [{"role": "assistant", "content": res.final_text}]
+                        if trl_tree_mode:
+                            sequences, _tally = _chain_to_sequences(
+                                Rollout(
+                                    completion=comp_msg,
+                                    completion_ids=[],
+                                    turns=turn_records,
+                                    rollout_id=rollout_id,
+                                )
                             )
                         else:
-                            sample = RolloutSample(
-                                prompt=prompt_msg,
-                                completion=comp_msg,
-                                input_ids=list(seq.input_ids),
-                                completion_mask=list(seq.completion_mask),
-                                old_log_probs=list(seq.old_log_probs),
-                                advantage=float(adv),
-                                model_version=model_ver,
-                                group_id=group_seq,
-                                metrics=sample_metrics,
-                                enqueued_at=time.time(),
+                            sequences, _tally = _chain_to_sequences(
+                                turn_records, rollout_id, self.fork_threshold_tokens
                             )
-                        while not self._stop_event.is_set():
-                            try:
-                                self.rollout_buffer.put(sample, timeout=0.25)
-                                break
-                            except std_queue.Full:
-                                continue
+                        sample_metrics = {
+                            "reward": float(rew),
+                            "reward_std": float(reward_std) if math.isfinite(reward_std) else 0.0,
+                            "tools/call_frequency": float(res.n_tool_calls),
+                        }
+                        for seq in sequences:
+                            if trl_tree_mode:
+                                n_tok = len(seq.input_ids)
+                                sampling_mask = list(
+                                    getattr(seq, "sampling_mask", None)
+                                    or [[] for _ in range(n_tok)]
+                                )
+                                sample = RolloutSample(
+                                    prompt=prompt_msg,
+                                    completion=comp_msg,
+                                    input_ids=np.asarray(seq.input_ids, dtype=np.int64),
+                                    completion_mask=np.asarray(seq.completion_mask, dtype=np.int64),
+                                    old_log_probs=np.asarray(seq.old_log_probs, dtype=np.float32),
+                                    sampling_mask=sampling_mask,
+                                    sampler_ids=np.empty((n_tok, 0), dtype=np.int64),
+                                    sampler_log_probs=np.empty((n_tok, 0), dtype=np.float32),
+                                    advantage=float(adv),
+                                    model_version=model_ver,
+                                    group_id=cur_group_seq,
+                                    metrics=dict(sample_metrics),
+                                    enqueued_at=time.time(),
+                                )
+                            else:
+                                sample = RolloutSample(
+                                    prompt=prompt_msg,
+                                    completion=comp_msg,
+                                    input_ids=list(seq.input_ids),
+                                    completion_mask=list(seq.completion_mask),
+                                    old_log_probs=list(seq.old_log_probs),
+                                    advantage=float(adv),
+                                    model_version=model_ver,
+                                    group_id=cur_group_seq,
+                                    metrics=sample_metrics,
+                                    enqueued_at=time.time(),
+                                )
+                            while not self._stop_event.is_set():
+                                try:
+                                    self.rollout_buffer.put(sample, timeout=0.25)
+                                    break
+                                except std_queue.Full:
+                                    self._emit_heartbeat()
+                                    continue
 
-                group_seq += 1
+                group_seq += len(batch_groups)
         except BaseException as exc:
             if not self._stop_event.is_set():
                 self._fatal_error = exc

@@ -15,6 +15,11 @@ equivalents:
 - :func:`qsa_sparse_attention`: exact indexed sparse attention with a lazy-compiled GQA-tiled
   Triton CUDA forward + backward autograd kernel (loading each selected KV token once per KV head)
   and a chunked differentiable PyTorch fallback for CPU / non-CUDA / unsupported shapes.
+- ``patch_qwen4_qsa_fastpath(..., attn_q_chunk=...)``: table-free chunked attention that rebuilds
+  index rows ``attn_q_chunk`` queries at a time in forward and backward (auto-enabled by default
+  when ``B * T * K * 4`` exceeds :data:`DEFAULT_ATTN_Q_CHUNK_MAX_TABLE_BYTES`, with explicit int
+  or ``None`` override), so the full ``[B, T, K]`` ``int32`` table (~30 GiB per layer near 1M) is
+  never materialized or saved.
 - :func:`patch_qwen4_qsa_fastpath` / :func:`unpatch_qwen4_qsa_fastpath`: structural duck-typing
   patcher (no model-name whitelists) compatible with PEFT LoRA wrappers and gradient checkpointing.
 
@@ -25,19 +30,24 @@ from __future__ import annotations
 
 import math
 import sys
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 __all__ = [
+    "DEFAULT_ATTN_Q_CHUNK_MAX_TABLE_BYTES",
     "chunked_qsa_indexer_forward",
     "discover_qsa_attention_modules",
     "patch_qwen4_qsa_fastpath",
     "qsa_sparse_attention",
     "unpatch_qwen4_qsa_fastpath",
 ]
+
+DEFAULT_ATTN_Q_CHUNK_MAX_TABLE_BYTES: int = 256 * 1024 * 1024
+"""Default ``[B, T, K]`` ``int32`` table ceiling (256 MiB) above which ``attn_q_chunk='auto'``
+switches to table-free chunked QSA attention on CUDA."""
 
 _ATTN_STATE_ATTR = "_actuator_qwen4_qsa_attn_state"
 _INDEXER_STATE_ATTR = "_actuator_qwen4_qsa_indexer_state"
@@ -169,9 +179,7 @@ def chunked_qsa_indexer_forward(
             "chunked_qsa_indexer_forward requires cache=None unless original_forward is provided"
         )
 
-    index_n_heads = int(indexer.index_n_heads)
     index_kv_heads = int(indexer.index_kv_heads)
-    index_head_dim = int(indexer.index_head_dim)
     token_budget = int(indexer.token_budget)
     group_size = int(indexer.compress_ratio)
 
@@ -201,119 +209,214 @@ def chunked_qsa_indexer_forward(
         if batch_size == 0 or seq_length == 0:
             return torch.empty((batch_size, seq_length, out_width), dtype=torch.int32, device=device)
 
-        if attention_mask is None:
-            attention_mask = (
-                torch.arange(seq_length + 1, device=device, dtype=torch.long)
-                .unsqueeze(0)
-                .expand(batch_size, -1)
-                .contiguous()
-            )
-
-        rope_fn = _resolve_rope_fn(indexer)
-        hidden_shape = (batch_size, seq_length, -1, index_head_dim)
-
-        cos, sin = position_embeddings
-        qk = indexer.index_qk_proj(hidden_states)
-        q, k = torch.split(
-            qk,
-            [index_n_heads * index_head_dim, index_kv_heads * index_head_dim],
-            dim=-1,
-        )
-        del qk
-
-        q = indexer.q_layernorm(q.reshape(*hidden_shape))
-        q = rope_fn(q, cos=cos, sin=sin, unsqueeze_dim=2)
-        k = k.reshape(*hidden_shape).squeeze(2)
-
-        rope_dim = cos.shape[-1]
-        states = torch.cat(
-            (k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1
-        )
-        groups = _prepare_compression_groups(states, attention_mask, group_size=group_size)
-        del states
-
-        keys, cos_groups, sin_groups = groups.split([index_head_dim, rope_dim, rope_dim], dim=-1)
-        k_comp = indexer.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
-        k_comp = rope_fn(
-            k_comp.unsqueeze(2),
-            cos=cos_groups[:, :, 0],
-            sin=sin_groups[:, :, 0],
-            unsqueeze_dim=2,
-        ).squeeze(2)
-        del groups, keys, cos_groups, sin_groups, k
-
-        # [B, 1, index_head_dim, num_groups] FP32 compressed keys reused across query chunks.
-        k_t_fp32 = k_comp.transpose(-1, -2).float().unsqueeze(1)
-        num_groups = int(k_comp.shape[1])
-        del k_comp
-
-        # O(T) causal and packed-sequence group boundaries precomputed once across full T.
-        attn_mask_2d = torch.atleast_2d(attention_mask)
-        if attn_mask_2d.shape[0] == 1 and batch_size > 1:
-            attn_mask_2d = attn_mask_2d.expand(batch_size, -1).contiguous()
-
-        counts = attn_mask_2d[:, -(seq_length + 1) :, None]
-        increments = counts.diff(dim=1)
-        query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-        # A jump > 1 in cumulative counts marks a new packed sequence boundary.
-        sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-        first_group = sequence_starts // group_size
-        complete_groups = query_counts // group_size
-
-        candidates = torch.arange(num_groups, device=device)
-        offsets = torch.arange(group_size, device=device)
-        group_budget = token_budget // group_size
-        topk_k = min(group_budget, num_groups)
-
+        plan = _build_qsa_index_plan(indexer, hidden_states, position_embeddings, attention_mask)
         out_indices = torch.empty(
             (batch_size, seq_length, out_width), dtype=torch.int32, device=device
         )
-        mask_offset = attn_mask_2d[0, 0].to(torch.int32)
-        scale_denom = math.sqrt(index_head_dim)
-
         for start in range(0, seq_length, q_chunk):
             end = min(seq_length, start + q_chunk)
-            q_slice = q[:, start:end, :, :].float()
-            scores_chunk = torch.matmul(q_slice, k_t_fp32)
-            scores_chunk.relu_()
-            scores_chunk = scores_chunk.sum(dim=-2) / scale_denom
-
-            fg = first_group[:, start:end, :]
-            cg = complete_groups[:, start:end, :]
-            qc = query_counts[:, start:end, :]
-
-            invalid = (candidates < fg) | (candidates >= cg)
-            scores_chunk = scores_chunk.masked_fill(invalid, float("-inf"))
-
-            if topk_k > 0:
-                top_scores, selected_groups = scores_chunk.topk(topk_k, dim=-1)
-                selected_groups = selected_groups.masked_fill(top_scores == float("-inf"), -1)
-                indices = (
-                    (selected_groups[..., None] * group_size + offsets)
-                    .flatten(-2)
-                    .clamp_min(-1)
-                )
-            else:
-                indices = scores_chunk.new_empty((batch_size, end - start, 0), dtype=torch.long)
-
-            if indices.shape[-1] < token_budget:
-                indices = F.pad(indices, (0, token_budget - indices.shape[-1]), value=-1)
-
-            if group_size > 1:
-                tail_ranks = cg * group_size + offsets[:-1]
-                indices = torch.cat((indices, tail_ranks.masked_fill(tail_ranks >= qc, -1)), dim=-1)
-
-            mapped = (
-                torch.searchsorted(
-                    attn_mask_2d, indices.flatten(1), right=True, out_int32=True
-                ).reshape_as(indices)
-                - 1
-                + mask_offset
-            )
-            out_indices[:, start:end, :] = mapped
+            out_indices[:, start:end, :] = _qsa_index_rows(plan, start, end)
 
         return out_indices
+
+
+class _QSAIndexPlan(NamedTuple):
+    """Query-independent QSA indexer state shared by every query chunk (``cache=None`` path).
+
+    The first six fields are tensors (in this order, so ``plan[:6]`` / ``plan[6:]`` split tensors
+    from scalars for ``save_for_backward``); none of them requires grad.
+    """
+
+    q: torch.Tensor  # [B, T, index_n_heads, index_head_dim] RoPE'd indexer queries
+    first_group: torch.Tensor  # [B, T, 1] first selectable group of each query's sequence
+    complete_groups: torch.Tensor  # [B, T, 1] complete groups visible to each query
+    query_counts: torch.Tensor  # [B, T, 1] cumulative valid-token rank of each query
+    k_t_fp32: torch.Tensor  # [B, index_head_dim, num_groups] FP32 compressed keys
+    attn_mask_2d: torch.Tensor  # [B, L] cumulative-count attention mask
+    group_size: int
+    token_budget: int
+    topk_k: int
+    scale_denom: float
+
+
+_PLAN_TENSOR_FIELDS = 6
+
+
+def _build_qsa_index_plan(
+    indexer: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+) -> _QSAIndexPlan:
+    """Compute the indexer state shared across query chunks once (call under ``torch.no_grad``).
+
+    Requires a non-empty ``[B, T, hidden]`` input and an indexer with ``index_kv_heads == 1``.
+    """
+    index_n_heads = int(indexer.index_n_heads)
+    index_kv_heads = int(indexer.index_kv_heads)
+    index_head_dim = int(indexer.index_head_dim)
+    token_budget = int(indexer.token_budget)
+    group_size = int(indexer.compress_ratio)
+    if index_kv_heads != 1:
+        raise ValueError(f"QSA indexer requires index_kv_heads == 1, got {index_kv_heads}")
+    if group_size < 1:
+        raise ValueError(f"compress_ratio must be >= 1, got {group_size}")
+    if token_budget < 0:
+        raise ValueError(f"token_budget must be >= 0, got {token_budget}")
+
+    batch_size, seq_length, _ = hidden_states.shape
+    device = hidden_states.device
+
+    if attention_mask is None:
+        attention_mask = (
+            torch.arange(seq_length + 1, device=device, dtype=torch.long)
+            .unsqueeze(0)
+            .expand(batch_size, -1)
+            .contiguous()
+        )
+
+    attn_mask_2d = torch.atleast_2d(attention_mask)
+    if attn_mask_2d.shape[0] == 1 and batch_size > 1:
+        attn_mask_2d = attn_mask_2d.expand(batch_size, -1)
+    if attn_mask_2d.shape[0] != batch_size:
+        raise ValueError(
+            f"attention_mask batch size {attn_mask_2d.shape[0]} does not match hidden_states batch size {batch_size}"
+        )
+    if attn_mask_2d.shape[1] < seq_length + 1:
+        raise ValueError(
+            f"cumulative QSA attention_mask length {attn_mask_2d.shape[1]} must be >= seq_length + 1 ({seq_length + 1})"
+        )
+    attn_mask_2d = attn_mask_2d.contiguous()
+
+    rope_fn = _resolve_rope_fn(indexer)
+    hidden_shape = (batch_size, seq_length, -1, index_head_dim)
+
+    cos, sin = position_embeddings
+    qk = indexer.index_qk_proj(hidden_states)
+    q, k = torch.split(
+        qk,
+        [index_n_heads * index_head_dim, index_kv_heads * index_head_dim],
+        dim=-1,
+    )
+    del qk
+
+    q = indexer.q_layernorm(q.reshape(*hidden_shape))
+    q = rope_fn(q, cos=cos, sin=sin, unsqueeze_dim=2)
+    k = k.reshape(*hidden_shape).squeeze(2)
+
+    rope_dim = cos.shape[-1]
+    states = torch.cat(
+        (k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1
+    )
+    groups = _prepare_compression_groups(states, attention_mask, group_size=group_size)
+    del states
+
+    keys, cos_groups, sin_groups = groups.split([index_head_dim, rope_dim, rope_dim], dim=-1)
+    k_comp = indexer.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+    k_comp = rope_fn(
+        k_comp.unsqueeze(2),
+        cos=cos_groups[:, :, 0],
+        sin=sin_groups[:, :, 0],
+        unsqueeze_dim=2,
+    ).squeeze(2)
+    del groups, keys, cos_groups, sin_groups, k
+
+    # [B, index_head_dim, num_groups] FP32 compressed keys reused across query chunks (3D for zero-broadcast bmm).
+    k_t_fp32 = k_comp.transpose(-1, -2).float()
+    num_groups = int(k_comp.shape[1])
+    del k_comp
+
+    # O(T) causal and packed-sequence group boundaries precomputed once across full T.
+    counts = attn_mask_2d[:, -(seq_length + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump > 1 in cumulative counts marks a new packed sequence boundary.
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+    complete_groups = query_counts // group_size
+
+    return _QSAIndexPlan(
+        q=q,
+        first_group=first_group,
+        complete_groups=complete_groups,
+        query_counts=query_counts,
+        k_t_fp32=k_t_fp32,
+        attn_mask_2d=attn_mask_2d,
+        group_size=group_size,
+        token_budget=token_budget,
+        topk_k=min(token_budget // group_size, num_groups),
+        scale_denom=math.sqrt(index_head_dim),
+    )
+
+
+def _qsa_index_rows(plan: _QSAIndexPlan, start: int, end: int) -> torch.Tensor:
+    """Exact ``int32`` index rows ``[B, end - start, token_budget + group_size - 1]`` for queries ``[start, end)``.
+
+    Scores, masks, and selects identically to the unchunked indexer for those rows; returned KV
+    indices are absolute positions over the full sequence. Scoring always runs under ``no_grad``
+    in FP32 with autocast off so backward recomputation chooses the exact same top-k rows.
+    """
+    with torch.no_grad(), torch.autocast(device_type=plan.q.device.type, enabled=False):
+        return _qsa_index_rows_fp32(plan, start, end)
+
+
+def _qsa_index_rows_fp32(plan: _QSAIndexPlan, start: int, end: int) -> torch.Tensor:
+    group_size = plan.group_size
+    token_budget = plan.token_budget
+    batch_size = plan.q.shape[0]
+    device = plan.q.device
+    candidates = torch.arange(plan.k_t_fp32.shape[-1], device=device)
+    offsets = torch.arange(group_size, device=device)
+
+    q_slice = plan.q[:, start:end, :, :].float()
+    chunk_len = end - start
+    n_heads = int(q_slice.shape[2])
+    head_dim = int(q_slice.shape[3])
+    num_groups = int(plan.k_t_fp32.shape[-1])
+    # Flatten [B, C, H, D] -> [B, C * H, D] and run 3D bmm against [B, D, N] so keys are never
+    # broadcast-expanded across the chunk dimension C.
+    q_2d = q_slice.reshape(batch_size, chunk_len * n_heads, head_dim)
+    k_t = plan.k_t_fp32.squeeze(1) if plan.k_t_fp32.ndim == 4 else plan.k_t_fp32
+    scores_chunk = torch.bmm(q_2d, k_t).view(batch_size, chunk_len, n_heads, num_groups)
+    scores_chunk.relu_()
+    scores_chunk = scores_chunk.sum(dim=-2) / plan.scale_denom
+
+    fg = plan.first_group[:, start:end, :]
+    cg = plan.complete_groups[:, start:end, :]
+    qc = plan.query_counts[:, start:end, :]
+
+    invalid = (candidates < fg) | (candidates >= cg)
+    scores_chunk = scores_chunk.masked_fill(invalid, float("-inf"))
+
+    if plan.topk_k > 0:
+        top_scores, selected_groups = scores_chunk.topk(plan.topk_k, dim=-1)
+        selected_groups = selected_groups.masked_fill(top_scores == float("-inf"), -1)
+        indices = (
+            (selected_groups[..., None] * group_size + offsets)
+            .flatten(-2)
+            .clamp_min(-1)
+        )
+    else:
+        indices = scores_chunk.new_empty((batch_size, end - start, 0), dtype=torch.long)
+
+    if indices.shape[-1] < token_budget:
+        indices = F.pad(indices, (0, token_budget - indices.shape[-1]), value=-1)
+
+    if group_size > 1:
+        tail_ranks = cg * group_size + offsets[:-1]
+        indices = torch.cat((indices, tail_ranks.masked_fill(tail_ranks >= qc, -1)), dim=-1)
+
+    # 3D (B, 1, 1) per-row offset broadcasts cleanly across [B, C, K] for asymmetric B >= 2 batches.
+    mask_offset = plan.attn_mask_2d[:, :1, None].to(torch.int32)
+    mapped = (
+        torch.searchsorted(
+            plan.attn_mask_2d, indices.flatten(1), right=True, out_int32=True
+        ).reshape_as(indices)
+        - 1
+        + mask_offset
+    )
+    return mapped.masked_fill(indices < 0, -1)
 
 
 # ---------------------------------------------------------------------------
@@ -743,6 +846,171 @@ def _ensure_unit_last_stride(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
+def _launch_qsa_fwd(
+    fwd_kernel: Any,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    idx: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    scaling: float,
+) -> None:
+    """Launch the forward kernel over the ``T_q`` rows of ``q`` / ``idx`` / ``out`` / ``lse``."""
+    batch_size, n_q_heads, t_q, head_dim = q.shape
+    _, n_kv_heads, t_kv, _ = k.shape
+    k_sel = idx.shape[-1]
+    gqa_group = n_q_heads // n_kv_heads
+
+    g_pad = max(16, _next_power_of_two(gqa_group))
+    d_pad = max(16, _next_power_of_two(head_dim))
+    block_k, dot_precision, num_warps, num_stages = _triton_tile_config(
+        g_pad, d_pad, is_fp32=(q.dtype == torch.float32), is_backward=False
+    )
+
+    grid = (t_q, n_kv_heads, batch_size)
+    with torch.cuda.device(q.device):
+        fwd_kernel[grid](
+            q,
+            k,
+            v,
+            idx,
+            out,
+            lse,
+            float(scaling),
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            k.stride(3),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            v.stride(3),
+            idx.stride(0),
+            idx.stride(1),
+            idx.stride(2),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            t_kv,
+            k_sel,
+            G=gqa_group,
+            G_PAD=g_pad,
+            HEAD_DIM=head_dim,
+            HEAD_DIM_PAD=d_pad,
+            BLOCK_K=block_k,
+            DOT_PRECISION=dot_precision,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+
+
+def _launch_qsa_bwd(
+    bwd_kernel: Any,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    do: torch.Tensor,
+    idx: torch.Tensor,
+    dq: torch.Tensor,
+    dk_fp32: torch.Tensor,
+    dv_fp32: torch.Tensor,
+    scaling: float,
+    *,
+    needs_dq: bool,
+    needs_dk: bool,
+    needs_dv: bool,
+) -> None:
+    """Launch the backward kernel over the ``T_q`` rows of ``q`` / ``out`` / ``lse`` / ``do`` / ``idx`` / ``dq``."""
+    batch_size, n_q_heads, t_q, head_dim = q.shape
+    _, n_kv_heads, t_kv, _ = k.shape
+    k_sel = idx.shape[-1]
+    gqa_group = n_q_heads // n_kv_heads
+
+    g_pad = max(16, _next_power_of_two(gqa_group))
+    d_pad = max(16, _next_power_of_two(head_dim))
+    block_k, dot_precision, num_warps, num_stages = _triton_tile_config(
+        g_pad, d_pad, is_fp32=(q.dtype == torch.float32), is_backward=True
+    )
+
+    grid = (t_q, n_kv_heads, batch_size)
+    with torch.cuda.device(q.device):
+        bwd_kernel[grid](
+            q,
+            k,
+            v,
+            out,
+            lse,
+            do,
+            idx,
+            dq,
+            dk_fp32,
+            dv_fp32,
+            float(scaling),
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            k.stride(3),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            v.stride(3),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            do.stride(0),
+            do.stride(1),
+            do.stride(2),
+            do.stride(3),
+            idx.stride(0),
+            idx.stride(1),
+            idx.stride(2),
+            dq.stride(0),
+            dq.stride(1),
+            dq.stride(2),
+            dq.stride(3),
+            dk_fp32.stride(0),
+            dk_fp32.stride(1),
+            dk_fp32.stride(2),
+            dk_fp32.stride(3),
+            dv_fp32.stride(0),
+            dv_fp32.stride(1),
+            dv_fp32.stride(2),
+            dv_fp32.stride(3),
+            t_kv,
+            k_sel,
+            G=gqa_group,
+            G_PAD=g_pad,
+            HEAD_DIM=head_dim,
+            HEAD_DIM_PAD=d_pad,
+            BLOCK_K=block_k,
+            DOT_PRECISION=dot_precision,
+            COMPUTE_DQ=needs_dq,
+            COMPUTE_DK=needs_dk,
+            COMPUTE_DV=needs_dv,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+
+
 class _QSASparseAttentionFn(torch.autograd.Function):
     """Differentiable Triton CUDA kernel for exact indexed QSA sparse attention."""
 
@@ -766,9 +1034,8 @@ class _QSASparseAttentionFn(torch.autograd.Function):
         idx = _ensure_unit_last_stride(topk_indices)
 
         batch_size, n_q_heads, t_q, head_dim = q.shape
-        _, n_kv_heads, t_kv, _ = k.shape
+        _, _, t_kv, _ = k.shape
         k_sel = idx.shape[-1]
-        gqa_group = n_q_heads // n_kv_heads
 
         # Allocate output as [B, T_q, H_q, D] transposed so O.transpose(1, 2) is contiguous.
         out = torch.empty((batch_size, t_q, n_q_heads, head_dim), dtype=q.dtype, device=q.device)
@@ -782,55 +1049,7 @@ class _QSASparseAttentionFn(torch.autograd.Function):
             ctx.scaling = float(scaling)
             return out
 
-        g_pad = max(16, _next_power_of_two(gqa_group))
-        d_pad = max(16, _next_power_of_two(head_dim))
-        block_k, dot_precision, num_warps, num_stages = _triton_tile_config(
-            g_pad, d_pad, is_fp32=(q.dtype == torch.float32), is_backward=False
-        )
-
-        grid = (t_q, n_kv_heads, batch_size)
-        with torch.cuda.device(q.device):
-            fwd_kernel[grid](
-                q,
-                k,
-                v,
-                idx,
-                out,
-                lse,
-                float(scaling),
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                q.stride(3),
-                k.stride(0),
-                k.stride(1),
-                k.stride(2),
-                k.stride(3),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                v.stride(3),
-                idx.stride(0),
-                idx.stride(1),
-                idx.stride(2),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                out.stride(3),
-                lse.stride(0),
-                lse.stride(1),
-                lse.stride(2),
-                t_kv,
-                k_sel,
-                G=gqa_group,
-                G_PAD=g_pad,
-                HEAD_DIM=head_dim,
-                HEAD_DIM_PAD=d_pad,
-                BLOCK_K=block_k,
-                DOT_PRECISION=dot_precision,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
+        _launch_qsa_fwd(fwd_kernel, q, k, v, idx, out, lse, scaling)
 
         ctx.save_for_backward(q, k, v, out, lse, idx)
         ctx.scaling = float(scaling)
@@ -848,8 +1067,8 @@ class _QSASparseAttentionFn(torch.autograd.Function):
         if not (needs_dq or needs_dk or needs_dv):
             return None, None, None, None, None
 
-        batch_size, n_q_heads, t_q, head_dim = q.shape
-        _, n_kv_heads, t_kv, _ = k.shape
+        batch_size, _, t_q, _ = q.shape
+        _, _, t_kv, _ = k.shape
         k_sel = idx.shape[-1]
 
         if batch_size == 0 or t_q == 0 or t_kv == 0 or k_sel == 0:
@@ -873,79 +1092,23 @@ class _QSASparseAttentionFn(torch.autograd.Function):
             torch.zeros(v.shape, dtype=torch.float32, device=v.device) if needs_dv else dummy_fp32
         )
 
-        gqa_group = n_q_heads // n_kv_heads
-        g_pad = max(16, _next_power_of_two(gqa_group))
-        d_pad = max(16, _next_power_of_two(head_dim))
-        block_k, dot_precision, num_warps, num_stages = _triton_tile_config(
-            g_pad, d_pad, is_fp32=(q.dtype == torch.float32), is_backward=True
+        _launch_qsa_bwd(
+            bwd_kernel,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            do,
+            idx,
+            dq,
+            dk_fp32,
+            dv_fp32,
+            scaling,
+            needs_dq=needs_dq,
+            needs_dk=needs_dk,
+            needs_dv=needs_dv,
         )
-
-        grid = (t_q, n_kv_heads, batch_size)
-        with torch.cuda.device(q.device):
-            bwd_kernel[grid](
-                q,
-                k,
-                v,
-                out,
-                lse,
-                do,
-                idx,
-                dq,
-                dk_fp32,
-                dv_fp32,
-                float(scaling),
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                q.stride(3),
-                k.stride(0),
-                k.stride(1),
-                k.stride(2),
-                k.stride(3),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                v.stride(3),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                out.stride(3),
-                lse.stride(0),
-                lse.stride(1),
-                lse.stride(2),
-                do.stride(0),
-                do.stride(1),
-                do.stride(2),
-                do.stride(3),
-                idx.stride(0),
-                idx.stride(1),
-                idx.stride(2),
-                dq.stride(0),
-                dq.stride(1),
-                dq.stride(2),
-                dq.stride(3),
-                dk_fp32.stride(0),
-                dk_fp32.stride(1),
-                dk_fp32.stride(2),
-                dk_fp32.stride(3),
-                dv_fp32.stride(0),
-                dv_fp32.stride(1),
-                dv_fp32.stride(2),
-                dv_fp32.stride(3),
-                t_kv,
-                k_sel,
-                G=gqa_group,
-                G_PAD=g_pad,
-                HEAD_DIM=head_dim,
-                HEAD_DIM_PAD=d_pad,
-                BLOCK_K=block_k,
-                DOT_PRECISION=dot_precision,
-                COMPUTE_DQ=needs_dq,
-                COMPUTE_DK=needs_dk,
-                COMPUTE_DV=needs_dv,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
 
         return (
             dq if needs_dq else None,
@@ -954,6 +1117,215 @@ class _QSASparseAttentionFn(torch.autograd.Function):
             None,
             None,
         )
+
+
+class _ChunkedQSASparseAttentionFn(torch.autograd.Function):
+    """Indexed sparse attention that builds QSA index rows one query chunk at a time.
+
+    Forward and backward each rebuild a chunk's ``[B, q_chunk, K]`` index rows from the saved
+    :class:`_QSAIndexPlan` right before launching that chunk's kernel, so no ``[B, T, K]`` table is
+    ever built or saved. ``dK`` / ``dV`` accumulate in one FP32 buffer across all chunks, matching
+    :class:`_QSASparseAttentionFn`.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        scaling: float,
+        q_chunk: int,
+        plan_scalars: tuple[Any, ...],
+        *plan_tensors: torch.Tensor,
+    ) -> torch.Tensor:
+        kernels = _get_triton_kernels()
+        if kernels is None:
+            raise RuntimeError("Triton QSA kernels are unavailable")
+        fwd_kernel, _ = kernels
+        plan = _QSAIndexPlan(*plan_tensors, *plan_scalars)
+
+        q = _ensure_unit_last_stride(query)
+        k = _ensure_unit_last_stride(key)
+        v = _ensure_unit_last_stride(value)
+        batch_size, n_q_heads, t_q, head_dim = q.shape
+        t_kv = k.shape[2]
+        out_width = plan.token_budget + (plan.group_size - 1)
+
+        out = torch.empty((batch_size, t_q, n_q_heads, head_dim), dtype=q.dtype, device=q.device)
+        out = out.transpose(1, 2)
+        lse = torch.empty((batch_size, n_q_heads, t_q), dtype=torch.float32, device=q.device)
+
+        if batch_size == 0 or t_q == 0 or t_kv == 0 or out_width == 0:
+            out.zero_()
+            lse.zero_()
+            ctx.save_for_backward(q, k, v, out, lse, *plan_tensors)
+            ctx.plan_scalars = tuple(plan_scalars)
+            ctx.scaling = float(scaling)
+            ctx.q_chunk = int(q_chunk)
+            return out
+
+        for start in range(0, t_q, q_chunk):
+            end = min(t_q, start + q_chunk)
+            idx = _ensure_unit_last_stride(_qsa_index_rows(plan, start, end))
+            _launch_qsa_fwd(
+                fwd_kernel,
+                q[:, :, start:end],
+                k,
+                v,
+                idx,
+                out[:, :, start:end],
+                lse[:, :, start:end],
+                scaling,
+            )
+            del idx
+
+        ctx.save_for_backward(q, k, v, out, lse, *plan_tensors)
+        ctx.plan_scalars = tuple(plan_scalars)
+        ctx.scaling = float(scaling)
+        ctx.q_chunk = int(q_chunk)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[Any, ...]:
+        q, k, v, out, lse, *plan_tensors = ctx.saved_tensors
+        no_grads = (None,) * (3 + len(plan_tensors))
+
+        needs_dq = bool(ctx.needs_input_grad[0])
+        needs_dk = bool(ctx.needs_input_grad[1])
+        needs_dv = bool(ctx.needs_input_grad[2])
+        if not (needs_dq or needs_dk or needs_dv):
+            return (None, None, None, *no_grads)
+
+        plan = _QSAIndexPlan(*plan_tensors, *ctx.plan_scalars)
+        batch_size, _, t_q, _ = q.shape
+        t_kv = k.shape[2]
+        out_width = plan.token_budget + (plan.group_size - 1)
+        if batch_size == 0 or t_q == 0 or t_kv == 0 or out_width == 0:
+            dq = torch.zeros_like(q) if needs_dq else None
+            dk = torch.zeros_like(k) if needs_dk else None
+            dv = torch.zeros_like(v) if needs_dv else None
+            return (dq, dk, dv, *no_grads)
+
+        kernels = _get_triton_kernels()
+        if kernels is None:
+            raise RuntimeError("Triton QSA kernels are unavailable")
+        _, bwd_kernel = kernels
+
+        do = _ensure_unit_last_stride(grad_output.to(q.dtype))
+        dq = torch.empty_like(q) if needs_dq else q
+        dummy_fp32 = torch.empty((1, 1, 1, 1), dtype=torch.float32, device=k.device)
+        dk_fp32 = (
+            torch.zeros(k.shape, dtype=torch.float32, device=k.device) if needs_dk else dummy_fp32
+        )
+        dv_fp32 = (
+            torch.zeros(v.shape, dtype=torch.float32, device=v.device) if needs_dv else dummy_fp32
+        )
+
+        with torch.no_grad():
+            for start in range(0, t_q, ctx.q_chunk):
+                end = min(t_q, start + ctx.q_chunk)
+                idx = _ensure_unit_last_stride(_qsa_index_rows(plan, start, end))
+                _launch_qsa_bwd(
+                    bwd_kernel,
+                    q[:, :, start:end],
+                    k,
+                    v,
+                    out[:, :, start:end],
+                    lse[:, :, start:end],
+                    do[:, :, start:end],
+                    idx,
+                    dq[:, :, start:end],
+                    dk_fp32,
+                    dv_fp32,
+                    ctx.scaling,
+                    needs_dq=needs_dq,
+                    needs_dk=needs_dk,
+                    needs_dv=needs_dv,
+                )
+                del idx
+
+        return (
+            dq if needs_dq else None,
+            dk_fp32.to(k.dtype) if needs_dk else None,
+            dv_fp32.to(v.dtype) if needs_dv else None,
+            *no_grads,
+        )
+
+
+def _qsa_triton_usable(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """Whether the Triton kernels support these (already shape-validated) ``[B, H, T, D]`` Q/K."""
+    head_dim = query.shape[-1]
+    gqa_group = query.shape[1] // key.shape[1]
+    g_pad = max(16, _next_power_of_two(gqa_group))
+    d_pad = max(16, _next_power_of_two(head_dim))
+    fp32_tile_ok = (query.dtype != torch.float32) or (g_pad * d_pad <= 8192)
+    gqa_tile_ok = (head_dim <= 128) or (gqa_group <= 32)
+    return (
+        query.is_cuda
+        and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and 1 <= head_dim <= 256
+        and 1 <= gqa_group <= 64
+        and fp32_tile_ok
+        and gqa_tile_ok
+        and _get_triton_kernels() is not None
+    )
+
+
+def _chunked_qsa_sparse_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    plan: _QSAIndexPlan,
+    *,
+    scaling: float,
+    q_chunk: int,
+) -> torch.Tensor:
+    """Exact :func:`qsa_sparse_attention` over the plan's index rows without a ``[B, T, K]`` table."""
+    if isinstance(q_chunk, bool) or not isinstance(q_chunk, int) or q_chunk < 1:
+        raise ValueError(f"q_chunk must be a positive int, got {q_chunk!r}")
+    if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
+        raise ValueError(
+            f"Expected 4D Q/K/V tensors [B, H, T, D], got Q={tuple(query.shape)}, "
+            f"K={tuple(key.shape)}, V={tuple(value.shape)}"
+        )
+    if key.shape != value.shape:
+        raise ValueError(f"key and value shapes must match: {tuple(key.shape)} vs {tuple(value.shape)}")
+    if key.dtype != query.dtype or value.dtype != query.dtype:
+        raise ValueError(
+            f"Q/K/V dtypes must match: Q={query.dtype}, K={key.dtype}, V={value.dtype}"
+        )
+    if key.device != query.device or value.device != query.device:
+        raise ValueError("query, key, and value must be on the same device")
+    batch_size, n_q_heads, t_q, head_dim = query.shape
+    b_k, n_kv_heads, _, d_k = key.shape
+    if b_k != batch_size or d_k != head_dim:
+        raise ValueError(
+            f"Incompatible Q/K shapes: Q={tuple(query.shape)}, K={tuple(key.shape)}"
+        )
+    if n_kv_heads < 1 or n_q_heads < n_kv_heads or (n_q_heads % n_kv_heads) != 0:
+        raise ValueError(
+            f"H_q ({n_q_heads}) must be a positive multiple of H_kv ({n_kv_heads})"
+        )
+    if plan.q.shape[0] != batch_size or plan.q.shape[1] != t_q:
+        raise ValueError(
+            f"QSA index plan prefix {tuple(plan.q.shape[:2])} must match (B, T_q)={(batch_size, t_q)}"
+        )
+    if not _qsa_triton_usable(query, key):
+        raise NotImplementedError(
+            "QSA chunked attention (attn_q_chunk) needs the Triton CUDA kernel: CUDA fp16/bf16/fp32 "
+            f"Q/K/V with head_dim <= 256 and a supported GQA group; got Q={tuple(query.shape)} "
+            f"{query.dtype} on {query.device}, K={tuple(key.shape)}. Patch with attn_q_chunk=None."
+        )
+    return _ChunkedQSASparseAttentionFn.apply(
+        query,
+        key,
+        value,
+        float(scaling),
+        int(q_chunk),
+        tuple(plan[_PLAN_TENSOR_FIELDS:]),
+        *plan[:_PLAN_TENSOR_FIELDS],
+    )
 
 
 class _ZeroAttentionFn(torch.autograd.Function):
@@ -1118,22 +1490,7 @@ def qsa_sparse_attention(
         )
 
     scale = float(head_dim**-0.5) if scaling is None else float(scaling)
-    gqa_group = n_q_heads // n_kv_heads
-    g_pad = max(16, _next_power_of_two(gqa_group))
-    d_pad = max(16, _next_power_of_two(head_dim))
-    fp32_tile_ok = (query.dtype != torch.float32) or (g_pad * d_pad <= 8192)
-    gqa_tile_ok = (head_dim <= 128) or (gqa_group <= 32)
-
-    use_triton = (
-        query.is_cuda
-        and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and 1 <= head_dim <= 256
-        and 1 <= gqa_group <= 64
-        and fp32_tile_ok
-        and gqa_tile_ok
-        and _get_triton_kernels() is not None
-    )
-    if use_triton:
+    if _qsa_triton_usable(query, key):
         return _QSASparseAttentionFn.apply(query, key, value, topk_indices, scale)
 
     return _qsa_sparse_attention_fallback(
@@ -1255,9 +1612,34 @@ def _make_patched_indexer_forward(
     return _patched_indexer_forward
 
 
+def _resolve_attn_q_chunk(
+    setting: int | Literal["auto"] | None,
+    *,
+    batch_size: int,
+    seq_len: int,
+    index_width: int,
+    default_q_chunk: int,
+    max_table_bytes: int,
+    triton_usable: bool,
+) -> int | None:
+    """Resolve effective ``attn_q_chunk`` for this forward call (``None`` uses the table path)."""
+    if batch_size <= 0 or seq_len <= 0 or index_width <= 0:
+        return None
+    if setting is None:
+        return None
+    if setting == "auto":
+        table_bytes = batch_size * seq_len * index_width * 4
+        if triton_usable and table_bytes > max_table_bytes:
+            return int(default_q_chunk)
+        return None
+    return int(setting)
+
+
 def _make_patched_attention_forward(
     attn: nn.Module,
     orig_bound_forward: Any,
+    *,
+    attn_state: dict[str, Any],
 ) -> Any:
     rope_fn = _resolve_rope_fn(attn)
 
@@ -1307,24 +1689,54 @@ def _make_patched_attention_forward(
         cos, sin = position_embeddings
         query_states, key_states = rope_fn(query_states, key_states, cos, sin)
 
-        indexer_kwargs = {k: v for k, v in kwargs.items() if k != "past_key_values"}
-        topk_indices = attn.indexer(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            cache=None,
-            **indexer_kwargs,
+        scaling = float(getattr(attn, "scaling", head_dim**-0.5))
+        index_width = int(attn.indexer.token_budget) + int(attn.indexer.compress_ratio) - 1
+        eff_attn_q_chunk = _resolve_attn_q_chunk(
+            attn_state.get("attn_q_chunk"),
+            batch_size=int(input_shape[0]),
+            seq_len=int(input_shape[1]),
+            index_width=index_width,
+            default_q_chunk=int(attn_state.get("q_chunk", 1024)),
+            max_table_bytes=int(
+                attn_state.get("attn_q_chunk_max_table_bytes", DEFAULT_ATTN_Q_CHUNK_MAX_TABLE_BYTES)
+            ),
+            triton_usable=_qsa_triton_usable(query_states, key_states),
         )
 
-        scaling = float(getattr(attn, "scaling", head_dim**-0.5))
-        attn_output = qsa_sparse_attention(
-            query_states,
-            key_states,
-            value_states,
-            topk_indices,
-            scaling=scaling,
-            dropout_p=0.0,
-        )
+        if eff_attn_q_chunk is not None:
+            # Index rows are built per query chunk inside attention (forward and backward),
+            # so the [B, T, K] int32 table is never materialized or saved for backward.
+            with torch.no_grad():
+                plan = _build_qsa_index_plan(
+                    attn.indexer, hidden_states, position_embeddings, attention_mask
+                )
+            attn_output = _chunked_qsa_sparse_attention(
+                query_states,
+                key_states,
+                value_states,
+                plan,
+                scaling=scaling,
+                q_chunk=eff_attn_q_chunk,
+            )
+            del plan
+        else:
+            indexer_kwargs = {k: v for k, v in kwargs.items() if k != "past_key_values"}
+            topk_indices = attn.indexer(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                cache=None,
+                **indexer_kwargs,
+            )
+
+            attn_output = qsa_sparse_attention(
+                query_states,
+                key_states,
+                value_states,
+                topk_indices,
+                scaling=scaling,
+                dropout_p=0.0,
+            )
 
         attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
         attn_output = attn_output * torch.sigmoid(gate)
@@ -1338,17 +1750,46 @@ def patch_qwen4_qsa_fastpath(
     model: nn.Module,
     *,
     q_chunk: int = 1024,
+    attn_q_chunk: int | Literal["auto"] | None = "auto",
+    attn_q_chunk_max_table_bytes: int = DEFAULT_ATTN_Q_CHUNK_MAX_TABLE_BYTES,
 ) -> dict[str, Any]:
     """Patch all discovered QSA attention + indexer modules in ``model`` in-place.
 
     Safe to call either before or after PEFT LoRA wrapping (projection attributes are
     resolved dynamically on each forward call) and idempotent across repeated calls.
 
+    Args:
+        model: Root model containing QSA attention modules.
+        q_chunk: Query chunk size for memory-bounded indexer scoring and default chunk size
+            when ``attn_q_chunk='auto'`` activates.
+        attn_q_chunk: Controls table-free chunked attention:
+            - ``"auto"`` (default): automatically enables table-free chunked attention with
+              ``q_chunk`` rows whenever ``B * T * K * 4`` exceeds ``attn_q_chunk_max_table_bytes``
+              and Triton CUDA kernels are usable, keeping the fast table path at short lengths.
+            - positive ``int``: always runs table-free chunked attention with this chunk size
+              (requires Triton CUDA kernels).
+            - ``None``: always uses the unchunked ``[B, T, K]`` index table path.
+        attn_q_chunk_max_table_bytes: Byte ceiling for ``attn_q_chunk='auto'`` (default 256 MiB).
+
     Returns:
         Structured fastpath report ``{"active": bool, "modules": int, "why_not": str | None}``.
     """
     if isinstance(q_chunk, bool) or not isinstance(q_chunk, int) or q_chunk < 1:
         raise ValueError(f"q_chunk must be a positive int, got {q_chunk!r}")
+    if attn_q_chunk is not None and attn_q_chunk != "auto":
+        if isinstance(attn_q_chunk, bool) or not isinstance(attn_q_chunk, int) or attn_q_chunk < 1:
+            raise ValueError(
+                f"attn_q_chunk must be 'auto', None, or a positive int, got {attn_q_chunk!r}"
+            )
+    if (
+        isinstance(attn_q_chunk_max_table_bytes, bool)
+        or not isinstance(attn_q_chunk_max_table_bytes, int)
+        or attn_q_chunk_max_table_bytes < 1
+    ):
+        raise ValueError(
+            "attn_q_chunk_max_table_bytes must be a positive int, "
+            f"got {attn_q_chunk_max_table_bytes!r}"
+        )
 
     modules = discover_qsa_attention_modules(model)
     if not modules:
@@ -1365,13 +1806,22 @@ def patch_qwen4_qsa_fastpath(
         )
 
         attn_state = _save_orig_forward(attn, _ATTN_STATE_ATTR)
-        attn.forward = _make_patched_attention_forward(attn, attn_state["orig_bound"])
+        attn_state["q_chunk"] = int(q_chunk)
+        attn_state["attn_q_chunk"] = attn_q_chunk
+        attn_state["attn_q_chunk_max_table_bytes"] = int(attn_q_chunk_max_table_bytes)
+        attn.forward = _make_patched_attention_forward(
+            attn,
+            attn_state["orig_bound"],
+            attn_state=attn_state,
+        )
 
     return {
         "active": True,
         "modules": len(modules),
         "why_not": None,
         "q_chunk": int(q_chunk),
+        "attn_q_chunk": attn_q_chunk,
+        "attn_q_chunk_max_table_bytes": int(attn_q_chunk_max_table_bytes),
     }
 
 

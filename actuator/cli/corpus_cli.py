@@ -290,6 +290,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     inspect_p.add_argument("path", help="corpus directory or corpus.json manifest path")
     inspect_p.add_argument(
+        "--preview",
+        type=int,
+        default=0,
+        metavar="N",
+        help="show zero-weight token count and trained-span preview for the first N rows",
+    )
+    inspect_p.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -299,7 +306,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    from actuator.data.corpus import draft_vibe_concept_spec, inspect_corpus, pull_trace_corpus
+    from actuator.data.corpus import (
+        draft_vibe_concept_spec,
+        format_row_previews,
+        inspect_corpus,
+        pull_trace_corpus,
+    )
 
     cmd = args.corpus_command
     if cmd == "vibe":
@@ -372,7 +384,8 @@ def run(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "inspect":
-        report = inspect_corpus(args.path, verify=True)
+        preview_n = int(getattr(args, "preview", 0) or 0)
+        report = inspect_corpus(args.path, verify=True, preview=preview_n)
         if getattr(args, "as_json", False):
             print(json.dumps(report, indent=2, ensure_ascii=False))
             return 0
@@ -390,6 +403,11 @@ def run(args: argparse.Namespace) -> int:
             )
         for fname, finfo in report["files"].items():
             print(f"  file {fname}: {finfo.get('bytes', 0)} bytes, sha256={finfo.get('sha256', '')[:16]}...")
+        previews = report.get("preview")
+        if previews:
+            print("  preview:")
+            for line in format_row_previews(previews):
+                print(line)
         return 0
 
     raise DataRefusal(f"Unknown corpus subcommand {cmd!r}")
