@@ -1015,6 +1015,11 @@ def _step_uses_company_brain_placeholder(step: StepSpec) -> bool:
     return _step_uses_placeholder(step, "$company_brain")
 
 
+def _step_uses_swarm_filter_placeholder(step: StepSpec) -> bool:
+    """Whether ``step`` declares the dynamic ``$swarm_filter`` dataset placeholder."""
+    return _step_uses_placeholder(step, "$swarm_filter")
+
+
 def _step_uses_company_brain_skills_placeholder(step: StepSpec) -> bool:
     """Whether ``step`` requires ``skill_cards/`` from an earlier ``company_brain`` step."""
     for key in ("skald_skill_cards_dir", "skill_cards_dir"):
@@ -1041,6 +1046,8 @@ def _validate_task_synth_placeholders(recipe: PipelineRecipe) -> None:
     seen_task_synth = False
     seen_acl_filter = False
     seen_company_brain = False
+    seen_swarm_rollout = False
+    seen_swarm_filter = False
     latest_company_brain_mode: str | None = None
     for step in recipe.enabled_steps():
         if step.kind == "task_synth":
@@ -1072,11 +1079,27 @@ def _validate_task_synth_placeholders(recipe: PipelineRecipe) -> None:
                     "preceding company_brain step runs mode='vtr' which removes skill_cards/. "
                     "Switch company_brain to mode='brightendata' or disable SKALD. Nothing was run."
                 )
+        if _step_uses_swarm_filter_placeholder(step) and not seen_swarm_filter:
+            raise FlowError(
+                f"Step {step.id!r} ({step.kind}) references dataset='$swarm_filter', which requires "
+                "an earlier enabled swarm_filter step in the pipeline. Nothing was run."
+            )
+        if step.kind == "swarm_filter":
+            raw_in = str(step.config.get("input") or step.config.get("rollouts") or "").strip()
+            if raw_in == "$swarm_rollout" and not seen_swarm_rollout:
+                raise FlowError(
+                    f"Step {step.id!r} (swarm_filter) references '$swarm_rollout', which requires "
+                    "an earlier enabled swarm_rollout step in the pipeline. Nothing was run."
+                )
         if step.kind == "acl_filter":
             seen_acl_filter = True
         if step.kind == "company_brain":
             seen_company_brain = True
             latest_company_brain_mode = str(step.config.get("mode") or "brightendata").strip().lower()
+        if step.kind == "swarm_rollout":
+            seen_swarm_rollout = True
+        if step.kind == "swarm_filter":
+            seen_swarm_filter = True
 
 
 def _check_compat_and_refuse(
@@ -1121,6 +1144,7 @@ def _compile_pipeline_step_recipe(
     acl_filtered_path: Path | None = None,
     company_brain_dataset_path: Path | None = None,
     company_brain_skill_cards_dir: Path | None = None,
+    swarm_filtered_path: Path | None = None,
 ) -> ApplianceRecipe:
     """Compile one training/co-op step inside ``pipeline`` into a validated ``ApplianceRecipe``."""
     body = pipeline.compile_step_recipe(step, parent_out=parent_out)
@@ -1130,10 +1154,10 @@ def _compile_pipeline_step_recipe(
         body["run"] = run_block
     if step.config.get("model") and "model" not in body:
         body["model"] = str(step.config["model"])
-    for top_key in ("quantization", "lora", "lora_args", "control"):
+    for top_key in ("quantization", "lora", "lora_args", "control", "vocab_adapt"):
         if step.config.get(top_key) is not None and top_key not in body:
             body[top_key] = step.config[top_key]
-    if step.kind == "cartridge":
+    if step.kind == "cartridge" or step.config.get("vocab_adapt") is not None:
         if step.config.get("export") is not None and "export" not in body:
             body["export"] = step.config["export"]
         if step.config.get("export_mode") is not None and "export_mode" not in body:
@@ -1166,6 +1190,7 @@ def _compile_pipeline_step_recipe(
         "use_vllm",
         "vllm_mode",
         "vllm_sync",
+        "fast_tokenizer",
         "microbatch_tokens",
         "qat_scheme",
         "assistant_only_loss",
@@ -1381,6 +1406,15 @@ def _compile_pipeline_step_recipe(
         for tr_key in ("dataset", "environment"):
             if str(transform.get(tr_key) or "").strip() == "$company_brain":
                 transform[tr_key] = resolved_cb
+    if swarm_filtered_path is not None:
+        resolved_swarm = (
+            "local:__swarm_filter__"
+            if str(swarm_filtered_path) == "__swarm_filter__"
+            else str(swarm_filtered_path)
+        )
+        for tr_key in ("dataset", "environment"):
+            if str(transform.get(tr_key) or "").strip() == "$swarm_filter":
+                transform[tr_key] = resolved_swarm
     cfg_dataset = step.config.get("dataset")
     if cfg_dataset and "dataset" not in transform and "environment" not in transform:
         ds_str = str(cfg_dataset).strip()
@@ -1401,6 +1435,12 @@ def _compile_pipeline_step_recipe(
                 "local:__company_brain__"
                 if str(company_brain_dataset_path) == "__company_brain__"
                 else str(company_brain_dataset_path)
+            )
+        elif ds_str == "$swarm_filter" and swarm_filtered_path is not None:
+            ds_str = (
+                "local:__swarm_filter__"
+                if str(swarm_filtered_path) == "__swarm_filter__"
+                else str(swarm_filtered_path)
             )
         if transform.get("kind") in ("grpo", "sdpo") and ds_str.startswith(MANAGED_ENV_PREFIXES):
             transform["environment"] = ds_str
@@ -1862,6 +1902,7 @@ def _refuse_before_spending_with_compat(
         seen_task_synth = False
         seen_acl_filter = False
         seen_company_brain = False
+        seen_swarm_filter = False
         for step in recipe.enabled_steps():
             if step.kind == "task_synth":
                 seen_task_synth = True
@@ -1871,6 +1912,9 @@ def _refuse_before_spending_with_compat(
                 continue
             if step.kind == "company_brain":
                 seen_company_brain = True
+                continue
+            if step.kind == "swarm_filter":
+                seen_swarm_filter = True
                 continue
             if step.recipe and (step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt"):
                 placeholder_synth_dir = (
@@ -1893,6 +1937,11 @@ def _refuse_before_spending_with_compat(
                     if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
                     else None
                 )
+                placeholder_swarm_path = (
+                    Path("__swarm_filter__")
+                    if (seen_swarm_filter and _step_uses_swarm_filter_placeholder(step))
+                    else None
+                )
                 is_local_mlx = step.kind == "harness_adapter" and is_local_mlx_harness_step(
                     step, top_harness=recipe.harness
                 )
@@ -1906,6 +1955,7 @@ def _refuse_before_spending_with_compat(
                     acl_filtered_path=placeholder_acl_path,
                     company_brain_dataset_path=placeholder_cb_path,
                     company_brain_skill_cards_dir=placeholder_cb_skills_dir,
+                    swarm_filtered_path=placeholder_swarm_path,
                 )
                 if is_local_mlx:
                     step_recipe = step_recipe.model_copy(
@@ -1942,6 +1992,52 @@ def _refuse_before_spending_with_compat(
                     if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
                     else None
                 )
+                placeholder_swarm_path = (
+                    Path("__swarm_filter__")
+                    if (seen_swarm_filter and _step_uses_swarm_filter_placeholder(step))
+                    else None
+                )
+                step_recipe = _compile_pipeline_step_recipe(
+                    recipe,
+                    step,
+                    parent_out=parent_out,
+                    synthesized_tasks_dir=placeholder_synth_dir,
+                    acl_filtered_path=placeholder_acl_path,
+                    company_brain_dataset_path=placeholder_cb_path,
+                    company_brain_skill_cards_dir=placeholder_cb_skills_dir,
+                    swarm_filtered_path=placeholder_swarm_path,
+                )
+                refuse_before_spending(
+                    step_recipe,
+                    processes=processes,
+                    has_reflection_lm=has_reflection_lm,
+                    harness_versions=recipe.harness_versions,
+                )
+            elif (
+                not step.recipe
+                and step.config.get("vocab_adapt") is not None
+                and (step.kind in TRAINING_RECIPE_KINDS or step.kind in ("coopt", "trace_sft"))
+            ):
+                placeholder_synth_dir = (
+                    Path("__task_synth__")
+                    if (seen_task_synth and _step_uses_task_synth_placeholder(step))
+                    else None
+                )
+                placeholder_acl_path = (
+                    Path("__acl_filter__")
+                    if (seen_acl_filter and _step_uses_acl_filter_placeholder(step))
+                    else None
+                )
+                placeholder_cb_path = (
+                    Path("__company_brain__")
+                    if (seen_company_brain and _step_uses_company_brain_placeholder(step))
+                    else None
+                )
+                placeholder_cb_skills_dir = (
+                    Path("__company_brain_skills__")
+                    if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
+                    else None
+                )
                 step_recipe = _compile_pipeline_step_recipe(
                     recipe,
                     step,
@@ -1956,6 +2052,7 @@ def _refuse_before_spending_with_compat(
                     processes=processes,
                     has_reflection_lm=has_reflection_lm,
                     harness_versions=recipe.harness_versions,
+                    export_mode=step_recipe.export_mode,
                 )
             elif step.kind == "trace_sft" and step.recipe:
                 has_upstream_traces = any(
@@ -2036,6 +2133,7 @@ def _refuse_before_spending_with_compat(
         "local:__task_synth__",
         "local:__acl_filter__",
         "local:__company_brain__",
+        "local:__swarm_filter__",
     ):
         path = local_dataset_path(transform.dataset)
         if path is not None and path.is_file():
@@ -3797,7 +3895,7 @@ def _cache_key(
             },
             "seed": recipe.run.seed,
             "max_new_tokens": DECODE_LENGTH,
-            "generation": "measure, batched, 12",
+            "generation": "measure, batched, 13",
             "batch_size": _measurement_batch(recipe),
             "tokenizer": _declared_source(recipe, "tokenizer"),
             **(
@@ -4296,6 +4394,11 @@ def _scored(
         completions,
         answer_tokens=tuple(raw.get("tokens") or ()),
         answer_bytes=tuple(raw.get("bytes") or ()),
+        raw_answer_utf8_bytes=tuple(raw.get("raw_answer_utf8_bytes") or ()),
+        total_nll_nats=tuple(raw.get("total_nll_nats") or ()),
+        was_truncated=tuple(bool(x) for x in (raw.get("was_truncated") or ())),
+        row_bpb=tuple(raw.get("row_bpb") or ()),
+        tokenizer_fingerprint=raw.get("tokenizer_fingerprint"),
     )
 
 
@@ -7060,6 +7163,13 @@ def _mlx_heldout_score(
             if metric == "reward"
             else ()
         ),
+        answer_tokens=tuple(raw.get("tokens") or ()),
+        answer_bytes=tuple(raw.get("bytes") or ()),
+        raw_answer_utf8_bytes=tuple(raw.get("raw_answer_utf8_bytes") or ()),
+        total_nll_nats=tuple(raw.get("total_nll_nats") or ()),
+        was_truncated=tuple(bool(x) for x in (raw.get("was_truncated") or ())),
+        row_bpb=tuple(raw.get("row_bpb") or ()),
+        tokenizer_fingerprint=raw.get("tokenizer_fingerprint"),
     )
 
 
@@ -9617,6 +9727,93 @@ def _normalize_brain_scope(raw: str) -> str:
     return cleaned
 
 
+def _gate_from_swarm_verdict(
+    swarm_verdict: Mapping[str, Any],
+    *,
+    strict_gate: bool,
+    alpha: float,
+) -> GateVerdict:
+    """Reconstruct a canonical :class:`GateVerdict` from an ``eval_swarm`` result payload."""
+    sg = swarm_verdict.get("ship_gate")
+    verdict_raw = str(swarm_verdict.get("verdict") or "measured")
+    silence_regressed = bool(swarm_verdict.get("silence_regressed", False))
+    reason_raw = str(swarm_verdict.get("reason") or f"Swarm evaluation verdict: {verdict_raw}.")
+    is_regressed = silence_regressed or verdict_raw.lower() in ("regressed", "blocked", "failed")
+
+    if isinstance(sg, Mapping):
+        checks_out: list[GateCheck] = []
+        raw_checks = sg.get("checks")
+        if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes)):
+            for c in raw_checks:
+                if not isinstance(c, Mapping):
+                    continue
+                checks_out.append(
+                    GateCheck(
+                        probe=str(c.get("probe") or "swarm"),
+                        reference=float(c.get("reference") or 0.0),
+                        final=float(c.get("final") or 0.0),
+                        delta=float(c.get("delta") or 0.0),
+                        verdict=str(c.get("verdict") or "held"),
+                        reason=str(c.get("reason") or ""),
+                        improved=bool(c.get("improved", False)),
+                        statistics=c.get("statistics") if isinstance(c.get("statistics"), Mapping) else None,
+                    )
+                )
+        eff_strict = bool(strict_gate or sg.get("strict_gate", False))
+        sg_verdict = str(sg.get("verdict") or verdict_raw)
+        sg_blocks = bool(sg.get("blocks_export", False)) or (eff_strict and is_regressed)
+        sg_certified = bool(sg.get("certified", False)) and not is_regressed
+        sg_status = (
+            "blocked"
+            if (eff_strict and is_regressed)
+            else str(sg.get("status") or ("regressed" if is_regressed else "certified" if sg_certified else "not_applicable"))
+        )
+        return GateVerdict(
+            status=sg_status,
+            certified=sg_certified,
+            blocks_export=sg_blocks,
+            reason=str(sg.get("reason") or reason_raw),
+            checks=tuple(checks_out),
+            tolerance=float(sg.get("tolerance") or 0.0),
+            alpha=float(sg.get("alpha") or alpha),
+            strict_gate=eff_strict,
+            verdict=sg_verdict,
+        )
+
+    if is_regressed:
+        status = "blocked" if strict_gate else "regressed"
+        certified = False
+        blocks = bool(strict_gate)
+        gate_verdict = "regressed"
+    elif verdict_raw.lower() in ("improved", "held"):
+        status = "certified"
+        certified = True
+        blocks = False
+        gate_verdict = verdict_raw.lower()
+    elif verdict_raw.lower() == "inconclusive":
+        status = "indeterminate"
+        certified = False
+        blocks = False
+        gate_verdict = "inconclusive"
+    else:
+        status = "not_applicable"
+        certified = False
+        blocks = False
+        gate_verdict = verdict_raw
+
+    return GateVerdict(
+        status=status,
+        certified=certified,
+        blocks_export=blocks,
+        reason=reason_raw,
+        checks=(),
+        tolerance=0.0,
+        alpha=alpha,
+        strict_gate=strict_gate,
+        verdict=gate_verdict,
+    )
+
+
 def _build_pipeline_receipt(
     *,
     pipeline: PipelineRecipe,
@@ -9634,6 +9831,7 @@ def _build_pipeline_receipt(
     trained_reasoning: Mapping[str, Any] | None = None,
     harness_runtime: Mapping[str, Any] | None = None,
     company_brain: Mapping[str, Any] | None = None,
+    swarm_verdict: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Assemble a canonical parent ``receipt.json`` via ``actuator.audit.receipt.build_receipt``.
 
@@ -9685,8 +9883,9 @@ def _build_pipeline_receipt(
 
     failed_steps = [r for r in step_results if r.status == "failed"]
     stopped_steps = [r for r in step_results if r.status == "stopped"]
+    non_swarm_failed_steps = [r for r in failed_steps if r.kind != "eval_swarm"]
 
-    if failed_steps:
+    if non_swarm_failed_steps or (failed_steps and swarm_verdict is None):
         failed_ids = ", ".join(r.step_id for r in failed_steps)
         gate = GateVerdict(
             status="failed",
@@ -9699,7 +9898,7 @@ def _build_pipeline_receipt(
             strict_gate=strict_gate,
             verdict="failed",
         )
-    elif stopped_steps and verdict is None:
+    elif stopped_steps and verdict is None and swarm_verdict is None:
         gate = GateVerdict(
             status="stopped",
             certified=False,
@@ -9746,6 +9945,12 @@ def _build_pipeline_receipt(
                 strict_gate=strict_gate,
                 verdict="inconclusive" if gate.verdict != "regressed" else "regressed",
             )
+    elif swarm_verdict is not None:
+        gate = _gate_from_swarm_verdict(
+            swarm_verdict,
+            strict_gate=bool(strict_gate or bool(failed_steps)),
+            alpha=ALPHA,
+        )
     else:
         gate = GateVerdict(
             status="not_applicable",
@@ -9927,6 +10132,13 @@ def _build_pipeline_receipt(
         document["harness_runtime"] = dict(harness_runtime)
     if company_brain:
         document["company_brain"] = dict(company_brain)
+    if swarm_verdict is not None:
+        document["swarm_verdict"] = {
+            "verdict": swarm_verdict.get("verdict"),
+            "silence_regressed": bool(swarm_verdict.get("silence_regressed", False)),
+            "reason": swarm_verdict.get("reason"),
+            "verdict_path": swarm_verdict.get("verdict_path"),
+        }
 
     exit_code = EXIT_BLOCKED if (failed_steps or gate.blocks_export) else EXIT_OK
     return document, exit_code
@@ -10751,6 +10963,7 @@ def _pipeline_training_effort(
     seen_task_synth = False
     seen_acl_filter = False
     seen_company_brain = False
+    seen_swarm_filter = False
     for step in enabled_steps:
         if step.kind == "task_synth":
             seen_task_synth = True
@@ -10760,6 +10973,9 @@ def _pipeline_training_effort(
             continue
         if step.kind == "company_brain":
             seen_company_brain = True
+            continue
+        if step.kind == "swarm_filter":
+            seen_swarm_filter = True
             continue
         # The steps refuse_before_spending already compiled (each with its own recipe).
         if not step.recipe:
@@ -10784,6 +11000,11 @@ def _pipeline_training_effort(
             if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
             else None
         )
+        placeholder_swarm_path = (
+            Path("__swarm_filter__")
+            if (seen_swarm_filter and _step_uses_swarm_filter_placeholder(step))
+            else None
+        )
         if step.kind == "coopt":
             compiled = _compile_pipeline_step_recipe(
                 loaded,
@@ -10793,6 +11014,7 @@ def _pipeline_training_effort(
                 acl_filtered_path=placeholder_acl_path,
                 company_brain_dataset_path=placeholder_cb_path,
                 company_brain_skill_cards_dir=placeholder_cb_skills_dir,
+                swarm_filtered_path=placeholder_swarm_path,
             )
         elif step.kind in TRAINING_RECIPE_KINDS:
             compiled = _compile_pipeline_step_recipe(
@@ -10803,6 +11025,7 @@ def _pipeline_training_effort(
                 acl_filtered_path=placeholder_acl_path,
                 company_brain_dataset_path=placeholder_cb_path,
                 company_brain_skill_cards_dir=placeholder_cb_skills_dir,
+                swarm_filtered_path=placeholder_swarm_path,
             )
             if not (
                 compiled.transform.kind == "grpo"
@@ -11835,6 +12058,10 @@ def run_pipeline_recipe(
         acl_filtered_path: Path | None = None
         company_brain_dataset_path: Path | None = None
         company_brain_skill_cards_dir: Path | None = None
+        swarm_rollouts_path: Path | None = None
+        swarm_filtered_path: Path | None = None
+        swarm_rollout_task_ids: set[str] = set()
+        latest_swarm_verdict: Mapping[str, Any] | None = None
         company_brain_provenance: dict[str, Any] = {
             "source_doc_shas": [],
             "mode": None,
@@ -11889,6 +12116,18 @@ def run_pipeline_recipe(
                         "dataset='$company_brain' requires a prior company_brain step to have completed."
                     )
                 return str(company_brain_dataset_path)
+            if text == "$swarm_filter":
+                if swarm_filtered_path is None:
+                    raise FlowError(
+                        "dataset='$swarm_filter' requires a prior swarm_filter step to have completed."
+                    )
+                return str(swarm_filtered_path)
+            if text == "$swarm_rollout":
+                if swarm_rollouts_path is None:
+                    raise FlowError(
+                        "input='$swarm_rollout' requires a prior swarm_rollout step to have completed."
+                    )
+                return str(swarm_rollouts_path)
             if text:
                 return text
             if fallback:
@@ -12075,6 +12314,267 @@ def run_pipeline_recipe(
             step_t0 = time.perf_counter()
             _record_step_running(step_idx, step, step_dir)
             _say(verbose, f"step {step.id} ({step.kind}) starting")
+
+            if step.kind == "swarm_rollout":
+                from actuator.harness.swarm_board import SwarmRolloutConfig, run_swarm_rollouts
+
+                tasks_spec = _resolve_step_dataset_spec(
+                    step.config.get("tasks")
+                    or step.config.get("dataset")
+                    or step.config.get("source")
+                )
+                if not tasks_spec:
+                    raise FlowError(
+                        f"Step {step.id!r} (swarm_rollout) requires config.tasks (or config.dataset)."
+                    )
+                rollout_model = str(step.config.get("model") or loaded.model or "").strip() or None
+                adapter_in = _resolve_artifact_path(step, "adapter", "adapter")
+                if adapter_in is None:
+                    raw_adapter = step.config.get("adapter_path") or step.config.get("adapter")
+                    adapter_in = Path(str(raw_adapter)).expanduser() if raw_adapter else None
+                out_dir_step = (
+                    Path(str(step.config["out_dir"])).expanduser()
+                    if step.config.get("out_dir")
+                    else step_dir
+                )
+                k_agents = int(step.config.get("k_agents") or step.config.get("agents") or 4)
+                max_rounds = int(step.config.get("max_rounds") or step.config.get("rounds") or 3)
+                max_new_tokens = int(step.config.get("max_new_tokens", 1024))
+                temperature = float(step.config.get("temperature", 0.7))
+                top_p = float(step.config.get("top_p", 0.95))
+                step_seed = int(step.config.get("seed", loaded.run.seed))
+                solo_mode = bool(step.config.get("solo", False))
+                solo_max_tok = (
+                    int(step.config["solo_max_new_tokens"])
+                    if step.config.get("solo_max_new_tokens") is not None
+                    else None
+                )
+                system_prompt = (
+                    str(step.config["system_prompt"])
+                    if step.config.get("system_prompt") is not None
+                    else None
+                )
+                env_name = str(
+                    step.config.get("env_name")
+                    or (tasks_spec if tasks_spec.startswith("env:") else "env:math-verify")
+                )
+                max_tasks = (
+                    int(step.config["max_tasks"])
+                    if step.config.get("max_tasks") is not None
+                    else None
+                )
+                step_split = (
+                    str(step.config["split"]).strip().lower()
+                    if step.config.get("split") is not None
+                    and str(step.config.get("split")).strip()
+                    else None
+                )
+                step_eval_fraction = float(step.config.get("eval_fraction", 0.3))
+                step_train_tasks = (
+                    int(step.config["train_tasks"])
+                    if step.config.get("train_tasks") is not None
+                    else None
+                )
+                step_eval_tasks = (
+                    int(step.config["eval_tasks"])
+                    if step.config.get("eval_tasks") is not None
+                    else None
+                )
+                explicit_rollout_llm_url = (
+                    str(step.config["llm_url"]).strip() if step.config.get("llm_url") else None
+                )
+                if adapter_in is not None and explicit_rollout_llm_url:
+                    raise FlowError(
+                        f"Step {step.id!r} (swarm_rollout) sets both adapter_path ({adapter_in}) "
+                        f"and llm_url ({explicit_rollout_llm_url}); an external HTTP server cannot "
+                        "load a local LoRA adapter."
+                    )
+                rollout_llm_url = (
+                    explicit_rollout_llm_url
+                    if explicit_rollout_llm_url
+                    else (None if adapter_in is not None else managed_vllm_base)
+                )
+                rollout_cfg = SwarmRolloutConfig(
+                    k_agents=k_agents,
+                    max_rounds=max_rounds,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    seed=step_seed,
+                    solo=solo_mode,
+                    solo_max_new_tokens=solo_max_tok,
+                    system_prompt=system_prompt,
+                    env_name=env_name,
+                )
+                rollout_res = run_swarm_rollouts(
+                    tasks_spec,
+                    out_dir_step,
+                    model=rollout_model,
+                    adapter_path=str(adapter_in) if adapter_in is not None else None,
+                    llm_url=rollout_llm_url,
+                    config=rollout_cfg,
+                    max_tasks=max_tasks,
+                    split=step_split,
+                    eval_fraction=step_eval_fraction,
+                    train_tasks=step_train_tasks,
+                    eval_tasks=step_eval_tasks,
+                )
+                rollouts_file = Path(str(rollout_res["rollouts_path"]))
+                summary_file = Path(
+                    str(rollout_res.get("summary_path") or (out_dir_step / "rollout_summary.json"))
+                )
+                swarm_rollouts_path = rollouts_file
+                artifacts[(step.id, "swarm_rollouts")] = rollouts_file
+                objects[(step.id, "swarm_rollouts")] = rollout_res
+                metrics_map = (
+                    rollout_res.get("metrics")
+                    if isinstance(rollout_res.get("metrics"), Mapping)
+                    else rollout_res
+                )
+                raw_tids = rollout_res.get("task_ids")
+                if isinstance(raw_tids, Sequence) and not isinstance(raw_tids, (str, bytes)):
+                    swarm_rollout_task_ids.update(str(t) for t in raw_tids if str(t).strip())
+                elif isinstance(metrics_map.get("per_task"), list):
+                    swarm_rollout_task_ids.update(
+                        str(pt.get("task_id"))
+                        for pt in metrics_map["per_task"]
+                        if isinstance(pt, Mapping) and str(pt.get("task_id") or "").strip()
+                    )
+                elif rollouts_file.is_file():
+                    from actuator.eval.swarm_eval import load_swarm_rollouts as _load_swarm_r
+
+                    for r_row in _load_swarm_r(rollouts_file):
+                        tid_s = str(r_row.get("task_id") or "").strip()
+                        if tid_s:
+                            swarm_rollout_task_ids.add(tid_s)
+                n_tasks_val = int(metrics_map.get("n_tasks", rollout_res.get("n_tasks", 0)))
+                team_acc_val = float(
+                    metrics_map.get("team_accuracy", rollout_res.get("team_accuracy", 0.0))
+                )
+                silent_val = float(
+                    metrics_map.get("silent_agent_rate", rollout_res.get("silent_agent_rate", 0.0))
+                )
+                anchor_val = float(
+                    metrics_map.get("anchoring_rate", rollout_res.get("anchoring_rate", 0.0))
+                )
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="swarm_rollouts",
+                        artifact_path=rollouts_file,
+                        receipt_path=summary_file if summary_file.is_file() else None,
+                        metrics={
+                            "n_tasks": n_tasks_val,
+                            "k_agents": k_agents,
+                            "team_accuracy": team_acc_val,
+                            "silent_agent_rate": silent_val,
+                            "anchoring_rate": anchor_val,
+                            "sha256": rollout_res.get("rollouts_sha256") or rollout_res.get("sha256"),
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"Team@{k_agents} acc={team_acc_val:.1%} silent={silent_val:.1%} ({n_tasks_val} tasks)",
+                    )
+                )
+                continue
+
+            if step.kind == "swarm_filter":
+                from actuator.data.traces import import_swarm_traces
+
+                rollouts_in = _resolve_artifact_path(
+                    step, "rollouts", "swarm_rollouts"
+                ) or _resolve_artifact_path(step, "input", "swarm_rollouts")
+                if rollouts_in is None:
+                    raw_in = step.config.get("input") or step.config.get("rollouts")
+                    if raw_in is not None:
+                        resolved_in = _resolve_step_dataset_spec(raw_in)
+                        rollouts_in = Path(resolved_in).expanduser() if resolved_in else None
+                    elif swarm_rollouts_path is not None:
+                        rollouts_in = swarm_rollouts_path
+                if rollouts_in is None:
+                    raise FlowError(
+                        f"Step {step.id!r} (swarm_filter) requires a swarm_rollouts input "
+                        "(via inputs.rollouts, config.input, or a preceding swarm_rollout step)."
+                    )
+                out_path_step = (
+                    Path(str(step.config["out_path"])).expanduser()
+                    if step.config.get("out_path")
+                    else step_dir / "swarm_dataset.jsonl"
+                )
+                filter_res = import_swarm_traces(
+                    rollouts_in,
+                    out_path_step,
+                    min_reward=float(step.config.get("min_reward", 1.0)),
+                    min_active_agents=int(step.config.get("min_active_agents", 2)),
+                    min_board_messages=int(step.config.get("min_board_messages", 2)),
+                    require_pass=bool(step.config.get("require_pass", True)),
+                    redact_secrets=bool(
+                        step.config.get("redact_secrets", step.config.get("redact_pii", True))
+                    ),
+                    drop_leaked=bool(step.config.get("drop_leaked", False)),
+                    strip_reasoning_blobs=bool(step.config.get("strip_reasoning_blobs", True)),
+                )
+                filtered_file = Path(str(filter_res.get("out") or out_path_step))
+                filter_report_path = step_dir / "swarm_filter_report.json"
+                _write_json_atomic(filter_report_path, dict(filter_res))
+                swarm_filtered_path = filtered_file
+                artifacts[(step.id, "swarm_dataset")] = filtered_file
+                objects[(step.id, "swarm_dataset")] = filter_res
+                kept_rows = int(filter_res.get("kept", 0))
+                has_downstream_consumer = any(
+                    _step_uses_swarm_filter_placeholder(rem)
+                    or any(
+                        isinstance(ref, StageArtifactRef) and ref.from_step == step.id
+                        for ref in rem.inputs.values()
+                    )
+                    for rem in enabled_steps[step_idx + 1 :]
+                )
+                if kept_rows == 0 and has_downstream_consumer:
+                    raise FlowError(
+                        f"Step {step.id!r} (swarm_filter) kept 0 collaborative passing perspectives; "
+                        f"downstream steps depending on $swarm_filter cannot proceed. Inspect {filter_report_path}."
+                    )
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="swarm_dataset",
+                        artifact_path=filtered_file,
+                        receipt_path=filter_report_path,
+                        metrics={
+                            "kept": kept_rows,
+                            "total_transcripts": int(filter_res.get("total_transcripts", 0)),
+                            "dropped_failed": int(filter_res.get("dropped_failed", 0)),
+                            "dropped_silent": int(filter_res.get("dropped_silent", 0)),
+                            "sha256": filter_res.get("sha256"),
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"kept {kept_rows} own-turn perspective(s) from {int(filter_res.get('total_transcripts', 0))} transcript(s)",
+                    )
+                )
+                continue
 
             if step.kind == "acl_filter":
                 from actuator.company_brain import filter_dataset_by_acl
@@ -13796,6 +14296,7 @@ def run_pipeline_recipe(
                     acl_filtered_path=acl_filtered_path,
                     company_brain_dataset_path=company_brain_dataset_path,
                     company_brain_skill_cards_dir=company_brain_skill_cards_dir,
+                    swarm_filtered_path=swarm_filtered_path,
                 )
                 if compiled_recipe.transform.kind == "grpo" and (
                     compiled_recipe.transform.harness or compiled_recipe.transform.harnesses
@@ -14561,6 +15062,244 @@ def run_pipeline_recipe(
                 stage_records.append(
                     StageRecord(step.id, "ok", elapsed, f"rank={manifest['effective_rank']}")
                 )
+                continue
+
+            if step.kind == "eval_swarm":
+                from actuator.eval.swarm_eval import run_swarm_eval
+                from actuator.harness.swarm_board import load_swarm_tasks as _load_swarm_tasks
+
+                tasks_spec = _resolve_step_dataset_spec(
+                    step.config.get("tasks")
+                    or step.config.get("dataset")
+                    or step.config.get("source")
+                )
+                if not tasks_spec:
+                    raise FlowError(
+                        f"Step {step.id!r} (eval_swarm) requires config.tasks (or config.dataset)."
+                    )
+                # Resolve explicit merged model artifact BEFORE falling back to latest_adapter_path.
+                merged_in = _resolve_artifact_path(step, "model", "merged")
+                if (
+                    merged_in is None
+                    and latest_model_artifact is not None
+                    and latest_model_artifact[1] == "merged"
+                ):
+                    merged_in = latest_model_artifact[0]
+
+                adapter_in = _resolve_artifact_path(step, "adapter", "adapter")
+                if adapter_in is None:
+                    raw_adapter = step.config.get("adapter_path") or step.config.get("adapter")
+                    if raw_adapter:
+                        adapter_in = Path(str(raw_adapter)).expanduser()
+                    elif merged_in is None and latest_adapter_path is not None:
+                        adapter_in = latest_adapter_path
+
+                base_model_ref = str(
+                    step.config.get("against")
+                    or step.config.get("base_model")
+                    or loaded.model
+                    or ""
+                ).strip() or None
+                if merged_in is not None and adapter_in is None:
+                    eval_model_ref = str(merged_in)
+                else:
+                    eval_model_ref = str(
+                        step.config.get("model") or loaded.model or base_model_ref or ""
+                    ).strip()
+                if not eval_model_ref:
+                    raise FlowError(
+                        f"Step {step.id!r} (eval_swarm) requires a model (pipeline model, config.model, or upstream artifact)."
+                    )
+                raw_base_adapter = step.config.get("base_adapter_path") or step.config.get("base_adapter")
+                out_dir_step = (
+                    Path(str(step.config["out_dir"])).expanduser()
+                    if step.config.get("out_dir")
+                    else step_dir
+                )
+                k_agents = int(step.config.get("k_agents") or step.config.get("agents") or 4)
+                max_rounds = int(step.config.get("max_rounds") or step.config.get("rounds") or 3)
+                max_tasks = (
+                    int(step.config["max_tasks"])
+                    if step.config.get("max_tasks") is not None
+                    else None
+                )
+                step_split = (
+                    str(step.config["split"]).strip().lower()
+                    if step.config.get("split") is not None
+                    and str(step.config.get("split")).strip()
+                    else None
+                )
+                step_eval_fraction = float(step.config.get("eval_fraction", 0.3))
+                step_train_tasks = (
+                    int(step.config["train_tasks"])
+                    if step.config.get("train_tasks") is not None
+                    else None
+                )
+                step_eval_tasks = (
+                    int(step.config["eval_tasks"])
+                    if step.config.get("eval_tasks") is not None
+                    else None
+                )
+                include_solo = bool(step.config.get("include_solo", True))
+                max_new_tokens = int(step.config.get("max_new_tokens", 1024))
+                temperature = float(step.config.get("temperature", 0.7))
+                step_seed = int(step.config.get("seed", loaded.run.seed))
+                step_strict_gate = bool(step.config.get("strict_gate", strict_gate))
+
+                # Fail loudly before spending compute if eval task_ids overlap prior swarm_rollout task_ids.
+                if swarm_rollout_task_ids:
+                    planned_eval_tasks, _ = _load_swarm_tasks(
+                        tasks_spec,
+                        max_tasks=max_tasks,
+                        seed=step_seed,
+                        split=step_split,
+                        eval_fraction=step_eval_fraction,
+                        train_tasks=step_train_tasks,
+                        eval_tasks=step_eval_tasks,
+                    )
+                    planned_eval_ids = {str(t["task_id"]) for t in planned_eval_tasks}
+                    overlap_ids = sorted(swarm_rollout_task_ids & planned_eval_ids)
+                    if overlap_ids:
+                        raise FlowError(
+                            f"Step {step.id!r} (eval_swarm) refuses train-on-test leakage: "
+                            f"{len(overlap_ids)} eval task_id(s) overlap earlier swarm_rollout "
+                            f"task_ids ({overlap_ids[:5]}). Use disjoint split: train / split: eval "
+                            "or a separate held-out .jsonl file."
+                        )
+
+                explicit_eval_llm_url = (
+                    str(step.config["llm_url"]).strip() if step.config.get("llm_url") else None
+                )
+                if adapter_in is not None and explicit_eval_llm_url:
+                    raise FlowError(
+                        f"Step {step.id!r} (eval_swarm) sets both adapter_path ({adapter_in}) "
+                        f"and llm_url ({explicit_eval_llm_url}); an external HTTP server cannot "
+                        "load a local LoRA adapter."
+                    )
+                # Never route a local trained adapter or merged checkpoint through managed_vllm_base.
+                candidate_llm_url = (
+                    explicit_eval_llm_url
+                    if explicit_eval_llm_url
+                    else (None if (adapter_in is not None or merged_in is not None) else managed_vllm_base)
+                )
+                base_llm_url_val = (
+                    str(step.config["base_llm_url"]).strip()
+                    if step.config.get("base_llm_url")
+                    else None
+                )
+
+                eval_res = run_swarm_eval(
+                    eval_model_ref,
+                    tasks_spec,
+                    out_dir_step,
+                    against=base_model_ref,
+                    adapter_path=str(adapter_in) if adapter_in is not None else None,
+                    base_adapter_path=str(Path(str(raw_base_adapter)).expanduser())
+                    if raw_base_adapter
+                    else None,
+                    llm_url=candidate_llm_url,
+                    base_llm_url=base_llm_url_val,
+                    k_agents=k_agents,
+                    max_rounds=max_rounds,
+                    max_tasks=max_tasks,
+                    split=step_split,
+                    eval_fraction=step_eval_fraction,
+                    train_tasks=step_train_tasks,
+                    eval_tasks=step_eval_tasks,
+                    include_solo=include_solo,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    seed=step_seed,
+                    strict_gate=step_strict_gate,
+                )
+                trained_m = (
+                    eval_res.get("trained") if isinstance(eval_res.get("trained"), Mapping) else {}
+                )
+                if swarm_rollout_task_ids and isinstance(trained_m.get("per_task"), list):
+                    eval_actual_ids = {
+                        str(pt.get("task_id"))
+                        for pt in trained_m["per_task"]
+                        if isinstance(pt, Mapping) and str(pt.get("task_id") or "").strip()
+                    }
+                    overlap_actual = sorted(swarm_rollout_task_ids & eval_actual_ids)
+                    if overlap_actual:
+                        raise FlowError(
+                            f"Step {step.id!r} (eval_swarm) detected train-on-test leakage: "
+                            f"{len(overlap_actual)} evaluated task_id(s) overlap earlier "
+                            f"swarm_rollout task_ids ({overlap_actual[:5]})."
+                        )
+
+                verdict_path = Path(
+                    str(eval_res.get("verdict_path") or (out_dir_step / "swarm_verdict.json"))
+                )
+                receipt_path_step = Path(
+                    str(eval_res.get("receipt_path") or (out_dir_step / "receipt.json"))
+                )
+                artifacts[(step.id, "verdict")] = verdict_path
+                objects[(step.id, "verdict")] = eval_res
+                latest_swarm_verdict = eval_res
+                verdict_str = str(eval_res.get("verdict") or "measured")
+                silence_regressed = bool(eval_res.get("silence_regressed", False))
+                elapsed = time.perf_counter() - step_t0
+                blocked = step_strict_gate and (
+                    silence_regressed or verdict_str.lower() in ("regressed", "blocked", "failed")
+                )
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="failed" if blocked else "ok",
+                        artifact_kind="verdict",
+                        artifact_path=verdict_path,
+                        receipt_path=receipt_path_step if receipt_path_step.is_file() else verdict_path,
+                        metrics={
+                            "verdict": verdict_str,
+                            "silence_regressed": silence_regressed,
+                            "team_accuracy": trained_m.get("team_accuracy"),
+                            "solo_accuracy": trained_m.get("solo_accuracy"),
+                            "silent_agent_rate": trained_m.get("silent_agent_rate"),
+                            "anchoring_rate": trained_m.get("anchoring_rate"),
+                        },
+                        elapsed_s=elapsed,
+                        error=str(eval_res.get("reason") or "swarm eval failed strict gate")
+                        if blocked
+                        else None,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "failed" if blocked else "ok",
+                        elapsed,
+                        f"verdict={verdict_str} silence_regressed={silence_regressed}",
+                    )
+                )
+                if blocked:
+                    for rem_idx in range(step_idx + 1, len(enabled_steps)):
+                        rem = enabled_steps[rem_idx]
+                        rem_dir = run_dir / "steps" / rem.id
+                        rem_dir.mkdir(parents=True, exist_ok=True)
+                        _record_step_done(
+                            rem_idx,
+                            StepExecutionResult(
+                                step_id=rem.id,
+                                kind=rem.kind,
+                                status="skipped",
+                                error=f"Skipped because prior step {step.id!r} failed strict swarm gate.",
+                            ),
+                            rem_dir,
+                        )
+                        stage_records.append(
+                            StageRecord(
+                                rem.id,
+                                "skipped",
+                                0.0,
+                                f"skipped after {step.id} blocked",
+                            )
+                        )
+                    break
                 continue
 
             if step.kind == "eval_harness":
@@ -15785,6 +16524,7 @@ def run_pipeline_recipe(
             trained_reasoning=delivered_reasoning,
             harness_runtime=_harness_runtime_record(loaded, harnesses_used, bridges_used),
             company_brain=company_brain_provenance if has_company_brain_provenance else None,
+            swarm_verdict=latest_swarm_verdict,
         )
         if pipeline_spend_ledger is not None:
             receipt_doc["spend"] = pipeline_spend_ledger.snapshot()

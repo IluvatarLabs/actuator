@@ -32,7 +32,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from actuator.eval.heldout import HeldoutScore
+from actuator.eval.heldout import (
+    HeldoutScore,
+    paired_bpb,
+    uses_bpb_comparison,
+)
 from actuator.eval.heldout import paired as heldout_pairs
 from actuator.eval.sanity import check_generation_sanity
 from actuator.eval.stats import (
@@ -1764,10 +1768,19 @@ def _heldout_check(
     probe: str, reference: HeldoutScore, final: HeldoutScore, alpha: float
 ) -> GateCheck:
     """Evaluate a paired :class:`HeldoutScore` using continuous or binary stats + generation sanity."""
-    before, after, unscored = heldout_pairs(reference, final)
+    bpb_mode = uses_bpb_comparison(reference, final)
+    truncated_excluded = 0
+    if bpb_mode:
+        before, after, unscored, truncated_excluded = paired_bpb(reference, final)
+        effective_metric = "bits_per_byte"
+        higher_is_better = False
+    else:
+        before, after, unscored = heldout_pairs(reference, final)
+        effective_metric = reference.metric
+        higher_is_better = reference.higher_is_better
     n = len(before)
     better, worse, _ties = (
-        sign_counts(before, after, higher_is_better=reference.higher_is_better)
+        sign_counts(before, after, higher_is_better=higher_is_better)
         if n
         else (0, 0, 0)
     )
@@ -1779,12 +1792,17 @@ def _heldout_check(
         if finite_after and not has_non_finite
         else (float("nan") if has_non_finite else 0.0)
     )
-    unit = "task" if reference.metric == "task_reward" else "row"
+    unit = "task" if effective_metric == "task_reward" else "row"
     after_label = "non-finite" if has_non_finite else f"{mean_after:.4g}"
+    trunc_clause = (
+        f"; {truncated_excluded} truncated row(s) excluded from BPB"
+        if bpb_mode and truncated_excluded > 0
+        else ""
+    )
     means = (
-        f"mean {reference.metric} {mean_before:.4g} -> {after_label} on {n} unseen {unit}(s)"
+        f"mean {effective_metric} {mean_before:.4g} -> {after_label} on {n} unseen {unit}(s)"
         + (
-            f" ({unscored} more could not be scored and were left out)"
+            f" ({unscored} more could not be scored and were left out{trunc_clause})"
             if unscored
             else ""
         )
@@ -1803,27 +1821,38 @@ def _heldout_check(
     sanity_dict = sanity.as_dict() if sanity is not None else None
 
     use_continuous = bool(n) and (
-        reference.metric in ("nll", "margin")
+        bpb_mode
+        or effective_metric in ("nll", "margin", "bits_per_byte")
         or (reference.is_continuous and not is_binary_outcomes(before, after))
     )
     cont: dict[str, Any] | None = (
         continuous_paired_test(
-            before, after, higher_is_better=reference.higher_is_better, alpha=alpha
+            before, after, higher_is_better=higher_is_better, alpha=alpha
         )
         if use_continuous
         else None
     )
+    if bpb_mode and cont is not None:
+        cont = {
+            **cont,
+            "primary_metric": "bits_per_byte",
+            "truncated_rows_excluded_from_bpb": truncated_excluded,
+        }
 
     resolvable = bool(n) and significant_regression(better=0, worse=n, alpha=alpha)
     if cont is not None:
-        is_regressed = resolvable and continuous_significant_regression(cont, alpha=alpha)
-        is_improved = resolvable and continuous_significant_improvement(cont, alpha=alpha)
+        is_regressed = has_non_finite or (
+            resolvable and continuous_significant_regression(cont, alpha=alpha)
+        )
+        is_improved = (not has_non_finite) and resolvable and continuous_significant_improvement(
+            cont, alpha=alpha
+        )
         evidence_clause = _continuous_clause(cont, alpha)
     else:
-        is_regressed = resolvable and significant_regression(
-            better=better, worse=worse, alpha=alpha
+        is_regressed = has_non_finite or (
+            resolvable and significant_regression(better=better, worse=worse, alpha=alpha)
         )
-        is_improved = resolvable and significant_improvement(
+        is_improved = (not has_non_finite) and resolvable and significant_improvement(
             better=better, worse=worse, alpha=alpha
         )
         evidence_clause = _moved(better, worse, alpha)

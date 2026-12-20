@@ -43,6 +43,7 @@ import json
 import math
 import os
 import posixpath
+import re
 import stat
 import textwrap
 from collections.abc import Mapping, Sequence
@@ -54,12 +55,15 @@ from typing import Any
 __all__ = [
     "OPTIMIZATION_CLASS_BOUNDED_LOSS",
     "OPTIMIZATION_CLASS_PARITY_PRESERVING",
+    "PARITY_MODE_TOKENIZER_BIT_EXACT",
     "PARITY_MODE_TOKEN_IDENTICAL",
     "PARITY_MODE_WITHIN_DTYPE_TOL",
     "ParityDeclaration",
     "PreflightResult",
     "ServingModeSpec",
+    "TokenizerKitArtifact",
     "build_serving_kit",
+    "build_tokenizer_serving_kit",
     "normalize_vllm_dtype",
     "preflight_serving_mode",
     "verify_serving_kit",
@@ -67,14 +71,62 @@ __all__ = [
 
 PARITY_MODE_TOKEN_IDENTICAL = "token_identical"
 PARITY_MODE_WITHIN_DTYPE_TOL = "within_dtype_tol"
+PARITY_MODE_TOKENIZER_BIT_EXACT = "tokenizer_bit_exact"
 
 OPTIMIZATION_CLASS_PARITY_PRESERVING = "parity_preserving"
 OPTIMIZATION_CLASS_BOUNDED_LOSS = "bounded_loss"
 
-_ALLOWED_PARITY_MODES = frozenset({PARITY_MODE_TOKEN_IDENTICAL, PARITY_MODE_WITHIN_DTYPE_TOL})
+_ALLOWED_PARITY_MODES = frozenset(
+    {
+        PARITY_MODE_TOKEN_IDENTICAL,
+        PARITY_MODE_WITHIN_DTYPE_TOL,
+        PARITY_MODE_TOKENIZER_BIT_EXACT,
+    }
+)
 _ALLOWED_OPT_CLASSES = frozenset(
     {OPTIMIZATION_CLASS_PARITY_PRESERVING, OPTIMIZATION_CLASS_BOUNDED_LOSS}
 )
+_FORBIDDEN_TOKENIZER_BINARY_SUFFIXES = frozenset(
+    {".so", ".dylib", ".dll", ".pyd", ".o", ".a", ".exe"}
+)
+_ALLOWED_TOKENIZER_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_FORBIDDEN_BINARY_MAGIC_PREFIXES: tuple[bytes, ...] = (
+    b"\x7fELF",            # ELF
+    b"\xcf\xfa\xed\xfe",   # Mach-O 64-bit LE
+    b"\xfe\xed\xfa\xcf",   # Mach-O 64-bit BE
+    b"\xce\xfa\xed\xfe",   # Mach-O 32-bit LE
+    b"\xfe\xed\xfa\xce",   # Mach-O 32-bit BE
+    b"\xca\xfe\xba\xbe",   # Mach-O universal fat BE
+    b"\xbe\xba\xfe\xca",   # Mach-O universal fat LE
+    b"MZ",                 # Windows PE / DOS MZ
+)
+
+
+def _is_allowed_tokenizer_relpath(rel: str) -> bool:
+    """Allow ONLY ``tokenizers/{build.py,fast_tokenizer.py,<slug>.c,<slug>.atok}``."""
+    posix = PurePosixPath(rel)
+    if len(posix.parts) != 2 or posix.parts[0] != "tokenizers":
+        return False
+    name = posix.parts[1]
+    if name in ("build.py", "fast_tokenizer.py"):
+        return True
+    if name.endswith(".c"):
+        slug = name[:-2]
+        return bool(_ALLOWED_TOKENIZER_SLUG_RE.fullmatch(slug))
+    if name.endswith(".atok"):
+        slug = name[:-5]
+        return bool(_ALLOWED_TOKENIZER_SLUG_RE.fullmatch(slug))
+    return False
+
+
+def _has_forbidden_binary_magic(path: Path) -> bool:
+    """Return True if ``path`` begins with ELF, Mach-O, or PE executable magic bytes."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return any(head.startswith(magic) for magic in _FORBIDDEN_BINARY_MAGIC_PREFIXES)
 
 _VLLM_DTYPE_MAP: dict[str, str] = {
     "fp16": "float16",
@@ -136,6 +188,442 @@ def _receipt_has_verified_timing(rec: Mapping[str, Any]) -> bool:
     return math.isfinite(float(cand_us)) and float(cand_us) > 0.0
 
 
+def _tokenizer_receipt_has_verified_timing(rec: Mapping[str, Any]) -> bool:
+    """Return True iff ``rec`` is a PASS receipt backed by verified ``cpu_c11`` tokenizer timing."""
+    if rec.get("status") != "PASS" or not rec.get("correct"):
+        return False
+    backend = str(rec.get("backend") or "").strip().lower()
+    if backend != "cpu_c11":
+        return False
+    timing = rec.get("timing")
+    if not isinstance(timing, Mapping):
+        return False
+    if not timing.get("valid") or not timing.get("timed_output_verified"):
+        return False
+    cand_us = timing.get("candidate_us")
+    if not isinstance(cand_us, (int, float)) or isinstance(cand_us, bool):
+        return False
+    return math.isfinite(float(cand_us)) and float(cand_us) > 0.0
+
+
+def _receipt_parity_mode(rec: Mapping[str, Any]) -> str:
+    raw_meta = rec.get("raw_metadata") if isinstance(rec.get("raw_metadata"), Mapping) else {}
+    return str(rec.get("parity_mode") or raw_meta.get("parity_mode") or "").strip().lower()
+
+
+def _receipt_table_sha256(rec: Mapping[str, Any]) -> str:
+    raw_meta = rec.get("raw_metadata") if isinstance(rec.get("raw_metadata"), Mapping) else {}
+    val = (
+        rec.get("table_sha256")
+        or rec.get("atok_table_sha256")
+        or raw_meta.get("table_sha256")
+        or raw_meta.get("atok_table_sha256")
+        or ""
+    )
+    return str(val).strip().lower()
+
+
+@dataclass(frozen=True)
+class TokenizerKitArtifact:
+    """First-party source-only tokenizer artifact bundled under ``serving-kit/tokenizers/``."""
+
+    slug: str
+    source_c: str
+    atok_bytes: bytes
+
+
+def _sanitize_slug(raw: str) -> str:
+    safe = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(raw).strip())
+    safe = safe.strip("._-")
+    if not safe:
+        raise ValueError(f"invalid tokenizer slug: {raw!r}")
+    return safe
+
+
+def _index_verified_tokenizer_receipts(
+    verification_receipts: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    """Index passing ``cpu_c11`` ``tokenizer_bit_exact`` receipts by ``(kernel_sha256, table_sha256)``."""
+    by_pair: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for rec in verification_receipts:
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("status") != "PASS" or not rec.get("correct"):
+            continue
+        k_sha = str(rec.get("kernel_sha256") or "").strip().lower()
+        t_sha = _receipt_table_sha256(rec)
+        if (
+            len(k_sha) == 64
+            and len(t_sha) == 64
+            and str(rec.get("backend") or "").strip().lower() == "cpu_c11"
+            and _receipt_parity_mode(rec) == PARITY_MODE_TOKENIZER_BIT_EXACT
+        ):
+            by_pair[(k_sha, t_sha)] = rec
+    return by_pair
+
+
+def _validate_first_party_tokenizer_artifact(
+    slug: str,
+    source_c: str,
+    atok_bytes: bytes,
+    receipts_by_sha: Mapping[str, Mapping[str, Any]],
+    tok_receipts_by_pair: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> tuple[str, str, str, Mapping[str, Any]]:
+    """Enforce the hard security invariant for ``serving-kit/tokenizers/``.
+
+    Only reviewed first-party ``atok_reference.c`` bound to a passing parent-graded
+    ``tokenizer_bit_exact`` receipt whose ``(kernel_sha256, table_sha256)`` matches
+    ``(source_c, atok_bytes)`` may ever enter a serving-kit.
+    """
+    from actuator.kernels.cpu_c11 import first_party_atok_reference_sha256
+
+    safe_slug = _sanitize_slug(slug)
+    if not _ALLOWED_TOKENIZER_SLUG_RE.fullmatch(safe_slug):
+        raise ValueError(f"invalid tokenizer slug {slug!r} (sanitized={safe_slug!r})")
+    if not isinstance(source_c, str) or not source_c.strip():
+        raise ValueError(f"tokenizer {slug!r} source_c must be non-empty C source")
+    if not isinstance(atok_bytes, (bytes, bytearray)) or len(atok_bytes) == 0:
+        raise ValueError(f"tokenizer {slug!r} atok_bytes must be non-empty bytes")
+
+    src_sha = hashlib.sha256(source_c.encode("utf-8")).hexdigest()
+    expected_fp_sha = first_party_atok_reference_sha256()
+    if src_sha != expected_fp_sha:
+        raise ValueError(
+            f"Refusing to package non-first-party C source for tokenizer {slug!r} "
+            f"(sha256={src_sha[:16]}... != first-party {expected_fp_sha[:16]}...). "
+            "Untrusted LLM-written C is never shipped in a host serving-kit."
+        )
+
+    table_sha = hashlib.sha256(bytes(atok_bytes)).hexdigest()
+    if tok_receipts_by_pair is not None and (src_sha, table_sha) in tok_receipts_by_pair:
+        return safe_slug, src_sha, table_sha, tok_receipts_by_pair[(src_sha, table_sha)]
+
+    matched = receipts_by_sha.get(src_sha)
+    if matched is None:
+        raise ValueError(
+            f"tokenizer {slug!r} (sha256={src_sha[:16]}...) has no matching passing "
+            "parent-graded verification receipt"
+        )
+    rec_backend = str(matched.get("backend") or "").strip().lower()
+    if rec_backend != "cpu_c11":
+        raise ValueError(
+            f"tokenizer {slug!r} receipt must have backend='cpu_c11', got {rec_backend!r}"
+        )
+    rec_parity = _receipt_parity_mode(matched)
+    if rec_parity != PARITY_MODE_TOKENIZER_BIT_EXACT:
+        raise ValueError(
+            f"tokenizer {slug!r} receipt must declare parity_mode={PARITY_MODE_TOKENIZER_BIT_EXACT!r}, "
+            f"got {rec_parity!r}"
+        )
+    rec_table_sha = _receipt_table_sha256(matched)
+    if rec_table_sha != table_sha:
+        raise ValueError(
+            f"tokenizer {slug!r} .atok table SHA256 mismatch: receipt has "
+            f"{rec_table_sha[:16] or '<missing>'}..., got {table_sha[:16]}..."
+        )
+    return safe_slug, src_sha, table_sha, matched
+
+
+def _render_tokenizer_build_py(slugs: Sequence[str], expected_first_party_sha: str) -> str:
+    slug_list = json.dumps(list(slugs))
+    pinned_sha = json.dumps(str(expected_first_party_sha))
+    return textwrap.dedent(
+        f"""\
+        \"\"\"Build first-party source tokenizer library locally on POSIX (never ships precompiled binaries).\"\"\"
+
+        from __future__ import annotations
+
+        import argparse
+        import hashlib
+        import json
+        import os
+        import platform
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        TOKENIZER_SLUGS = {slug_list}
+        EXPECTED_FIRST_PARTY_SHA256 = {pinned_sha}
+
+
+        def _detect_compiler() -> str:
+            for cand in ("clang", "gcc", "cc"):
+                found = shutil.which(cand)
+                if found:
+                    return found
+            raise RuntimeError("No POSIX C compiler (clang/gcc/cc) found in PATH")
+
+
+        def _native_march_flags() -> list[str]:
+            arch = str(platform.machine() or "").strip().lower()
+            if arch in ("x86_64", "amd64", "arm64", "aarch64"):
+                return ["-march=native"]
+            return []
+
+
+        def _pcre2_flags() -> tuple[bool, list[str], list[str]]:
+            pkg_cfg = shutil.which("pkg-config")
+            if pkg_cfg:
+                c_res = subprocess.run([pkg_cfg, "--cflags", "libpcre2-8"], capture_output=True, text=True)
+                l_res = subprocess.run([pkg_cfg, "--libs", "libpcre2-8"], capture_output=True, text=True)
+                if c_res.returncode == 0 and l_res.returncode == 0:
+                    return True, c_res.stdout.split(), l_res.stdout.split()
+            for inc_dir, lib_dir in (
+                ("/usr/include", "/usr/lib"),
+                ("/opt/homebrew/include", "/opt/homebrew/lib"),
+                ("/usr/local/include", "/usr/local/lib"),
+            ):
+                if (Path(inc_dir) / "pcre2.h").is_file():
+                    return True, [f"-I{{inc_dir}}"], [f"-L{{lib_dir}}", "-lpcre2-8"]
+            return False, [], []
+
+
+        def build_tokenizer_library(slug: str, out_dir: Path | None = None) -> Path:
+            if sys.platform.startswith("win"):
+                raise RuntimeError("First-party C tokenizer serving-kit builds are POSIX-only (unsupported on Windows).")
+            tok_dir = Path(__file__).resolve().parent
+            kit_root = tok_dir.parent
+            src_path = tok_dir / f"{{slug}}.c"
+            if not src_path.is_file():
+                raise FileNotFoundError(f"Tokenizer C source not found: {{src_path}}")
+
+            manifest = json.loads((kit_root / "manifest.json").read_text(encoding="utf-8"))
+            rel_key = f"tokenizers/{{slug}}.c"
+            expected_sha = ((manifest.get("files") or {{}}).get(rel_key) or {{}}).get("sha256")
+            src_bytes = src_path.read_bytes()
+            actual_sha = hashlib.sha256(src_bytes).hexdigest()
+            if actual_sha != EXPECTED_FIRST_PARTY_SHA256:
+                raise RuntimeError(
+                    f"Pinned first-party SHA256 mismatch for {{rel_key}}: "
+                    f"{{actual_sha[:16]}}... != {{EXPECTED_FIRST_PARTY_SHA256[:16]}}..."
+                )
+            if not expected_sha or actual_sha != expected_sha:
+                raise RuntimeError(f"Manifest SHA256 verification failed for {{rel_key}} before build")
+
+            cc = _detect_compiler()
+            has_pcre2, pcre_c, pcre_l = _pcre2_flags()
+            march_flags = _native_march_flags()
+            ext = ".dylib" if sys.platform == "darwin" else ".so"
+            shared_flag = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared"]
+
+            if out_dir is None:
+                xdg = os.environ.get("XDG_CACHE_HOME")
+                base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+                out_dir = base / "actuator" / "atok_kit"
+            out_dir = Path(out_dir).expanduser().resolve()
+            if out_dir.is_relative_to(kit_root.resolve()):
+                raise RuntimeError("Refusing to write compiled shared library inside serving-kit directory")
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            key = hashlib.sha256(
+                f"{{actual_sha}}|{{cc}}|{{platform.machine()}}|{{sys.platform}}|{{' '.join(march_flags)}}|{{has_pcre2}}".encode("utf-8")
+            ).hexdigest()[:24]
+            lib_path = out_dir / f"libatok_{{slug}}_{{key}}{{ext}}"
+            if lib_path.is_file():
+                return lib_path
+
+            tmp_path = out_dir / f".libatok_{{slug}}_{{key}}.{{os.getpid()}}{{ext}}"
+            pcre_flags = ["-DATOK_HAVE_PCRE2", *pcre_c, *pcre_l] if has_pcre2 else []
+            with tempfile.TemporaryDirectory(prefix="actuator-kit-c-") as snap_dir_str:
+                snap_dir = Path(snap_dir_str)
+                os.chmod(snap_dir, 0o700)
+                snap_c = snap_dir / f"{{slug}}.c"
+                snap_c.write_bytes(src_bytes)
+                os.chmod(snap_c, 0o600)
+                cmd = [
+                    cc,
+                    "-std=c11",
+                    "-O3",
+                    *march_flags,
+                    "-fPIC",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    *shared_flag,
+                    str(snap_c),
+                    *pcre_flags,
+                    "-pthread",
+                    "-lm",
+                    "-o",
+                    str(tmp_path),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, check=False)
+            if proc.returncode != 0:
+                tmp_path.unlink(missing_ok=True)
+                raise RuntimeError(f"Tokenizer build failed: {{(proc.stderr or proc.stdout)[-800:]}}")
+            os.replace(tmp_path, lib_path)
+            return lib_path
+
+
+        def main(argv: list[str] | None = None) -> int:
+            parser = argparse.ArgumentParser(description="Build first-party Actuator tokenizer serving-kit")
+            parser.add_argument("--slug", default=TOKENIZER_SLUGS[0] if TOKENIZER_SLUGS else None)
+            parser.add_argument("--out-dir", default=None)
+            args = parser.parse_args(argv)
+            if not args.slug:
+                print("No tokenizer slugs declared in kit.", file=sys.stderr)
+                return 2
+            lib = build_tokenizer_library(args.slug, Path(args.out_dir) if args.out_dir else None)
+            print(json.dumps({{"ok": True, "slug": args.slug, "library": str(lib)}}, indent=2))
+            return 0
+
+
+        if __name__ == "__main__":
+            raise SystemExit(main())
+        """
+    )
+
+
+def _render_tokenizer_fast_tokenizer_py(slugs: Sequence[str]) -> str:
+    slug_list = json.dumps(list(slugs))
+    return textwrap.dedent(
+        f"""\
+        \"\"\"Standalone zero-torch loader for Actuator's first-party source tokenizer serving-kit.\"\"\"
+
+        from __future__ import annotations
+
+        import array
+        import ctypes
+        import hashlib
+        import importlib.util
+        import json
+        import os
+        from collections.abc import Sequence
+        from pathlib import Path
+
+        TOKENIZER_SLUGS = {slug_list}
+
+
+        def _load_builder():
+            build_path = Path(__file__).resolve().parent / "build.py"
+            spec = importlib.util.spec_from_file_location("actuator_tok_kit_build", build_path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Could not load {{build_path}}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+
+        class KitFastTokenizer:
+            \"\"\"Loads verified first-party ``<slug>.c`` (locally built) and ``<slug>.atok``.\"\"\"
+
+            def __init__(
+                self,
+                slug: str = TOKENIZER_SLUGS[0] if TOKENIZER_SLUGS else "tokenizer",
+                *,
+                num_threads: int | None = None,
+                build_dir: str | Path | None = None,
+            ) -> None:
+                self._ctx: ctypes.c_void_p | None = None
+                tok_dir = Path(__file__).resolve().parent
+                kit_root = tok_dir.parent
+                atok_path = tok_dir / f"{{slug}}.atok"
+                if not atok_path.is_file():
+                    raise FileNotFoundError(f"Tokenizer table not found: {{atok_path}}")
+
+                manifest = json.loads((kit_root / "manifest.json").read_text(encoding="utf-8"))
+                rel_atok = f"tokenizers/{{slug}}.atok"
+                expected_atok_sha = ((manifest.get("files") or {{}}).get(rel_atok) or {{}}).get("sha256")
+                atok_bytes = atok_path.read_bytes()
+                actual_atok_sha = hashlib.sha256(atok_bytes).hexdigest()
+                if not expected_atok_sha or actual_atok_sha != expected_atok_sha:
+                    raise RuntimeError(
+                        f"Manifest SHA256 verification failed for {{rel_atok}} before loading"
+                    )
+
+                builder = _load_builder()
+                lib_path = builder.build_tokenizer_library(
+                    slug, Path(build_dir) if build_dir is not None else None
+                )
+                lib = ctypes.CDLL(str(lib_path))
+                lib.atok_init.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_int32]
+                lib.atok_init.restype = ctypes.c_void_p
+                lib.atok_free.argtypes = [ctypes.c_void_p]
+                lib.atok_free.restype = None
+                lib.atok_encode_batch.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.c_size_t,
+                ]
+                lib.atok_encode_batch.restype = ctypes.c_int64
+                self._lib = lib
+                self.library_path = lib_path
+                tbuf = (ctypes.c_uint8 * len(atok_bytes)).from_buffer_copy(atok_bytes)
+                threads = int(num_threads) if num_threads is not None else min(4, max(1, os.cpu_count() or 1))
+                ptr = lib.atok_init(tbuf, len(atok_bytes), threads)
+                if not ptr:
+                    raise RuntimeError("atok_init failed for tokenizer serving-kit")
+                self._ctx = ctypes.c_void_p(ptr)
+
+            def close(self) -> None:
+                if getattr(self, "_ctx", None) is not None and self._ctx.value:
+                    self._lib.atok_free(self._ctx)
+                    self._ctx = None
+
+            def __del__(self) -> None:
+                try:
+                    self.close()
+                except Exception:
+                    pass
+
+            def __enter__(self) -> KitFastTokenizer:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                self.close()
+
+            def encode_batch(self, texts: Sequence[str], *, add_special_tokens: bool = True) -> list[list[int]]:
+                if self._ctx is None or not self._ctx.value:
+                    raise RuntimeError("KitFastTokenizer is closed")
+                n = len(texts)
+                if n == 0:
+                    return []
+                encoded = [t.encode("utf-8") for t in texts]
+                total_bytes = sum(len(b) for b in encoded)
+                flat = bytearray(total_bytes)
+                doc_offsets = (ctypes.c_uint64 * (n + 1))()
+                pos = 0
+                for idx, b in enumerate(encoded):
+                    doc_offsets[idx] = pos
+                    flat[pos : pos + len(b)] = b
+                    pos += len(b)
+                doc_offsets[n] = pos
+                text_buf = (ctypes.c_uint8 * max(1, total_bytes))()
+                if total_bytes > 0:
+                    ctypes.memmove(text_buf, (ctypes.c_uint8 * total_bytes).from_buffer(flat), total_bytes)
+                out_offsets = (ctypes.c_uint64 * (n + 1))()
+                cap = max(64, total_bytes * 2 + n * 8)
+                while True:
+                    out_ids = (ctypes.c_int32 * cap)()
+                    rc = self._lib.atok_encode_batch(
+                        self._ctx,
+                        text_buf,
+                        doc_offsets,
+                        n,
+                        1 if add_special_tokens else 0,
+                        out_ids,
+                        out_offsets,
+                        cap,
+                    )
+                    if rc >= 0:
+                        arr = array.array("i")
+                        arr.frombytes(ctypes.string_at(out_ids, int(rc) * 4))
+                        return [list(arr[int(out_offsets[i]) : int(out_offsets[i + 1])]) for i in range(n)]
+                    if rc == -2:
+                        cap *= 2
+                        continue
+                    raise RuntimeError(f"atok_encode_batch failed with status {{rc}}")
+        """
+    )
+
+
 def _index_verified_receipts_by_sha(
     verification_receipts: Sequence[Mapping[str, Any]],
 ) -> dict[str, Mapping[str, Any]]:
@@ -179,12 +667,12 @@ class ParityDeclaration:
                 f"invalid parity mode {self.mode!r}; must be one of {sorted(_ALLOWED_PARITY_MODES)}"
             )
             return errors
-        if self.mode == PARITY_MODE_TOKEN_IDENTICAL:
+        if self.mode in (PARITY_MODE_TOKEN_IDENTICAL, PARITY_MODE_TOKENIZER_BIT_EXACT):
             if self.num_prompts < 1:
-                errors.append("token_identical parity requires num_prompts >= 1")
+                errors.append(f"{self.mode} parity requires num_prompts >= 1")
             if self.matched_prompts != self.num_prompts:
                 errors.append(
-                    f"token_identical parity requires matched_prompts == num_prompts "
+                    f"{self.mode} parity requires matched_prompts == num_prompts "
                     f"({self.matched_prompts} != {self.num_prompts})"
                 )
         elif self.mode == PARITY_MODE_WITHIN_DTYPE_TOL:
@@ -752,6 +1240,252 @@ def _render_verify_serving_py() -> str:
     )
 
 
+def _validate_tokenizer_artifacts_batch(
+    tokenizer_artifacts: Mapping[str, TokenizerKitArtifact | Mapping[str, Any]],
+    receipts_by_sha: Mapping[str, Mapping[str, Any]],
+    tok_receipts_by_pair: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> list[tuple[str, str, bytes, str, str, Mapping[str, Any]]]:
+    """Validate every tokenizer artifact up-front before touching the filesystem."""
+    validated: list[tuple[str, str, bytes, str, str, Mapping[str, Any]]] = []
+    seen_slugs: set[str] = set()
+    for raw_slug, item in sorted(tokenizer_artifacts.items()):
+        if isinstance(item, TokenizerKitArtifact):
+            slug_name = item.slug or raw_slug
+            src_c = item.source_c
+            atok_bytes = item.atok_bytes
+        elif isinstance(item, Mapping):
+            slug_name = str(item.get("slug") or raw_slug)
+            src_c = str(item.get("source_c") or "")
+            atok_raw = item.get("atok_bytes")
+            atok_bytes = bytes(atok_raw) if isinstance(atok_raw, (bytes, bytearray)) else b""
+        else:
+            raise ValueError(
+                f"tokenizer_artifacts[{raw_slug!r}] must be TokenizerKitArtifact or mapping"
+            )
+        safe_slug, src_sha, table_sha, matched = _validate_first_party_tokenizer_artifact(
+            slug_name,
+            src_c,
+            atok_bytes,
+            receipts_by_sha,
+            tok_receipts_by_pair=tok_receipts_by_pair,
+        )
+        if safe_slug in seen_slugs:
+            raise ValueError(f"duplicate tokenizer slug {safe_slug!r} in serving-kit")
+        seen_slugs.add(safe_slug)
+        validated.append((safe_slug, src_c, bytes(atok_bytes), src_sha, table_sha, matched))
+    return validated
+
+
+def _emit_tokenizer_artifacts(
+    kit_root: Path,
+    tokenizer_artifacts: Mapping[str, TokenizerKitArtifact | Mapping[str, Any]],
+    receipts_by_sha: Mapping[str, Mapping[str, Any]],
+    tok_receipts_by_pair: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    *,
+    prevalidated: Sequence[tuple[str, str, bytes, str, str, Mapping[str, Any]]] | None = None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, Mapping[str, Any]]]:
+    """Validate and emit source-only first-party ``tokenizers/`` files."""
+    if prevalidated is not None:
+        validated = list(prevalidated)
+    else:
+        validated = _validate_tokenizer_artifacts_batch(
+            tokenizer_artifacts,
+            receipts_by_sha,
+            tok_receipts_by_pair or {},
+        )
+
+    tok_dir = kit_root / "tokenizers"
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    slugs: list[str] = []
+    tok_src_sha_map: dict[str, str] = {}
+    tok_table_sha_map: dict[str, str] = {}
+    tok_receipts: dict[str, Mapping[str, Any]] = {}
+    expected_fp_sha = validated[0][3] if validated else ""
+    for safe_slug, src_c, atok_bytes, src_sha, table_sha, matched in validated:
+        (tok_dir / f"{safe_slug}.c").write_text(src_c, encoding="utf-8")
+        (tok_dir / f"{safe_slug}.atok").write_bytes(atok_bytes)
+        slugs.append(safe_slug)
+        tok_src_sha_map[safe_slug] = src_sha
+        tok_table_sha_map[safe_slug] = table_sha
+        tok_receipts[safe_slug] = matched
+
+    (tok_dir / "build.py").write_text(
+        _render_tokenizer_build_py(slugs, expected_fp_sha), encoding="utf-8"
+    )
+    (tok_dir / "fast_tokenizer.py").write_text(
+        _render_tokenizer_fast_tokenizer_py(slugs), encoding="utf-8"
+    )
+    return tok_src_sha_map, tok_table_sha_map, tok_receipts
+
+
+def build_tokenizer_serving_kit(
+    destination: str | Path,
+    *,
+    model_id: str,
+    slug: str,
+    source_c: str,
+    atok_bytes: bytes,
+    verification_receipts: Sequence[Mapping[str, Any]],
+    parity: ParityDeclaration | None = None,
+    modes: Sequence[ServingModeSpec] | None = None,
+    cpu_arch: str | None = None,
+) -> Path:
+    """Build a standalone source-only first-party tokenizer ``serving-kit/`` directory.
+
+    Emits ONLY reviewed first-party ``atok_reference.c`` under ``tokenizers/<slug>.c``,
+    ``tokenizers/<slug>.atok``, ``tokenizers/fast_tokenizer.py``, and ``tokenizers/build.py``
+    (never precompiled binaries and never untrusted LLM-written C).
+    """
+    import platform as _platform
+
+    receipts_by_sha = _index_verified_receipts_by_sha(verification_receipts)
+    tok_receipts_by_pair = _index_verified_tokenizer_receipts(verification_receipts)
+    safe_slug, src_sha, table_sha, matched = _validate_first_party_tokenizer_artifact(
+        slug,
+        source_c,
+        atok_bytes,
+        receipts_by_sha,
+        tok_receipts_by_pair=tok_receipts_by_pair,
+    )
+    raw_meta = matched.get("raw_metadata") if isinstance(matched.get("raw_metadata"), Mapping) else {}
+    n_docs = int(raw_meta.get("heldout_docs") or 1)
+    parity_decl = (
+        parity
+        if parity is not None
+        else ParityDeclaration(
+            mode=PARITY_MODE_TOKENIZER_BIT_EXACT,
+            num_prompts=max(1, n_docs),
+            matched_prompts=max(1, n_docs),
+            dtype="int32",
+        )
+    )
+    if parity_decl.mode != PARITY_MODE_TOKENIZER_BIT_EXACT:
+        raise ValueError(
+            f"build_tokenizer_serving_kit requires parity mode {PARITY_MODE_TOKENIZER_BIT_EXACT!r}, "
+            f"got {parity_decl.mode!r}"
+        )
+    parity_errors = parity_decl.validate()
+    if parity_errors:
+        raise ValueError(f"invalid tokenizer parity declaration: {'; '.join(parity_errors)}")
+
+    tok_timed = _tokenizer_receipt_has_verified_timing(matched)
+    resolved_arch = str(cpu_arch or _platform.machine() or "cpu")
+
+    out_parent = Path(destination).expanduser()
+    kit_root = out_parent / "serving-kit"
+    if kit_root.exists() or kit_root.is_symlink():
+        raise FileExistsError(f"serving-kit destination already exists: {kit_root}")
+    kit_root.mkdir(parents=True, exist_ok=True)
+
+    tok_src_sha_map, tok_table_sha_map, _ = _emit_tokenizer_artifacts(
+        kit_root,
+        {safe_slug: TokenizerKitArtifact(slug=safe_slug, source_c=source_c, atok_bytes=bytes(atok_bytes))},
+        receipts_by_sha,
+        tok_receipts_by_pair=tok_receipts_by_pair,
+    )
+    (kit_root / "verify_serving.py").write_text(_render_verify_serving_py(), encoding="utf-8")
+
+    timing_doc = matched.get("timing") if isinstance(matched.get("timing"), Mapping) else {}
+    speedup = timing_doc.get("speedup")
+    if modes:
+        mode_specs: list[ServingModeSpec] = []
+        for ms in modes:
+            if ms.measured and not tok_timed:
+                raise ValueError(
+                    f"mode {ms.name!r} sets measured=True, but tokenizer receipt lacks verified "
+                    "backend='cpu_c11' timing"
+                )
+            if ms.optimization_class != OPTIMIZATION_CLASS_PARITY_PRESERVING:
+                raise ValueError(
+                    f"tokenizer serving-kit mode {ms.name!r} must be {OPTIMIZATION_CLASS_PARITY_PRESERVING!r}"
+                )
+            mode_specs.append(
+                ServingModeSpec(
+                    name=ms.name,
+                    runtime=ms.runtime or "cpu_c11",
+                    optimization_class=OPTIMIZATION_CLASS_PARITY_PRESERVING,
+                    vllm_flags=tuple(ms.vllm_flags),
+                    env=dict(ms.env),
+                    measured=bool(ms.measured and tok_timed),
+                    measured_shapes=ms.measured_shapes,
+                    speedup_vs_stock=ms.speedup_vs_stock,
+                )
+            )
+    else:
+        mode_specs = [
+            ServingModeSpec(
+                name="tokenizer_bit_exact_default",
+                runtime="cpu_c11",
+                optimization_class=OPTIMIZATION_CLASS_PARITY_PRESERVING,
+                vllm_flags=(),
+                env={},
+                measured=tok_timed,
+                measured_shapes=(safe_slug,) if tok_timed else (),
+                speedup_vs_stock=float(speedup) if isinstance(speedup, (int, float)) else None,
+            )
+        ]
+
+    modes_doc = {
+        "schema_version": 1,
+        "default_mode": mode_specs[0].name,
+        "modes": [m.as_dict() for m in mode_specs],
+    }
+    (kit_root / "modes.json").write_text(
+        json.dumps(modes_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    receipt_doc = {
+        "schema_version": 1,
+        "created_at": datetime.now(UTC).isoformat(),
+        "model_id": model_id,
+        "gpu_arch": resolved_arch,
+        "cpu_arch": resolved_arch,
+        "optimization_class": OPTIMIZATION_CLASS_PARITY_PRESERVING,
+        "parity": parity_decl.as_dict(),
+        "targets": ["tokenizers"],
+        "kernel_sha256_by_op": {},
+        "tokenizer_sha256_by_slug": tok_src_sha_map,
+        "tokenizer_table_sha256_by_slug": tok_table_sha_map,
+        "roofline": None,
+        "quality_gate_receipt": None,
+        "verification_receipts": [dict(r) for r in verification_receipts],
+    }
+    (kit_root / "receipt.json").write_text(
+        json.dumps(receipt_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    file_entries: dict[str, dict[str, Any]] = {}
+    tree_hash = hashlib.sha256()
+    for path in sorted(p for p in kit_root.rglob("*") if p.is_file()):
+        rel_parts = path.relative_to(kit_root).parts
+        if "__pycache__" in rel_parts or _is_ignored_bytecode_name(path.name):
+            continue
+        rel = path.relative_to(kit_root).as_posix()
+        if rel == "manifest.json":
+            continue
+        file_sha = _sha256_file(path)
+        size = path.stat().st_size
+        file_entries[rel] = {"sha256": file_sha, "bytes": size}
+        tree_hash.update(f"{rel}:{file_sha}:{size}\n".encode("utf-8"))
+
+    manifest_doc = {
+        "schema_version": 1,
+        "artifact_kind": "tokenizer_kit",
+        "model_id": model_id,
+        "gpu_arch": resolved_arch,
+        "cpu_arch": resolved_arch,
+        "optimization_class": OPTIMIZATION_CLASS_PARITY_PRESERVING,
+        "parity": parity_decl.as_dict(),
+        "targets": ["tokenizers"],
+        "kit_sha256": tree_hash.hexdigest(),
+        "files": file_entries,
+    }
+    (kit_root / "manifest.json").write_text(
+        json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return kit_root
+
+
 def build_serving_kit(
     destination: str | Path,
     *,
@@ -766,6 +1500,7 @@ def build_serving_kit(
     roofline: Mapping[str, Any] | None = None,
     sglang_artifacts: Mapping[str, str] | None = None,
     llamacpp_artifacts: Mapping[str, str] | None = None,
+    tokenizer_artifacts: Mapping[str, TokenizerKitArtifact | Mapping[str, Any]] | None = None,
 ) -> Path:
     """Build a SHA-256 sealed ``serving-kit/`` directory under ``destination``.
 
@@ -796,6 +1531,7 @@ def build_serving_kit(
             )
 
     receipts_by_sha = _index_verified_receipts_by_sha(verification_receipts)
+    tok_receipts_by_pair = _index_verified_tokenizer_receipts(verification_receipts)
 
     # Bind EVERY kernel to its own passing kernel_sha256 verification receipt!
     matched_receipts: dict[str, Mapping[str, Any]] = {}
@@ -818,8 +1554,17 @@ def build_serving_kit(
         matched_receipts[safe_name] = matched
         kernel_sha_map[safe_name] = k_sha
 
+    prevalidated_tokenizers = (
+        _validate_tokenizer_artifacts_batch(
+            tokenizer_artifacts, receipts_by_sha, tok_receipts_by_pair
+        )
+        if tokenizer_artifacts
+        else []
+    )
     all_receipts_timed = all(
         _receipt_has_verified_timing(rec) for rec in matched_receipts.values()
+    ) and all(
+        _tokenizer_receipt_has_verified_timing(item[5]) for item in prevalidated_tokenizers
     )
 
     out_parent = Path(destination).expanduser()
@@ -880,6 +1625,18 @@ def build_serving_kit(
             dest_file.parent.mkdir(parents=True, exist_ok=True)
             dest_file.write_text(content, encoding="utf-8")
         targets.append("llamacpp")
+
+    tok_src_sha_map: dict[str, str] = {}
+    tok_table_sha_map: dict[str, str] = {}
+    if tokenizer_artifacts:
+        tok_src_sha_map, tok_table_sha_map, _ = _emit_tokenizer_artifacts(
+            kit_root,
+            tokenizer_artifacts,
+            receipts_by_sha,
+            tok_receipts_by_pair=tok_receipts_by_pair,
+            prevalidated=prevalidated_tokenizers,
+        )
+        targets.append("tokenizers")
 
     vllm_dtype = normalize_vllm_dtype(parity.dtype)
     if modes:
@@ -947,6 +1704,8 @@ def build_serving_kit(
         "parity": parity.as_dict(),
         "targets": targets,
         "kernel_sha256_by_op": kernel_sha_map,
+        "tokenizer_sha256_by_slug": tok_src_sha_map,
+        "tokenizer_table_sha256_by_slug": tok_table_sha_map,
         "roofline": dict(roofline) if roofline else None,
         "quality_gate_receipt": dict(quality_gate_receipt) if quality_gate_receipt else None,
         "verification_receipts": [dict(r) for r in verification_receipts],
@@ -1123,14 +1882,53 @@ def verify_serving_kit(kit_dir: str | Path) -> tuple[bool, list[str]]:
     for extra in extra_files:
         problems.append(f"Extra unmanifested file inside serving-kit: {extra}")
 
-    # Enforce per-kernel kernel_sha256 receipt binding & bounded_loss quality-gate receipt contract.
+    # Enforce strict filename allowlist and zero ELF/Mach-O/PE magic bytes inside tokenizers/
+    tok_c_slugs: set[str] = set()
+    tok_atok_slugs: set[str] = set()
+    for rel in sorted(valid_keys | disk_files):
+        if not rel.startswith("tokenizers/"):
+            continue
+        suffix = PurePosixPath(rel).suffix.lower()
+        if suffix in _FORBIDDEN_TOKENIZER_BINARY_SUFFIXES:
+            problems.append(
+                f"Precompiled binary forbidden inside serving-kit/tokenizers/: {rel}"
+            )
+        if not _is_allowed_tokenizer_relpath(rel):
+            problems.append(
+                f"Disallowed file inside serving-kit/tokenizers/ (allowed: build.py, fast_tokenizer.py, "
+                f"<slug>.c, <slug>.atok): {rel}"
+            )
+        else:
+            fname = PurePosixPath(rel).name
+            if fname.endswith(".c"):
+                tok_c_slugs.add(fname[:-2])
+            elif fname.endswith(".atok"):
+                tok_atok_slugs.add(fname[:-5])
+        cand_path = root / PurePosixPath(rel)
+        if cand_path.is_file() and not cand_path.is_symlink() and _has_forbidden_binary_magic(cand_path):
+            problems.append(
+                f"Executable/binary magic bytes (ELF/Mach-O/PE) forbidden inside serving-kit/tokenizers/: {rel}"
+            )
+    for orphan_atok in sorted(tok_atok_slugs - tok_c_slugs):
+        problems.append(
+            f"Tokenizer table tokenizers/{orphan_atok}.atok is missing companion source tokenizers/{orphan_atok}.c"
+        )
+
+    # Require receipt.json unconditionally (both in manifest.json and on disk as a regular file)
     receipt_path = root / "receipt.json"
-    if receipt_path.is_file() and not receipt_path.is_symlink():
+    if "receipt.json" not in valid_keys:
+        problems.append("manifest.json is missing required 'receipt.json' entry")
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        problems.append("Missing required receipt.json regular file in serving-kit")
+    else:
         try:
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             problems.append(f"Could not parse receipt.json: {exc}")
         else:
+            if not isinstance(receipt, Mapping):
+                problems.append("receipt.json must contain a JSON object")
+                receipt = {}
             if opt_class == OPTIMIZATION_CLASS_BOUNDED_LOSS:
                 qg = receipt.get("quality_gate_receipt")
                 if not isinstance(qg, Mapping) or not qg.get("passed"):
@@ -1146,6 +1944,8 @@ def verify_serving_kit(kit_dir: str | Path) -> tuple[bool, list[str]]:
                 except ValueError as exc:
                     problems.append(str(exc))
                 else:
+                    tok_by_pair = _index_verified_tokenizer_receipts(v_receipts)
+                    tok_c_files: list[tuple[str, str]] = []
                     for rel, actual_sha in sorted(file_sha_by_rel.items()):
                         if (
                             rel.startswith("kernels/")
@@ -1157,6 +1957,47 @@ def verify_serving_kit(kit_dir: str | Path) -> tuple[bool, list[str]]:
                                     f"Kernel {rel} (sha256={actual_sha[:16]}...) has no matching "
                                     "passing verification receipt in receipt.json"
                                 )
+                        elif rel.startswith("tokenizers/") and rel.endswith(".c"):
+                            tok_c_files.append((rel, actual_sha))
+                    if tok_c_files:
+                        from actuator.kernels.cpu_c11 import first_party_atok_reference_sha256
+
+                        expected_fp_sha = first_party_atok_reference_sha256()
+                        for rel, actual_sha in tok_c_files:
+                            if actual_sha != expected_fp_sha:
+                                problems.append(
+                                    f"Non-first-party C source in {rel} "
+                                    f"(sha256={actual_sha[:16]}... != first-party {expected_fp_sha[:16]}...)"
+                                )
+                                continue
+                            slug = PurePosixPath(rel).stem
+                            atok_rel = f"tokenizers/{slug}.atok"
+                            atok_sha = file_sha_by_rel.get(atok_rel)
+                            if not atok_sha:
+                                problems.append(f"Tokenizer {rel} is missing companion table {atok_rel}")
+                                continue
+                            if (actual_sha, atok_sha) not in tok_by_pair:
+                                matched = by_sha.get(actual_sha)
+                                if matched is None:
+                                    problems.append(
+                                        f"Tokenizer {rel} (sha256={actual_sha[:16]}...) has no matching "
+                                        "passing verification receipt in receipt.json"
+                                    )
+                                elif str(matched.get("backend") or "").strip().lower() != "cpu_c11":
+                                    problems.append(
+                                        f"Tokenizer {rel} receipt must have backend='cpu_c11'"
+                                    )
+                                elif _receipt_parity_mode(matched) != PARITY_MODE_TOKENIZER_BIT_EXACT:
+                                    problems.append(
+                                        f"Tokenizer {rel} receipt must declare parity_mode="
+                                        f"{PARITY_MODE_TOKENIZER_BIT_EXACT!r}"
+                                    )
+                                else:
+                                    expected_table_sha = _receipt_table_sha256(matched)
+                                    problems.append(
+                                        f"Tokenizer table {atok_rel} SHA256 mismatch against receipt "
+                                        f"({atok_sha[:16]}... != {expected_table_sha[:16]}...)"
+                                    )
 
     return (not problems), problems
 
@@ -1204,6 +2045,22 @@ def preflight_serving_mode(
     mode = modes_by_name[chosen_name]
     if not mode.get("measured"):
         preflight_problems.append(f"serving mode {chosen_name!r} is unmeasured")
+
+    if manifest.get("artifact_kind") == "tokenizer_kit" or mode.get("runtime") == "cpu_c11":
+        if extra_flags:
+            preflight_problems.append(
+                f"refusing unmeasured flag combination {list(extra_flags)!r} for tokenizer kit mode {chosen_name!r}"
+            )
+        cmd = ["python3", str((root / "tokenizers" / "build.py").resolve())]
+        env = {str(k): str(v) for k, v in (mode.get("env") or {}).items()}
+        env["ACTUATOR_TOKENIZER_KIT_DIR"] = str(root.resolve())
+        return PreflightResult(
+            ok=(not preflight_problems),
+            mode=chosen_name,
+            command=cmd,
+            env=env,
+            problems=preflight_problems,
+        )
 
     kit_arch = str(manifest.get("gpu_arch") or "").strip().lower()
     if target_gpu_arch and kit_arch and target_gpu_arch.strip().lower() != kit_arch:

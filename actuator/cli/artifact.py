@@ -68,6 +68,7 @@ from actuator.actuators.export import (
     export_harness_patch,
     export_kernel_kit,
     export_lora_gguf,
+    export_tokenizer_kit,
 )
 from actuator.actuators.quantize import (
     EXPORT_LOG,
@@ -179,6 +180,23 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
             "modes.json, vLLM custom-op plugin, preflight launcher, and SHA-256 manifest.json"
         ),
     )
+    form.add_argument(
+        "--tokenizer-kit",
+        dest="tokenizer_kit",
+        action="store_true",
+        help=(
+            "a source-only first-party tokenizer serving-kit (<out>/serving-kit/) containing "
+            "reviewed atok_reference.c, canonical .atok table, build.py, fast_tokenizer.py, "
+            "and SHA-256 manifest.json (never precompiled binaries or untrusted C)"
+        ),
+    )
+    form.add_argument(
+        "--format",
+        dest="export_format",
+        choices=("tokenizer-kit", "kernel-kit"),
+        default=None,
+        help="explicit serving-kit export format alias ('tokenizer-kit' or 'kernel-kit')",
+    )
     parser.add_argument(
         "--lora-dtype",
         default=None,
@@ -215,6 +233,13 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
             "with --kernel-kit: JSON file declaring measured full-model prompt parity "
             "(token_identical or within_dtype_tol with num_prompts >= 1)"
         ),
+    )
+    parser.add_argument(
+        "--tokenizer-slug",
+        dest="slug",
+        default=None,
+        metavar="NAME",
+        help="with --tokenizer-kit: short slug for tokenizers/<slug>.c and <slug>.atok",
     )
     parser.add_argument(
         "--quant",
@@ -1105,12 +1130,156 @@ def _export_kernel_kit_cli(args: Any, candidate: Path) -> int:
     return 0
 
 
+def _export_tokenizer_kit_cli(args: Any, candidate: Path) -> int:
+    """Export a source-only first-party tokenizer ``serving-kit/`` into ``<out>/serving-kit/``."""
+    from actuator.kernels.cpu_c11 import (
+        FIRST_PARTY_ATOK_REFERENCE_PATH,
+        verify_first_party_atok_reference,
+    )
+    from actuator.kernels.serving_kit import verify_serving_kit
+    from actuator.kernels.tokenizer_spec import export_atok
+
+    out = Path(args.out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ActuatorRefusal(
+            f"--out {out} already exists and is not an empty directory; export writes a "
+            f"new one and never replaces an artifact. Pass a new --out."
+        )
+
+    # Case 1: Re-export an already-verified tokenizer serving-kit directory.
+    src_kit = (
+        candidate / "serving-kit"
+        if (candidate / "serving-kit" / "manifest.json").is_file()
+        else candidate
+    )
+    if (
+        src_kit.is_dir()
+        and (src_kit / "manifest.json").is_file()
+        and (src_kit / "receipt.json").is_file()
+        and (src_kit / "tokenizers").is_dir()
+    ):
+        ok, problems = verify_serving_kit(src_kit)
+        if not ok:
+            raise ActuatorRefusal(
+                f"Source tokenizer serving-kit {src_kit} failed verification: {'; '.join(problems)}. "
+                "Nothing was exported."
+            )
+        rec_doc = _read_json_mapping(src_kit / "receipt.json") or {}
+        tok_dir = src_kit / "tokenizers"
+        c_files = sorted(tok_dir.glob("*.c"))
+        if not c_files:
+            raise ActuatorRefusal(
+                f"Source tokenizer serving-kit {src_kit} has no tokenizers/*.c source. "
+                "Nothing was exported."
+            )
+        c_file = c_files[0]
+        slug = str(getattr(args, "slug", None) or c_file.stem)
+        atok_file = tok_dir / f"{c_file.stem}.atok"
+        if not atok_file.is_file():
+            raise ActuatorRefusal(
+                f"Source tokenizer serving-kit {src_kit} is missing {atok_file.name}. "
+                "Nothing was exported."
+            )
+        source_c = c_file.read_text(encoding="utf-8")
+        atok_bytes = atok_file.read_bytes()
+        receipts = list(rec_doc.get("verification_receipts") or [])
+        model_id = str(rec_doc.get("model_id") or candidate.name)
+        parity = rec_doc.get("parity")
+    else:
+        # Case 2: Model / tokenizer directory (or run directory containing tokenizer.json).
+        tok_target: Path = candidate
+        if candidate.is_dir() and not (candidate / "tokenizer.json").is_file():
+            for sub in ("export-native", "export-adapter", "model"):
+                if (candidate / sub / "tokenizer.json").is_file():
+                    tok_target = candidate / sub
+                    break
+        if not tok_target.exists():
+            raise ActuatorRefusal(
+                f"--tokenizer-kit requires a model/tokenizer directory with tokenizer.json "
+                f"or a verified tokenizer serving-kit, and {candidate} does not exist. "
+                "Nothing was exported."
+            )
+        atok_bytes, _meta = export_atok(tok_target)
+        source_c = FIRST_PARTY_ATOK_REFERENCE_PATH.read_text(encoding="utf-8")
+        slug = str(getattr(args, "slug", None) or tok_target.stem or "tokenizer")
+        receipt_obj = verify_first_party_atok_reference(
+            tokenizer_or_path=tok_target,
+            source_path=FIRST_PARTY_ATOK_REFERENCE_PATH,
+        )
+        if not receipt_obj.correct or receipt_obj.status != "PASS":
+            raise ActuatorRefusal(
+                f"First-party tokenizer verification failed ({receipt_obj.error_class}: "
+                f"{receipt_obj.error_message}). Nothing was exported."
+            )
+        rec_dict = receipt_obj.as_dict()
+        raw_meta = dict(rec_dict.get("raw_metadata") or {})
+        try:
+            from actuator.compress.vocab_adapt import compute_tokenizer_fingerprint
+
+            tok_for_fp: Any = None
+            if tok_target.is_dir():
+                try:
+                    from transformers import AutoTokenizer
+
+                    tok_for_fp = AutoTokenizer.from_pretrained(str(tok_target), local_files_only=True)
+                except Exception:  # noqa: BLE001
+                    tok_for_fp = None
+            if tok_for_fp is None:
+                from tokenizers import Tokenizer
+
+                tok_json = tok_target / "tokenizer.json" if tok_target.is_dir() else tok_target
+                if tok_json.is_file():
+                    tok_for_fp = Tokenizer.from_file(str(tok_json))
+            if tok_for_fp is not None:
+                raw_meta["tokenizer_fingerprint"] = compute_tokenizer_fingerprint(tok_for_fp)
+                backend = getattr(tok_for_fp, "backend_tokenizer", None)
+                if backend is not None:
+                    raw_meta["backend_tokenizer_fingerprint"] = compute_tokenizer_fingerprint(backend)
+        except Exception:  # noqa: BLE001
+            pass
+        rec_dict["raw_metadata"] = raw_meta
+        receipts = [rec_dict]
+        model_id = str(tok_target.name or "tokenizer")
+        parity = None
+
+    try:
+        artifact = export_tokenizer_kit(
+            out,
+            model_id=model_id,
+            slug=slug,
+            source_c=source_c,
+            atok_bytes=atok_bytes,
+            verification_receipts=receipts,
+            parity=parity,
+        )
+    except ExportRefused as exc:
+        raise ActuatorRefusal(f"{exc}. Nothing was exported.") from exc
+
+    then = f"python3 {Path(artifact.path) / 'verify_serving.py'}"
+    if getattr(args, "verbose", False):
+        print(f"  wrote {artifact.path}")
+        print(f"    {artifact.format}, {len(artifact.files)} files, {artifact.digest}")
+        print(f"    manifest: {Path(artifact.path) / 'manifest.json'}")
+        print(f"  next: {then}")
+    else:
+        for line in [
+            *labelled("Saved", [f"{artifact.path} (your verified source-only tokenizer serving-kit)"]),
+            *labelled("Next", [then]),
+        ]:
+            print(line)
+    return 0
+
+
 def _export(args: Any) -> int:
     from actuator.actuators import quantize
 
     want_bundle = bool(getattr(args, "bundle", False))
     want_patch = bool(getattr(args, "harness_patch", False))
-    want_kernel_kit = bool(getattr(args, "kernel_kit", False))
+    explicit_fmt = getattr(args, "export_format", None)
+    want_kernel_kit = bool(getattr(args, "kernel_kit", False)) or explicit_fmt == "kernel-kit"
+    want_tokenizer_kit = (
+        bool(getattr(args, "tokenizer_kit", False)) or explicit_fmt == "tokenizer-kit"
+    )
     acl_scope = getattr(args, "acl_scope", None)
     raw_artifact = str(args.artifact)
     target_vram = getattr(args, "target_vram", None)
@@ -1283,6 +1452,8 @@ def _export(args: Any) -> int:
         )
     if want_kernel_kit:
         return _export_kernel_kit_cli(args, candidate)
+    if want_tokenizer_kit:
+        return _export_tokenizer_kit_cli(args, candidate)
 
     if args.ollama:
         quantize.refuse_without_ollama()

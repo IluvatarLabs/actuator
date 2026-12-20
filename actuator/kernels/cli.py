@@ -54,14 +54,14 @@ HELP = "profile hotspots, run env:kernel-bench, optimize GPU kernels, and export
 
 
 def resolve_kernel_backend(requested: str) -> str:
-    """Resolve kernel-opt backend (``auto`` -> ``cuda_torch`` -> ``mlx_metal`` -> ``python_array``).
+    """Resolve kernel-opt backend (``auto`` -> ``cuda_torch`` -> ``mlx_metal`` -> ``python_array``; opt-in ``cpu_c11``).
 
     Zero top-level ``torch`` or ``mlx`` imports: inspects hardware via
     :func:`actuator.recipes.hardware.detect` and package availability via
     ``importlib.util.find_spec``.
     """
     norm = str(requested or "auto").strip().lower()
-    if norm in ("cuda_torch", "mlx_metal", "python_array"):
+    if norm in ("cuda_torch", "mlx_metal", "python_array", "cpu_c11"):
         return norm
     if norm == "auto":
         import importlib.util
@@ -75,7 +75,7 @@ def resolve_kernel_backend(requested: str) -> str:
             return "mlx_metal"
         return "python_array"
     raise ActuatorRefusal(
-        f"Unsupported kernel_opt backend {requested!r}; expected 'auto', 'cuda_torch', 'mlx_metal', or 'python_array'.",
+        f"Unsupported kernel_opt backend {requested!r}; expected 'auto', 'cuda_torch', 'mlx_metal', 'python_array', or 'cpu_c11'.",
         code="invalid_kernel_opt_backend",
     )
 
@@ -134,14 +134,25 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_bench.add_argument(
         "--isolation",
         default="subprocess_local",
-        choices=("auto", "docker_gpu", "subprocess_local"),
-        help="Worker isolation mode (default: subprocess_local)",
+        choices=("auto", "docker_gpu", "docker_cpu", "subprocess_local"),
+        help="Worker isolation mode (default: subprocess_local; untrusted cpu_c11 requires docker_cpu)",
     )
     p_bench.add_argument(
         "--backend",
         default="python_array",
-        choices=("auto", "python_array", "cuda_torch", "mlx_metal"),
+        choices=("auto", "python_array", "cuda_torch", "mlx_metal", "cpu_c11"),
         help="Execution backend for candidate worker (default: python_array)",
+    )
+    p_bench.add_argument(
+        "--tokenizer",
+        default=None,
+        metavar="PATH",
+        help="Tokenizer path or model directory (for --backend cpu_c11)",
+    )
+    p_bench.add_argument(
+        "--docker-image",
+        default="actuator-cpu-c11:latest",
+        help="Docker image for --isolation docker_cpu (default: actuator-cpu-c11:latest)",
     )
     p_bench.add_argument("--quick", action="store_true", help="Run smoke only (emits INCOMPLETE, never PASS)")
     p_bench.add_argument("--out", default=None, metavar="FILE", help="Optional JSON output file")
@@ -151,15 +162,34 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "optimize",
         help="run deterministic knob autotune + Fork-and-Flush verification and stream Forge trajectories",
     )
-    p_opt.add_argument("--op-family", required=True, help="Target op family (e.g. rmsnorm, gemm, softmax)")
-    p_opt.add_argument("--candidate", required=True, metavar="FILE", help="Candidate Python/Triton kernel file")
+    p_opt.add_argument("--op-family", required=True, help="Target op family (e.g. rmsnorm, gemm, softmax, tokenizer_encode)")
+    p_opt.add_argument("--candidate", required=True, metavar="FILE", help="Candidate Python/Triton or C11 kernel file")
     p_opt.add_argument("--model-sha", default="default", help="Model digest for deterministic autotune cache key")
     p_opt.add_argument("--gpu-arch", default="sm_90", help="GPU architecture tag for cache key")
     p_opt.add_argument("--driver-ver", default="unknown", help="NVIDIA driver version for cache key")
     p_opt.add_argument("--out", required=True, metavar="DIR", help="Output run directory for board and trajectories")
     p_opt.add_argument("--max-seconds", type=float, default=60.0, help="Autotuner wall-clock budget in seconds")
-    p_opt.add_argument("--isolation", default="subprocess_local", choices=("auto", "docker_gpu", "subprocess_local"))
-    p_opt.add_argument("--backend", default="python_array", choices=("auto", "python_array", "cuda_torch", "mlx_metal"))
+    p_opt.add_argument(
+        "--isolation",
+        default="subprocess_local",
+        choices=("auto", "docker_gpu", "docker_cpu", "subprocess_local"),
+    )
+    p_opt.add_argument(
+        "--backend",
+        default="python_array",
+        choices=("auto", "python_array", "cuda_torch", "mlx_metal", "cpu_c11"),
+    )
+    p_opt.add_argument(
+        "--tokenizer",
+        default=None,
+        metavar="PATH",
+        help="Tokenizer path or model directory (required for --backend cpu_c11)",
+    )
+    p_opt.add_argument(
+        "--docker-image",
+        default="actuator-cpu-c11:latest",
+        help="Docker image for --isolation docker_cpu (default: actuator-cpu-c11:latest)",
+    )
     p_opt.add_argument("--negative-control", action="store_true", help="Run broken negative-control witness first")
     p_opt.add_argument(
         "--roofline",
@@ -310,15 +340,86 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_bench(args: argparse.Namespace) -> int:
-    from actuator.probes.envs.kernel_bench import KernelBenchEnvironment
+def _validate_backend_isolation(resolved_backend: str, isolation: str) -> None:
+    """Reject incompatible (backend, isolation) pairs loudly BEFORE dispatch."""
+    norm_iso = str(isolation or "auto").strip().lower()
+    if norm_iso == "docker_cpu" and resolved_backend != "cpu_c11":
+        raise ActuatorRefusal(
+            f"`--isolation docker_cpu` is only supported with `--backend cpu_c11` "
+            f"(got `--backend {resolved_backend}`).",
+            code="incompatible",
+            facts={"backend": resolved_backend, "isolation": norm_iso},
+        )
+    if norm_iso in ("docker_gpu", "docker") and resolved_backend == "cpu_c11":
+        raise ActuatorRefusal(
+            "`--isolation docker_gpu` is incompatible with `--backend cpu_c11`; "
+            "use `--isolation docker_cpu`.",
+            code="incompatible",
+            facts={"backend": resolved_backend, "isolation": norm_iso},
+        )
 
+
+def _cmd_bench(args: argparse.Namespace) -> int:
     resolved_backend = resolve_kernel_backend(getattr(args, "backend", "python_array"))
+    _validate_backend_isolation(resolved_backend, getattr(args, "isolation", "subprocess_local"))
     families = (
         [f.strip() for f in args.families.split(",") if f.strip()]
         if args.families
         else None
     )
+    if resolved_backend == "cpu_c11":
+        from actuator.probes.envs.tokenizer_bench import TokenizerBenchEnvironment
+
+        try:
+            tok_env = TokenizerBenchEnvironment(
+                families=families,
+                tokenizer_or_path=getattr(args, "tokenizer", None),
+                isolation=args.isolation,
+                docker_image=str(getattr(args, "docker_image", "actuator-cpu-c11:latest")),
+            )
+        except ValueError as exc:
+            raise ActuatorRefusal(str(exc)) from exc
+
+        if args.list_tasks or not args.candidates_dir:
+            payload = {
+                "environment": f"env:{tok_env.name}",
+                "backend": resolved_backend,
+                "num_families": len({s.op_family for s in tok_env.catalog}),
+                "num_tasks": len(tok_env.catalog),
+                "tasks": [s.as_dict() for s in tok_env.catalog],
+            }
+            _emit_json(payload, args.out)
+            return 0
+
+        cand_dir = Path(args.candidates_dir).expanduser()
+        if not cand_dir.is_dir():
+            raise ActuatorRefusal(f"Candidates directory does not exist: {cand_dir}")
+
+        grades = []
+        for task in tok_env.tasks():
+            spec_id = task.task_id
+            fam = str(task.metadata.get("op_family") or "")
+            cand_file = cand_dir / f"{spec_id}.c"
+            if not cand_file.is_file():
+                cand_file = cand_dir / f"{fam}.c"
+            if not cand_file.is_file():
+                continue
+            src = cand_file.read_text(encoding="utf-8")
+            grades.append(
+                tok_env.grade(
+                    f"```c\n{src}\n```",
+                    task,
+                    quick=bool(args.quick),
+                )
+            )
+        summary = tok_env.summarize_results(grades)
+        summary["backend"] = resolved_backend
+        summary["grades"] = [g.as_dict() for g in grades]
+        _emit_json(summary, args.out)
+        return 0
+
+    from actuator.probes.envs.kernel_bench import KernelBenchEnvironment
+
     try:
         env = KernelBenchEnvironment(
             families=families,
@@ -390,7 +491,89 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_optimize_cpu_c11(args: argparse.Namespace) -> int:
+    from actuator.kernels.cpu_c11 import (
+        FIRST_PARTY_ATOK_REFERENCE_PATH,
+        first_party_atok_reference_sha256,
+        verify_cpu_c11_candidate,
+        verify_cpu_c11_negative_controls,
+        verify_first_party_atok_reference,
+    )
+
+    tok_target = getattr(args, "tokenizer", None)
+    if not tok_target:
+        raise ActuatorRefusal(
+            "`actuator kernel-opt optimize --backend cpu_c11` requires `--tokenizer PATH`.",
+            code="setting_unknown",
+        )
+
+    raw_cand = str(args.candidate or "").strip()
+    if raw_cand in ("builtin", "first_party", "atok_reference"):
+        cand_path = FIRST_PARTY_ATOK_REFERENCE_PATH
+        candidate_source = cand_path.read_text(encoding="utf-8")
+        is_first_party = True
+    else:
+        cand_path = Path(raw_cand).expanduser()
+        if not cand_path.is_file():
+            raise ActuatorRefusal(f"Candidate C11 file does not exist: {cand_path}")
+        candidate_source = cand_path.read_text(encoding="utf-8")
+        import hashlib
+
+        is_first_party = (
+            hashlib.sha256(candidate_source.encode("utf-8")).hexdigest()
+            == first_party_atok_reference_sha256()
+        )
+
+    if args.negative_control:
+        neg_report = verify_cpu_c11_negative_controls(tok_target)
+        if not neg_report["all_passed"]:
+            raise ActuatorRefusal("cpu_c11 negative-control suite failed to reject a broken/unsafe witness.")
+
+    run_dir = Path(args.out).expanduser()
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    if is_first_party and args.isolation != "docker_cpu":
+        receipt = verify_first_party_atok_reference(
+            tokenizer_or_path=tok_target,
+            source_path=cand_path,
+            op_family=str(args.op_family),
+        )
+    else:
+        receipt = verify_cpu_c11_candidate(
+            candidate_source=candidate_source,
+            tokenizer_or_path=tok_target,
+            op_family=str(args.op_family),
+            isolation=str(args.isolation),
+            docker_image=str(getattr(args, "docker_image", "actuator-cpu-c11:latest")),
+        )
+
+    # Archive untrusted C strictly as a plain-text report artifact (never exported to host serving-kit).
+    reports_dir = run_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    (reports_dir / f"{args.op_family}_candidate.c.txt").write_text(candidate_source, encoding="utf-8")
+
+    result_doc: dict[str, Any] = {
+        "model_id": str(args.model_sha),
+        "backend": "cpu_c11",
+        "op_family": str(args.op_family),
+        "isolation": receipt.isolation_mode,
+        "first_party_reference": is_first_party,
+        "verification_receipts": [receipt.as_dict()],
+    }
+    (run_dir / "kernel_opt_result.json").write_text(
+        json.dumps(result_doc, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    _emit_json(result_doc, None)
+    return 0 if (receipt.correct and receipt.status == "PASS") else 2
+
+
 def _cmd_optimize(args: argparse.Namespace) -> int:
+    resolved_backend = resolve_kernel_backend(getattr(args, "backend", "python_array"))
+    _validate_backend_isolation(resolved_backend, getattr(args, "isolation", "subprocess_local"))
+    if resolved_backend == "cpu_c11":
+        return _cmd_optimize_cpu_c11(args)
+
     from actuator.probes.envs.kernel_bench import (
         build_family_case_specs,
         build_kernel_bench_catalog,
@@ -398,8 +581,6 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         reference_python_source,
         reference_torch_source,
     )
-
-    resolved_backend = resolve_kernel_backend(getattr(args, "backend", "python_array"))
     raw_cand = str(args.candidate or "").strip()
     if raw_cand == "builtin" or raw_cand.startswith("builtin:"):
         builtin_fam = raw_cand.split(":", 1)[1].strip() if ":" in raw_cand else ""

@@ -1063,23 +1063,41 @@ def _resolve_trim_keep_ids(
     gguf_path: Path,
     trim_spec: str | int,
     texts: Sequence[str],
+    *,
+    tools_dir: str | Path | None = None,
 ) -> list[int]:
-    """Compute Rule-P merge-closed keep IDs for ``trim_spec`` (``'auto'`` or integer K)."""
+    """Compute merge/atom-closed keep IDs for ``trim_spec`` (``'auto'`` or integer K).
+
+    Uses ``llama-tokenize`` as the primary counter across all supported GGUF tokenizer
+    families (``gpt2``/``bpe``/``gemma4``, ``llama``, ``t5``), falling back to the
+    pure-Python BPE counter only for ``gpt2``/``bpe`` when ``llama-tokenize`` is absent.
+    """
     from actuator.compress import vocab_trim
 
     tok = vocab_trim.read_gguf_tokenizer(gguf_path)
+    vocab_trim.tokenizer_family(tok, gguf_path)
     orig_vocab = len(tok.tokens)
-    counts = vocab_trim.count_tokens_from_texts(gguf_path, texts)
+    model_low = tok.model.strip().lower()
+    try:
+        counts = vocab_trim.count_tokens_llama_tokenize(gguf_path, texts, tools_dir=tools_dir)
+    except ActuatorRefusal as exc:
+        if (
+            (exc.code == "incompatible_block" and model_low in ("gpt2", "bpe"))
+            or vocab_trim.is_unsupported_bpe_llama_tokenize_failure(tok, exc)
+        ):
+            counts = vocab_trim.count_tokens_from_texts(gguf_path, texts)
+        else:
+            raise
     if trim_spec == "auto":
         target = min(orig_vocab, max(len(counts) * 2, min(orig_vocab, 32768)))
         try:
-            return vocab_trim.rule_p_keep_set(gguf_path, counts, target)
+            return vocab_trim.rule_keep_set(gguf_path, counts, target)
         except ActuatorRefusal as exc:
             mandatory = (exc.facts or {}).get("mandatory_size")
             if isinstance(mandatory, int) and mandatory > target:
-                return vocab_trim.rule_p_keep_set(gguf_path, counts, min(orig_vocab, mandatory))
+                return vocab_trim.rule_keep_set(gguf_path, counts, min(orig_vocab, mandatory))
             raise
-    return vocab_trim.rule_p_keep_set(gguf_path, counts, int(trim_spec))
+    return vocab_trim.rule_keep_set(gguf_path, counts, int(trim_spec))
 
 
 def _validate_gguf_compress_compat(
@@ -1190,7 +1208,7 @@ def _validate_gguf_compress_compat(
     if trim_vocab is not None:
         if bool(traits.get("has_hashed_ple")):
             raise ActuatorRefusal(
-                "Rule-P BPE vocabulary trimming is incompatible with hashed n-gram per-layer "
+                "GGUF vocabulary trimming is incompatible with hashed n-gram per-layer "
                 "embedding architectures. Nothing was written.",
                 code="incompatible_block",
             )
@@ -1547,7 +1565,12 @@ def execute_compress(args: Any) -> dict[str, Any]:
         texts = _read_corpus_texts(data_path)
         keep_ids = _resolve_trim_keep_ids(current_gguf, trim_vocab, texts)
         dst_gguf = final_gguf_path
-        res = vocab_trim.trim_gguf_vocab(current_gguf, dst_gguf, keep_ids)
+        res = vocab_trim.trim_gguf_vocab(
+            current_gguf,
+            dst_gguf,
+            keep_ids,
+            calibration_texts=texts,
+        )
         current_gguf = res.dst_gguf
         steps_done.append(
             {
@@ -1559,6 +1582,8 @@ def execute_compress(args: Any) -> dict[str, Any]:
                 "merges_after": res.merges_after,
                 "src_bytes": res.src_bytes,
                 "dst_bytes": res.dst_bytes,
+                "parity_gate": res.parity_gate,
+                "tokenizer_family": res.tokenizer_family,
                 "byte_exact_kept_weights": True,
                 "drops_unused_vocab": True,
                 "off_domain_note": (

@@ -578,6 +578,59 @@ def _behavioral_blocks_export(behavioral_audit: Mapping[str, Any] | None) -> boo
     return False
 
 
+def _vocab_adapt_receipt_fields(
+    *,
+    vocab_adapt: Mapping[str, Any] | None,
+    training: Mapping[str, Any] | None,
+    heldout: Mapping[str, Any] | None,
+    bpb_value: Any,
+    gate: Any,
+) -> dict[str, Any]:
+    """Seal ``vocab_adapt``, ``primary_metric``, and ``truncated_rows_excluded_from_bpb`` when vocab changed."""
+    resolved_va: dict[str, Any] | None = None
+    if isinstance(vocab_adapt, Mapping):
+        resolved_va = dict(vocab_adapt)
+    elif isinstance(training, Mapping) and isinstance(training.get("vocab_adapt"), Mapping):
+        resolved_va = dict(training["vocab_adapt"])
+
+    gate_checks = getattr(gate, "checks", ()) or ()
+    gate_primary_bpb = False
+    gate_trunc: int | None = None
+    for chk in gate_checks:
+        stats = getattr(chk, "statistics", None)
+        if isinstance(stats, Mapping):
+            if stats.get("primary_metric") == "bits_per_byte":
+                gate_primary_bpb = True
+            if "truncated_rows_excluded_from_bpb" in stats and gate_trunc is None:
+                gate_trunc = int(stats["truncated_rows_excluded_from_bpb"])
+
+    heldout_bpb = isinstance(heldout, Mapping) and (
+        heldout.get("primary_metric") == "bits_per_byte"
+        or heldout.get("metric") == "bits_per_byte"
+    )
+    bpb_primary = isinstance(bpb_value, Mapping) and bpb_value.get("primary_metric") == "bits_per_byte"
+    vocab_changed = bool(resolved_va is not None or heldout_bpb or bpb_primary or gate_primary_bpb)
+
+    trunc_excluded: int | None = None
+    if isinstance(heldout, Mapping) and "truncated_rows_excluded_from_bpb" in heldout:
+        trunc_excluded = int(heldout["truncated_rows_excluded_from_bpb"])
+    elif isinstance(bpb_value, Mapping) and "truncated_rows_excluded_from_bpb" in bpb_value:
+        trunc_excluded = int(bpb_value["truncated_rows_excluded_from_bpb"])
+    elif gate_trunc is not None:
+        trunc_excluded = gate_trunc
+    elif vocab_changed:
+        trunc_excluded = 0
+
+    sealed: dict[str, Any] = {}
+    if resolved_va is not None:
+        sealed["vocab_adapt"] = resolved_va
+    if vocab_changed:
+        sealed["primary_metric"] = "bits_per_byte"
+    if trunc_excluded is not None:
+        sealed["truncated_rows_excluded_from_bpb"] = trunc_excluded
+    return sealed
+
+
 def build_receipt(
     *,
     compiled: Any = None,
@@ -618,6 +671,7 @@ def build_receipt(
     acl_scope: str | None = None,
     artifact_kind: str | None = None,
     trained_reasoning: Mapping[str, Any] | None = None,
+    vocab_adapt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the receipt document. Pure; writes nothing.
 
@@ -671,6 +725,13 @@ def build_receipt(
     bpb_value = _normalize_bits_per_byte(bits_per_byte)
     audit_value = _normalize_integrity_audit(integrity_audit)
     reasoning_block = _trained_reasoning_of(resolved_recipe, trained_reasoning)
+    va_fields = _vocab_adapt_receipt_fields(
+        vocab_adapt=vocab_adapt,
+        training=training,
+        heldout=heldout,
+        bpb_value=bpb_value,
+        gate=gate,
+    )
     return {
         "schema": RECEIPT_SCHEMA,
         "provenance": {
@@ -751,6 +812,7 @@ def build_receipt(
         **({"export_precision": export_precision} if export_precision is not None else {}),
         **({"judged_model_note": judged_model_note} if judged_model_note is not None else {}),
         **({"bits_per_byte": bpb_value} if bpb_value is not None else {}),
+        **va_fields,
         **({"integrity_audit": audit_value} if audit_value is not None else {}),
         **({"pre_flight": dict(pre_flight)} if pre_flight else {}),
         **(
@@ -911,6 +973,7 @@ def build_judgement(
     surgery: Mapping[str, Any] | None = None,
     bits_per_byte: float | Mapping[str, Any] | None = None,
     integrity_audit: Mapping[str, Any] | None = None,
+    vocab_adapt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The receipt of ``actuator eval MODEL --against ORIGINAL`` (``eval.judge.judge_model``):
     a finished model judged against the model it came from, by the gate a run's trained model
@@ -925,6 +988,13 @@ def build_judgement(
     _require_certified_evidence(gate, evidence, _OMITTED_CONTROL_EVIDENCE_REQUIREMENTS)
     bpb_value = _normalize_bits_per_byte(bits_per_byte)
     audit_value = _normalize_integrity_audit(integrity_audit)
+    va_fields = _vocab_adapt_receipt_fields(
+        vocab_adapt=vocab_adapt,
+        training=None,
+        heldout=heldout,
+        bpb_value=bpb_value,
+        gate=gate,
+    )
     config = {"judge": {"model": model, "against": against, "evals": list(evals), "data": data}}
     surgery_block: dict[str, Any] | None = None
     heal_block: dict[str, Any] | None = None
@@ -994,6 +1064,7 @@ def build_judgement(
         **({"redteam": dict(redteam)} if redteam is not None else {}),
         **({"surgery": surgery_block} if surgery_block is not None else {}),
         **({"bits_per_byte": bpb_value} if bpb_value is not None else {}),
+        **va_fields,
         **({"integrity_audit": audit_value} if audit_value is not None else {}),
         "traded": {
             "measured": False,
@@ -1389,6 +1460,7 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
 
     out.extend(_heldout_block(document))
     out.extend(_bits_per_byte_block(document))
+    out.extend(_vocab_adapt_block(document))
     out.extend(_pipeline_steps_block(document))
     out.extend(_harness_verdict_block(document))
     out.extend(_trained_reasoning_block(document))
@@ -1575,6 +1647,7 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
 
 _HELDOUT_MEASURES = {
     "nll": "mean loss per answer token (lower is better)",
+    "bits_per_byte": "bits per UTF-8 byte on unseen answers (lower is better; tokenizer-invariant)",
     "margin": "chosen minus rejected log-likelihood (higher is better)",
     "reward": "the recipe's reward on a greedy answer, or its mean over sampled answers "
     "(higher is better)",
@@ -1703,6 +1776,30 @@ def _bits_per_byte_block(document: Mapping[str, Any]) -> list[str]:
             for k, v in sorted(block.items())
         )
         out.append(_row("  bits per byte", pairs))
+    trunc_excl = document.get("truncated_rows_excluded_from_bpb")
+    if isinstance(trunc_excl, int) and trunc_excl > 0:
+        out.append(_row("  truncated excluded", f"{trunc_excl} row(s) excluded from paired BPB"))
+    return out
+
+
+def _vocab_adapt_block(document: Mapping[str, Any]) -> list[str]:
+    va = document.get("vocab_adapt")
+    if not isinstance(va, Mapping) or not va:
+        return []
+    out = ["\n  VOCABULARY ADAPTATION"]
+    orig_v = va.get("original_vocab_size")
+    adapt_v = va.get("adapted_vocab_size")
+    added = va.get("added_count")
+    if orig_v is not None and adapt_v is not None:
+        out.append(_row("  vocabulary", f"{orig_v} -> {adapt_v} (+{added or 0} tokens)"))
+    saved = va.get("tokens_saved_pct")
+    if isinstance(saved, (int, float)):
+        out.append(_row("  tokens saved", f"{float(saved):.2f}%"))
+    init_m = va.get("init_method")
+    if init_m:
+        out.append(_row("  embedding init", str(init_m)))
+    if document.get("primary_metric"):
+        out.append(_row("  primary metric", str(document["primary_metric"])))
     return out
 
 

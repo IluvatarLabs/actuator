@@ -10,7 +10,7 @@ Actuator University brings together practical, outcome-driven workflows across f
 
 | Track | Focus | Guides | Start Here |
 | --- | --- | --- | --- |
-| **[General Post-Training & Data Curation](general/index.md)** | Turn private documents, PDFs, production traces, agent logs, human edits, system prompts, and OpenAI JSONL exports into verified models — plus failure-mode reliability, on-policy distillation (`SDFT`/`SDPO`/`MOPD`), visual Lego pipelines, and Tri-Axis RSI / `kernel-opt` | 15 guides | [Your Documents to a Private Expert](general/g1-documents-to-private-expert.md) |
+| **[General Post-Training & Data Curation](general/index.md)** | Turn private documents, PDFs, production traces, agent logs, human edits, system prompts, and OpenAI JSONL exports into verified models — plus failure-mode reliability, on-policy distillation (`SDFT`/`SDPO`/`MOPD`), visual Lego pipelines, Tri-Axis RSI / `kernel-opt`, and local multi-agent swarms | 16 guides | [Your Documents to a Private Expert](general/g1-documents-to-private-expert.md) |
 | **[Scientific AI & Life Sciences](life-sciences/index.md)** | Grounded lab protocol assistants, PubMed citation RL (`env:sci-provenance`), statistical code RL (`env:sci-code`), RDKit chemistry (`env:sci-chem`), biomedical calibration (`--eval epistemic`), pathology/lab imaging & schemes, assay variant ranking, and the 8-Point Scientific Rigor Checklist | 8 guides | [Lab Protocols & SOPs to a Private Assistant](life-sciences/l1-lab-protocols-assistant.md) |
 | **[Safety, Values & Preference](safety-and-preference/index.md)** | Arete-style values alignment, fine-tune safety drift (`--preserve-safety`), surgical refusal control (`--mode overrefusal` / `--mode topic`), company policy alignment, RL reward-hacking prevention (GRAFT), and preference methods (`DPO`, `KTO`, `ORPO`, `SimPO`) | 8 guides | [Values & Arete Spotlight](safety-and-preference/s1-values-arete.md) |
 | **[Shrink & Certify (Modular Compression)](compression/index.md)** | Dynamic GGUF tool-calling preservation, Apple Silicon MLX `mixed_4_6` DWQ & wired-memory diagnostics, REAP MoE pruning + EoRA recovery, Blackwell `NVFP4`/FP8, and 8–16 GB Packed-GGUF LoRA 3-tier streaming for 35B–244B models | 4 guides | [Shrink Without Breaking Tool Calling](compression/c1-dynamic-gguf-tool-calling.md) |
@@ -23,7 +23,7 @@ Actuator University brings together practical, outcome-driven workflows across f
 Every tutorial in Actuator University follows the same transparent structure rather than hiding training behind opaque abstractions:
 
 1. **Prepare & inspect data honestly.** Validate schemas and token masks (`actuator data validate --model`), scan for personal data and secrets, deduplicate near-copies, check document grounding coverage, and keep held-out evaluation splits strictly separated from training rows.
-2. **Compose transformations cleanly.** Run a single stage (`actuator train`), fetch a starter YAML from the 97-recipe catalog across 12 categories (`actuator recipes fetch`), or chain stages into a linear `PipelineRecipe` (`stages:`) or multi-step DAG (`steps:`) checked up front by `actuator validate` before any weights download.
+2. **Compose transformations cleanly.** Run a single stage (`actuator train`), fetch a starter YAML from the 104-recipe catalog across 12 categories (`actuator recipes fetch`), or chain stages into a linear `PipelineRecipe` (`stages:`) or multi-step DAG (`steps:`) checked up front by `actuator validate` before any weights download.
 3. **Prove improvement on unseen examples.** Every guide ends in Actuator's **Before/After Verdict** (`actuator explain --plain` / `--json`) with paired statistics, `format-invariants`, optional `--canary` / `--canary science` / `--eval epistemic` / `--eval safety`, and clear separation between task performance and behavioral targets.
 4. **Ship anywhere.** Export verified checkpoints to Dynamic GGUF / Ollama (`--gguf`), Apple Silicon MLX (`--mlx`), vLLM (`--vllm`), or merged Hugging Face weights (`--merged`).
 
@@ -73,9 +73,9 @@ Ready-to-run, permissively licensed slices formatted for Actuator with disjoint 
 
 ## Quick Links
 
-- **[General Post-Training & Data Curation Track](general/index.md)** — 15 practical guides from PDFs, traces, and failure-mode reliability to on-policy distillation, visual pipelines, and Tri-Axis RSI
+- **[General Post-Training & Data Curation Track](general/index.md)** — 16 practical guides from PDFs, traces, and failure-mode reliability to on-policy distillation, visual pipelines, Tri-Axis RSI, and local swarms
 - **[Scientific AI & Life Sciences Track](life-sciences/index.md)** — 8 domain guides + 8-Point Scientific Rigor Checklist powered by `env:sci-*`, `--eval epistemic`, and assay variant ranking
 - **[Safety, Values & Preference Track](safety-and-preference/index.md)** — 8 alignment, values, refusal control, and preference guides
 - **[Shrink & Certify (Compression) Track](compression/index.md)** — 4 guides covering Dynamic GGUF, Apple Silicon MLX DWQ, MoE prune + EoRA recovery, and 8–16 GB Packed-GGUF LoRA streaming
 - **[Model Showcases](showcases/index.md)** — reproducible open-weight release recipes & Verdicts
-- **[97 Production YAML Recipes](../../recipes/catalog/README.md)** · **[Free Colab Notebooks](../../notebooks/README.md)** · **[Reference Hub](../usage.md)**
+- **[104 Production YAML Recipes](../../recipes/catalog/README.md)** · **[Free Colab Notebooks](../../notebooks/README.md)** · **[Reference Hub](../usage.md)**

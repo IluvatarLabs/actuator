@@ -1,0 +1,64 @@
+# Domain Vocabulary Adaptation SFT (Qwen3-0.6B 1-GPU 16-Bit LoRA + Additive BPE Expansion)
+# Mines up to 64 reachable additive BPE domain merges from the training corpus while
+# preserving all original base token IDs, initializes new input/output embedding rows
+# with AdaptiVocab exponentially-weighted sub-token init, trains embeddings via LoRA
+# modules_to_save, measures untouched-base baseline before resizing, evaluates via
+# truncation-clean per-row raw-UTF8-byte bits per byte (BPB), and exports a standalone
+# merged 16-bit Hugging Face model + adapted tokenizer.
+#
+# Run:
+#   actuator run recipes/catalog/sft/domain-vocab-adapt-sft.yaml
+
+run:
+  id: domain-vocab-adapt-sft
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+vocab_adapt:
+  expand_from_data: training_data
+  expand_k: 64
+  min_frequency: 3
+  init_method: exp_subtoken
+  embedding_training: modules_to_save
+
+transform:
+  kind: sft
+  dataset: HuggingFaceH4/no_robots
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 2e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: adamw_torch_fused
+  gradient_checkpointing: true
+  use_liger_kernel: false
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 6
+  strict_gate: false
+
+export_mode: merged
+
+export:
+  format: merged
+
+report: runs/domain-vocab-adapt-sft/

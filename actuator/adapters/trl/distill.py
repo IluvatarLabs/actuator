@@ -878,6 +878,15 @@ def build_on_policy_distill_trainer(
         init_dir, uni_mopd_meta = prepare_uni_mopd_init_adapter(recipe, output_dir)
         model = load_uni_mopd_student_model(model, init_dir)
         peft_config = None
+        from actuator.adapters.trl.vllm_shared import (
+            check_shared_vllm_alias,
+            get_shared_vllm_handle,
+            validate_shared_vllm_peft_model,
+        )
+
+        if get_shared_vllm_handle(model) is not None:
+            check_shared_vllm_alias(model)
+            validate_shared_vllm_peft_model(model)
 
     arguments: dict[str, Any] = {
         **common,
@@ -1380,6 +1389,15 @@ def build_mopd_trainer(
         init_dir, uni_mopd_meta = prepare_uni_mopd_init_adapter(recipe, output_dir)
         model = load_uni_mopd_student_model(model, init_dir)
         peft_config = None
+        from actuator.adapters.trl.vllm_shared import (
+            check_shared_vllm_alias,
+            get_shared_vllm_handle,
+            validate_shared_vllm_peft_model,
+        )
+
+        if get_shared_vllm_handle(model) is not None:
+            check_shared_vllm_alias(model)
+            validate_shared_vllm_peft_model(model)
 
     allowed_fields = {f.name for f in dataclasses.fields(AsyncDistillationConfig)}
     filtered_common = {k: v for k, v in common.items() if k in allowed_fields}

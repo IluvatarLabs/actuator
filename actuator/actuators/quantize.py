@@ -1848,23 +1848,41 @@ def _resolve_trim_keep_ids(
     gguf_path: Path,
     trim_spec: str | int,
     texts: Sequence[str],
+    *,
+    tools_dir: str | Path | None = None,
 ) -> list[int]:
-    """Compute Rule-P merge-closed keep IDs for ``trim_spec`` (``'auto'`` or integer K)."""
+    """Compute merge/atom-closed keep IDs for ``trim_spec`` (``'auto'`` or integer K).
+
+    Uses ``llama-tokenize`` as the primary counter across all supported GGUF tokenizer
+    families (``gpt2``/``bpe``/``gemma4``, ``llama``, ``t5``), falling back to the
+    pure-Python BPE counter only for ``gpt2``/``bpe`` when ``llama-tokenize`` is absent.
+    """
     from actuator.compress import vocab_trim
 
     tok = vocab_trim.read_gguf_tokenizer(gguf_path)
+    vocab_trim.tokenizer_family(tok, gguf_path)
     orig_vocab = len(tok.tokens)
-    counts = vocab_trim.count_tokens_from_texts(gguf_path, texts)
+    model_low = tok.model.strip().lower()
+    try:
+        counts = vocab_trim.count_tokens_llama_tokenize(gguf_path, texts, tools_dir=tools_dir)
+    except ActuatorRefusal as exc:
+        if (
+            (exc.code == "incompatible_block" and model_low in ("gpt2", "bpe"))
+            or vocab_trim.is_unsupported_bpe_llama_tokenize_failure(tok, exc)
+        ):
+            counts = vocab_trim.count_tokens_from_texts(gguf_path, texts)
+        else:
+            raise
     if trim_spec == "auto":
         target = min(orig_vocab, max(len(counts) * 2, min(orig_vocab, 32768)))
         try:
-            return vocab_trim.rule_p_keep_set(gguf_path, counts, target)
+            return vocab_trim.rule_keep_set(gguf_path, counts, target)
         except ActuatorRefusal as exc:
             mandatory = (exc.facts or {}).get("mandatory_size")
             if isinstance(mandatory, int) and mandatory > target:
-                return vocab_trim.rule_p_keep_set(gguf_path, counts, min(orig_vocab, mandatory))
+                return vocab_trim.rule_keep_set(gguf_path, counts, min(orig_vocab, mandatory))
             raise
-    return vocab_trim.rule_p_keep_set(gguf_path, counts, int(trim_spec))
+    return vocab_trim.rule_keep_set(gguf_path, counts, int(trim_spec))
 
 
 def _probe_group_map(inventory: Any, *, max_depth_bands: int = 4) -> dict[str, list[str]]:
@@ -2713,6 +2731,9 @@ def gguf(
         log.write_text("", encoding="utf-8")  # this export's output alone
     one = dynamic_mode or loaded_mask is not None or len(types) == 1
     written: list[tuple[str, ExportArtifact, Path]] = []
+    trim_keep_ids: list[int] | None = None
+    trim_texts: list[str] | None = None
+    trim_result: Any | None = None
 
     def publish(
         kind: str,
@@ -2733,6 +2754,38 @@ def gguf(
         lines = f"FROM ./{name}\n" + (f'SYSTEM """{system}"""\n' if system else "")
         modelfile.write_text(lines, encoding="utf-8")
         written.append((kind, artifact, modelfile))
+        if (
+            parsed_trim is not None
+            and trim_result is not None
+            and trim_keep_ids is not None
+        ):
+            orig_v_meta = int(trim_result.original_vocab_size)
+            new_v_meta = int(trim_result.new_vocab_size)
+            dropped_meta = orig_v_meta - new_v_meta
+            meta_doc = {
+                "spec": parsed_trim,
+                "original_vocab_size": orig_v_meta,
+                "trimmed_vocab_size": new_v_meta,
+                "tokens_dropped": dropped_meta,
+                "tokens_dropped_fraction": round(dropped_meta / max(orig_v_meta, 1), 6),
+                "merges_before": int(trim_result.merges_before),
+                "merges_after": int(trim_result.merges_after),
+                "tensors_trimmed": list(trim_result.tensors_trimmed),
+                "parity_gate": trim_result.parity_gate,
+                "tokenizer_family": trim_result.tokenizer_family,
+                "kept_token_ids": [int(i) for i in trim_keep_ids],
+            }
+            meta_dir = Path(artifact.path).parent
+            meta_target = meta_dir / "vocab_trim_meta.json"
+            meta_tmp = meta_dir / f".vocab_trim_meta.{os.getpid()}.tmp"
+            try:
+                meta_tmp.write_text(
+                    json.dumps(meta_doc, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(meta_tmp, meta_target)
+            finally:
+                meta_tmp.unlink(missing_ok=True)
 
     def convert(path: Path, outtype: str) -> None:
         say(f"  converting {model} to GGUF ({converter_name})", "Converting your model to GGUF ...")
@@ -2898,8 +2951,6 @@ def gguf(
             allocation_dict: dict[str, Any] | None = None
             mask_to_save: Any | None = None
             resolved_cpu_moe: int | None = cpu_moe if isinstance(cpu_moe, int) else None
-            trim_keep_ids: list[int] | None = None
-            trim_result: Any | None = None
 
             def _run_quantize_with_optional_trim(
                 kind: str,
@@ -2910,7 +2961,7 @@ def gguf(
                 say_named: str | None = None,
                 say_plain: str | None = None,
             ) -> None:
-                nonlocal trim_keep_ids, trim_result
+                nonlocal trim_keep_ids, trim_texts, trim_result
                 dst_abs = Path(dst).absolute()
                 if parsed_trim is None:
                     if prebuilt is not None and prebuilt.is_file():
@@ -2967,8 +3018,19 @@ def gguf(
                             calibration_mode=cal_norm,
                             calibration_mix=float(calibration_mix),
                         )
-                        trim_keep_ids = _resolve_trim_keep_ids(pre_trim, parsed_trim, trim_texts)
-                    res = vocab_trim.trim_gguf_vocab(pre_trim, dst_abs, trim_keep_ids)
+                        trim_keep_ids = _resolve_trim_keep_ids(
+                            pre_trim,
+                            parsed_trim,
+                            trim_texts,
+                            tools_dir=tools,
+                        )
+                    res = vocab_trim.trim_gguf_vocab(
+                        pre_trim,
+                        dst_abs,
+                        trim_keep_ids,
+                        calibration_texts=trim_texts,
+                        tools_dir=tools,
+                    )
                     if trim_result is None:
                         dropped = res.original_vocab_size - res.new_vocab_size
                         dropped_pct = (
@@ -3319,7 +3381,11 @@ def gguf(
 
                     trimmed_base = staging / "16-bit-trimmed.gguf"
                     base_trim_res = vocab_trim.trim_gguf_vocab(
-                        judge_source, trimmed_base, trim_keep_ids
+                        judge_source,
+                        trimmed_base,
+                        trim_keep_ids,
+                        calibration_texts=trim_texts,
+                        tools_dir=tools,
                     )
                     judge_base = trimmed_base
                     summary_res = trim_result if trim_result is not None else base_trim_res
@@ -3335,6 +3401,8 @@ def gguf(
                         "merges_before": int(summary_res.merges_before),
                         "merges_after": int(summary_res.merges_after),
                         "tensors_trimmed": list(summary_res.tensors_trimmed),
+                        "parity_gate": summary_res.parity_gate,
+                        "tokenizer_family": summary_res.tokenizer_family,
                     }
 
                 rows_named, rows_plain = (

@@ -2276,16 +2276,30 @@ def parse_llama_server_completion_logprobs(
 def _tokenize_ids(
     tokenizer_bin: Path, model: Path, corpus: Path, log: Path | None, cwd: Path
 ) -> list[int] | None:
-    """Tokenize ``corpus`` with ``llama-tokenize --ids --no-bos`` and return token IDs."""
+    """Tokenize ``corpus`` with ``llama-tokenize --ids --no-bos [--no-escape]`` and return IDs."""
     import shlex
+    from actuator.compress import vocab_trim
 
-    cmd = [str(tokenizer_bin), "-m", str(model), "-f", str(corpus), "--ids", "--no-bos"]
-    done = subprocess.run(
-        cmd, capture_output=True, text=True, errors="replace", check=False, cwd=cwd
-    )
-    if log is not None:
-        with log.open("a", encoding="utf-8") as stream:
-            stream.write(f"$ {shlex.join(cmd)}\n{done.stderr}")
+    use_no_escape = vocab_trim._supports_no_escape_flag(tokenizer_bin)
+
+    def _run_tok(with_no_escape: bool) -> subprocess.CompletedProcess[str]:
+        cmd = [str(tokenizer_bin), "-m", str(model), "-f", str(corpus), "--ids", "--no-bos"]
+        if with_no_escape:
+            cmd.append("--no-escape")
+        done_proc = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace", check=False, cwd=cwd
+        )
+        if log is not None:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"$ {shlex.join(cmd)}\n{done_proc.stderr}")
+        return done_proc
+
+    done = _run_tok(use_no_escape)
+    if done.returncode != 0 and use_no_escape:
+        err_low = (done.stderr or "").lower()
+        if "--no-escape" in err_low and ("invalid" in err_low or "unknown" in err_low):
+            vocab_trim._LLAMA_TOKENIZE_NO_ESCAPE_SUPPORT[str(tokenizer_bin)] = False
+            done = _run_tok(False)
     if done.returncode != 0:
         return None
     raw = done.stdout.strip()
@@ -2332,16 +2346,27 @@ def _vocab_trim_coverage(
     keep_set = {int(tid) for tid in kept_token_ids}
     exe = ".exe" if os.name == "nt" else ""
     tokenize_bin: Path | None = None
+    from actuator.compress import vocab_trim
+
+    tok_meta = vocab_trim.read_gguf_tokenizer(untrimmed_base)
+    family = vocab_trim.tokenizer_family(tok_meta, untrimmed_base)
+    model_low = tok_meta.model.strip().lower()
+
     if tools_dir is not None:
-        cand = tools_dir / "bin" / f"llama-tokenize{exe}"
-        if cand.is_file():
-            tokenize_bin = cand
+        for cand in (tools_dir / "bin" / f"llama-tokenize{exe}", tools_dir / f"llama-tokenize{exe}"):
+            if cand.is_file():
+                tokenize_bin = cand
+                break
     if tokenize_bin is None:
         from actuator.actuators._gguf_tools import locate_tools
 
         cand = (locate_tools(need_perplexity=True) / "bin" / f"llama-tokenize{exe}").absolute()
         if cand.is_file():
             tokenize_bin = cand
+    if tokenize_bin is None:
+        on_path = shutil.which(f"llama-tokenize{exe}") or shutil.which("llama-tokenize")
+        if on_path:
+            tokenize_bin = Path(on_path)
 
     if tokenize_bin is not None:
         orig_ids = _tokenize_ids(tokenize_bin, untrimmed_base, corpus, log, cwd)
@@ -2362,9 +2387,18 @@ def _vocab_trim_coverage(
                 "unseen_unique_tokens_before": len(unique_before),
                 "unseen_unique_tokens_dropped": unique_dropped,
                 "coverage_method": "llama-tokenize",
+                "tokenizer_family": family,
             }
 
-    from actuator.compress import vocab_trim
+    if model_low not in ("gpt2", "bpe"):
+        return {
+            "coverage_method": "unavailable",
+            "tokenizer_family": family,
+            "coverage_note": (
+                f"llama-tokenize is required to measure unseen token coverage for "
+                f"{tok_meta.model!r} ({family}) GGUFs."
+            ),
+        }
 
     chunks = _short_chunks(text)
     orig_counts = vocab_trim.count_tokens_from_texts(untrimmed_base, chunks)
@@ -2385,6 +2419,7 @@ def _vocab_trim_coverage(
         "unseen_unique_tokens_before": len(orig_counts),
         "unseen_unique_tokens_dropped": unique_dropped,
         "coverage_method": "vocab_trim_bpe",
+        "tokenizer_family": family,
     }
 
 
@@ -2532,6 +2567,36 @@ def judge_export(
             thinking = _rollout_thinking(model, row_objs)
             template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
 
+    ref_cal_texts: list[str] = []
+    if vocab_trim is not None and kept_token_ids is not None:
+        if text.strip():
+            ref_cal_texts = _short_chunks(text)[:64] or [text]
+        if not ref_cal_texts and active_prompts:
+            for prompt_item in active_prompts:
+                if isinstance(prompt_item, str) and prompt_item.strip():
+                    ref_cal_texts.append(prompt_item)
+                elif isinstance(prompt_item, list):
+                    joined = "\n".join(
+                        str(msg.get("content") or "")
+                        for msg in prompt_item
+                        if isinstance(msg, Mapping) and msg.get("content")
+                    ).strip()
+                    if joined:
+                        ref_cal_texts.append(joined)
+                if len(ref_cal_texts) >= 64:
+                    break
+        if not ref_cal_texts and calibration_file is not None:
+            cal_path = Path(calibration_file).expanduser()
+            if cal_path.is_file():
+                try:
+                    ref_cal_texts = _short_chunks(
+                        cal_path.read_text(encoding="utf-8", errors="replace")
+                    )[:64]
+                except OSError:
+                    pass
+        if not ref_cal_texts:
+            ref_cal_texts = ["The quick brown fox jumps over the lazy dog. 0123456789"]
+
     judged = []
     long_context_doc: dict[str, Any] | None = None
     agent_verdict_doc: dict[str, Any] | None = None
@@ -2570,7 +2635,48 @@ def judge_export(
                 started,
             )
             _strip_zero_qwen35_output_biases(base)
+            if vocab_trim is not None and kept_token_ids is not None:
+                from actuator.compress import vocab_trim as _vt_mod
+
+                untrimmed_base = base
+                trimmed_ref = Path(work) / "16-bit-trimmed.gguf"
+                _vt_mod.trim_gguf_vocab(
+                    untrimmed_base,
+                    trimmed_ref,
+                    kept_token_ids,
+                    calibration_texts=ref_cal_texts,
+                    tools_dir=tools_dir,
+                )
+                base = trimmed_ref
+                orig_v = vocab_trim.get("original_vocab_size")
+                new_v = vocab_trim.get("trimmed_vocab_size")
+                if isinstance(orig_v, int) and isinstance(new_v, int):
+                    made = (
+                        f"{base.name}, vocabulary-trimmed 16-bit GGUF "
+                        f"({new_v:,} of {orig_v:,} tokens; KLD measures quantization error "
+                        f"within the reduced vocabulary only)"
+                    )
+                else:
+                    made = (
+                        f"{base.name}, vocabulary-trimmed 16-bit GGUF "
+                        "(KLD measures quantization error within the reduced vocabulary only)"
+                    )
         elif vocab_trim is not None:
+            if kept_token_ids is not None and untrimmed_base is None:
+                from actuator.compress import vocab_trim as _vt_mod
+
+                base_tok = _vt_mod.read_gguf_tokenizer(base)
+                if len(base_tok.tokens) > len(kept_token_ids):
+                    untrimmed_base = base
+                    trimmed_ref = Path(work) / "16-bit-trimmed.gguf"
+                    _vt_mod.trim_gguf_vocab(
+                        untrimmed_base,
+                        trimmed_ref,
+                        kept_token_ids,
+                        calibration_texts=ref_cal_texts,
+                        tools_dir=tools_dir,
+                    )
+                    base = trimmed_ref
             orig_v = vocab_trim.get("original_vocab_size")
             new_v = vocab_trim.get("trimmed_vocab_size")
             base_kind = (
@@ -4952,6 +5058,9 @@ def judge_artifact(
     max_agent_tasks: int | None = None,
     vllm_base_url: str | None = None,
     adapter_path: str | Path | None = None,
+    vocab_trim: Mapping[str, Any] | None = None,
+    untrimmed_base: str | Path | None = None,
+    kept_token_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Unified cross-runtime quantized verdict across ``gguf``, ``mlx``, ``vllm``, and ``torchao``.
 
@@ -5032,6 +5141,23 @@ def judge_artifact(
         files = [q_path] if q_path.is_file() else sorted(q_path.glob("*.gguf"))
         if not files:
             raise ActuatorRefusal(f"{_NOT_COMPARED}: no .gguf files found in {q_path}.")
+        eff_vocab_trim: Mapping[str, Any] | None = vocab_trim
+        eff_kept_ids: Sequence[int] | None = kept_token_ids
+        if eff_vocab_trim is None or eff_kept_ids is None:
+            meta_dir = q_path.parent if q_path.is_file() else q_path
+            meta_file = meta_dir / "vocab_trim_meta.json"
+            if meta_file.is_file():
+                try:
+                    loaded_vt = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_vt, Mapping):
+                        if eff_vocab_trim is None:
+                            eff_vocab_trim = {
+                                k: v for k, v in loaded_vt.items() if k != "kept_token_ids"
+                            }
+                        if eff_kept_ids is None and isinstance(loaded_vt.get("kept_token_ids"), list):
+                            eff_kept_ids = [int(i) for i in loaded_vt["kept_token_ids"]]
+                except (OSError, ValueError, TypeError):
+                    pass
         base_gguf = ref_path if ref_path.is_file() and ref_path.suffix.lower() == ".gguf" else None
         ref_hf = None if base_gguf is not None else ref_path
         return judge_export(
@@ -5061,6 +5187,9 @@ def judge_artifact(
             agent_eval=agent_eval,
             agent_envs=resolved_agent_envs,
             max_agent_tasks=max_agent_tasks,
+            vocab_trim=eff_vocab_trim,
+            untrimmed_base=untrimmed_base,
+            kept_token_ids=eff_kept_ids,
         )
 
     row_objs: list[dict[str, Any]] = []

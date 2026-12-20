@@ -332,22 +332,22 @@ class PruneStage(_StrictStage):
 
 
 class KernelOptStage(_StrictStage):
-    """Custom GPU kernel profiling, roofline calibration, autotuning, and verification."""
+    """Custom GPU or CPU tokenizer kernel profiling, roofline calibration, autotuning, and verification."""
 
     kind: Literal["kernel_opt"] = "kernel_opt"
     target_families: tuple[str, ...] = ()
     roofline: dict[str, Any] = Field(default_factory=dict)
     proxy_log: str | None = None
     candidate: str | None = None
-    backend: Literal["auto", "cuda_torch", "mlx_metal", "python_array"] = "auto"
+    backend: Literal["auto", "cuda_torch", "mlx_metal", "python_array", "cpu_c11"] = "auto"
 
 
 class ExportStage(_StrictStage):
-    """Write a deployable runtime artifact for GGUF, vLLM, MLX, TorchAO, or kernel serving-kit."""
+    """Write a deployable runtime artifact for GGUF, vLLM, MLX, TorchAO, kernel-kit, or tokenizer-kit."""
 
     kind: Literal["export"] = "export"
-    runtime: Literal["gguf", "vllm", "mlx", "torchao", "kernel-kit"]
-    format: Literal["kernel-kit"] | None = None
+    runtime: Literal["gguf", "vllm", "mlx", "torchao", "kernel-kit", "tokenizer-kit"]
+    format: Literal["kernel-kit", "tokenizer-kit"] | None = None
     optimization_class: Literal["parity_preserving", "bounded_loss"] | None = None
     parity: dict[str, Any] | None = None
 
@@ -356,8 +356,8 @@ class ExportStage(_StrictStage):
     def _normalize_kernel_kit_runtime(cls, data: Any) -> Any:
         if isinstance(data, Mapping):
             payload = dict(data)
-            if payload.get("runtime") is None and payload.get("format") == "kernel-kit":
-                payload["runtime"] = "kernel-kit"
+            if payload.get("runtime") is None and payload.get("format") in ("kernel-kit", "tokenizer-kit"):
+                payload["runtime"] = payload["format"]
             return payload
         return data
 
@@ -375,6 +375,7 @@ class ExportStage(_StrictStage):
     calibration_data: str | None = None
     calibration_mix: float = Field(default=0.3, ge=0.0, le=1.0)
     eval_data: str | None = None
+    trim_vocab: int | Literal["auto"] | None = None
     no_nextn: bool = False
     mtp: bool = False
     ollama: str | None = None
@@ -728,6 +729,8 @@ class PipelineContext:
     out_dir: Path | None = None
     run_dir: Path | None = None
     has_downstream_eval: bool = False
+    vocab_trim: dict[str, Any] | None = None
+    vocab_trim_keep_ids: list[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -1016,6 +1019,7 @@ def _expected_stage_kind(stage: StageSpec, current_kind: ArtifactKind) -> Artifa
             "mlx": "mlx",
             "torchao": "torchao",
             "kernel-kit": "compressed-tensors",
+            "tokenizer-kit": "tokenizer-kit",
         }[stage.runtime]
     if stage.kind == "recover":
         return "peft-adapter"
@@ -1770,6 +1774,38 @@ def _default_export_executor(stage: StageSpec, context: PipelineContext, stage_d
             },
         )
 
+    if stage.runtime == "tokenizer-kit":
+        import argparse
+
+        from actuator.cli.artifact import _export_tokenizer_kit_cli
+
+        source_dir = Path(context.current_artifact).expanduser()
+        out_kit = stage_dir / "tokenizer-kit"
+        ns = argparse.Namespace(
+            out=str(out_kit),
+            verbose=False,
+            tokenizer=None,
+            slug=None,
+        )
+        rc = _export_tokenizer_kit_cli(ns, source_dir)
+        if rc != 0:
+            raise ActuatorRefusal(
+                f"Pipeline `export` (tokenizer-kit) stage failed with exit code {rc} (see {stage_dir}).",
+                code="tokenizer_kit_export_failed",
+                facts={"exit_code": rc, "source": str(source_dir)},
+            )
+        kit_dir = out_kit / "serving-kit"
+        return StageResult(
+            artifact=str(kit_dir if kit_dir.is_dir() else out_kit),
+            artifact_kind="tokenizer-kit",
+            reference_16bit=context.reference_16bit,
+            metadata={
+                "runtime": "tokenizer-kit",
+                "source": str(source_dir),
+                "optimization_class": "parity_preserving",
+            },
+        )
+
     from actuator.actuators import quantize
 
     model_path = quantize.resolve_model_source(
@@ -1826,12 +1862,19 @@ def _default_export_executor(stage: StageSpec, context: PipelineContext, stage_d
             calibration_mode=stage.calibration_mode,
             calibration_data=(
                 cal_file
-                if (not stage.imatrix_path and (stage.imatrix or stage.calibration_mode != "full"))
+                if (
+                    stage.trim_vocab is not None
+                    or (
+                        not stage.imatrix_path
+                        and (stage.imatrix or stage.calibration_mode != "full")
+                    )
+                )
                 else None
             ),
             calibration_mix=stage.calibration_mix,
             imatrix_path=stage.imatrix_path,
             eval_data=None if pass_no_judge else eval_file,
+            trim_vocab=stage.trim_vocab,
             no_nextn=stage.no_nextn,
             mtp=stage.mtp,
             no_judge=pass_no_judge,
@@ -1879,6 +1922,24 @@ def _default_export_executor(stage: StageSpec, context: PipelineContext, stage_d
 
         artifact = str(written[0][1].path) if len(written) == 1 else str(out_gguf)
         meta: dict[str, Any] = {"runtime": "gguf", "files": [str(a.path) for _, a, _ in written]}
+        if stage.trim_vocab is not None:
+            meta["trim_vocab"] = stage.trim_vocab
+            vt_meta_file = out_gguf / "vocab_trim_meta.json"
+            if vt_meta_file.is_file():
+                try:
+                    loaded_vt = json.loads(vt_meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_vt, Mapping):
+                        vt_info = {k: v for k, v in loaded_vt.items() if k != "kept_token_ids"}
+                        vt_ids = (
+                            [int(i) for i in loaded_vt["kept_token_ids"]]
+                            if isinstance(loaded_vt.get("kept_token_ids"), list)
+                            else None
+                        )
+                        meta["vocab_trim"] = vt_info
+                        context.vocab_trim = vt_info
+                        context.vocab_trim_keep_ids = vt_ids
+                except (OSError, ValueError, TypeError):
+                    pass
         if ollama_created:
             meta["ollama_models"] = ollama_created
         return StageResult(
@@ -2491,6 +2552,10 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
             judge_kwargs["max_agent_tasks"] = stage.max_agent_tasks
         if adapter_for_eval is not None:
             judge_kwargs["adapter_path"] = adapter_for_eval
+        if context.vocab_trim is not None:
+            judge_kwargs["vocab_trim"] = context.vocab_trim
+        if context.vocab_trim_keep_ids is not None:
+            judge_kwargs["kept_token_ids"] = context.vocab_trim_keep_ids
         doc = judge_artifact(q_path, **judge_kwargs)
         if stage.strict_gate:
             entries = doc.get("files") or ()

@@ -44,6 +44,7 @@ __all__ = [
     "export_kernel_kit",
     "export_lora_gguf",
     "export_mlx",
+    "export_tokenizer_kit",
     "inspect_artifact",
 ]
 
@@ -929,6 +930,146 @@ def export_kernel_kit(
             "model_id": manifest.get("model_id", model_id),
             "gpu_arch": manifest.get("gpu_arch", gpu_arch),
             "optimization_class": manifest.get("optimization_class", optimization_class),
+            "parity": manifest.get("parity"),
+            "targets": manifest.get("targets"),
+            "kit_sha256": manifest.get("kit_sha256"),
+            "file_count": len(files),
+        },
+    )
+
+
+def export_tokenizer_kit(
+    destination: str | Path,
+    *,
+    model_id: str,
+    slug: str,
+    source_c: str,
+    atok_bytes: bytes,
+    verification_receipts: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+    parity: Any | None = None,
+    modes: list[Any] | tuple[Any, ...] | None = None,
+    cpu_arch: str | None = None,
+) -> ExportArtifact:
+    """Publish a SHA-256 verified source-only first-party tokenizer ``serving-kit/`` bundle.
+
+    Enforces the first-party-only C source security invariant via
+    :func:`actuator.kernels.serving_kit.build_tokenizer_serving_kit` and
+    :func:`actuator.kernels.serving_kit.verify_serving_kit`, atomically moving
+    the verified ``serving-kit/`` directory into ``<destination>/serving-kit/``.
+    """
+    from actuator.kernels.serving_kit import (
+        PARITY_MODE_TOKENIZER_BIT_EXACT,
+        ParityDeclaration,
+        ServingModeSpec,
+        build_tokenizer_serving_kit,
+        verify_serving_kit,
+    )
+
+    out_root = Path(destination).expanduser()
+    kit_target = out_root / "serving-kit"
+    if kit_target.exists() or kit_target.is_symlink():
+        raise ExportRefused(
+            f"export destination {kit_target} already exists; Actuator will not overwrite it"
+        )
+    if out_root.exists() and (not out_root.is_dir() or any(out_root.iterdir())):
+        raise ExportRefused(
+            f"export destination {out_root} already exists and is not empty; "
+            "Actuator will not overwrite it"
+        )
+
+    parity_decl: ParityDeclaration | None = None
+    if parity is not None:
+        if isinstance(parity, ParityDeclaration):
+            parity_decl = parity
+        elif isinstance(parity, Mapping):
+            parity_decl = ParityDeclaration(
+                mode=str(parity.get("mode") or PARITY_MODE_TOKENIZER_BIT_EXACT),
+                num_prompts=int(parity.get("num_prompts") or 0),
+                matched_prompts=int(parity.get("matched_prompts") or 0),
+                atol=parity.get("atol"),
+                rtol=parity.get("rtol"),
+                top1_agreement=parity.get("top1_agreement"),
+                dtype=str(parity.get("dtype") or "int32"),
+            )
+        else:
+            raise ExportRefused(
+                f"unsupported parity declaration type {type(parity).__name__}; "
+                "expected ParityDeclaration or mapping"
+            )
+
+    coerced_modes: list[ServingModeSpec] | None = None
+    if modes is not None:
+        coerced_modes = []
+        for item in modes:
+            if isinstance(item, ServingModeSpec):
+                coerced_modes.append(item)
+            elif isinstance(item, Mapping):
+                coerced_modes.append(
+                    ServingModeSpec(
+                        name=str(item.get("name") or "tokenizer_bit_exact_default"),
+                        runtime=str(item.get("runtime") or "cpu_c11"),
+                        optimization_class=str(item.get("optimization_class") or "parity_preserving"),
+                        vllm_flags=tuple(str(f) for f in (item.get("vllm_flags") or ())),
+                        env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
+                        measured=bool(item.get("measured", False)),
+                        measured_shapes=tuple(str(s) for s in (item.get("measured_shapes") or ())),
+                        speedup_vs_stock=(
+                            float(item["speedup_vs_stock"])
+                            if item.get("speedup_vs_stock") is not None
+                            else None
+                        ),
+                    )
+                )
+            else:
+                raise ExportRefused(f"unsupported serving mode spec type {type(item).__name__}")
+
+    out_root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".actuator-tkit-", dir=out_root.parent) as work:
+        try:
+            staged_kit = build_tokenizer_serving_kit(
+                Path(work),
+                model_id=model_id,
+                slug=slug,
+                source_c=source_c,
+                atok_bytes=atok_bytes,
+                verification_receipts=verification_receipts,
+                parity=parity_decl,
+                modes=coerced_modes,
+                cpu_arch=cpu_arch,
+            )
+        except (OSError, ValueError) as exc:
+            raise ExportRefused(f"failed to assemble tokenizer_kit: {exc}") from exc
+
+        ok, problems = verify_serving_kit(staged_kit)
+        if not ok:
+            raise ExportRefused(
+                f"tokenizer_kit failed SHA-256 verification: {'; '.join(problems)}"
+            )
+
+        manifest = json.loads((staged_kit / "manifest.json").read_text(encoding="utf-8"))
+        files = _artifact_files(staged_kit)
+        names = _relative_names(staged_kit, files)
+        digest = _digest(staged_kit, files)
+
+        if kit_target.exists() or kit_target.is_symlink():
+            raise ExportRefused(
+                f"export destination {kit_target} appeared during kit assembly; "
+                "refusing to overwrite it"
+            )
+        out_root.mkdir(parents=True, exist_ok=True)
+        staged_kit.rename(kit_target)
+
+    return ExportArtifact(
+        format="tokenizer-kit",
+        path=str(kit_target),
+        digest=digest,
+        files=names,
+        exporter="actuator.kernels.serving_kit.build_tokenizer_serving_kit",
+        metadata={
+            "artifact_kind": "tokenizer_kit",
+            "model_id": manifest.get("model_id", model_id),
+            "cpu_arch": manifest.get("cpu_arch"),
+            "optimization_class": manifest.get("optimization_class", "parity_preserving"),
             "parity": manifest.get("parity"),
             "targets": manifest.get("targets"),
             "kit_sha256": manifest.get("kit_sha256"),

@@ -2790,6 +2790,7 @@ def settings_of(
     self_distill_copy = kind in ("self_distill", "sdpo") and (
         getattr(recipe.transform, "teacher_model_kind", None) or "ema"
     ) in ("base", "ema")
+    precompute_ref = bool((recipe.trainer_args or {}).get("precompute_ref_log_probs", False))
     reference = (
         False
         if kind == "es"
@@ -2798,7 +2799,8 @@ def settings_of(
             or (
                 not lora
                 and (
-                    kind in ("dpo", "kto")
+                    (kind == "dpo" and not precompute_ref)
+                    or kind == "kto"
                     or (kind == "grpo" and (bool(t.beta) or grpo_beta > 0.0))
                     or self_distill_copy
                 )

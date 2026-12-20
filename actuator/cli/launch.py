@@ -944,7 +944,7 @@ def check(
             code="compat_conflict",
         )
     custom_opt = get_custom_optimizer(getattr(settings_obj, "optim", None))
-    if count > 1 and custom_opt is not None and not custom_opt.fsdp2_safe:
+    if count > 1 and custom_opt is not None and not custom_opt.ddp_safe:
         raise ActuatorRefusal(
             f"training.optim: {custom_opt.name} is single-GPU only and cannot combine with "
             f"--gpus {count} (FSDP2/DDP). Use --gpus 1 with training.optim: {custom_opt.name}, "
@@ -1051,7 +1051,7 @@ def _offload_problem(recipe: Any, count: int) -> str | None:
         return (
             f"--fsdp-offload shares the model between the GPUs as PyTorch DTensors (FSDP2), "
             f"and training.optim: {custom_opt.name} does not support FSDP2. Set "
-            f"training.optim: adamw_torch, or train on 1 GPU without --fsdp-offload. "
+            f"training.optim: adamw_torch, or train with DDP without --fsdp-offload. "
             f"Nothing was run."
         )
     optim = str(recipe.trainer_settings.optim or "").strip().lower()
@@ -1836,6 +1836,9 @@ def _run_argv(args: Any, recipe: Any) -> list[str]:
     stop_after = getattr(args, "stop_after_round", None)
     if stop_after is not None:
         argv += ["--stop-after-round", str(int(stop_after))]
+    fast_tok = getattr(args, "fast_tokenizer", None)
+    if fast_tok is not None:
+        argv += ["--fast-tokenizer", str(fast_tok)]
     if getattr(args, "overwrite", False):
         argv.append("--overwrite")
     if getattr(args, "verbose", False):
@@ -1879,6 +1882,7 @@ def _accelerate_config(
         name, line = _shared_or_whole(recipe, cards)
     engine = "DDP" if name == "multi_gpu" else "FSDP2"
     _refuse_unsloth_fsdp2(recipe, count, name, line)
+    _refuse_custom_optim_fsdp2(recipe, count, name, line)
     if plain:
         print(f"Training on {count} GPUs: {line}.", flush=True)
     else:
@@ -1894,6 +1898,23 @@ def _refuse_unsloth_fsdp2(recipe: Any, count: int, name: str, line: str) -> None
             f"with the whole model on each GPU (DDP); sharing it (FSDP2) runs on the actuator and "
             f"trl engines. Train on Actuator's own engine (training.engine: actuator), or a "
             f"smaller model. Nothing was run."
+        )
+
+
+def _refuse_custom_optim_fsdp2(recipe: Any, count: int, name: str, line: str) -> None:
+    """Refuse a multi-GPU launch that falls back to FSDP2 for a DDP-only custom optimizer."""
+    if name != "fsdp2":
+        return
+    from actuator.recipes.optimizers import get_custom_optimizer
+
+    custom_opt = get_custom_optimizer(getattr(recipe.trainer_settings, "optim", None))
+    if custom_opt is not None and not custom_opt.fsdp2_safe:
+        raise ActuatorRefusal(
+            f"On {count} GPUs, {line}, and training.optim: {custom_opt.name} trains with the "
+            f"whole model on each GPU (DDP) rather than FSDP2 sharding. Lower batch size or "
+            f"max_length so each GPU fits DDP, or switch training.optim to adamw_torch for FSDP2. "
+            f"Nothing was run.",
+            code="compat_conflict",
         )
 
 
@@ -1948,6 +1969,7 @@ def check_before_download(
     )
     if route is not None:
         _refuse_unsloth_fsdp2(recipe, len(train_on), route[0], route[1])
+        _refuse_custom_optim_fsdp2(recipe, len(train_on), route[0], route[1])
     return verdict
 
 

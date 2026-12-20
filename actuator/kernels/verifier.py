@@ -105,6 +105,7 @@ __all__ = [
     "EDGE_PRIME_SHAPES",
     "FORBIDDEN_KERNEL_MODULE_PREFIXES",
     "FORBIDDEN_KERNEL_NAMES",
+    "ISOLATION_DOCKER_CPU",
     "ISOLATION_DOCKER_GPU",
     "ISOLATION_SUBPROCESS_LOCAL",
     "STAGE_NAMES",
@@ -127,6 +128,7 @@ __all__ = [
     "write_binary_f64",
 ]
 
+ISOLATION_DOCKER_CPU = "docker_cpu"
 ISOLATION_DOCKER_GPU = "docker_gpu"
 ISOLATION_SUBPROCESS_LOCAL = "subprocess_local"
 
@@ -939,15 +941,64 @@ def _docker_gpu_available(docker_image: str) -> bool:
         return False
 
 
+def _docker_cpu_image_available(docker_image: str) -> bool:
+    if sys.platform != "linux":
+        return False
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        img = subprocess.run(
+            [docker_bin, "image", "inspect", docker_image],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        return img.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def resolve_isolation_mode(
     requested: str = "auto",
     *,
     docker_image: str = "pytorch/pytorch:latest",
+    backend: str | None = None,
 ) -> str:
-    """Resolve worker isolation mode (``docker_gpu`` or ``subprocess_local``)."""
+    """Resolve worker isolation mode (``docker_gpu``, ``docker_cpu``, or ``subprocess_local``).
+
+    When ``backend`` is supplied, loudly rejects incompatible combinations
+    (``docker_cpu`` on non-``cpu_c11`` backends, or ``docker_gpu`` on ``cpu_c11``)
+    before any worker dispatch.
+    """
     mode = (requested or "auto").strip().lower()
+    norm_backend = str(backend).strip().lower() if backend is not None else None
+    if norm_backend is not None:
+        if mode == ISOLATION_DOCKER_CPU and norm_backend != "cpu_c11":
+            raise ValueError(
+                f"isolation={requested!r} ('docker_cpu') is only valid for backend='cpu_c11', "
+                f"not backend={backend!r}."
+            )
+        if mode in (ISOLATION_DOCKER_GPU, "docker") and norm_backend == "cpu_c11":
+            raise ValueError(
+                f"isolation={requested!r} ('docker_gpu') is incompatible with backend='cpu_c11'; "
+                "use isolation='docker_cpu'."
+            )
     if mode == ISOLATION_SUBPROCESS_LOCAL or mode == "local":
         return ISOLATION_SUBPROCESS_LOCAL
+    if mode == ISOLATION_DOCKER_CPU:
+        cpu_img = (
+            "actuator-cpu-c11:latest"
+            if docker_image == "pytorch/pytorch:latest"
+            else docker_image
+        )
+        if not _docker_cpu_image_available(cpu_img):
+            raise RuntimeError(
+                f"isolation={requested!r} requested docker_cpu, but Linux Docker with image "
+                f"{cpu_img!r} is unavailable."
+            )
+        return ISOLATION_DOCKER_CPU
     if mode == ISOLATION_DOCKER_GPU or mode == "docker":
         if not _docker_gpu_available(docker_image):
             raise RuntimeError(
@@ -962,7 +1013,7 @@ def resolve_isolation_mode(
             else ISOLATION_SUBPROCESS_LOCAL
         )
     raise ValueError(
-        f"Unsupported isolation mode {requested!r}; expected 'auto', 'docker_gpu', or 'subprocess_local'."
+        f"Unsupported isolation mode {requested!r}; expected 'auto', 'docker_gpu', 'docker_cpu', or 'subprocess_local'."
     )
 
 
@@ -2541,8 +2592,14 @@ class _WorkerSession:
                 gpu_device=gpu_device,
                 scrubbed_env=scrubbed_env,
             )
-        else:
+        elif isolation_mode == ISOLATION_SUBPROCESS_LOCAL:
             cmd = [sys.executable, "-P", str(script_path), str(job_path)]
+        else:
+            self._stderr_fh.close()
+            raise ValueError(
+                f"Unsupported isolation_mode {isolation_mode!r} for Python/CUDA _WorkerSession "
+                "(isolation='docker_cpu' is strictly reserved for backend='cpu_c11')."
+            )
 
         self._proc = subprocess.Popen(
             cmd,
@@ -2890,13 +2947,13 @@ def verify_kernel_candidate(
     CUDA reference worker for ``cuda_torch``), and enforces the physical HBM
     roofline floor.
     """
-    isolation_mode = resolve_isolation_mode(isolation)
     cand_sha = hashlib.sha256(candidate_source.encode("utf-8")).hexdigest()
     norm_backend = str(backend or "python_array").strip().lower()
     if norm_backend not in {"python_array", "cuda_torch"}:
         raise ValueError(
             f"Unsupported backend {backend!r}; expected 'python_array' or 'cuda_torch'."
         )
+    isolation_mode = resolve_isolation_mode(isolation, backend=norm_backend)
     effective_timeout_s = max(float(timeout_s), 120.0) if norm_backend == "cuda_torch" else float(timeout_s)
     eff_timed_rounds = int(timed_rounds) if timed_rounds is not None else 5
     device_label = "cpu"

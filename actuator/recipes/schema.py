@@ -111,6 +111,7 @@ __all__ = [
     "SurgerySection",
     "TrainingSettings",
     "TransformSection",
+    "VocabAdaptSection",
     "async_loss_problem",
     "default_save_steps",
     "hub_source",
@@ -149,6 +150,7 @@ EXPORT_FORMATS: tuple[str, ...] = (
     "bundle",
     "harness_patch",
     "kernel-kit",
+    "tokenizer-kit",
 )
 
 HARBOR = "harbor:"
@@ -596,6 +598,27 @@ def rollout_kv_cache_mode(value: Any) -> str | None:
         if low in ("int4", "int3"):
             return low
     return None
+
+
+def _normalize_fast_tokenizer(value: Any) -> str:
+    """Normalize ``training.fast_tokenizer`` safely under PyYAML 1.1 (where ``off`` parses as ``False``)."""
+    if value is None or value is False:
+        return "off"
+    if value is True:
+        raise ValueError(  # noqa: TRY004
+            "training.fast_tokenizer cannot be boolean true; use 'off', 'auto', or a tokenizer-kit path"
+        )
+    if isinstance(value, str):
+        raw = value.strip()
+        low = raw.lower()
+        if low in ("", "off", "none", "false"):
+            return "off"
+        if low == "auto":
+            return "auto"
+        return raw
+    raise ValueError(
+        f"training.fast_tokenizer must be 'off', 'auto', or a tokenizer-kit path, got {value!r}"
+    )
 
 
 def _reject_bool_vram_limit_gb(value: Any) -> Any:
@@ -1328,6 +1351,59 @@ class RewardHeadSection(_Strict):
         if isinstance(value, bool):
             raise ValueError("transform.reward_head numeric fields must be numbers, not booleans")
         return value
+
+
+class VocabAdaptSection(_Strict):
+    """Opt-in 1-GPU 16-bit domain vocabulary adaptation (Axolotl parity + additive BPE merges)."""
+
+    add_tokens: tuple[str, ...] = ()
+    """Explicit non-special tokens appended to the tokenizer vocabulary."""
+
+    add_special_tokens: tuple[str, ...] = ()
+    """Explicit special tokens appended to the tokenizer vocabulary."""
+
+    expand_from_data: str | None = Field(default=None, min_length=1)
+    """Corpus path or ``'training_data'`` used for additive pair-counted BPE merge mining."""
+
+    expand_k: int = Field(default=0, ge=0)
+    """Maximum number of mined additive BPE merge tokens (including intermediate merges)."""
+
+    min_frequency: int = Field(default=5, ge=1)
+    """Minimum corpus pair frequency required to emit a mined BPE merge."""
+
+    init_method: Literal["exp_subtoken", "subword_mean", "mean_resizing"] = "exp_subtoken"
+    """Embedding row initialization for newly added tokens."""
+
+    resize_to_multiple_of: int | None = Field(default=None, gt=0)
+    """Optional opt-in embedding matrix padding multiple (matches Axolotl default ``None``)."""
+
+    embedding_training: Literal["modules_to_save", "full"] = "modules_to_save"
+    """How resized embeddings train: LoRA ``modules_to_save`` (default) or ``full`` fine-tuning."""
+
+    @field_validator("expand_k", "min_frequency", "resize_to_multiple_of", mode="before")
+    @classmethod
+    def _reject_bools(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("vocab_adapt numeric fields must be integers, not booleans")
+        return value
+
+    @field_validator("add_tokens", "add_special_tokens")
+    @classmethod
+    def _validate_token_strings(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for tok in value:
+            if not isinstance(tok, str) or tok == "":
+                raise ValueError("vocab_adapt token entries must be non-empty strings")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_vocab_adapt(self) -> VocabAdaptSection:
+        if not self.add_tokens and not self.add_special_tokens and self.expand_k <= 0:
+            raise ValueError(
+                "vocab_adapt requires at least one of add_tokens, add_special_tokens, or expand_k > 0"
+            )
+        if self.expand_k > 0 and self.expand_from_data is None:
+            object.__setattr__(self, "expand_from_data", "training_data")
+        return self
 
 
 class PreFlightSection(_Strict):
@@ -2377,6 +2453,9 @@ class TrainingSettings(_Strict):
     packing: bool = False
     """Pack multiple short SFT sequences into one context window."""
 
+    fast_tokenizer: Annotated[str, BeforeValidator(_normalize_fast_tokenizer)] = "off"
+    """Opt-in first-party C11/SIMD fast tokenizer Arrow pre-tokenization bypass (``off``, ``auto``, or a verified tokenizer-kit path)."""
+
     optim: str | None = Field(default=None, min_length=1)
     """Optimizer name (for example ``adamw_torch_fused``, ``paged_adamw_8bit``, or ``actgra``)."""
 
@@ -2863,6 +2942,9 @@ class ApplianceRecipe(_Strict):
     lora: LoRASettings | None = None
     quantization: Literal["nf4", "affine4"] | None = None
     """4-bit base quantization for QLoRA: ``nf4`` (CUDA) or ``affine4`` (Apple Silicon MLX)."""
+
+    vocab_adapt: VocabAdaptSection | None = None
+    """Optional 1-GPU 16-bit vocabulary adaptation (Axolotl tokens + additive BPE merges)."""
 
     transform: TransformSection
     budget: BudgetSection | None = None

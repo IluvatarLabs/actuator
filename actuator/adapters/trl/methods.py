@@ -716,6 +716,8 @@ def names_embeddings(model: Any, recipe: ApplianceRecipe) -> bool:
        is not a match (``:2350-2364``); ``all-linear`` never takes either layer (an embedding is
        no linear layer, and the output layer is left out, ``:2464-2469``). LoRA on that layer
        trains every row."""
+    if getattr(recipe, "vocab_adapt", None) is not None:
+        return True
     if any(key in recipe.lora_args for key in _OWN_SETUP):
         return True
     if recipe.lora is not None and is_shared_backbone_targets(recipe.lora.targets):
@@ -1066,6 +1068,13 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
         config.target_parameters = sorted(found) or None
         if found:
             _packed_param_wrapper()
+    if getattr(recipe, "vocab_adapt", None) is not None:
+        embed_names = _layer_names(model)
+        if embed_names:
+            existing_mts = list(getattr(config, "modules_to_save", None) or ())
+            config.modules_to_save = list(dict.fromkeys([*existing_mts, *embed_names]))
+        if hasattr(config, "trainable_token_indices"):
+            config.trainable_token_indices = None
     return config
 
 
@@ -1254,6 +1263,16 @@ def load_init_adapter(
     if loaded_cfg is not None:
         from_pretrained_kwargs["config"] = loaded_cfg
     peft_model = PeftModel.from_pretrained(model, str(init_path), **from_pretrained_kwargs)
+
+    from actuator.adapters.trl.vllm_shared import (
+        check_shared_vllm_alias,
+        get_shared_vllm_handle,
+        validate_shared_vllm_peft_model,
+    )
+
+    if get_shared_vllm_handle(peft_model) is not None:
+        check_shared_vllm_alias(peft_model)
+        validate_shared_vllm_peft_model(peft_model)
 
     frozen_ref_params = 0
     if attach_reference:

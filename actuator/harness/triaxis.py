@@ -352,7 +352,7 @@ class TriAxisConfig(BaseModel):
     eval_command: tuple[str, ...] | None = None
     train_dataset: str | None = None
     dpo_dataset: str | None = None
-    kernel_backend: str = "auto"
+    kernel_backend: Literal["auto", "cuda_torch", "mlx_metal", "python_array", "cpu_c11"] = "auto"
     kernel_isolation: str = "subprocess_local"
     kernel_candidate: str = "builtin:auto"
     kernel_max_seconds: float = Field(default=60.0, gt=0.0)
@@ -373,6 +373,13 @@ class TriAxisConfig(BaseModel):
             raise ValueError(
                 "enable_multi_harness_eval=True requires >= 2 distinct eval_harnesses"
             )
+        if self.kernel_backend == "cpu_c11":
+            iso = str(self.kernel_isolation or "").strip().lower()
+            if iso != "docker_cpu":
+                raise ValueError(
+                    "TriAxisConfig with kernel_backend='cpu_c11' requires kernel_isolation='docker_cpu'; "
+                    f"got {self.kernel_isolation!r} (untrusted LLM-written C is refused under subprocess_local)."
+                )
         return self
 
     def to_blocks_config(self) -> CooptBlocksConfig:
@@ -457,6 +464,7 @@ class KernelLegOutcome:
     synthesis_report: SynthesisReport | None = None
     trajectories: tuple[ForgeTrajectoryRecord, ...] = ()
     gpu_seconds: float = 0.0
+    cpu_seconds: float = 0.0
     input_tokens: int = 0
     output_tokens: int = 0
     retry_tokens: int = 0
@@ -699,6 +707,7 @@ class TriAxisReport:
     sim_memory_count: int
     champion_speedup_by_family: dict[str, float] = field(default_factory=dict)
     champion_kernel_by_family: dict[str, str] = field(default_factory=dict)
+    cpu_seconds_total: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -709,6 +718,7 @@ class TriAxisReport:
             "champion_harness": self.champion_harness,
             "champion_kernel": self.champion_kernel,
             "champion_kernel_speedup": round(self.champion_kernel_speedup, 4),
+            "cpu_seconds_total": round(self.cpu_seconds_total, 4),
             "champion_speedup_by_family": {
                 str(k): round(float(v), 4)
                 for k, v in sorted(self.champion_speedup_by_family.items())
@@ -1234,6 +1244,7 @@ def run_triaxis_coopt(
             "promoted": 0,
             "rolled_back": 0,
             "gpu_seconds": 0.0,
+            "cpu_seconds": 0.0,
             "usd": 0.0,
             "tokens": 0,
         },
@@ -1273,6 +1284,7 @@ def run_triaxis_coopt(
     weights_changed = False
     harness_changed = False
     kernel_changed = False
+    total_cpu_seconds = 0.0
 
     sim_memory: list[SimLegEntry] = []
     cumulative_kernel_pairs: list[KernelPreferencePair] = []
@@ -1357,12 +1369,26 @@ def run_triaxis_coopt(
                 failures=max(0, int(k_out.failure_tokens)),
             )
             try:
+                k_cpu_secs = max(0.0, float(getattr(k_out, "cpu_seconds", 0.0)))
+                total_cpu_seconds += k_cpu_secs
+                per_axis_accounting["kernels"]["cpu_seconds"] = round(
+                    per_axis_accounting["kernels"].get("cpu_seconds", 0.0) + k_cpu_secs, 4
+                )
+                is_cpu_c11_leg = (
+                    config.kernel_backend == "cpu_c11"
+                    or str((k_out.extra or {}).get("backend") or "").strip().lower() == "cpu_c11"
+                    or (
+                        k_out.best_receipt is not None
+                        and str(k_out.best_receipt.backend or "").strip().lower() == "cpu_c11"
+                    )
+                )
+                k_gpu_secs = 0.0 if is_cpu_c11_leg else max(0.0, float(k_out.gpu_seconds))
                 _record_leg_spend(
                     "kernels",
                     model_name=k_out.model_name,
                     input_tokens=k_out.input_tokens,
                     output_tokens=k_out.output_tokens,
-                    gpu_seconds=k_out.gpu_seconds,
+                    gpu_seconds=k_gpu_secs,
                     token_total_for_axis=k_tokens,
                 )
             except SpendLimitExceededError:
@@ -1373,6 +1399,25 @@ def run_triaxis_coopt(
             if best_receipt is None and k_out.synthesis_report is not None:
                 best_receipt = k_out.synthesis_report.best_receipt
             kernel_receipt_status = best_receipt.status if best_receipt is not None else "NONE"
+
+            best_src_candidate = (
+                k_out.best_source
+                or (
+                    k_out.synthesis_report.best_source
+                    if k_out.synthesis_report is not None
+                    else None
+                )
+            )
+            if is_cpu_c11_leg and best_src_candidate:
+                safe_fam_cycle = "".join(
+                    ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+                    for ch in op_family.strip()
+                ) or "tokenizer"
+                cycle_c_path = (
+                    out_dir / "triaxis_artifacts" / "tokenizers" / f"{safe_fam_cycle}_cycle{cycle}.c"
+                )
+                if not cycle_c_path.is_file():
+                    _atomic_write_text(cycle_c_path, best_src_candidate)
 
             k_ok, new_speedup, kernel_reason = verify_kernel_promotion_eligibility(
                 best_receipt,
@@ -1387,21 +1432,33 @@ def run_triaxis_coopt(
                 champion_speedup_by_family[op_family] = new_speedup
                 if best_receipt is not None:
                     champion_kernel_receipt_by_family[op_family] = best_receipt
-                best_src = (
-                    k_out.best_source
-                    or (
-                        k_out.synthesis_report.best_source
-                        if k_out.synthesis_report is not None
-                        else None
-                    )
-                )
+                best_src = best_src_candidate
                 if best_src:
                     champion_kernel_source_by_family[op_family] = best_src
-                promoted_kernel_ref = (
-                    k_out.artifact_path
-                    or (best_receipt.kernel_sha256 if best_receipt and best_receipt.kernel_sha256 else None)
-                    or f"kernel-cycle-{cycle}-{op_family}"
-                )
+                    if is_cpu_c11_leg:
+                        # Promote winning untrusted C candidate to <family>_champion.c ONLY AFTER
+                        # verify_kernel_promotion_eligibility passes (NEVER host serving-kit).
+                        safe_fam = "".join(
+                            ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+                            for ch in op_family.strip()
+                        ) or "tokenizer"
+                        champion_c_path = (
+                            out_dir / "triaxis_artifacts" / "tokenizers" / f"{safe_fam}_champion.c"
+                        )
+                        _atomic_write_text(champion_c_path, best_src)
+                        promoted_kernel_ref = str(champion_c_path)
+                    else:
+                        promoted_kernel_ref = (
+                            k_out.artifact_path
+                            or (best_receipt.kernel_sha256 if best_receipt and best_receipt.kernel_sha256 else None)
+                            or f"kernel-cycle-{cycle}-{op_family}"
+                        )
+                else:
+                    promoted_kernel_ref = (
+                        k_out.artifact_path
+                        or (best_receipt.kernel_sha256 if best_receipt and best_receipt.kernel_sha256 else None)
+                        or f"kernel-cycle-{cycle}-{op_family}"
+                    )
                 champion_kernel_by_family[op_family] = promoted_kernel_ref
                 champion_kernel = promoted_kernel_ref
                 champion_kernel_speedup = max(champion_speedup_by_family.values(), default=1.0)
@@ -1975,6 +2032,7 @@ def run_triaxis_coopt(
         sim_memory_count=len(sim_memory),
         champion_speedup_by_family=dict(champion_speedup_by_family),
         champion_kernel_by_family=dict(champion_kernel_by_family),
+        cpu_seconds_total=total_cpu_seconds,
     )
 
     _atomic_write_text(
@@ -2436,9 +2494,16 @@ class SubprocessTriAxisRunner:
         cycle_k_dir = self.output_dir / f"cycle_{cycle}" / "kernels" / op_family
         cycle_k_dir.mkdir(parents=True, exist_ok=True)
         resolved_backend = resolve_kernel_backend(self.kernel_backend)
+        if resolved_backend == "cpu_c11":
+            if str(self.kernel_isolation or "").strip().lower() != "docker_cpu":
+                raise ActuatorRefusal(
+                    "Tri-axis kernel leg with backend='cpu_c11' requires isolation='docker_cpu'; "
+                    f"refusing {self.kernel_isolation!r} for untrusted C candidates.",
+                    code="incompatible",
+                )
         cand_arg = self.kernel_candidate
         if cand_arg in ("", "builtin", "builtin:auto"):
-            cand_arg = f"builtin:{op_family}"
+            cand_arg = "first_party" if resolved_backend == "cpu_c11" else f"builtin:{op_family}"
 
         k_args = argparse.Namespace(
             kernel_opt_action="optimize",
@@ -2451,6 +2516,8 @@ class SubprocessTriAxisRunner:
             max_seconds=self.kernel_max_seconds,
             isolation=self.kernel_isolation,
             backend=resolved_backend,
+            tokenizer=str(self.extra.get("tokenizer") or current_model),
+            docker_image=str(self.extra.get("docker_image") or "actuator-cpu-c11:latest"),
             negative_control=self.kernel_negative_control,
             roofline=self.kernel_roofline,
             parity_receipt=self.extra.get("parity_receipt"),
@@ -2474,7 +2541,11 @@ class SubprocessTriAxisRunner:
         if isinstance(raw_receipts, list) and raw_receipts and isinstance(raw_receipts[0], Mapping):
             best_receipt = _receipt_from_dict(raw_receipts[0])
 
-        kernel_file = cycle_k_dir / "kernels" / f"{op_family}.py"
+        kernel_file: Path
+        if resolved_backend == "cpu_c11":
+            kernel_file = cycle_k_dir / "reports" / f"{op_family}_candidate.c.txt"
+        else:
+            kernel_file = cycle_k_dir / "kernels" / f"{op_family}.py"
         best_source: str | None = (
             kernel_file.read_text(encoding="utf-8") if kernel_file.is_file() else None
         )
@@ -2498,33 +2569,58 @@ class SubprocessTriAxisRunner:
                 baseline_sha = raw_doc_bsha.strip()
         if baseline_sha is None:
             try:
-                if resolved_backend == "mlx_metal":
+                if resolved_backend == "cpu_c11":
+                    from actuator.kernels.cpu_c11 import first_party_atok_reference_sha256
+
+                    baseline_sha = first_party_atok_reference_sha256()
+                elif resolved_backend == "mlx_metal":
                     from actuator.kernels.mlx_backend import reference_mlx_source
 
                     ref_src = reference_mlx_source(op_family)
+                    baseline_sha = hashlib.sha256(ref_src.encode("utf-8")).hexdigest()
                 elif resolved_backend == "cuda_torch":
                     from actuator.probes.envs.kernel_bench import reference_torch_source
 
                     ref_src = reference_torch_source(op_family)
+                    baseline_sha = hashlib.sha256(ref_src.encode("utf-8")).hexdigest()
                 else:
                     from actuator.probes.envs.kernel_bench import reference_python_source
 
                     ref_src = reference_python_source(op_family)
-                baseline_sha = hashlib.sha256(ref_src.encode("utf-8")).hexdigest()
+                    baseline_sha = hashlib.sha256(ref_src.encode("utf-8")).hexdigest()
             except Exception:
                 baseline_sha = None
 
         trajectories = _trajectories_from_kernel_dir(cycle_k_dir, result_doc, op_family=op_family)
-        gpu_secs = elapsed if resolved_backend != "python_array" else 0.0
+        if resolved_backend == "cpu_c11":
+            gpu_secs = 0.0
+            cpu_secs = elapsed
+        elif resolved_backend == "python_array":
+            gpu_secs = 0.0
+            cpu_secs = elapsed
+        else:
+            gpu_secs = elapsed
+            cpu_secs = 0.0
+        artifact_path: str | None = str(kernel_file) if kernel_file.is_file() else None
+        if resolved_backend == "cpu_c11" and best_source is not None:
+            safe_fam = "".join(
+                ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in op_family.strip()
+            ) or "tokenizer"
+            report_c_path = (
+                self.output_dir / "triaxis_artifacts" / "tokenizers" / f"{safe_fam}_cycle{cycle}.c"
+            )
+            _atomic_write_text(report_c_path, best_source)
+            artifact_path = str(report_c_path)
         return KernelLegOutcome(
             op_family=op_family,
             best_receipt=best_receipt,
             best_source=best_source,
             best_speedup=best_speedup,
             baseline_kernel_sha256=baseline_sha,
-            artifact_path=str(kernel_file) if kernel_file.is_file() else None,
+            artifact_path=artifact_path,
             trajectories=trajectories,
             gpu_seconds=gpu_secs,
+            cpu_seconds=cpu_secs,
             extra={"exit_code": rc, "backend": resolved_backend, "run_dir": str(cycle_k_dir)},
         )
 
@@ -3016,6 +3112,20 @@ def add_triaxis_subparser(subparsers: Any) -> argparse.ArgumentParser:
     run_p.add_argument("--max-cost-usd", type=float, default=None, help="Hard USD spend cap")
     run_p.add_argument("--gpu-hourly-usd", type=float, default=None, help="GPU hourly rate in USD")
     run_p.add_argument(
+        "--kernel-backend",
+        dest="kernel_backend",
+        choices=("auto", "cuda_torch", "mlx_metal", "python_array", "cpu_c11"),
+        default=None,
+        help="Override kernel_backend (default from config, or 'auto')",
+    )
+    run_p.add_argument(
+        "--isolation",
+        dest="kernel_isolation",
+        choices=("subprocess_local", "docker_gpu", "docker_cpu"),
+        default=None,
+        help="Override kernel_isolation (cpu_c11 requires docker_cpu)",
+    )
+    run_p.add_argument(
         "--multi-harness",
         action="store_true",
         default=False,
@@ -3082,6 +3192,10 @@ def run_triaxis_cli(
             raw_cfg["max_cost_usd"] = args.max_cost_usd
         if getattr(args, "gpu_hourly_usd", None) is not None:
             raw_cfg["gpu_hourly_usd"] = args.gpu_hourly_usd
+        if getattr(args, "kernel_backend", None) is not None:
+            raw_cfg["kernel_backend"] = args.kernel_backend
+        if getattr(args, "kernel_isolation", None) is not None:
+            raw_cfg["kernel_isolation"] = args.kernel_isolation
         if getattr(args, "multi_harness", False):
             raw_cfg["enable_multi_harness_eval"] = True
 

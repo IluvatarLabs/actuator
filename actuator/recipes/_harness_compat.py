@@ -64,6 +64,7 @@ _VERIFICATION_KINDS: frozenset[str] = frozenset(
     {
         "eval_heldout",
         "eval_harness",
+        "eval_swarm",
         "eval_safety",
         "eval_epistemic",
         "eval_quantized",
@@ -1581,6 +1582,9 @@ _ACL_FILTER_COMPILED_PLACEHOLDER = "local:__acl_filter__"
 _COMPANY_BRAIN_PLACEHOLDER = "$company_brain"
 _COMPANY_BRAIN_COMPILED_PLACEHOLDER = "local:__company_brain__"
 _COMPANY_BRAIN_SKILLS_PLACEHOLDER = "$company_brain_skills"
+_SWARM_ROLLOUT_PLACEHOLDER = "$swarm_rollout"
+_SWARM_FILTER_PLACEHOLDER = "$swarm_filter"
+_SWARM_FILTER_COMPILED_PLACEHOLDER = "local:__swarm_filter__"
 _DYNAMIC_DATASET_PLACEHOLDERS: frozenset[str] = frozenset(
     {
         _TASK_SYNTH_PLACEHOLDER,
@@ -1589,6 +1593,8 @@ _DYNAMIC_DATASET_PLACEHOLDERS: frozenset[str] = frozenset(
         _ACL_FILTER_COMPILED_PLACEHOLDER,
         _COMPANY_BRAIN_PLACEHOLDER,
         _COMPANY_BRAIN_COMPILED_PLACEHOLDER,
+        _SWARM_FILTER_PLACEHOLDER,
+        _SWARM_FILTER_COMPILED_PLACEHOLDER,
     }
 )
 _COMPANY_BRAIN_MODES: frozenset[str] = frozenset({"brightendata", "vtr"})
@@ -1622,6 +1628,11 @@ def _step_uses_acl_filter_placeholder(step: _StepView) -> bool:
 def _step_uses_company_brain_placeholder(step: _StepView) -> bool:
     """Whether ``step`` references the dynamic ``$company_brain`` dataset placeholder."""
     return _step_uses_placeholder(step, _COMPANY_BRAIN_PLACEHOLDER)
+
+
+def _step_uses_swarm_filter_placeholder(step: _StepView) -> bool:
+    """Whether ``step`` references the dynamic ``$swarm_filter`` dataset placeholder."""
+    return _step_uses_placeholder(step, _SWARM_FILTER_PLACEHOLDER)
 
 
 def _step_uses_company_brain_skills_placeholder(step: _StepView) -> bool:
@@ -3947,13 +3958,18 @@ def check_compatibility(
     if pipeline.is_multi_step or len(enabled_steps) > 1:
         _check_canonical_ordering(enabled_steps, findings)
 
-    # Rule 2b: "$task_synth", "$acl_filter", "$company_brain", and "$company_brain_skills"
-    # require earlier enabled producers.
+    # Rule 2b: "$task_synth", "$acl_filter", "$company_brain", "$company_brain_skills",
+    # "$swarm_rollout", and "$swarm_filter" require earlier enabled producers.
     seen_task_synth = False
     seen_acl_filter = False
     seen_company_brain = False
+    seen_swarm_rollout = False
+    seen_swarm_filter = False
     latest_company_brain_mode: str | None = None
-    for step in enabled_steps:
+    swarm_rollout_positions: dict[str, int] = {
+        s.step_id: idx for idx, s in enumerate(enabled_steps) if s.kind == "swarm_rollout"
+    }
+    for idx, step in enumerate(enabled_steps):
         if step.kind == "task_synth":
             seen_task_synth = True
         if _step_uses_task_synth_placeholder(step) and not seen_task_synth:
@@ -4049,11 +4065,167 @@ def check_compatibility(
                         ),
                     )
                 )
+        if _step_uses_swarm_filter_placeholder(step) and not seen_swarm_filter:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="swarm_filter_order",
+                    block_a=step.kind or "step",
+                    block_b="swarm_filter",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"Step {step.step_id!r} ({step.kind}) references '$swarm_filter', "
+                        "which requires an earlier enabled swarm_filter step in the pipeline."
+                    ),
+                    remedy=(
+                        "Add an enabled swarm_filter step before this step, or point dataset "
+                        "at a local swarm traces JSONL file."
+                    ),
+                )
+            )
+        if step.kind == "swarm_filter":
+            raw_in = str(step.config.get("input") or step.config.get("rollouts") or "").strip()
+            uses_rollout_placeholder = raw_in == _SWARM_ROLLOUT_PLACEHOLDER
+            refs_later_rollout = False
+            for ref in step.inputs.values():
+                from actuator.recipes.stages import parse_step_input_ref
+
+                parsed_ref = parse_step_input_ref(ref, known_step_ids=set(swarm_rollout_positions))
+                if (
+                    parsed_ref is not None
+                    and parsed_ref[0] == "step"
+                    and parsed_ref[1] in swarm_rollout_positions
+                    and swarm_rollout_positions[parsed_ref[1]] >= idx
+                ):
+                    refs_later_rollout = True
+            has_later_rollout_implicit = (
+                not seen_swarm_rollout
+                and not raw_in
+                and any(pos > idx for pos in swarm_rollout_positions.values())
+            )
+            if (uses_rollout_placeholder and not seen_swarm_rollout) or refs_later_rollout or has_later_rollout_implicit:
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="swarm_rollout_order",
+                        block_a="swarm_filter",
+                        block_b="swarm_rollout",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} (swarm_filter) requires an earlier enabled "
+                            "swarm_rollout step when consuming pipeline rollouts."
+                        ),
+                        remedy=(
+                            "Place swarm_rollout before swarm_filter, or set config.input to an "
+                            "existing local rollouts.jsonl file."
+                        ),
+                        spec_label="Ordered",
+                    )
+                )
         if step.kind == "acl_filter":
             seen_acl_filter = True
         if step.kind == "company_brain":
             seen_company_brain = True
             latest_company_brain_mode = str(step.config.get("mode") or "brightendata").strip().lower()
+        if step.kind == "swarm_rollout":
+            seen_swarm_rollout = True
+        if step.kind == "swarm_filter":
+            seen_swarm_filter = True
+
+    # Rule 2c: Swarm rollout/eval disjoint split guard (prevent silent train-on-test leakage).
+    run_section = pipeline.root_doc.get("run") if isinstance(pipeline.root_doc.get("run"), Mapping) else {}
+    default_pipeline_seed = _as_int(run_section.get("seed")) if run_section else None
+    if default_pipeline_seed is None:
+        default_pipeline_seed = 42
+
+    def _swarm_task_source_norm(step: _StepView) -> str:
+        raw = str(
+            step.config.get("tasks")
+            or step.config.get("dataset")
+            or step.config.get("source")
+            or ""
+        ).strip()
+        if not raw:
+            return ""
+        if raw.startswith(("env:", "vf:", "harbor:", "openenv:")):
+            return raw
+        try:
+            return str(Path(raw).expanduser().resolve())
+        except OSError:
+            return raw
+
+    def _swarm_split_params(step: _StepView) -> tuple[str | None, int, float, int | None, int | None]:
+        raw_split = step.config.get("split")
+        split_val = str(raw_split).strip().lower() if raw_split is not None and str(raw_split).strip() else None
+        seed_val = _as_int(step.config.get("seed"))
+        if seed_val is None:
+            seed_val = default_pipeline_seed
+        ef_raw = _as_float(step.config.get("eval_fraction"))
+        ef_val = 0.3 if ef_raw is None else ef_raw
+        tr_val = _as_int(step.config.get("train_tasks"))
+        ev_val = _as_int(step.config.get("eval_tasks"))
+        return split_val, seed_val, ef_val, tr_val, ev_val
+
+    swarm_rollout_steps: list[_StepView] = []
+    for step in enabled_steps:
+        if step.kind in ("swarm_rollout", "eval_swarm"):
+            split_val, _seed, _ef, _tr, _ev = _swarm_split_params(step)
+            if split_val is not None and split_val not in ("train", "eval"):
+                findings.append(
+                    CompatFinding(
+                        level="incompatible",
+                        code="swarm_invalid_split",
+                        block_a=step.kind,
+                        block_b="split",
+                        stage_ids=(step.step_id,),
+                        message=(
+                            f"Step {step.step_id!r} ({step.kind}) has invalid split={split_val!r}; "
+                            "expected 'train' or 'eval'."
+                        ),
+                        remedy="Set config.split to 'train' on swarm_rollout and 'eval' on eval_swarm.",
+                    )
+                )
+        if step.kind == "swarm_rollout":
+            swarm_rollout_steps.append(step)
+        elif step.kind == "eval_swarm":
+            eval_src = _swarm_task_source_norm(step)
+            if not eval_src:
+                continue
+            eval_split, eval_seed, eval_ef, eval_tr, eval_ev = _swarm_split_params(step)
+            for r_step in swarm_rollout_steps:
+                roll_src = _swarm_task_source_norm(r_step)
+                if not roll_src or roll_src != eval_src:
+                    continue
+                roll_split, roll_seed, roll_ef, roll_tr, roll_ev = _swarm_split_params(r_step)
+                disjoint_ok = (
+                    roll_split == "train"
+                    and eval_split == "eval"
+                    and roll_seed == eval_seed
+                    and abs(roll_ef - eval_ef) <= 1e-9
+                    and roll_tr == eval_tr
+                    and roll_ev == eval_ev
+                )
+                if not disjoint_ok:
+                    findings.append(
+                        CompatFinding(
+                            level="incompatible",
+                            code="swarm_eval_train_leakage",
+                            block_a="eval_swarm",
+                            block_b="swarm_rollout",
+                            stage_ids=(step.step_id, r_step.step_id),
+                            message=(
+                                f"Step {step.step_id!r} (eval_swarm) and step {r_step.step_id!r} "
+                                f"(swarm_rollout) target the same tasks source ({eval_src!r}) "
+                                "without matching disjoint split: 'train' / split: 'eval' settings "
+                                "(train-on-test leakage)."
+                            ),
+                            remedy=(
+                                "Set split: train on swarm_rollout and split: eval on eval_swarm "
+                                "with identical seed, eval_fraction, train_tasks, and eval_tasks — "
+                                "or point eval_swarm.config.tasks at a separate held-out .jsonl file."
+                            ),
+                        )
+                    )
 
     if check_task_sets:
         _check_harness_task_sets(enabled_steps, pipeline, findings)

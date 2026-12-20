@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 101,
+  "count": 104,
   "categories": [
     "sft",
     "vision",
@@ -1083,6 +1083,17 @@
       "description": "Two-layer Company Brain pipeline chaining safe Brightendata ACL consolidation ($company_brain and $company_brain_skills) into Stage-1 on-policy self-distillation (SDFT anchored to the frozen base model) with abstract SKALD skill-card teacher views and built-in fast held-out and canary verification."
     },
     {
+      "id": "harness/local-swarm-self-distill",
+      "category": "harness",
+      "title": "Local Multi-Agent Swarm Self-Distillation (Shared Board + Silence Verdict)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (or 8-16 GB with NF4 QLoRA) or Apple Silicon Mac (no Docker required)",
+      "path": "recipes/catalog/harness/local-swarm-self-distill.yaml",
+      "description": "Leaderless multi-agent swarm self-distillation pipeline chaining shared-board Team@4 rollouts (swarm_rollout), collaborative passing own-turn trace expansion (swarm_filter -> $swarm_filter), own-turn masked LoRA SFT (or optional SDFT), and paired Base vs. Trained Team@4, Solo, silent-agent rate, and anchoring Verdict (eval_swarm)."
+    },
+    {
       "id": "embed/bge-small-mnrl",
       "category": "embed",
       "title": "BGE-Small Retrieval Embeddings (MNRL + Matryoshka)",
@@ -1257,6 +1268,28 @@
       "hardware": "1x 24 GB+ CUDA GPU (Linux + Docker >= 28.0)",
       "path": "recipes/catalog/rsi/triaxis-coopt.yaml",
       "description": "Runs parent-graded GPU kernel optimization and generational shared-backbone SFT -> DPO weight updates under a sealed 3-way split and unified spend accounting out of the box, with Semantic-Floor harness refinement and multi-harness generalization opt-in via the Python SDK."
+    },
+    {
+      "id": "sft/domain-vocab-adapt-sft",
+      "category": "sft",
+      "title": "Domain Vocabulary Adaptation SFT (1-GPU 16-Bit LoRA + Additive BPE Expansion)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "sft",
+      "min_vram_gb": 8,
+      "hardware": "1x 8-24 GB CUDA GPU",
+      "path": "recipes/catalog/sft/domain-vocab-adapt-sft.yaml",
+      "description": "Mines reachable additive BPE domain merges while keeping base token IDs immutable, initializes new input/output embedding rows with AdaptiVocab exponentially-weighted sub-token init, trains embeddings via LoRA modules_to_save, measures an untouched-base baseline before resizing, evaluates via truncation-clean per-row raw-UTF8-byte bits per byte (BPB), and exports a standalone merged 16-bit model."
+    },
+    {
+      "id": "compress/vocab-trim-gemma4-gguf",
+      "category": "compress",
+      "title": "Multi-Format GGUF Vocabulary Trimming (BPE / Gemma 4 / SPM / Unigram)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "pipeline",
+      "min_vram_gb": 8,
+      "hardware": "1x 8-24 GB CUDA GPU or Apple Silicon (llama.cpp tools)",
+      "path": "recipes/catalog/compress/vocab-trim-gemma4-gguf.yaml",
+      "description": "Exports a quantized GGUF and trims unused vocabulary entries byte-for-byte with zero requantization using family-aware closure (Rule-P for gpt2/bpe/gemma4, Rule-L for llama SentencePiece, Rule-U for t5 Unigram) gated by llama-tokenize ID-mapped parity and trim-aware quantized KLD/coverage verification."
     }
   ]
 }

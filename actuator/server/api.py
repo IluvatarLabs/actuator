@@ -1299,6 +1299,8 @@ _PIPELINE_BLOCK_ORDER: dict[str, int] = {
     "qualify": 2,
     "acl_filter": 3,
     "company_brain": 4,
+    "swarm_rollout": 5,
+    "swarm_filter": 6,
     "sft": 10,
     "dpo": 11,
     "kto": 12,
@@ -1323,8 +1325,9 @@ _PIPELINE_BLOCK_ORDER: dict[str, int] = {
     "lora_soup": 40,
     "super_adapter": 41,
     "eval_harness": 70,
-    "export": 71,
-    "bundle": 72,
+    "eval_swarm": 71,
+    "export": 72,
+    "bundle": 73,
 }
 
 _PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
@@ -1381,6 +1384,34 @@ _PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
         "requires_cuda_gpus": 0,
         "inputs_hint": ["source"],
         "outputs_hint": ["company_brain_dataset ($company_brain)", "skill_cards ($company_brain_skills)"],
+    },
+    "swarm_rollout": {
+        "label": "Swarm Rollout",
+        "description": "Run leaderless peer instances on a shared message board over verifiable tasks.",
+        "default_config": {
+            "tasks": "env:math-verify",
+            "k_agents": 4,
+            "max_rounds": 3,
+            "split": "train",
+            "eval_fraction": 0.3,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["tasks (env:* or .jsonl)"],
+        "outputs_hint": ["swarm_rollouts ($swarm_rollout)"],
+    },
+    "swarm_filter": {
+        "label": "Swarm Trace Filter",
+        "description": "Filter passing collaborative swarm transcripts into own-turn masked per-agent training rows.",
+        "default_config": {
+            "min_reward": 1.0,
+            "min_active_agents": 2,
+            "min_board_messages": 2,
+            "redact_secrets": True,
+            "strip_reasoning_blobs": True,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["swarm_rollouts ($swarm_rollout)"],
+        "outputs_hint": ["swarm_dataset ($swarm_filter)"],
     },
     "sft": {
         "label": "Supervised Fine-Tuning (SFT)",
@@ -1621,6 +1652,21 @@ _PIPELINE_BLOCK_META: dict[str, dict[str, Any]] = {
         "default_config": {"k_attempts": 3, "sandbox": "docker", "effort_frontier": "off"},
         "requires_cuda_gpus": 0,
         "inputs_hint": ["qualified_split", "adapter (optional)", "harness_patch (optional)"],
+        "outputs_hint": ["verdict"],
+    },
+    "eval_swarm": {
+        "label": "Paired Swarm Evaluation",
+        "description": "Measure paired Team@k vs. token-matched Solo accuracy, silent-agent rate, and anchoring on held-out tasks.",
+        "default_config": {
+            "tasks": "env:math-verify",
+            "k_agents": 4,
+            "max_rounds": 3,
+            "split": "eval",
+            "eval_fraction": 0.3,
+            "include_solo": True,
+        },
+        "requires_cuda_gpus": 0,
+        "inputs_hint": ["adapter (optional)", "model (optional)"],
         "outputs_hint": ["verdict"],
     },
     "export": {
@@ -2245,9 +2291,12 @@ _INTRA_STAGE_ORDER_RANK: dict[str, int] = {
     "company_brain": 1,
     "verifier_hygiene": 2,
     "qualify": 3,
+    "swarm_rollout": 4,
+    "swarm_filter": 5,
     "trace_repair": 10,
     "trace_sft": 20,
     "eval_harness": 10,
+    "eval_swarm": 11,
     "export": 20,
     "bundle": 90,
 }
@@ -2267,7 +2316,7 @@ def _step_uses_raw_placeholder(step: Mapping[str, Any], placeholder: str) -> boo
     body = step.get("recipe") if isinstance(step.get("recipe"), Mapping) else {}
     transform = body.get("transform") if isinstance(body.get("transform"), Mapping) else {}
     for src in (cfg, transform, body):
-        for key in ("environment", "dataset", "source", "tasks"):
+        for key in ("environment", "dataset", "source", "tasks", "input", "rollouts"):
             val = src.get(key)
             if isinstance(val, str) and val.strip() == placeholder:
                 return True
@@ -2425,6 +2474,8 @@ def _analyze_pipeline_order(parsed_yaml: Mapping[str, Any]) -> dict[str, Any]:
         ("$acl_filter", "acl_filter", "acl_filter_order", lambda s: _step_uses_raw_placeholder(s, "$acl_filter")),
         ("$company_brain", "company_brain", "company_brain_order", lambda s: _step_uses_raw_placeholder(s, "$company_brain")),
         ("$company_brain_skills", "company_brain", "company_brain_skills_order", _step_uses_raw_company_brain_skills),
+        ("$swarm_rollout", "swarm_rollout", "swarm_rollout_order", lambda s: _step_uses_raw_placeholder(s, "$swarm_rollout")),
+        ("$swarm_filter", "swarm_filter", "swarm_filter_order", lambda s: _step_uses_raw_placeholder(s, "$swarm_filter")),
     )
     for step in enabled_steps:
         sid = str(step.get("id") or "").strip()
@@ -2465,8 +2516,10 @@ def _analyze_pipeline_order(parsed_yaml: Mapping[str, Any]) -> dict[str, Any]:
         ("task_synth", "verifier_hygiene"),
         ("task_synth", "qualify"),
         ("verifier_hygiene", "qualify"),
+        ("swarm_rollout", "swarm_filter"),
         ("trace_repair", "trace_sft"),
         ("eval_harness", "bundle"),
+        ("eval_swarm", "bundle"),
         ("export", "bundle"),
     )
     for earlier_kind, later_kind in suborder_pairs:
@@ -2643,6 +2696,7 @@ def _dry_compile_training_step_findings(pipe: Any) -> list[Any]:
         _step_uses_acl_filter_placeholder,
         _step_uses_company_brain_placeholder,
         _step_uses_company_brain_skills_placeholder,
+        _step_uses_swarm_filter_placeholder,
         _step_uses_task_synth_placeholder,
     )
     from actuator.recipes.stages import TRAINING_RECIPE_KINDS, CompatFinding, StageArtifactRef
@@ -2652,6 +2706,7 @@ def _dry_compile_training_step_findings(pipe: Any) -> list[Any]:
     seen_task_synth = False
     seen_acl_filter = False
     seen_company_brain = False
+    seen_swarm_filter = False
 
     for step in pipe.enabled_steps():
         if step.kind == "task_synth":
@@ -2662,6 +2717,9 @@ def _dry_compile_training_step_findings(pipe: Any) -> list[Any]:
             continue
         if step.kind == "company_brain":
             seen_company_brain = True
+            continue
+        if step.kind == "swarm_filter":
+            seen_swarm_filter = True
             continue
 
         should_compile = step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt"
@@ -2689,6 +2747,11 @@ def _dry_compile_training_step_findings(pipe: Any) -> list[Any]:
             if (seen_company_brain and _step_uses_company_brain_skills_placeholder(step))
             else None
         )
+        placeholder_swarm = (
+            Path("__swarm_filter__")
+            if (seen_swarm_filter and _step_uses_swarm_filter_placeholder(step))
+            else None
+        )
 
         target_step = step
         if is_trace_sft:
@@ -2714,6 +2777,7 @@ def _dry_compile_training_step_findings(pipe: Any) -> list[Any]:
                 acl_filtered_path=placeholder_acl,
                 company_brain_dataset_path=placeholder_cb,
                 company_brain_skill_cards_dir=placeholder_cb_skills,
+                swarm_filtered_path=placeholder_swarm,
             )
         except Exception as exc:  # noqa: BLE001
             errors_fn = getattr(exc, "errors", None)
@@ -3149,6 +3213,8 @@ def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
                             "acl_filter_order",
                             "company_brain_order",
                             "company_brain_skills_order",
+                            "swarm_rollout_order",
+                            "swarm_filter_order",
                             *_FIXABLE_ORDER_CODES,
                         ):
                             errs.append(f.message)

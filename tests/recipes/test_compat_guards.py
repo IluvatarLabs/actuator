@@ -3373,11 +3373,11 @@ def test_cspd_cartridge_refusals_across_all_entry_points_and_catalog_101() -> No
     assert not pipe_rep.ok
     assert "cartridge_unsupported_target" in _incompat_codes(pipe_rep)
 
-    # 5. All 101 catalog recipes parse and pass compat cleanly with zero blockers
+    # 5. All 104 catalog recipes parse and pass compat cleanly with zero blockers
     repo_root = Path(__file__).resolve().parents[2]
     idx = json.loads((repo_root / "recipes/catalog/index.json").read_text(encoding="utf-8"))
-    assert idx["count"] == 101
-    assert len(idx["recipes"]) == 101
+    assert idx["count"] == 104
+    assert len(idx["recipes"]) == 104
     for entry in idx["recipes"]:
         p = repo_root / entry["path"]
         assert p.is_file(), f"Missing catalog recipe {p}"

@@ -43,6 +43,24 @@ def _noop_hook(args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
     return control
 
 
+def _unwrap_model(model: Any) -> Any:
+    """Unwrap DDP and ``torch.compile`` wrappers via ``._orig_mod`` and ``.module``."""
+    current = model
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "_orig_mod", None)
+        if inner is not None and callable(getattr(inner, "parameters", None)):
+            current = inner
+            continue
+        inner = getattr(current, "module", None)
+        if inner is not None and callable(getattr(inner, "parameters", None)):
+            current = inner
+            continue
+        break
+    return current
+
+
 def _unwrap_custom_grad_optimizer(optimizer: Any) -> Any:
     """Unwrap ``optimizer`` (including Accelerate wrappers) if it exposes custom projected gradients."""
     opt = optimizer
@@ -71,6 +89,9 @@ def _collect_extra_grads(
         return (list(parameters) if parameters is not None else None), (
             list(existing_grads) if existing_grads is not None else None
         )
+    sync_grads = getattr(custom_opt, "sync_projected_grads_", None)
+    if callable(sync_grads):
+        sync_grads()
     param_list = list(parameters) if parameters is not None else None
     seen_ids: set[int] = set()
     if param_list is not None:
@@ -92,16 +113,28 @@ def _collect_extra_grads(
 
 def _scale_lr(optimizer: Any, lr_scheduler: Any, factor: float) -> float | None:
     new_lr: float | None = None
-    if optimizer is not None and hasattr(optimizer, "param_groups"):
-        for group in optimizer.param_groups:
+    opt = optimizer
+    seen_opt: set[int] = set()
+    while opt is not None and id(opt) not in seen_opt and not hasattr(opt, "param_groups"):
+        seen_opt.add(id(opt))
+        opt = getattr(opt, "optimizer", None)
+    if opt is not None and hasattr(opt, "param_groups"):
+        for group in opt.param_groups:
             if "lr" in group:
                 group["lr"] = float(group["lr"]) * factor
                 if new_lr is None:
                     new_lr = float(group["lr"])
-    if lr_scheduler is not None and hasattr(lr_scheduler, "base_lrs"):
-        lr_scheduler.base_lrs = [float(lr) * factor for lr in lr_scheduler.base_lrs]
-    if lr_scheduler is not None and hasattr(lr_scheduler, "_last_lr"):
-        lr_scheduler._last_lr = [float(lr) * factor for lr in lr_scheduler._last_lr]
+    sched = lr_scheduler
+    seen_sched: set[int] = set()
+    while sched is not None and id(sched) not in seen_sched:
+        seen_sched.add(id(sched))
+        if hasattr(sched, "base_lrs") or hasattr(sched, "_last_lr"):
+            break
+        sched = getattr(sched, "scheduler", None)
+    if sched is not None and hasattr(sched, "base_lrs"):
+        sched.base_lrs = [float(lr) * factor for lr in sched.base_lrs]
+    if sched is not None and hasattr(sched, "_last_lr"):
+        sched._last_lr = [float(lr) * factor for lr in sched._last_lr]
     return new_lr
 
 
@@ -278,10 +311,11 @@ class GradientInterlock:
         import torch
 
         custom_opt = _unwrap_custom_grad_optimizer(optimizer)
+        unwrapped = _unwrap_model(model)
         with torch.no_grad():
             neutralised = 0
             seen_ids: set[int] = set()
-            for param in model.parameters():
+            for param in unwrapped.parameters():
                 if param.grad is not None:
                     seen_ids.add(id(param.grad))
                     param.grad.zero_()
@@ -586,11 +620,12 @@ class SafetyGuard:
             return
         import torch
 
+        unwrapped = _unwrap_model(model)
         accel = accelerator if accelerator is not None else self._accelerator
         if accel is not None and hasattr(accel, "clip_grad_norm_"):
-            accel.clip_grad_norm_(model.parameters(), bound)
+            accel.clip_grad_norm_(unwrapped.parameters(), bound)
         else:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), bound)
+            torch.nn.utils.clip_grad_norm_(unwrapped.parameters(), bound)
 
     def _request_rollback(self, step: int, reason: str) -> RollbackRequest:
         req = RollbackRequest(
@@ -615,7 +650,8 @@ class SafetyGuard:
     ) -> SafetyStepResult:
         """Inspect gradients, neutralize non-finite grads, and apply adaptive ZClip."""
         resolved_opt = self._resolve_optimizer(optimizer)
-        param_list, extra_grads = _collect_extra_grads(model.parameters(), resolved_opt)
+        unwrapped = _unwrap_model(model)
+        param_list, extra_grads = _collect_extra_grads(unwrapped.parameters(), resolved_opt)
         walk = walk_gradients(param_list, grads=extra_grads)
         nf = self.non_finite_sensor.check(walk=walk)
         self.last_raw_norm = walk.grad_norm

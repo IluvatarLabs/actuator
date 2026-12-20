@@ -33,7 +33,7 @@ from typing import Any, NoReturn
 from actuator.cli import agent_docs as agent_docs_cli
 from actuator.cli import artifact as artifact_cli
 from actuator.cli import chat as chat_cli
-from actuator.cli import company_brain_cli, corpus_cli, diff_cli, steer_cli
+from actuator.cli import company_brain_cli, corpus_cli, diff_cli, steer_cli, swarm_cli
 from actuator.cli import compress as compress_cli
 from actuator.cli._render import (
     explain_plain,
@@ -216,6 +216,7 @@ MORE_COMMANDS: tuple[tuple[str, str], ...] = (
     ("kernel-opt", "profile hotspots, run env:kernel-bench, optimize GPU kernels, and export verified serving-kits"),
     ("trainer-api", "run the interactive two-lane Trainer API server (train + sample)"),
     ("triaxis", "run tri-axis (weights <-> harness <-> kernels) co-optimization and inspect reports"),
+    (swarm_cli.COMMAND, swarm_cli.HELP),
     (serve_cli.COMMAND, serve_cli.HELP),
     (mcp_cli.COMMAND, mcp_cli.HELP),
     ("stop", "ask a running job to stop after the current step, keep its model, and judge it"),
@@ -1019,6 +1020,16 @@ def build_parser() -> argparse.ArgumentParser:
             "after completing 1-indexed round N and write an atomic resumable checkpoint"
         ),
     )
+    run.add_argument(
+        "--fast-tokenizer",
+        dest="fast_tokenizer",
+        default=None,
+        metavar="{off,auto,KIT_PATH}",
+        help=(
+            "opt-in first-party C11/SIMD fast tokenizer pre-tokenized Arrow bypass for plain-text "
+            "SFT datasets (default: off; pass 'auto' or a verified tokenizer serving-kit directory)"
+        ),
+    )
     _add_v2_execution_flags(run, is_train=False)
 
     chat_cli.add_arguments(sub.add_parser(chat_cli.COMMAND, help=help_of[chat_cli.COMMAND]))
@@ -1099,6 +1110,8 @@ def build_parser() -> argparse.ArgumentParser:
     company_brain_cli.add_arguments(company_brain)
     corpus = sub.add_parser(corpus_cli.COMMAND, help=help_of[corpus_cli.COMMAND])
     corpus_cli.add_arguments(corpus)
+    swarm = sub.add_parser(swarm_cli.COMMAND, help=help_of[swarm_cli.COMMAND])
+    swarm_cli.add_arguments(swarm)
     data = sub.add_parser(data_cli.COMMAND, help=help_of[data_cli.COMMAND])
     data_cli.add_arguments(data)
 
@@ -1649,6 +1662,7 @@ def _command(argv: list[str] | None) -> int:
         compress_cli.COMMAND: compress_cli.run,
         company_brain_cli.COMMAND: company_brain_cli.run,
         corpus_cli.COMMAND: corpus_cli.run,
+        swarm_cli.COMMAND: swarm_cli.run,
         "data": data_cli.run,
         "proxy": lambda a: _proxy_cli().run(a),
         "env": _cmd_env,
@@ -3840,6 +3854,7 @@ def _apply_cli_overrides_to_recipe(
     gguf_file: str | None = None,
     allow_high_lr: bool = False,
     stop_after_round: int | None = None,
+    fast_tokenizer: str | None = None,
 ) -> Any:
     """Return recipe updated with explicit CLI v2 flags when supported."""
     from actuator.eval.spec import normalize_canary_suites
@@ -3897,6 +3912,16 @@ def _apply_cli_overrides_to_recipe(
             updates["training"] = existing_tr.model_copy(
                 update={"stop_after_round": int(stop_after_round)}
             )
+    if fast_tokenizer is not None:
+        from actuator.recipes.schema import TrainingSettings
+
+        base_tr = updates.get("training", getattr(recipe, "training", None))
+        if base_tr is not None and hasattr(base_tr, "model_copy"):
+            updates["training"] = base_tr.model_copy(
+                update={"fast_tokenizer": str(fast_tokenizer).strip()}
+            )
+        else:
+            updates["training"] = TrainingSettings(fast_tokenizer=str(fast_tokenizer).strip())
     if early_stop:
         from actuator.recipes.pipeline import early_stopped
 
@@ -4304,6 +4329,7 @@ def _cmd_run(args: Any) -> int:
         gguf_file=getattr(args, "gguf_file", None),
         allow_high_lr=allow_high_lr,
         stop_after_round=getattr(args, "stop_after_round", None),
+        fast_tokenizer=getattr(args, "fast_tokenizer", None),
     )
     owned = getattr(args, "owned", None)
     plain = not (getattr(args, "verbose", False) or launch.inside_launch())
@@ -4618,6 +4644,11 @@ def _cmd_run_dry_run(
     if stop_after_arg is not None:
         training_block = dict(raw.get("training") or {})
         training_block["stop_after_round"] = int(stop_after_arg)
+        raw["training"] = training_block
+    fast_tok_arg = getattr(args, "fast_tokenizer", None)
+    if fast_tok_arg is not None:
+        training_block = dict(raw.get("training") or {})
+        training_block["fast_tokenizer"] = str(fast_tok_arg).strip()
         raw["training"] = training_block
     if early_stop:
         training_block = dict(raw.get("training") or {})

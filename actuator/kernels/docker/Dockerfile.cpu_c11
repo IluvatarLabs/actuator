@@ -1,0 +1,18 @@
+# Minimal non-root CPU C11/SIMD compilation & verification container for
+# `actuator kernel-opt --backend cpu_c11 --isolation docker_cpu`.
+FROM debian:trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc \
+        clang \
+        libclang-rt-19-dev \
+        libc6-dev \
+        libpcre2-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin actuator
+
+WORKDIR /work
+USER 65532:65532

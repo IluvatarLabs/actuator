@@ -69,6 +69,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "what to judge it on: quantized (cross-runtime quantized verdict against --against; "
             "combine with long-context and/or agent-env, e.g. quantized,long-context,agent-env), "
+            "swarm (multi-agent shared-board Team@k, solo, silence, and anchoring verdict), "
             "heldout (your rows, with --data), safety (paired 2x2 refusal + over-refusal audit), "
             "epistemic (abstention + MCQ calibration), a probe pack (format-invariants, refusals, ...), "
             "lm-eval:<task>, or (with --harness) harbor:<owner/repo> or a local Harbor task "
@@ -368,6 +369,45 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             "to cut long-context memory: int4 (~3.8x smaller KV) or int3 (~5.0x smaller KV); "
             "off by default"
         ),
+    )
+    parser.add_argument(
+        "--swarm-agents",
+        type=int,
+        default=None,
+        metavar="K",
+        help="with --eval swarm: number of peer agents on the shared board (default 4)",
+    )
+    parser.add_argument(
+        "--swarm-rounds",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --eval swarm: maximum board coordination turns per task (default 3)",
+    )
+    parser.add_argument(
+        "--swarm-no-solo",
+        action="store_true",
+        default=False,
+        help="with --eval swarm: skip token-matched solo baseline rollouts",
+    )
+    parser.add_argument(
+        "--swarm-max-tasks",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --eval swarm: optional cap on the number of tasks evaluated",
+    )
+    parser.add_argument(
+        "--swarm-llm-url",
+        default=None,
+        metavar="URL",
+        help="with --eval swarm: OpenAI-compatible server URL for the candidate model",
+    )
+    parser.add_argument(
+        "--swarm-base-llm-url",
+        default=None,
+        metavar="URL",
+        help="with --eval swarm: OpenAI-compatible server URL for the --against baseline model",
     )
     parser.add_argument("--json", action="store_true", help="print the evaluator's whole report")
 
@@ -754,6 +794,99 @@ def run(args: argparse.Namespace) -> int:
         return _run_eval(args)
 
 
+def _eval_swarm(args: argparse.Namespace) -> int:
+    """``actuator eval MODEL --eval swarm [--against BASE] --out DIR``: multi-agent
+    shared-board evaluation with Team@k, token-matched Solo, silence, and anchoring verdict."""
+    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
+    from actuator.eval.swarm_eval import run_swarm_eval
+
+    if getattr(args, "out", None) is None or not str(args.out).strip():
+        raise ActuatorRefusal(
+            "--eval swarm writes swarm_verdict.json and receipt.json: pass --out DIR. "
+            "Nothing was judged."
+        )
+    raw_agents = getattr(args, "swarm_agents", None)
+    k_agents = 4 if raw_agents is None else int(raw_agents)
+    raw_rounds = getattr(args, "swarm_rounds", None)
+    max_rounds = 3 if raw_rounds is None else int(raw_rounds)
+    if k_agents < 1:
+        raise ActuatorRefusal(f"--swarm-agents must be >= 1, got {k_agents}. Nothing was judged.")
+    if max_rounds < 1:
+        raise ActuatorRefusal(f"--swarm-rounds must be >= 1, got {max_rounds}. Nothing was judged.")
+    max_tasks = getattr(args, "swarm_max_tasks", None)
+    if max_tasks is not None and int(max_tasks) < 1:
+        raise ActuatorRefusal(
+            f"--swarm-max-tasks must be >= 1, got {max_tasks}. Nothing was judged."
+        )
+
+    include_solo = not bool(getattr(args, "swarm_no_solo", False))
+    tasks_source = getattr(args, "data", None) or "env:math-verify"
+    llm_url = getattr(args, "swarm_llm_url", None)
+    base_llm_url = getattr(args, "swarm_base_llm_url", None)
+    raw_tokens = getattr(args, "max_new_tokens", 24)
+    max_new_tokens = 1024 if raw_tokens in (None, 24) else int(raw_tokens)
+    device = getattr(args, "device", None) or "auto"
+    dtype = getattr(args, "dtype", None) or "auto"
+    strict_gate = bool(getattr(args, "strict_gate", False))
+
+    model_ref = _resolve_artifact(str(args.artifact))
+    against_raw = getattr(args, "against", None)
+    against_ref = _resolve_artifact(str(against_raw)) if against_raw else None
+
+    doc = run_swarm_eval(
+        model_ref,
+        tasks_source,
+        args.out,
+        against=against_ref,
+        adapter_path=getattr(args, "adapter", None),
+        llm_url=llm_url,
+        base_llm_url=base_llm_url,
+        k_agents=k_agents,
+        max_rounds=max_rounds,
+        max_tasks=int(max_tasks) if max_tasks is not None else None,
+        include_solo=include_solo,
+        max_new_tokens=max_new_tokens,
+        device=device,
+        dtype=dtype,
+        strict_gate=strict_gate,
+    )
+
+    if getattr(args, "json", False):
+        print(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        tr = doc["trained"]
+        print(
+            f"  swarm evaluation: Team@{k_agents} on {tasks_source} "
+            f"({tr['n_tasks']} task(s), max_rounds={max_rounds})"
+        )
+        solo_part = (
+            f", Solo {tr['solo_accuracy']:.1%} (teaming_gain {tr['teaming_gain']:+.1%})"
+            if tr.get("solo_accuracy") is not None
+            else ""
+        )
+        print(
+            f"  trained: Team@{k_agents} {tr['team_accuracy']:.1%} "
+            f"(any {tr['team_any_pass']:.1%}, majority {tr['team_majority_accuracy']:.1%})"
+            f"{solo_part}"
+        )
+        print(
+            f"  collaboration: silent_agent_rate {tr['silent_agent_rate']:.1%}, "
+            f"peer_response_rate {tr['peer_response_rate']:.1%}, "
+            f"anchoring_rate {tr['anchoring_rate']:.1%}, "
+            f"board_msgs/task {tr['board_messages_per_task']:.2f}"
+        )
+        if doc.get("comparison") is not None:
+            comp = doc["comparison"]
+            print(
+                f"  verdict: {comp['verdict'].upper()} — {comp['reason']}"
+            )
+        print(f"  saved: {doc['verdict_path']}")
+        print(f"  receipt: {doc['receipt_path']}")
+
+    blocks = bool((doc.get("ship_gate") or {}).get("blocks_export"))
+    return EXIT_BLOCKED if blocks else EXIT_OK
+
+
 def _run_eval(args: argparse.Namespace) -> int:
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.spec import EPISTEMIC, SAFETY, is_pack
@@ -797,7 +930,33 @@ def _run_eval(args: argparse.Namespace) -> int:
     llm_url = getattr(args, "llm_url", None)
     reasoning_effort = getattr(args, "reasoning_effort", None)
 
+    want_swarm = "swarm" in args.evals
+    swarm_only = [
+        flag
+        for flag, active in (
+            ("--swarm-agents", getattr(args, "swarm_agents", None) is not None),
+            ("--swarm-rounds", getattr(args, "swarm_rounds", None) is not None),
+            ("--swarm-no-solo", bool(getattr(args, "swarm_no_solo", False))),
+            ("--swarm-max-tasks", getattr(args, "swarm_max_tasks", None) is not None),
+            ("--swarm-llm-url", getattr(args, "swarm_llm_url", None) is not None),
+            ("--swarm-base-llm-url", getattr(args, "swarm_base_llm_url", None) is not None),
+        )
+        if active
+    ]
+    if swarm_only and not want_swarm:
+        one = len(swarm_only) == 1
+        raise ActuatorRefusal(
+            f"{', '.join(swarm_only)} {'goes' if one else 'go'} with --eval swarm. Leave "
+            f"{'it' if one else 'them'} out, or pass --eval swarm --out DIR. Nothing was scored."
+        )
+
     if harness is not None and str(harness).strip():
+        if want_swarm:
+            raise ActuatorRefusal(
+                "--eval swarm runs leaderless local or server peers on a shared board and "
+                "does not combine with --harness. Drop --harness or run `actuator swarm eval`. "
+                "Nothing was judged."
+            )
         if getattr(args, "kv_cache", None) is not None:
             raise ActuatorRefusal(
                 "With --harness, rollouts run on an OpenAI-compatible server rather than local "
@@ -829,10 +988,24 @@ def _run_eval(args: argparse.Namespace) -> int:
             args.evals = ["heldout"]
         else:
             raise ActuatorRefusal(
-                "Name what to judge the model on with --eval: quantized, heldout (your own rows, "
-                "with --data), safety, epistemic, a probe pack (format-invariants, refusals), "
-                "lm-eval:<task>, --behavioral-pack/--prompts, or --redteam. Nothing was scored."
+                "Name what to judge the model on with --eval: quantized, swarm, heldout "
+                "(your own rows, with --data), safety, epistemic, a probe pack "
+                "(format-invariants, refusals), lm-eval:<task>, --behavioral-pack/--prompts, "
+                "or --redteam. Nothing was scored."
             )
+    if want_swarm:
+        others = [spec for spec in args.evals if spec != "swarm"]
+        if want_redteam:
+            others.append("--redteam")
+        if want_behavioral:
+            others.append("behavioral flags")
+        if others:
+            raise ActuatorRefusal(
+                f"--eval swarm runs on its own: {', '.join(others)} "
+                f"judge{'s' if len(others) == 1 else ''} a model another way. Run them in a "
+                f"second `actuator eval`. Nothing was judged."
+            )
+        return _eval_swarm(args)
     want_quantized_family = "quantized" in args.evals or any(
         spec in _QUANTIZED_EXTRAS for spec in args.evals
     )

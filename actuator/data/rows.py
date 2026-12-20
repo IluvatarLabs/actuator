@@ -171,6 +171,7 @@ __all__ = [
     "near_duplicates",
     "parse_columns",
     "parse_qa_text",
+    "pretokenize_text_dataset_fast",
     "preview",
     "prompted",
     "rows_as_trained",
@@ -3342,3 +3343,396 @@ def _prompt_side(row: Mapping[str, Any], shape: str) -> list[str]:
 
 def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
+
+
+class _VerifiedKitTokenizerRuntime:
+    """Runs a verified source-only tokenizer serving-kit's ``<slug>.c`` + ``<slug>.atok`` directly.
+
+    Enforces the exact same fail-closed 10-prompt startup parity check and 1-in-256 continuous
+    shadow verification against ``stock_tokenizer`` as :class:`FastTokenizerAdapter`, while
+    loading the kit's verified ``.atok`` table and compiling from the kit's verified ``.c`` source.
+    """
+
+    def __init__(
+        self,
+        kit_dir: Path,
+        stock_tokenizer: Any,
+        *,
+        num_threads: int | None = None,
+        shadow_check_interval: int = 256,
+    ) -> None:
+        import ctypes
+        import hashlib
+        import os
+        import struct
+
+        from actuator.compress.vocab_adapt import compute_tokenizer_fingerprint
+        from actuator.kernels.cpu_c11 import _compare_exact_batch_ids, _reference_encode_batch
+        from actuator.kernels.fast_tokenizer import (
+            STARTUP_PARITY_PROMPTS,
+            compile_first_party_atok_library,
+        )
+        from actuator.kernels.tokenizer_spec import (
+            ATOK_HEADER_SIZE,
+            FLAG_REQUIRES_PCRE2,
+            export_atok,
+        )
+
+        self._stock = stock_tokenizer
+        self._compare_fn = _compare_exact_batch_ids
+        self._ref_encode_fn = _reference_encode_batch
+        self._shadow_interval = max(1, int(shadow_check_interval))
+        self._batch_counter = 0
+        self._shadow_checks_run = 0
+        self._ctx: Any = None
+        self._lib: Any = None
+
+        tok_dir = kit_dir / "tokenizers"
+        c_files = sorted(tok_dir.glob("*.c")) if tok_dir.is_dir() else []
+        if not c_files:
+            raise ActuatorRefusal(
+                f"Refusing --fast-tokenizer kit {kit_dir}: missing tokenizers/<slug>.c.",
+                code="incompatible",
+                facts={"kit_dir": str(kit_dir)},
+            )
+        c_path = c_files[0]
+        slug = c_path.stem
+        atok_path = tok_dir / f"{slug}.atok"
+        if not atok_path.is_file():
+            raise ActuatorRefusal(
+                f"Refusing --fast-tokenizer kit {kit_dir}: missing tokenizers/{slug}.atok.",
+                code="incompatible",
+                facts={"kit_dir": str(kit_dir), "slug": slug},
+            )
+        atok_bytes = atok_path.read_bytes()
+        if len(atok_bytes) < ATOK_HEADER_SIZE:
+            raise ActuatorRefusal(
+                f"Refusing --fast-tokenizer kit {kit_dir}: truncated .atok table ({len(atok_bytes)} bytes).",
+                code="incompatible",
+                facts={"kit_dir": str(kit_dir), "slug": slug},
+            )
+
+        # Verify kit matches the live model tokenizer (by tokenizer_fingerprint if recorded in
+        # receipt.json, and by .atok SHA-256 fallback for kits without stored fingerprints).
+        rec_path = kit_dir / "receipt.json"
+        rec_doc = json.loads(rec_path.read_text(encoding="utf-8")) if rec_path.is_file() else {}
+        model_fps = {compute_tokenizer_fingerprint(stock_tokenizer)}
+        backend = getattr(stock_tokenizer, "backend_tokenizer", None)
+        if backend is not None:
+            model_fps.add(compute_tokenizer_fingerprint(backend))
+
+        kit_fps: set[str] = set()
+        for key in ("tokenizer_fingerprint", "backend_tokenizer_fingerprint"):
+            val = rec_doc.get(key)
+            if isinstance(val, str) and val.strip():
+                kit_fps.add(val.strip())
+        for ver in rec_doc.get("verification_receipts") or ():
+            if not isinstance(ver, Mapping):
+                continue
+            rm = ver.get("raw_metadata")
+            if isinstance(rm, Mapping):
+                for key in ("tokenizer_fingerprint", "backend_tokenizer_fingerprint"):
+                    val = rm.get(key)
+                    if isinstance(val, str) and val.strip():
+                        kit_fps.add(val.strip())
+
+        kit_table_sha = hashlib.sha256(atok_bytes).hexdigest()
+        if kit_fps and not (kit_fps & model_fps):
+            raise ActuatorRefusal(
+                f"Refusing --fast-tokenizer kit {kit_dir}: kit tokenizer_fingerprint does not "
+                "match the model's tokenizer.",
+                code="incompatible",
+                facts={
+                    "kit_dir": str(kit_dir),
+                    "kit_fingerprints": sorted(kit_fps),
+                    "model_fingerprints": sorted(model_fps),
+                },
+            )
+        # Always verify full .atok bytes (includes normalizer, pre-tokenizer, merges, post-processor)
+        # because vocab fingerprints alone omit normalizer/pre-tokenizer changes.
+        expected_bytes, _ = export_atok(stock_tokenizer)
+        expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+        if kit_table_sha != expected_sha:
+            raise ActuatorRefusal(
+                f"Refusing --fast-tokenizer kit {kit_dir}: kit .atok table SHA-256 "
+                f"({kit_table_sha[:16]}...) does not match the model's tokenizer "
+                f"({expected_sha[:16]}...).",
+                code="incompatible",
+                facts={
+                    "kit_dir": str(kit_dir),
+                    "kit_table_sha256": kit_table_sha,
+                    "expected_table_sha256": expected_sha,
+                },
+            )
+
+        header_flags = int(struct.unpack_from("<I", atok_bytes, 40)[0])
+        requires_pcre2 = bool(header_flags & FLAG_REQUIRES_PCRE2)
+        self.source_path = c_path
+        self.atok_path = atok_path
+        self.table_sha256 = kit_table_sha
+        self.library_path = compile_first_party_atok_library(
+            source_path=c_path,
+            require_pcre2=requires_pcre2,
+        )
+
+        lib = ctypes.CDLL(str(self.library_path))
+        lib.atok_init.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_int32]
+        lib.atok_init.restype = ctypes.c_void_p
+        lib.atok_free.argtypes = [ctypes.c_void_p]
+        lib.atok_free.restype = None
+        lib.atok_encode_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_size_t,
+        ]
+        lib.atok_encode_batch.restype = ctypes.c_int64
+        self._lib = lib
+
+        threads = int(num_threads) if num_threads is not None else min(4, max(1, os.cpu_count() or 1))
+        table_buf = (ctypes.c_uint8 * len(atok_bytes)).from_buffer_copy(atok_bytes)
+        ctx_ptr = lib.atok_init(table_buf, len(atok_bytes), threads)
+        if not ctx_ptr:
+            raise ActuatorRefusal(
+                f"atok_init failed while loading tokenizer serving-kit {kit_dir}.",
+                code="runtime_failed",
+            )
+        self._ctx = ctypes.c_void_p(ctx_ptr)
+
+        prompts = list(STARTUP_PARITY_PROMPTS)
+        for add_sp in (False, True):
+            cand = self._encode_raw(prompts, add_special_tokens=add_sp)
+            self._verify_or_refuse(
+                prompts, cand, add_special_tokens=add_sp, phase="kit_startup_10_prompt_check"
+            )
+
+    @property
+    def shadow_checks_run(self) -> int:
+        return self._shadow_checks_run
+
+    def close(self) -> None:
+        if self._ctx is not None and self._ctx.value and self._lib is not None:
+            self._lib.atok_free(self._ctx)
+            self._ctx = None
+
+    def _encode_raw(self, texts: Sequence[str], *, add_special_tokens: bool) -> list[list[int]]:
+        import array
+        import ctypes
+
+        if self._ctx is None or not self._ctx.value:
+            raise ActuatorRefusal("Tokenizer kit runtime is already closed.", code="runtime_failed")
+        num_docs = len(texts)
+        if num_docs == 0:
+            return []
+        encoded = [t.encode("utf-8") for t in texts]
+        doc_offsets = array.array("Q", [0])
+        cursor = 0
+        for b in encoded:
+            cursor += len(b)
+            doc_offsets.append(cursor)
+        text_bytes = b"".join(encoded)
+        if text_bytes:
+            text_arr = (ctypes.c_uint8 * len(text_bytes)).from_buffer_copy(text_bytes)
+            text_ptr = ctypes.cast(text_arr, ctypes.POINTER(ctypes.c_uint8))
+        else:
+            text_ptr = ctypes.POINTER(ctypes.c_uint8)()
+
+        doc_off_arr = (ctypes.c_uint64 * len(doc_offsets)).from_buffer(doc_offsets)
+        out_offsets = array.array("Q", [0] * (num_docs + 1))
+        out_off_arr = (ctypes.c_uint64 * len(out_offsets)).from_buffer(out_offsets)
+        out_cap = max(1024, len(text_bytes) + num_docs * 8 + 256)
+        while True:
+            out_ids = array.array("i", [0] * out_cap)
+            out_ids_arr = (ctypes.c_int32 * out_cap).from_buffer(out_ids)
+            rc = int(
+                self._lib.atok_encode_batch(
+                    self._ctx,
+                    text_ptr,
+                    doc_off_arr,
+                    num_docs,
+                    1 if add_special_tokens else 0,
+                    out_ids_arr,
+                    out_off_arr,
+                    out_cap,
+                )
+            )
+            if rc == -2:
+                out_cap *= 2
+                continue
+            if rc < 0:
+                raise ActuatorRefusal(
+                    f"atok_encode_batch failed with error code {rc}.",
+                    code="runtime_failed",
+                    facts={"error_code": rc},
+                )
+            return [list(out_ids[int(out_offsets[d]) : int(out_offsets[d + 1])]) for d in range(num_docs)]
+
+    def _verify_or_refuse(
+        self,
+        texts: Sequence[str],
+        cand_ids: Sequence[Sequence[int]],
+        *,
+        add_special_tokens: bool,
+        phase: str,
+    ) -> None:
+        ref_ids = self._ref_encode_fn(self._stock, texts, add_special_tokens=add_special_tokens)
+        ok, msg = self._compare_fn(cand_ids, ref_ids, texts)
+        if not ok:
+            raise ActuatorRefusal(
+                f"Fast tokenizer kit parity mismatch during {phase}: {msg}",
+                code="fast_tokenizer_parity_mismatch",
+                facts={"phase": phase, "table_sha256": self.table_sha256, "detail": msg},
+            )
+
+    def batch_encode(
+        self,
+        texts: Sequence[str],
+        *,
+        add_special_tokens: bool = True,
+    ) -> list[list[int]]:
+        text_list = list(texts)
+        ids = self._encode_raw(text_list, add_special_tokens=add_special_tokens)
+        self._batch_counter += 1
+        if text_list and (self._batch_counter % self._shadow_interval == 0):
+            self._shadow_checks_run += 1
+            self._verify_or_refuse(
+                text_list,
+                ids,
+                add_special_tokens=add_special_tokens,
+                phase=f"kit_continuous_shadow_check_batch_{self._batch_counter}",
+            )
+        return ids
+
+
+def pretokenize_text_dataset_fast(
+    dataset: Any,
+    tokenizer: Any,
+    *,
+    fast_tokenizer: str = "off",
+    max_length: int | None = None,
+    packing: bool = False,
+    batch_size: int = 2048,
+    num_threads: int | None = None,
+    trainer_args: Mapping[str, Any] | None = None,
+    eos_token: str | None = None,
+    truncation_mode: str | None = None,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Opt-in Arrow ``input_ids`` pre-tokenization bypass for plain-text SFT datasets.
+
+    When ``fast_tokenizer == "off"`` (the default), returns ``(dataset, None)``
+    immediately with zero overhead. Skips cleanly when ``packing=True``,
+    ``tokenizer.truncation_side == "left"``, ``trainer_args.eos_token`` is set,
+    or ``trainer_args.truncation_mode == "keep_end"`` so packed document tails,
+    custom EOS overrides, and ``keep_end`` semantics are never altered. When
+    ``"auto"`` or a verified tokenizer serving-kit directory path is supplied on
+    a plain-text dataset (``"text"`` column only, no ``"input_ids"``, no
+    conversational/prompt-completion/image columns), batch-tokenizes via
+    first-party C11/SIMD (loading the kit's verified ``<slug>.c`` +
+    ``<slug>.atok`` directly when a kit path is given, with fail-closed startup
+    + 1-in-256 shadow verification), appends ``eos_token_id`` when missing to
+    match TRL ``SFTTrainer``, truncates strictly to ``max_length``, and
+    materializes an Arrow-backed Hugging Face ``Dataset`` holding ``input_ids``
+    so TRL skips ``datasets.map``.
+    """
+    mode = str(fast_tokenizer or "off").strip()
+    if not mode or mode.lower() in ("off", "none", "false"):
+        return dataset, None
+
+    if packing:
+        return dataset, None
+    trunc_side = str(getattr(tokenizer, "truncation_side", "right") or "right").strip().lower()
+    if trunc_side == "left":
+        return dataset, None
+    tr_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+    eff_eos_override = eos_token if eos_token is not None else tr_map.get("eos_token")
+    if eff_eos_override is not None and str(eff_eos_override) != "":
+        return dataset, None
+    eff_trunc_mode = (
+        truncation_mode if truncation_mode is not None else tr_map.get("truncation_mode")
+    )
+    if str(eff_trunc_mode or "").strip().lower() == "keep_end":
+        return dataset, None
+
+    cols = list(getattr(dataset, "column_names", ()) or ())
+    if not cols or "text" not in cols or "input_ids" in cols:
+        return dataset, None
+    ineligible_cols = {"messages", "conversations", "prompt", "completion", "images", "image"}
+    if any(c in ineligible_cols for c in cols):
+        return dataset, None
+
+    kit_dir: Path | None = None
+    if mode.lower() != "auto":
+        from actuator.kernels.serving_kit import verify_serving_kit
+
+        raw_path = Path(mode).expanduser()
+        kit_dir = (
+            raw_path / "serving-kit"
+            if (raw_path / "serving-kit" / "manifest.json").is_file()
+            else raw_path
+        )
+        ok, problems = verify_serving_kit(kit_dir)
+        if not ok:
+            raise ActuatorRefusal(
+                f"Refusing --fast-tokenizer kit {kit_dir}: failed serving-kit verification "
+                f"({'; '.join(problems)}).",
+                code="incompatible",
+                facts={"fast_tokenizer": mode, "problems": problems},
+            )
+
+    texts = [str(t) for t in dataset["text"]]
+    if not texts:
+        return dataset, None
+
+    raw_eos_id = getattr(tokenizer, "eos_token_id", None)
+    eos_id: int | None = (
+        int(raw_eos_id)
+        if isinstance(raw_eos_id, int) and not isinstance(raw_eos_id, bool)
+        else None
+    )
+
+    max_len = int(max_length) if (max_length is not None and int(max_length) > 0) else None
+    step = max(1, int(batch_size))
+    all_ids: list[list[int]] = []
+    total_tokens = 0
+    adapter: Any
+    if kit_dir is not None:
+        adapter = _VerifiedKitTokenizerRuntime(kit_dir, tokenizer, num_threads=num_threads)
+    else:
+        from actuator.kernels.fast_tokenizer import FastTokenizerAdapter
+
+        adapter = FastTokenizerAdapter(tokenizer, num_threads=num_threads)
+    try:
+        for start in range(0, len(texts), step):
+            chunk = texts[start : start + step]
+            encoded = adapter.batch_encode(chunk, add_special_tokens=True)
+            for ids in encoded:
+                row_ids = list(ids)
+                if eos_id is not None and (not row_ids or row_ids[-1] != eos_id):
+                    row_ids.append(eos_id)
+                if max_len is not None and len(row_ids) > max_len:
+                    row_ids = row_ids[:max_len]
+                total_tokens += len(row_ids)
+                all_ids.append(row_ids)
+        shadow_checks = adapter.shadow_checks_run
+    finally:
+        adapter.close()
+
+    import datasets as hf_datasets
+    import pyarrow as pa
+
+    arrow_table = pa.table({"input_ids": pa.array(all_ids, type=pa.list_(pa.int64()))})
+    pretokenized = hf_datasets.Dataset(arrow_table)
+    stats = {
+        "fast_tokenizer": mode,
+        "used_serving_kit": kit_dir is not None,
+        "rows": len(all_ids),
+        "tokens": total_tokens,
+        "max_length": max_len,
+        "shadow_checks_run": shadow_checks,
+        "bypassed_trl_map": True,
+    }
+    return pretokenized, stats

@@ -1,7 +1,7 @@
 """Clean-room Apache-2.0 ActGRA low-memory full-weight optimizer and BF16 rounding remainder.
 
 Implements activation-fitted gradient projection with compact stochastic rounding remainders
-for full-weight BF16 training on single CUDA GPUs:
+for full-weight BF16 training on single and multi-GPU DDP CUDA setups:
 
 - :class:`RoundingRemainder`: stores 4-bit (packed bias-8 nibbles, 0.5 bytes/param) or 8-bit
   (signed INT8, 1.0 byte/param) stochastic rounding remainders alongside BF16 weights and applies
@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import inspect
 import math
+import os
 import types
 from typing import Any
 
@@ -69,12 +70,123 @@ ACTGRA_DEFAULT_EPS = 1e-8
 ACTGRA_DEFAULT_CHUNK_ROWS = 1024
 
 _SEED_MASK = 0x7FFF_FFFF_FFFF_FFFF
+_UINT_MASK = 0xFFFF_FFFF_FFFF_FFFF
+_SPLITMIX_GAMMA = 0x9E37_79B9_7F4A_7C15
+_SPLITMIX_MUL_A = 0xBF58_476D_1CE4_E5B9
+_SPLITMIX_MUL_B = 0x94D0_49BB_1331_11EB
+_SPLITMIX_GAMMA_SIGNED = _SPLITMIX_GAMMA - (1 << 64)
+_SPLITMIX_MUL_A_SIGNED = _SPLITMIX_MUL_A - (1 << 64)
+_SPLITMIX_MUL_B_SIGNED = _SPLITMIX_MUL_B - (1 << 64)
 _HALF_ULP_FLOOR = 1.1920929e-7
 _ACTGRA_PREPARED_ATTR = "_actuator_actgra_prepared"
 _ACTGRA_STATE_ATTR = "_actuator_actgra_state"
 _ACTGRA_UNINSTALL_ATTR = "_actuator_actgra_uninstall"
 
 _ACTGRA_TRAINER_CLASSES: dict[type, type] = {}
+
+
+def _to_signed_int64(value: int) -> int:
+    """Convert an unsigned 64-bit integer into its exact signed int64 two's-complement value."""
+    masked = value & _UINT_MASK
+    return masked - (1 << 64) if masked >= (1 << 63) else masked
+
+
+def _splitmix_hash(state: int) -> int:
+    """Pure-integer 64-bit SplitMix mixing function (exact mod 2^64)."""
+    z = state & _UINT_MASK
+    z = ((z ^ (z >> 30)) * _SPLITMIX_MUL_A) & _UINT_MASK
+    z = ((z ^ (z >> 27)) * _SPLITMIX_MUL_B) & _UINT_MASK
+    return (z ^ (z >> 31)) & _UINT_MASK
+
+
+def _deterministic_uniform(
+    shape: tuple[int, ...],
+    *,
+    device: torch.device,
+    base_key_signed: int,
+    element_offset: int,
+) -> torch.Tensor:
+    """Generate hardware-independent uniform ``[0, 1)`` FP32 values via stateless SplitMix.
+
+    Produces bit-identical draws on CPU and across CUDA GPUs with different SM counts,
+    independent of thread-block launch geometry or row-chunking boundaries.
+    """
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    if numel == 0:
+        return torch.empty(shape, device=device, dtype=torch.float32)
+
+    z = torch.arange(
+        element_offset,
+        element_offset + numel,
+        device=device,
+        dtype=torch.int64,
+    )
+    z.mul_(_SPLITMIX_GAMMA_SIGNED).add_(base_key_signed)
+    tmp = z.bitwise_right_shift(30)
+    tmp.bitwise_and_(0x3_FFFF_FFFF)
+    z.bitwise_xor_(tmp)
+    z.mul_(_SPLITMIX_MUL_A_SIGNED)
+    tmp = z.bitwise_right_shift(27)
+    tmp.bitwise_and_(0x1F_FFFF_FFFF)
+    z.bitwise_xor_(tmp)
+    z.mul_(_SPLITMIX_MUL_B_SIGNED)
+    tmp = z.bitwise_right_shift(31)
+    tmp.bitwise_and_(0x1_FFFF_FFFF)
+    z.bitwise_xor_(tmp)
+    del tmp
+    out = z.bitwise_right_shift(40).bitwise_and_(0xFF_FFFF).to(torch.float32)
+    out.mul_(1.0 / 16777216.0)
+    return out.reshape(shape)
+
+
+def _dist_world_size() -> int:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return int(torch.distributed.get_world_size())
+    return 1
+
+
+def _dist_rank() -> int:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return int(torch.distributed.get_rank())
+    return 0
+
+
+def _env_world_size() -> int:
+    world_size = _dist_world_size()
+    if world_size > 1:
+        return world_size
+    raw = os.environ.get("WORLD_SIZE", "")
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 1
+    return parsed if parsed > 1 else 1
+
+
+def _supports_reduce_avg(tensor: torch.Tensor) -> bool:
+    if tensor.device.type != "cuda" or not hasattr(torch.distributed.ReduceOp, "AVG"):
+        return False
+    return "nccl" in str(torch.distributed.get_backend()).lower()
+
+
+def _unwrap_model(model: Any) -> Any:
+    """Unwrap DDP and ``torch.compile`` wrappers via ``._orig_mod`` and ``.module``."""
+    current = model
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "_orig_mod", None)
+        if isinstance(inner, nn.Module):
+            current = inner
+            continue
+        inner = getattr(current, "module", None)
+        if isinstance(inner, nn.Module):
+            current = inner
+            continue
+        break
+    return current
 
 
 def _check_not_bool(name: str, value: Any) -> None:
@@ -260,6 +372,7 @@ class RoundingRemainder:
             raise ValueError(f"RoundingRemainder chunk_rows must be an even integer >= 2, got {chunk_rows!r}")
         self.bits = bits
         self.chunk_rows = chunk_rows
+        self._standalone_step = 0
         if bits == 4:
             # 0x88 packs two bias-8 zero nibbles (8 - 8 = 0) per byte.
             self.counts = torch.full(
@@ -277,20 +390,42 @@ class RoundingRemainder:
         weight: torch.Tensor,
         update: torch.Tensor,
         basis: torch.Tensor,
-        generator: torch.Generator,
+        generator: torch.Generator | None = None,
         *,
         decay_factor: float = 1.0,
+        base_seed: int | None = None,
+        step: int | None = None,
+        layer_seed: int = 0,
     ) -> None:
         """Apply ``decay_factor * (W + remainder) + update @ basis`` in bounded row chunks.
 
         Writes the rounded BF16 result back into ``weight`` in place (preserving storage
-        aliases) and updates the packed 4-bit or 8-bit stochastic rounding remainder without
-        any device-to-host synchronization.
+        aliases) and updates the packed 4-bit or 8-bit stochastic rounding remainder using a
+        hardware-independent stateless SplitMix64 stream with zero device-to-host syncs.
         """
+        if step is None:
+            self._standalone_step += 1
+            eff_step = self._standalone_step
+            eff_base_seed = (
+                int(base_seed)
+                if base_seed is not None
+                else (int(generator.initial_seed()) if generator is not None else 0)
+            )
+        else:
+            eff_step = int(step)
+            eff_base_seed = 0 if base_seed is None else int(base_seed)
+
+        base_key_unsigned = _splitmix_hash(
+            (eff_base_seed & _UINT_MASK)
+            ^ ((eff_step * _SPLITMIX_GAMMA) & _UINT_MASK)
+            ^ ((int(layer_seed) * _SPLITMIX_MUL_A) & _UINT_MASK)
+        )
+        base_key_signed = _to_signed_int64(base_key_unsigned)
+
         row_count, width = weight.shape
-        step = self.chunk_rows
-        for start in range(0, row_count, step):
-            stop = min(start + step, row_count)
+        step_rows = self.chunk_rows
+        for start in range(0, row_count, step_rows):
+            stop = min(start + step_rows, row_count)
             if self.bits == 4:
                 # Even chunk_rows guarantees start * width is even, aligning every chunk start to a byte.
                 byte_start = (start * width) // 2
@@ -303,7 +438,8 @@ class RoundingRemainder:
                 update[start:stop],
                 basis,
                 stored_counts,
-                generator,
+                base_key_signed=base_key_signed,
+                element_offset=start * width,
                 decay_factor=decay_factor,
             )
 
@@ -313,8 +449,9 @@ class RoundingRemainder:
         update: torch.Tensor,
         basis: torch.Tensor,
         stored_counts: torch.Tensor,
-        generator: torch.Generator,
         *,
+        base_key_signed: int,
+        element_offset: int,
         decay_factor: float = 1.0,
     ) -> None:
         if self.bits == 4:
@@ -346,7 +483,12 @@ class RoundingRemainder:
         rounded = reconstructed.to(torch.bfloat16)
         next_high = rounded.float()
         next_half_ulp = _half_ulp(next_high)
-        stochastic = torch.empty_like(reconstructed).uniform_(generator=generator)
+        stochastic = _deterministic_uniform(
+            tuple(reconstructed.shape),
+            device=reconstructed.device,
+            base_key_signed=base_key_signed,
+            element_offset=element_offset,
+        )
         quantized = reconstructed.sub_(next_high).div_(next_half_ulp).mul_(scale)
         quantized.add_(stochastic).floor_()
 
@@ -385,6 +527,7 @@ class _ProjectedLinear:
     remainder_bits: int
     chunk_rows: int = ACTGRA_DEFAULT_CHUNK_ROWS
     active: bool = True
+    _grads_synced_box: list[bool] = field(default_factory=lambda: [False], repr=False)
     momentum: torch.Tensor = field(init=False)
     variance: torch.Tensor = field(init=False)
     remainder: RoundingRemainder = field(init=False)
@@ -405,29 +548,46 @@ class _ProjectedLinear:
 
     @torch.no_grad()
     def refit(self, activation_sketch: torch.Tensor, tokens: int, seed: int) -> None:
-        """Fit a sign-canonicalized reduced QR basis from the sketch and transport momentum."""
-        activation_sketch.mul_(1.0 / math.sqrt(max(1, tokens)))
-        generator = torch.Generator(device=activation_sketch.device).manual_seed(
-            (seed + 7919) & _SEED_MASK
-        )
-        signs = torch.randint(
-            0,
-            2,
-            activation_sketch.shape,
-            device=activation_sketch.device,
-            generator=generator,
-            dtype=torch.int8,
-        )
-        _rank, width = activation_sketch.shape
-        inv_sqrt_width = 1.0 / math.sqrt(width)
-        perturbation = torch.where(signs > 0, inv_sqrt_width, -inv_sqrt_width)
-        mean_norm = activation_sketch.norm(dim=1).mean().clamp_min_(1e-6)
-        activation_sketch.add_(perturbation.mul_(1e-3 * mean_norm))
+        """Fit a sign-canonicalized reduced QR basis from the sketch and transport momentum.
 
-        basis, triangular = torch.linalg.qr(activation_sketch.T.contiguous(), mode="reduced")
-        diagonal_signs = triangular.diagonal().sign()
-        diagonal_signs.masked_fill_(diagonal_signs == 0, 1.0)
-        basis = basis.mul_(diagonal_signs).T.contiguous()
+        Under multi-GPU DDP, rank 0 computes the reduced QR basis and broadcasts the FP32
+        basis to all ranks before momentum transport so every rank keeps bit-exact bases and
+        transported momentum tensors.
+        """
+        world_size = _dist_world_size()
+        rank_dim, width = activation_sketch.shape
+        basis_rows = min(rank_dim, width)
+        if world_size <= 1 or _dist_rank() == 0:
+            activation_sketch.mul_(1.0 / math.sqrt(max(1, tokens)))
+            generator = torch.Generator(device=activation_sketch.device).manual_seed(
+                (seed + 7919) & _SEED_MASK
+            )
+            signs = torch.randint(
+                0,
+                2,
+                activation_sketch.shape,
+                device=activation_sketch.device,
+                generator=generator,
+                dtype=torch.int8,
+            )
+            inv_sqrt_width = 1.0 / math.sqrt(width)
+            perturbation = torch.where(signs > 0, inv_sqrt_width, -inv_sqrt_width)
+            mean_norm = activation_sketch.norm(dim=1).mean().clamp_min_(1e-6)
+            activation_sketch.add_(perturbation.mul_(1e-3 * mean_norm))
+
+            basis, triangular = torch.linalg.qr(activation_sketch.T.contiguous(), mode="reduced")
+            diagonal_signs = triangular.diagonal().sign()
+            diagonal_signs.masked_fill_(diagonal_signs == 0, 1.0)
+            basis = basis.mul_(diagonal_signs).T.contiguous()
+        else:
+            basis = torch.empty(
+                (basis_rows, width),
+                dtype=torch.float32,
+                device=activation_sketch.device,
+            )
+
+        if world_size > 1:
+            torch.distributed.broadcast(basis, src=0)
 
         if self.basis is not None:
             transport = self.basis.float() @ basis.T
@@ -444,17 +604,45 @@ class _ActivationSketch:
     tokens: int = 0
     sequences: int = 0
 
-    def add(self, inputs: torch.Tensor) -> None:
+    def add(
+        self,
+        inputs: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ) -> None:
         activations = inputs.detach().reshape(-1, inputs.shape[-1])
         if activations.numel() == 0:
             return
-        nonzero = activations.abs().amax(dim=-1) > 0
-        if bool(nonzero.any()):
-            activations = activations[nonzero]
+        if valid_mask is not None:
+            mask_flat = valid_mask.reshape(-1)
+            if mask_flat.numel() == activations.shape[0]:
+                if mask_flat.device != activations.device:
+                    mask_flat = mask_flat.to(device=activations.device, non_blocking=True)
+                activations = activations[mask_flat]
+                if activations.shape[0] == 0:
+                    return
+            else:
+                nonzero = activations.abs().amax(dim=-1) > 0
+                if bool(nonzero.any()):
+                    activations = activations[nonzero]
+        else:
+            nonzero = activations.abs().amax(dim=-1) > 0
+            if bool(nonzero.any()):
+                activations = activations[nonzero]
         tokens = int(activations.shape[0])
+        if tokens == 0:
+            return
         self.sequences += 1
-        seed = (self.seed + 65537 * self.sequences) & _SEED_MASK
-        generator = torch.Generator(device=activations.device).manual_seed(seed)
+        draw_seed = (
+            _splitmix_hash(
+                (self.seed & _UINT_MASK)
+                ^ ((self.sequences * _SPLITMIX_GAMMA) & _UINT_MASK)
+                ^ ((self.tokens * _SPLITMIX_MUL_A) & _UINT_MASK)
+                ^ ((tokens * _SPLITMIX_MUL_B) & _UINT_MASK)
+            )
+            & _SEED_MASK
+        )
+        generator = torch.Generator(device=activations.device).manual_seed(draw_seed)
         omega = torch.randn(
             (self.value.shape[0], tokens),
             device=activations.device,
@@ -471,18 +659,40 @@ class _CalibrationHandle:
     def __init__(
         self,
         sketches: dict[str, _ActivationSketch],
-        layer_count: int,
+        layer_names: Sequence[str],
         min_sketch_tokens: int,
+        comm_device: torch.device,
     ) -> None:
         self._sketches = sketches
-        self._layer_count = layer_count
+        self._layer_names = tuple(layer_names)
+        self._layer_count = len(self._layer_names)
         self._min_sketch_tokens = max(1, int(min_sketch_tokens))
+        self._comm_device = comm_device
+        self._active_valid_mask: torch.Tensor | None = None
+
+    def set_valid_mask(self, valid_mask: torch.Tensor | None) -> None:
+        """Set the per-token boolean mask for the active calibration forward batch."""
+        self._active_valid_mask = valid_mask
 
     @property
-    def tokens_collected(self) -> int:
+    def local_tokens_collected(self) -> int:
         if len(self._sketches) < self._layer_count or not self._sketches:
             return 0
         return min(sketch.tokens for sketch in self._sketches.values())
+
+    @property
+    def tokens_collected(self) -> int:
+        if not self._layer_names:
+            return 0
+        if _dist_world_size() <= 1:
+            return self.local_tokens_collected
+        local_counts = [
+            self._sketches[name].tokens if name in self._sketches else 0
+            for name in self._layer_names
+        ]
+        counts_t = torch.tensor(local_counts, dtype=torch.int64, device=self._comm_device)
+        torch.distributed.all_reduce(counts_t, op=torch.distributed.ReduceOp.SUM)
+        return int(counts_t.min().item())
 
     @property
     def done(self) -> bool:
@@ -534,6 +744,7 @@ class _ActGRALinearFn(torch.autograd.Function):
             state.gradient = sketched
         else:
             state.gradient.add_(sketched)
+        state._grads_synced_box[0] = False
 
         dx: torch.Tensor | None = None
         if ctx.needs_input_grad[0]:
@@ -612,6 +823,7 @@ def prepare_actgra_model(
     Must run before ``fastpath.install()`` so ``fused_loss`` observes the frozen output head
     and stays active. Idempotent on a model prepared with the same configuration.
     """
+    model = _unwrap_model(model)
     cfg = config if config is not None else ActGRAConfig()
 
     # Check CUDA native BF16 capability when weights reside on CUDA.
@@ -762,6 +974,16 @@ def prepare_actgra_model(
             facts={"optim": "actgra", "parameter": name, "shape": list(param.shape)},
         )
 
+    world_size = _env_world_size()
+    if world_size > 1 and not small_params:
+        raise ActuatorRefusal(
+            "ActGRA under multi-GPU DDP requires at least one trainable small/1D parameter "
+            "(for example RMSNorm or LayerNorm weights) so DistributedDataParallel can attach "
+            "a gradient reducer.",
+            code="model_unsupported",
+            facts={"optim": "actgra", "world_size": world_size, "small_params": 0},
+        )
+
     prepared = _PreparedActGRA(
         projected_modules=projected_modules,
         small_params=small_params,
@@ -781,19 +1003,22 @@ def prepare_actgra_model(
 
 def uninstall_actgra(model: nn.Module) -> None:
     """Unbind ActGRA forward hooks and restore every projected ``nn.Linear`` cleanly."""
-    uninstaller = getattr(model, _ACTGRA_UNINSTALL_ATTR, None)
-    if callable(uninstaller):
-        uninstaller()
-        return
+    base_model = _unwrap_model(model)
+    for target in (model, base_model):
+        uninstaller = getattr(target, _ACTGRA_UNINSTALL_ATTR, None)
+        if callable(uninstaller):
+            uninstaller()
+            return
     # Best-effort fallback if prepare_actgra_model ran without optimizer installation.
-    for mod in model.modules():
+    for mod in base_model.modules():
         if hasattr(mod, _ACTGRA_STATE_ATTR):
             delattr(mod, _ACTGRA_STATE_ATTR)
             own_fwd = vars(mod).get("forward")
             if getattr(own_fwd, "__func__", None) is _actgra_linear_forward:
                 mod.__dict__.pop("forward", None)
-    if hasattr(model, _ACTGRA_PREPARED_ATTR):
-        delattr(model, _ACTGRA_PREPARED_ATTR)
+    for target in (model, base_model):
+        if hasattr(target, _ACTGRA_PREPARED_ATTR):
+            delattr(target, _ACTGRA_PREPARED_ATTR)
 
 
 class ActGRAOptimizer(torch.optim.Optimizer):
@@ -814,17 +1039,28 @@ class ActGRAOptimizer(torch.optim.Optimizer):
         config: ActGRAConfig | None = None,
     ) -> None:
         cfg = config if config is not None else ActGRAConfig()
-        existing_uninstall = getattr(model, _ACTGRA_UNINSTALL_ATTR, None)
+        base_model = _unwrap_model(model)
+        existing_uninstall = getattr(base_model, _ACTGRA_UNINSTALL_ATTR, None)
         if callable(existing_uninstall):
             existing_uninstall()
 
-        prepared: _PreparedActGRA | None = getattr(model, _ACTGRA_PREPARED_ATTR, None)
+        prepared: _PreparedActGRA | None = getattr(base_model, _ACTGRA_PREPARED_ATTR, None)
         if prepared is None:
-            prepare_actgra_model(model, cfg)
-            prepared = getattr(model, _ACTGRA_PREPARED_ATTR)
+            prepare_actgra_model(base_model, cfg)
+            prepared = getattr(base_model, _ACTGRA_PREPARED_ATTR)
         assert prepared is not None
 
-        self.model = model
+        world_size = _dist_world_size()
+        if world_size > 1 and not prepared.small_params:
+            raise ActuatorRefusal(
+                "ActGRA under multi-GPU DDP requires at least one trainable small/1D parameter "
+                "(for example RMSNorm or LayerNorm weights) so DistributedDataParallel can attach "
+                "a gradient reducer.",
+                code="model_unsupported",
+                facts={"optim": "actgra", "world_size": world_size, "small_params": 0},
+            )
+
+        self.model = base_model
         self.config = cfg
         self.rank = cfg.rank
         self.refresh = cfg.refresh
@@ -837,6 +1073,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
         self.step_number: int = 0
         self._refitted_at: int = -1
         self._calibrating: bool = False
+        self._grads_synced_box: list[bool] = [False]
         self._layers: dict[str, _ProjectedLinear] = {}
         self._generators: dict[torch.device, torch.Generator] = {}
         self._small_params: list[tuple[str, nn.Parameter]] = list(prepared.small_params)
@@ -853,10 +1090,12 @@ class ActGRAOptimizer(torch.optim.Optimizer):
                 seed=layer_seed,
                 remainder_bits=cfg.remainder_bits,
                 chunk_rows=cfg.chunk_rows,
+                _grads_synced_box=self._grads_synced_box,
             )
             self._layers[layer_name] = layer_state
             device = module.weight.device
             if device not in self._generators:
+                # Rank- and device-index-independent seed so rounding remainders stay bit-exact under DDP.
                 local_seed = (cfg.seed ^ (0x5A5A3C3C + len(self._generators))) & _SEED_MASK
                 self._generators[device] = torch.Generator(device=device).manual_seed(local_seed)
 
@@ -910,7 +1149,15 @@ class ActGRAOptimizer(torch.optim.Optimizer):
         self._hook_handles.append(
             prepared.input_embedding.register_forward_hook(_embed_anchor_hook)
         )
-        setattr(model, _ACTGRA_UNINSTALL_ATTR, self.uninstall)
+        setattr(base_model, _ACTGRA_UNINSTALL_ATTR, self.uninstall)
+
+    @property
+    def _grads_synced(self) -> bool:
+        return self._grads_synced_box[0]
+
+    @_grads_synced.setter
+    def _grads_synced(self, value: bool) -> None:
+        self._grads_synced_box[0] = bool(value)
 
     def uninstall(self) -> None:
         """Restore every bound ``nn.Linear.forward`` and remove embedding hooks cleanly."""
@@ -948,8 +1195,27 @@ class ActGRAOptimizer(torch.optim.Optimizer):
         sketches: dict[str, _ActivationSketch] = {}
         handles: list[Any] = []
         target_tokens = max(1, self.min_sketch_tokens)
+        dist_rank = _dist_rank()
+        step_mix = (self.step_number * _SPLITMIX_MUL_A) & _UINT_MASK
+        rank_mix = ((dist_rank + 1) * _SPLITMIX_GAMMA) & _UINT_MASK
+
+        comm_device = next(
+            (layer.module.weight.device for layer in self._layers.values()),
+            torch.device("cpu"),
+        )
+        cal_handle = _CalibrationHandle(
+            sketches,
+            list(self._layers.keys()),
+            target_tokens,
+            comm_device,
+        )
 
         def _make_pre_hook(layer: _ProjectedLinear) -> Any:
+            next_layer_seed = (layer.seed + 100003) & _SEED_MASK
+            rank_sketch_seed = (
+                _splitmix_hash(next_layer_seed ^ rank_mix ^ step_mix) & _SEED_MASK
+            )
+
             def _collect(_module: Any, inputs: tuple[Any, ...]) -> None:
                 if not inputs or not isinstance(inputs[0], torch.Tensor):
                     return
@@ -962,15 +1228,14 @@ class ActGRAOptimizer(torch.optim.Optimizer):
                             device=weight.device,
                             dtype=torch.float32,
                         ),
-                        seed=(layer.seed + 100003) & _SEED_MASK,
+                        seed=rank_sketch_seed,
                     )
                     sketches[layer.name] = sketch
                 if sketch.tokens < target_tokens:
-                    sketch.add(inputs[0])
+                    sketch.add(inputs[0], valid_mask=cal_handle._active_valid_mask)
 
             return _collect
 
-        cal_handle = _CalibrationHandle(sketches, len(self._layers), target_tokens)
         succeeded = False
         try:
             for layer in self._layers.values():
@@ -980,6 +1245,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
                 yield cal_handle
             succeeded = True
         finally:
+            cal_handle.set_valid_mask(None)
             for handle in handles:
                 handle.remove()
             for name, layer in self._layers.items():
@@ -988,24 +1254,125 @@ class ActGRAOptimizer(torch.optim.Optimizer):
             if not succeeded:
                 sketches.clear()
 
-        missing = [
-            name for name in self._layers if name not in sketches or sketches[name].tokens <= 0
-        ]
-        if missing:
-            sketches.clear()
-            preview = ", ".join(missing[:5])
-            suffix = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
-            raise RuntimeError(
-                f"Missing input activations during ActGRA calibration for {preview}{suffix}"
-            )
-        for name, layer in self._layers.items():
-            sketch = sketches.pop(name)
-            layer.refit(sketch.value, sketch.tokens, sketch.seed)
+        layer_items = list(self._layers.items())
+        world_size = _dist_world_size()
+        if world_size > 1 and layer_items:
+            local_counts = [
+                sketches[name].tokens if name in sketches else 0
+                for name, _ in layer_items
+            ]
+            counts_t = torch.tensor(local_counts, dtype=torch.int64, device=comm_device)
+            torch.distributed.all_reduce(counts_t, op=torch.distributed.ReduceOp.SUM)
+            global_counts = counts_t.tolist()
+            missing = [
+                name
+                for (name, _), count in zip(layer_items, global_counts, strict=True)
+                if count <= 0
+            ]
+            if missing:
+                sketches.clear()
+                preview = ", ".join(missing[:5])
+                suffix = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+                raise RuntimeError(
+                    f"Missing input activations during ActGRA calibration for {preview}{suffix}"
+                )
+            for (name, layer), global_tokens in zip(layer_items, global_counts, strict=True):
+                next_layer_seed = (layer.seed + 100003) & _SEED_MASK
+                sketch = sketches.pop(name, None)
+                if sketch is None:
+                    weight = layer.module.weight
+                    sketch = _ActivationSketch(
+                        value=torch.zeros(
+                            (layer.rank, weight.shape[1]),
+                            device=weight.device,
+                            dtype=torch.float32,
+                        ),
+                        seed=next_layer_seed,
+                    )
+                if not sketch.value.is_contiguous():
+                    sketch.value = sketch.value.contiguous()
+                torch.distributed.all_reduce(sketch.value, op=torch.distributed.ReduceOp.SUM)
+                layer.refit(sketch.value, int(global_tokens), next_layer_seed)
+        else:
+            missing = [
+                name for name in self._layers if name not in sketches or sketches[name].tokens <= 0
+            ]
+            if missing:
+                sketches.clear()
+                preview = ", ".join(missing[:5])
+                suffix = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+                raise RuntimeError(
+                    f"Missing input activations during ActGRA calibration for {preview}{suffix}"
+                )
+            for name, layer in layer_items:
+                next_layer_seed = (layer.seed + 100003) & _SEED_MASK
+                sketch = sketches.pop(name)
+                layer.refit(sketch.value, sketch.tokens, next_layer_seed)
         self._refitted_at = self.step_number
 
     # ------------------------------------------------------------------
     # Unified Gradient Protocol
     # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def sync_projected_grads_(self) -> None:
+        """Idempotently all-reduce projected gradients across DDP ranks using AVG semantics.
+
+        Uses a tiny presence mask (all-reduce MAX) first so sparse/conditional layers (for
+        example MoE experts active on a subset of ranks) zero-fill missing ranks before
+        all-reducing in deterministic layer order, preventing collective mismatches.
+        """
+        if self._grads_synced:
+            return
+        world_size = _dist_world_size()
+        if world_size <= 1:
+            self._grads_synced = True
+            return
+
+        layers = list(self._layers.values())
+        if not layers:
+            self._grads_synced = True
+            return
+
+        comm_device = layers[0].module.weight.device
+        present = torch.tensor(
+            [1 if layer.gradient is not None else 0 for layer in layers],
+            dtype=torch.int32,
+            device=comm_device,
+        )
+        torch.distributed.all_reduce(present, op=torch.distributed.ReduceOp.MAX)
+        present_list = present.tolist()
+        if any(present_list):
+            pending: list[tuple[Any, torch.Tensor, bool]] = []
+            for layer, has_grad in zip(layers, present_list, strict=True):
+                if not has_grad:
+                    continue
+                grad = layer.gradient
+                if grad is None:
+                    grad = torch.zeros(
+                        (layer.module.weight.shape[0], layer.rank),
+                        dtype=torch.float32,
+                        device=layer.module.weight.device,
+                    )
+                    layer.gradient = grad
+                elif not grad.is_contiguous():
+                    grad = grad.contiguous()
+                    layer.gradient = grad
+                use_avg = _supports_reduce_avg(grad)
+                op = (
+                    torch.distributed.ReduceOp.AVG
+                    if use_avg
+                    else torch.distributed.ReduceOp.SUM
+                )
+                work = torch.distributed.all_reduce(grad, op=op, async_op=True)
+                pending.append((work, grad, use_avg))
+            inv_world = 1.0 / float(world_size)
+            for work, grad, use_avg in pending:
+                if work is not None:
+                    work.wait()
+                if not use_avg:
+                    grad.mul_(inv_world)
+        self._grads_synced = True
 
     def iter_grad_tensors(self) -> Iterator[torch.Tensor]:
         """Yield every populated projected gradient tensor and small parameter ``.grad``."""
@@ -1019,6 +1386,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def has_nonfinite_grads(self) -> bool:
         """Return ``True`` if any projected or small parameter gradient contains NaN or Inf."""
+        self.sync_projected_grads_()
         grads = list(self.iter_grad_tensors())
         if not grads:
             return False
@@ -1032,6 +1400,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def _unified_norm_tensor(self) -> torch.Tensor:
         """Compute the exact global L2 norm across projected and small gradients on device."""
+        self.sync_projected_grads_()
         grads = list(self.iter_grad_tensors())
         if not grads:
             primary_device = next(iter(self._generators), torch.device("cpu"))
@@ -1061,6 +1430,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
     @torch.no_grad()
     def clip_grad_norm_(self, max_norm: float) -> torch.Tensor:
         """Clip projected and small gradients together in place; returns the pre-clip norm tensor."""
+        self.sync_projected_grads_()
         total_norm = self._unified_norm_tensor()
         if max_norm > 0.0 and math.isfinite(max_norm):
             clip_coef = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1.0)
@@ -1077,6 +1447,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
         """Clear all accumulated projected gradient tensors."""
         for layer in self._layers.values():
             layer.gradient = None
+        self._grads_synced = False
 
     def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
         """Clear both projected gradients and small parameter gradients."""
@@ -1085,6 +1456,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
                 layer.gradient = None
             elif layer.gradient is not None:
                 layer.gradient.zero_()
+        self._grads_synced = False
         super().zero_grad(set_to_none=set_to_none)
 
     # ------------------------------------------------------------------
@@ -1099,6 +1471,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        self.sync_projected_grads_()
         if self.has_nonfinite_grads():
             raise FloatingPointError("ActGRA gradient is nonfinite")
 
@@ -1141,6 +1514,9 @@ class ActGRAOptimizer(torch.optim.Optimizer):
                 layer.basis,
                 self._generators[weight.device],
                 decay_factor=decay_factor,
+                base_seed=self.seed,
+                step=next_step,
+                layer_seed=layer.seed,
             )
             layer.gradient = None
 
@@ -1177,6 +1553,7 @@ class ActGRAOptimizer(torch.optim.Optimizer):
                 master.addcdiv_(exp_avg, denom, value=-step_size)
                 param.data.copy_(master.to(dtype=param.dtype))
 
+        self._grads_synced = False
         self.step_number = next_step
         return loss
 
@@ -1237,8 +1614,8 @@ class ActGRAOptimizer(torch.optim.Optimizer):
             raise ValueError("ActGRA checkpoint projected layers do not match the live model")
 
         saved_rng = actgra_state.get("rounding_rng")
-        if not isinstance(saved_rng, Sequence) or len(saved_rng) != len(self._generators):
-            raise ValueError("ActGRA checkpoint RNG state count does not match active devices")
+        if saved_rng is not None and not isinstance(saved_rng, Sequence):
+            raise ValueError("ActGRA checkpoint rounding_rng must be a sequence when present")
 
         raw_state = state_dict.get("state", {})
         raw_groups = state_dict.get("param_groups", [])
@@ -1294,10 +1671,28 @@ class ActGRAOptimizer(torch.optim.Optimizer):
             layer.seed = int(saved["seed"])
             layer.gradient = None
 
-        for generator, rng_state in zip(self._generators.values(), saved_rng, strict=True):
-            generator.set_state(rng_state.detach().to(device="cpu", dtype=torch.uint8))
+        restored_step = int(actgra_state["step_number"])
+        if isinstance(saved_rng, Sequence) and len(saved_rng) == len(self._generators):
+            for idx, (generator, rng_state) in enumerate(
+                zip(self._generators.values(), saved_rng, strict=True)
+            ):
+                state_bytes = rng_state.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+                if state_bytes.numel() == generator.get_state().numel():
+                    generator.set_state(state_bytes)
+                else:
+                    fallback_seed = (
+                        self.seed ^ (0x5A5A3C3C + idx) ^ (restored_step * _SPLITMIX_GAMMA)
+                    ) & _SEED_MASK
+                    generator.manual_seed(fallback_seed)
+        else:
+            for idx, generator in enumerate(self._generators.values()):
+                fallback_seed = (
+                    self.seed ^ (0x5A5A3C3C + idx) ^ (restored_step * _SPLITMIX_GAMMA)
+                ) & _SEED_MASK
+                generator.manual_seed(fallback_seed)
 
-        self.step_number = int(actgra_state["step_number"])
+        self._grads_synced = False
+        self.step_number = restored_step
         self._refitted_at = int(actgra_state["refitted_at"])
 
 
@@ -1332,8 +1727,12 @@ def _move_to_device(tensor: Any, device: torch.device | None) -> Any:
 def _calibration_forward_batches(
     sample: Mapping[str, Any],
     device: torch.device | None,
-) -> list[dict[str, Any]]:
-    """Extract clean ``model(**kwargs)`` forward dicts from SFT, DPO, ORPO, or GRPO batches."""
+) -> list[tuple[dict[str, Any], torch.Tensor | None]]:
+    """Extract ``(forward_kwargs, valid_token_mask)`` pairs from SFT, DPO, ORPO, or GRPO batches.
+
+    ``valid_token_mask`` excludes padded positions and DDP zero-loss filler trajectories so
+    ActGRA sketches see only real training tokens.
+    """
     if isinstance(sample.get("prompt_ids"), torch.Tensor) and isinstance(
         sample.get("completion_ids"), torch.Tensor
     ):
@@ -1344,27 +1743,72 @@ def _calibration_forward_batches(
         prompt_mask = sample.get("prompt_mask")
         completion_mask = sample.get("completion_mask")
         if isinstance(prompt_mask, torch.Tensor) and isinstance(completion_mask, torch.Tensor):
-            kwargs["attention_mask"] = torch.cat(
+            attn_mask = torch.cat(
                 [_move_to_device(prompt_mask, device), _move_to_device(completion_mask, device)],
                 dim=1,
             )
-        return [kwargs]
+            kwargs["attention_mask"] = attn_mask
+            valid_mask: torch.Tensor = attn_mask > 0
+        else:
+            valid_mask = torch.ones_like(input_ids, dtype=torch.bool)
+
+        batch_rows = int(input_ids.shape[0])
+        tool_mask = sample.get("tool_mask")
+        token_weights = sample.get("token_weights")
+        if (
+            isinstance(tool_mask, torch.Tensor)
+            and tool_mask.ndim >= 2
+            and int(tool_mask.shape[0]) == batch_rows
+        ):
+            row_active = (
+                (_move_to_device(tool_mask, device) > 0).reshape(batch_rows, -1).any(dim=1)
+            )
+            valid_mask = valid_mask & row_active.unsqueeze(1)
+        elif (
+            isinstance(token_weights, torch.Tensor)
+            and token_weights.ndim >= 2
+            and int(token_weights.shape[0]) == batch_rows
+        ):
+            row_active = (
+                (_move_to_device(token_weights, device).abs() > 0)
+                .reshape(batch_rows, -1)
+                .any(dim=1)
+            )
+            valid_mask = valid_mask & row_active.unsqueeze(1)
+        if (
+            isinstance(completion_mask, torch.Tensor)
+            and completion_mask.ndim >= 2
+            and int(completion_mask.shape[0]) == batch_rows
+        ):
+            comp_active = (
+                (_move_to_device(completion_mask, device) > 0)
+                .reshape(batch_rows, -1)
+                .any(dim=1)
+            )
+            valid_mask = valid_mask & comp_active.unsqueeze(1)
+        return [(kwargs, valid_mask)]
 
     if isinstance(sample.get("chosen_input_ids"), torch.Tensor):
-        out: list[dict[str, Any]] = []
+        out: list[tuple[dict[str, Any], torch.Tensor | None]] = []
         for prefix in ("chosen_", "rejected_"):
             ids = sample.get(f"{prefix}input_ids")
             if not isinstance(ids, torch.Tensor):
                 continue
-            kwargs = {"input_ids": _move_to_device(ids, device), "use_cache": False}
+            moved_ids = _move_to_device(ids, device)
+            kwargs = {"input_ids": moved_ids, "use_cache": False}
             mask = sample.get(f"{prefix}attention_mask")
+            valid_mask_pref: torch.Tensor | None = None
             if isinstance(mask, torch.Tensor):
-                kwargs["attention_mask"] = _move_to_device(mask, device)
-            out.append(kwargs)
+                moved_mask = _move_to_device(mask, device)
+                kwargs["attention_mask"] = moved_mask
+                if tuple(moved_mask.shape) == tuple(moved_ids.shape):
+                    valid_mask_pref = moved_mask > 0
+            out.append((kwargs, valid_mask_pref))
         return out
 
     if isinstance(sample.get("input_ids"), torch.Tensor):
-        kwargs = {"input_ids": _move_to_device(sample["input_ids"], device), "use_cache": False}
+        moved_ids = _move_to_device(sample["input_ids"], device)
+        kwargs = {"input_ids": moved_ids, "use_cache": False}
         for key in (
             "attention_mask",
             "position_ids",
@@ -1381,7 +1825,13 @@ def _calibration_forward_batches(
                 kwargs[key] = (
                     _move_to_device(val, device) if isinstance(val, torch.Tensor) else val
                 )
-        return [kwargs]
+        attn = kwargs.get("attention_mask")
+        valid_mask_sft: torch.Tensor | None = (
+            (attn > 0)
+            if isinstance(attn, torch.Tensor) and tuple(attn.shape) == tuple(moved_ids.shape)
+            else None
+        )
+        return [(kwargs, valid_mask_sft)]
 
     return []
 
@@ -1500,12 +1950,12 @@ class _ActGRATrainerMixin:
         accel = getattr(self, "accelerator", None)
         if accel is not None and getattr(accel, "device", None) is not None:
             return accel.device
-        first = next(self.model.parameters(), None)
+        first = next(_unwrap_model(self.model).parameters(), None)
         return first.device if first is not None else None
 
     def _calibration_target(self) -> tuple[Any, bool]:
         """Return ``(callable_module, accepts_logits_to_keep)`` avoiding full-vocab LM head logits."""
-        target = getattr(self.model, "module", self.model)
+        target = _unwrap_model(self.model)
         decoder = getattr(target, "base_model", None)
         if decoder is not None and decoder is not target and isinstance(decoder, nn.Module):
             try:
@@ -1520,7 +1970,7 @@ class _ActGRATrainerMixin:
             accepts_ltk = "logits_to_keep" in sig.parameters
         except (TypeError, ValueError):
             accepts_ltk = False
-        return self.model, accepts_ltk
+        return target, accepts_ltk
 
     def _run_actgra_calibration(
         self,
@@ -1528,15 +1978,37 @@ class _ActGRATrainerMixin:
         samples: Sequence[Mapping[str, Any]],
     ) -> None:
         device = self._calibration_device()
+        fwd_batches: list[tuple[dict[str, Any], torch.Tensor | None]] = []
+        for sample in samples:
+            fwd_batches.extend(_calibration_forward_batches(sample, device))
+
+        if _dist_world_size() > 1:
+            comm_device = device if device is not None else next(
+                iter(opt._generators), torch.device("cpu")
+            )
+            n_batches_t = torch.tensor([len(fwd_batches)], dtype=torch.int64, device=comm_device)
+            torch.distributed.all_reduce(n_batches_t, op=torch.distributed.ReduceOp.MIN)
+            n_batches = int(n_batches_t.item())
+            if n_batches <= 0:
+                return
+            fwd_batches = fwd_batches[:n_batches]
+        elif not fwd_batches:
+            return
+
         target_mod, accepts_ltk = self._calibration_target()
         with opt.calibrate() as cal, torch.no_grad():
-            for sample in samples:
-                for fwd_kwargs in _calibration_forward_batches(sample, device):
+            for fwd_kwargs, valid_mask in fwd_batches:
+                has_valid = valid_mask is None or bool(valid_mask.any().item())
+                if has_valid:
                     if accepts_ltk and "logits_to_keep" not in fwd_kwargs:
                         fwd_kwargs["logits_to_keep"] = 1
-                    target_mod(**fwd_kwargs)
-                    if cal.done:
-                        return
+                    cal.set_valid_mask(valid_mask)
+                    try:
+                        target_mod(**fwd_kwargs)
+                    finally:
+                        cal.set_valid_mask(None)
+                if cal.done:
+                    return
 
     def get_batch_samples(
         self,
@@ -1548,16 +2020,10 @@ class _ActGRATrainerMixin:
         result = super().get_batch_samples(epoch_iterator, num_batches, *args, **kwargs)
         batch_samples = result[0] if isinstance(result, tuple) and result else ()
         opt = self._unwrap_actgra_optimizer()
-        if (
-            opt is not None
-            and opt.needs_refit
-            and batch_samples
-            and any(_is_tokenized_batch(sample) for sample in batch_samples)
-        ):
-            self._run_actgra_calibration(
-                opt,
-                [sample for sample in batch_samples if _is_tokenized_batch(sample)],
-            )
+        if opt is not None and opt.needs_refit:
+            tokenized = [sample for sample in batch_samples if _is_tokenized_batch(sample)]
+            if tokenized or _dist_world_size() > 1:
+                self._run_actgra_calibration(opt, tokenized)
         return result
 
     def _prepare_inputs(self, generation_batch: Any) -> Any:
@@ -1570,7 +2036,7 @@ class _ActGRATrainerMixin:
                 candidates = [item for item in buffered if _is_tokenized_batch(item)]
             if not candidates and _is_tokenized_batch(prepared):
                 candidates = [prepared]
-            if candidates:
+            if candidates or _dist_world_size() > 1:
                 self._run_actgra_calibration(opt, candidates)
         return prepared
 

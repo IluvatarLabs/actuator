@@ -51,6 +51,7 @@ __all__ = [
     "Verdict",
     "__version__",
     "abliterate",
+    "adapt_vocab",
     "attach_control",
     "build_antidoom_pairs",
     "check_compatibility",
@@ -76,8 +77,10 @@ __all__ = [
     "evaluate_multi_harness_generalization",
     "export",
     "export_kernel_kit",
+    "export_tokenizer_kit",
     "fit_boost_weights",
     "group_judge_reward",
+    "import_swarm_traces",
     "load_cartridge",
     "load_cartridge_prefix",
     "load_traces",
@@ -93,6 +96,8 @@ __all__ = [
     "run_forge",
     "run_pipeline",
     "run_skillopt_sleep",
+    "run_swarm_eval",
+    "run_swarm_rollouts",
     "run_triaxis_coopt",
     "steer",
     "synthesize_tasks",
@@ -2684,6 +2689,18 @@ def __getattr__(name: str) -> Any:
         from actuator.harness.skillopt_sleep import run_skillopt_sleep
 
         return run_skillopt_sleep
+    if name == "run_swarm_rollouts":
+        from actuator.harness.swarm_board import run_swarm_rollouts
+
+        return run_swarm_rollouts
+    if name == "import_swarm_traces":
+        from actuator.data.traces import import_swarm_traces
+
+        return import_swarm_traces
+    if name == "run_swarm_eval":
+        from actuator.eval.swarm_eval import run_swarm_eval
+
+        return run_swarm_eval
     if name == "group_judge_reward":
         from actuator.probes.group_judge import group_judge_reward
 
@@ -2713,6 +2730,14 @@ def __getattr__(name: str) -> Any:
         from actuator.actuators.export import export_kernel_kit
 
         return export_kernel_kit
+    if name == "export_tokenizer_kit":
+        from actuator.actuators.export import export_tokenizer_kit
+
+        return export_tokenizer_kit
+    if name == "adapt_vocab":
+        from actuator.compress.vocab_adapt import adapt_tokenizer
+
+        return adapt_tokenizer
     if name in ("load_cartridge", "load_cartridge_prefix"):
         from actuator.adapters.specialist.cartridge import load_cartridge_prefix
 

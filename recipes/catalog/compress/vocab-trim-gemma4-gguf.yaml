@@ -1,0 +1,30 @@
+# Multi-Format GGUF Vocabulary Trimming (BPE / Gemma 4 / SentencePiece / Unigram)
+# Quantizes a text-only Hugging Face model to GGUF and trims unused vocabulary
+# entries byte-for-byte with zero requantization using family-aware closure
+# (Rule-P for gpt2/bpe/gemma4, Rule-L for llama SentencePiece, Rule-U for t5
+# Unigram) and a mandatory llama-tokenize ID-mapped post-trim parity gate,
+# followed by a trim-aware quantized Verdict measuring KLD and unseen-row token
+# coverage.
+#
+# Run full export + trim + quantized Verdict:
+#   actuator run recipes/catalog/compress/vocab-trim-gemma4-gguf.yaml \
+#     --data cal.jsonl --eval-data eval.jsonl --out runs/vocab-trim-gemma4-gguf
+# Or trim any existing quantized GGUF (Gemma 4, BPE, SentencePiece, Unigram) directly:
+#   actuator compress trim-vocab model-q4_k_m.gguf --vocab 32768 --data cal.jsonl \
+#     --out runs/model-trimmed.gguf
+
+name: vocab-trim-gemma4-gguf
+model: Qwen/Qwen3-4B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: export
+    runtime: gguf
+    quant: q4_k_m
+    imatrix: true
+    calibration_mode: assistant-dense
+    trim_vocab: 32768
+  - kind: eval
+    eval: quantized
+    runtime: gguf
+    context: 4096

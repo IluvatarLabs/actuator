@@ -4,6 +4,26 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.9
+
+Actuator `0.3.9` expands the catalog to **104 production recipes across 12 categories**, introducing **Local Multi-Agent Swarm Training & Silence/Anchoring Diagnostics (`actuator swarm`, `--eval swarm`)**, **Model-Agnostic C11/SIMD Tokenizer Kernels, Multi-Format GGUF Vocab Trim & Domain Vocab Adaptation**, and **PocketRL Shared-Base LoRA Colocated vLLM & Multi-GPU DDP `ActGRA`**.
+
+### Local Multi-Agent Swarm Training (`actuator swarm {rollout|filter|eval|train}`, `--eval swarm`)
+- **Leaderless local swarm execution (`harness/swarm_board.py`):** Adds `SwarmMessageBoard` with SSRF-hardened `OpenAICompatSwarmBackend` and EOS-trimmed batched `LocalTransformersSwarmBackend` for multi-agent collaborative rollouts.
+- **Own-turn loss-masked trace import & paired swarm Verdict (`data/traces.py`, `eval/swarm_eval.py`):** Imports collaborative multi-agent traces with strict own-turn loss masking and evaluates trained models with paired `Team@k`, `Solo`, silence, and anchoring diagnostics via `--eval swarm`.
+- **Pipeline blocks, Studio wiring, recipe & guide (`cli/swarm_cli.py`, `harness/local-swarm-self-distill`):** Adds non-Docker `steps:` blocks (`swarm_rollout`, `swarm_filter`, `eval_swarm` with train/eval overlap refusal and parent `receipt.json` sealing), Studio pipeline integration, catalog recipe `harness/local-swarm-self-distill`, and Actuator University guide `g16-train-a-local-swarm.md`.
+
+### Model-Agnostic C11/SIMD Tokenizer Kernels, Multi-Format GGUF Vocab Trim & Domain Vocab Adaptation
+- **Binary `.atok` v1 format & C11/SIMD tokenizer kernels (`atok_reference.c`, `serving-kit/tokenizers/`):** Adds the binary `.atok` v1 tokenizer format, first-party C11/SIMD/PCRE2 reference tokenizer, Linux `docker_cpu` sandbox with Clang 19 ASan/UBSan/TSan and cgroup v2 CPU timing, first-party source `serving-kit/tokenizers/`, `triaxis` `cpu_c11` support, and opt-in `--fast-tokenizer` Arrow bypass.
+- **Multi-format GGUF vocabulary trimming (`compress/vocab_trim.py`):** Supports GPT-2/BPE/Gemma-4, Llama SentencePiece, and T5 Unigram GGUF vocabulary pruning with a `--no-escape` `llama-tokenize` parity gate and atomic file swap.
+- **Opt-in 1-GPU 16-bit domain vocabulary adaptation (`compress/vocab_adapt.py`):** Adds zero-ID-shift BPE merge expansion, AdaptiVocab embedding initialization, `modules_to_save` LoRA training, truncation-clean per-row bits-per-byte (BPB) Verdict scoring, and two new catalog recipes.
+
+### PocketRL Shared-Base LoRA Colocated vLLM & Multi-GPU DDP `ActGRA`
+- **Zero-copy shared-base LoRA colocated vLLM (`vllm_shared.py`):** Extends shared-weight colocated vLLM to BF16/FP16 LoRA (`enable_lora=True`) with in-memory GPU `LoRAModel.from_lora_tensors` synchronization and `_LoRAForwardingLLM`.
+- **Multi-GPU DDP `ActGRA` & DPO memory estimation (`actgra.py`, `recipes/memory.py`):** Adds multi-GPU DDP synchronization and stateless SplitMix64 stochastic rounding to `ActGRAOptimizer`, plus accurate DPO VRAM estimation when `precompute_ref_log_probs` is enabled.
+
+---
+
 ## v0.3.8
 
 Actuator `0.3.8` expands the catalog to **101 production recipes across 12 categories**, introducing **Open Tri-Axis Recursive Self-Improvement (`actuator forge`, `actuator kernel-opt`, `actuator trainer-api`, `actuator triaxis`)**, **Apple Silicon MLX Kernel Optimization & Speculative Decoding**, **PocketRL Shared-Weight Colocated vLLM & Clean-Room `ActGRA`**, **Resident & Streamed Packed-GGUF GRPO (`35B+` MoE in `<16 GiB`)**, **Composable Soft-Prompt RL Experts (`compose-prompts`)**, **Long-Context RLVR & `Qwen4` 3D QSA**, and **Mega-Cache & Spellbreaker Thinking-ON Hardening**.

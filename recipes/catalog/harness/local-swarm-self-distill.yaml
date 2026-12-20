@@ -1,0 +1,119 @@
+# Local Multi-Agent Swarm Self-Distillation (No Docker, Single GPU or Apple Silicon)
+# End-to-end leaderless shared-board swarm training pipeline:
+#   1. Stage 0 (swarm_rollout): runs 4 peer instances of Qwen3-4B asynchronously on a shared
+#      message board (<post>, <wait/>, <final>) over verifiable tasks (env:math-verify; swap to
+#      env:python-exec or a local .jsonl task file for coding/custom domains).
+#   2. Stage 0 (swarm_filter): keeps only verified passing transcripts with active multi-agent
+#      collaboration (>=2 active agents, >=2 board messages), redacts secrets/PII, strips
+#      encrypted reasoning blocks, and expands per-agent views ($swarm_filter) where teammate
+#      messages are framed as user turns so assistant_only_loss trains strictly on each agent's
+#      own turns.
+#   3. Stage 1 (sft): fine-tunes a LoRA adapter on $swarm_filter with own-turn loss masking.
+#      - For 8-16 GB NVIDIA GPUs, uncomment `quantization: nf4` inside `train_sft.recipe`.
+#      - To anchor against the frozen base via on-policy self-distillation, switch `kind: sft`
+#        to `kind: sdft` (`transform.kind: self_distill`, `teacher_model_kind: base`).
+#   4. Stage 7 (eval_swarm): measures paired Base vs. Trained Team@4 vs. token-matched Solo,
+#      silent-agent rate (guarding against Solo-SFT silence collapse), and anchoring rate on
+#      a strictly task_id-disjoint split (rollout uses split: train, eval_swarm uses split: eval
+#      with the same seed and eval_fraction: 0.3).
+#
+# Preview and run:
+#   actuator validate recipes/catalog/harness/local-swarm-self-distill.yaml
+#   actuator run recipes/catalog/harness/local-swarm-self-distill.yaml --dry-run
+#   actuator run recipes/catalog/harness/local-swarm-self-distill.yaml
+#
+# Or run the one-liner with automatic disjoint task_id splitting:
+#   actuator swarm train --model Qwen/Qwen3-4B --tasks env:math-verify --out runs/local-swarm
+
+run:
+  id: local-swarm-self-distill
+  seed: 42
+
+model: Qwen/Qwen3-4B
+acl_scope: org
+
+steps:
+  - id: rollout
+    kind: swarm_rollout
+    config:
+      tasks: env:math-verify
+      k_agents: 4
+      max_rounds: 3
+      split: train
+      eval_fraction: 0.3
+      max_new_tokens: 1024
+      temperature: 0.7
+      top_p: 0.95
+      seed: 42
+
+  - id: filter
+    kind: swarm_filter
+    inputs:
+      rollouts:
+        from_step: rollout
+        artifact: swarm_rollouts
+    config:
+      min_reward: 1.0
+      min_active_agents: 2
+      min_board_messages: 2
+      redact_secrets: true
+      strip_reasoning_blobs: true
+
+  - id: train_sft
+    kind: sft
+    inputs:
+      dataset:
+        from_step: filter
+        artifact: swarm_dataset
+    config:
+      dataset: "$swarm_filter"
+    recipe:
+      # quantization: nf4  # uncomment on 8-16 GB NVIDIA GPUs for 4-bit QLoRA
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: sft
+        dataset: "$swarm_filter"
+      budget:
+        steps: 60
+      training:
+        learning_rate: 2.0e-5
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 4096
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 4
+        gradient_checkpointing: true
+        assistant_only_loss: true
+        save_steps: 30
+        save_total_limit: 2
+      eval:
+        mode: none
+      export:
+        format: adapter
+
+  - id: eval_swarm
+    kind: eval_swarm
+    inputs:
+      adapter:
+        from_step: train_sft
+        artifact: adapter
+    config:
+      tasks: env:math-verify
+      against: Qwen/Qwen3-4B
+      k_agents: 4
+      max_rounds: 3
+      split: eval
+      eval_fraction: 0.3
+      include_solo: true
+      max_new_tokens: 1024
+      temperature: 0.7
+      seed: 42
+      strict_gate: false
+
+deliver: train_sft
+report: runs/local-swarm-self-distill/

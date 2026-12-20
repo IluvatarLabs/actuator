@@ -306,12 +306,12 @@ def test_pipeline_blocks_palette_and_recipes_hydration(tmp_path: Path) -> None:
         assert by_kind["company_brain"]["requires_recipe"] is False
         assert by_kind["mopd"]["requires_cuda_gpus"] == 2
 
-        # GET /v0/recipes hydrates `steps` for all 15 modular steps: catalog recipes (11 harness + 4 RSI).
+        # GET /v0/recipes hydrates `steps` for all 17 modular steps: catalog recipes (12 harness + 1 distill + 4 RSI).
         rec_resp = client.get("/v0/recipes", headers=AUTH)
         assert rec_resp.status_code == 200
         catalog = rec_resp.json()["catalog"]
         hydrated = [item for item in catalog if "steps" in item]
-        assert len(hydrated) == 15
+        assert len(hydrated) == 17
         by_id = {item["id"]: item for item in catalog}
         sdft_item = by_id["harness/company-brain-sdft-skald"]
         assert sdft_item["steps"]["model"] == "Qwen/Qwen3-4B"

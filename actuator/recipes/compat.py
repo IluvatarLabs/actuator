@@ -63,6 +63,9 @@ from actuator.recipes.hardware import Machine, detect
 from actuator.recipes.optimizers import (
     get_custom_optimizer,
     is_actgra_optimizer,
+    lora_colocated_vllm_ineligible_reasons,
+    lora_shared_vllm_ineligible_reasons,
+    unsupported_shared_vllm_model_args,
 )
 from actuator.recipes.schema import (
     HARBOR,
@@ -151,6 +154,7 @@ ArtifactKind = Literal[
     "torchao",
     "draft-head",
     "cartridge-bundle",
+    "tokenizer-kit",
 ]
 
 CompatState = Literal["compatible", "ordered", "degraded", "incompatible"]
@@ -502,6 +506,18 @@ BLOCKS: dict[str, BlockContract] = {
         allowed_kv_dtypes=frozenset(),
         offline_safe=True,
     ),
+    "export-tokenizer-kit": BlockContract(
+        name="export-tokenizer-kit",
+        accepts=frozenset({"hf-16bit", "peft-adapter"}),
+        emits="tokenizer-kit",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
     "export-mlx": BlockContract(
         name="export-mlx",
         accepts=frozenset({"hf-16bit"}),
@@ -566,6 +582,18 @@ BLOCKS: dict[str, BlockContract] = {
         name="soft_prompt_compose",
         accepts=frozenset({"cartridge-bundle", "hf-16bit"}),
         emits="cartridge-bundle",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "vocab_adapt": BlockContract(
+        name="vocab_adapt",
+        accepts=frozenset({"hf-16bit"}),
+        emits="hf-16bit",
         invalidates_basis=False,
         changes_expert_count=False,
         requires_unblocked_gate=False,
@@ -855,6 +883,7 @@ class ModelTraits:
     num_hidden_layers: int | None = None
     has_engram: bool = False
     has_ple: bool = False
+    ple_ngram_size: int | None = None
     gguf_file: str | None = None
     hidden_act: str | None = None
     is_hybrid: bool = False
@@ -1130,6 +1159,19 @@ def _traits_from_config(
                         full_attention_interval = computed_interval
                     non_interval_hybrid = False
 
+    ple_raw = text.get("ple") if isinstance(text.get("ple"), Mapping) else (
+        config.get("ple") if isinstance(config.get("ple"), Mapping) else None
+    )
+    ple_ngram_raw = (
+        ple_raw.get("ngram_size") if ple_raw is not None else None
+    ) or text.get("ple_ngram_size") or config.get("ple_ngram_size") or text.get("ple.ngram_size") or config.get("ple.ngram_size")
+    ple_ngram_size = (
+        int(ple_ngram_raw)
+        if isinstance(ple_ngram_raw, int) and not isinstance(ple_ngram_raw, bool) and ple_ngram_raw > 0
+        else None
+    )
+    has_ple_cfg = bool(ple_ngram_size is not None or text.get("ple_layer_ids") or config.get("ple_layer_ids"))
+
     return ModelTraits(
         source=source,
         artifact_kind=artifact_kind,
@@ -1152,6 +1194,8 @@ def _traits_from_config(
         vocab_size=vocab_size,
         config_loaded=True,
         num_hidden_layers=num_hidden_layers,
+        has_ple=has_ple_cfg,
+        ple_ngram_size=ple_ngram_size,
         hidden_act=hidden_act,
         is_hybrid=is_hybrid,
         layer_types=layer_types,
@@ -1250,6 +1294,11 @@ def _traits_from_gguf(
         has_engram = True
     if arch and f"{arch}.ple_layer_ids" in kv_map:
         has_ple = True
+    gguf_ple_ngram = _kv_int(f"{arch}.ple.ngram_size") if arch else None
+    if gguf_ple_ngram is None:
+        gguf_ple_ngram = _kv_int("ple.ngram_size")
+    if gguf_ple_ngram is not None and gguf_ple_ngram > 0:
+        has_ple = True
     if arch and (arch in _GGUF_VISION_ARCH_NAMES or arch.endswith(("vl", "vision", "vlmoe"))):
         has_vision = True
     return ModelTraits(
@@ -1270,6 +1319,7 @@ def _traits_from_gguf(
         num_hidden_layers=n_layers,
         has_engram=has_engram,
         has_ple=has_ple,
+        ple_ngram_size=gguf_ple_ngram,
         gguf_file=gguf_file,
     )
 
@@ -2017,6 +2067,341 @@ def _gguf_uses_k_quants(quant_spec: Any, target_vram: Any, max_kld: Any) -> bool
     return any(_GGUF_K_QUANT_RE.match(item) for item in items)
 
 
+def _read_cartridge_tokenizer_fingerprint(raw_cartridge: Any) -> str | None:
+    if isinstance(raw_cartridge, Mapping):
+        fp = raw_cartridge.get("tokenizer_fingerprint")
+        if isinstance(fp, str) and fp.strip():
+            return fp.strip()
+        for key in ("bundle_dir", "path", "cartridge_path", "dir"):
+            sub = raw_cartridge.get(key)
+            if isinstance(sub, (str, Path)) and str(sub).strip():
+                return _read_cartridge_tokenizer_fingerprint(sub)
+        return None
+    if isinstance(raw_cartridge, (str, Path)):
+        folder = Path(str(raw_cartridge)).expanduser()
+        cfg_file = folder / "cartridge_config.json" if folder.is_dir() else folder
+        if cfg_file.is_file():
+            doc = _read_json_dict(cfg_file)
+            if isinstance(doc, Mapping):
+                fp = doc.get("tokenizer_fingerprint")
+                if isinstance(fp, str) and fp.strip():
+                    return fp.strip()
+    return None
+
+
+def _collect_vocab_adapt_findings(
+    *,
+    vocab_adapt: Any,
+    is_gguf: bool = False,
+    engine: str | None = None,
+    quantization: str | None = None,
+    gpus: int = 1,
+    fsdp_enabled: bool = False,
+    distributed: bool = False,
+    export_mode: str | None = None,
+    has_hashed_ple: bool = False,
+    ple_ngram_size: int | None = None,
+    use_vllm: bool = False,
+    vllm_mode: str | None = None,
+    transform_kind: str | None = None,
+    teacher_model_kind: str | None = None,
+    distill_teacher_source: str | None = None,
+    cartridge_present: bool = False,
+    cartridge_tokenizer_fingerprint: str | None = None,
+    adapted_tokenizer_fingerprint: str | None = None,
+    after_stage: str | None = None,
+    has_prior_train: bool = False,
+    tokenizer_source: str | None = None,
+    tokenizer_type: str | None = None,
+    init_adapter_path: str | None = None,
+    safety_audit: bool = False,
+    epistemic: bool = False,
+    has_lora: bool | None = None,
+    optim: str | None = None,
+    route_flagged: bool = False,
+) -> list[tuple[str, str, str, str, dict[str, Any]]]:
+    """Return ``[(code, block_b, message, remedy, facts), ...]`` for all v1 ``vocab_adapt`` refusals."""
+    if vocab_adapt is None or vocab_adapt is False:
+        return []
+    va_map = _as_mapping(vocab_adapt) if not isinstance(vocab_adapt, bool) else {}
+    out: list[tuple[str, str, str, str, dict[str, Any]]] = []
+
+    # 1. Packed GGUF base
+    if is_gguf:
+        out.append(
+            (
+                "vocab_adapt_gguf_incompatible",
+                "gguf",
+                "`vocab_adapt` requires a 16-bit Hugging Face base model and cannot run on a packed GGUF base.",
+                "Use a 16-bit Hugging Face checkpoint with `vocab_adapt` (then export to GGUF after merging).",
+                {"is_gguf": True},
+            )
+        )
+
+    # 2. Unsupported engines (mlx, unsloth)
+    eng = str(engine or "").strip().lower()
+    if eng in ("mlx", "unsloth"):
+        out.append(
+            (
+                "vocab_adapt_engine_unsupported",
+                eng,
+                f"`vocab_adapt` is not supported on `training.engine: {eng}`; v1 requires the 1-GPU PyTorch engine (`actuator` or `trl`).",
+                "Set `training.engine: actuator` (or `trl`) to use `vocab_adapt`.",
+                {"engine": eng},
+            )
+        )
+
+    # 3. 4-bit quantization (nf4 / affine4)
+    quant = str(quantization or "").strip().lower()
+    if quant in ("nf4", "affine4"):
+        out.append(
+            (
+                "vocab_adapt_quantization_incompatible",
+                quant,
+                f"`vocab_adapt` cannot combine with 4-bit quantization (`quantization: {quant}`) in v1 because 4-bit fresh-process merge replay is deferred to v2.",
+                "Remove `quantization` to train 16-bit LoRA (`modules_to_save`) or 16-bit full fine-tuning with `vocab_adapt`.",
+                {"quantization": quant},
+            )
+        )
+
+    # 4. Multi-GPU / DDP / FSDP2
+    if gpus > 1 or fsdp_enabled or distributed:
+        out.append(
+            (
+                "vocab_adapt_multigpu_incompatible",
+                "multi_gpu",
+                f"`vocab_adapt` requires a single GPU in v1 and cannot run with multi-GPU DDP/FSDP2 (gpus={gpus}, fsdp={fsdp_enabled}).",
+                "Run `vocab_adapt` on 1 GPU without FSDP2/DDP.",
+                {"gpus": gpus, "fsdp_enabled": fsdp_enabled, "distributed": distributed},
+            )
+        )
+
+    # 5. export_mode != "merged"
+    exp = str(export_mode or "adapter").strip().lower()
+    if exp != "merged":
+        out.append(
+            (
+                "vocab_adapt_requires_merged_export",
+                f"export:{exp}",
+                f"`vocab_adapt` requires `export_mode: merged` in v1 (got {exp!r}) so resized embeddings and the adapted tokenizer ship as a standalone 16-bit Hugging Face model.",
+                "Set `export_mode: merged` (or `export: {format: merged}`).",
+                {"export_mode": exp},
+            )
+        )
+
+    # 6. Hashed n-gram PLE architectures
+    ple_bad = bool(has_hashed_ple) or (
+        isinstance(ple_ngram_size, (int, float))
+        and not isinstance(ple_ngram_size, bool)
+        and ple_ngram_size > 0
+    )
+    if ple_bad:
+        out.append(
+            (
+                "vocab_adapt_hashed_ple_incompatible",
+                "ple",
+                "`vocab_adapt` is incompatible with hashed n-gram per-layer embedding (PLE) architectures (`ple.ngram_size`).",
+                "Omit `vocab_adapt` on models that use hashed n-gram per-layer embeddings.",
+                {"has_hashed_ple": True, "ple_ngram_size": ple_ngram_size},
+            )
+        )
+
+    # 7. vLLM rollouts / serving
+    if use_vllm or (vllm_mode is not None and str(vllm_mode).strip() != ""):
+        out.append(
+            (
+                "vocab_adapt_vllm_incompatible",
+                "vllm",
+                "`vocab_adapt` cannot combine with `training.use_vllm: true` or `training.vllm_mode` because vLLM cannot sync dynamically resized embedding tables in v1.",
+                "Set `training.use_vllm: false` and omit `training.vllm_mode`.",
+                {"use_vllm": bool(use_vllm), "vllm_mode": vllm_mode},
+            )
+        )
+
+    # 8. self_distill with EMA teacher (reads teacher_model_kind first; explicit base/live is not EMA)
+    kind_norm = str(transform_kind or "").strip().lower().replace("-", "_")
+    raw_teacher_kind = (
+        teacher_model_kind
+        if teacher_model_kind is not None and str(teacher_model_kind).strip() != ""
+        else distill_teacher_source
+    )
+    teacher_src = str(raw_teacher_kind or "ema").strip().lower()
+    if kind_norm in ("self_distill", "sdft", "opsd", "sdpo") and teacher_src == "ema":
+        out.append(
+            (
+                "vocab_adapt_self_distill_ema_incompatible",
+                "self_distill_ema",
+                "`vocab_adapt` cannot combine with `transform.kind: self_distill` using an EMA teacher because resized vocabularies diverge from the base EMA reference.",
+                "Run `vocab_adapt` with `transform.kind: sft` (then chain downstream stages on the merged adapted model).",
+                {"transform_kind": kind_norm, "teacher_model_kind": teacher_src},
+            )
+        )
+
+    # 8b. v1 transform allowlist: SFT only (refuses dpo/kto/orpo/grpo/circuit_breaker/es/embed/rerank/reward/distill/self_distill)
+    if kind_norm and kind_norm not in ("sft", "cartridge"):
+        out.append(
+            (
+                "vocab_adapt_transform_unsupported",
+                f"transform:{kind_norm}",
+                f"`vocab_adapt` supports only `transform.kind: sft` in v1 (got {kind_norm!r}). "
+                "Running vocabulary adaptation directly on preference, RL, distillation, circuit-breaker, ES, or embedding transforms would break reference models or silently skip embedding resizing.",
+                "Run `vocab_adapt` in an SFT stage with `export_mode: merged`, then pass the merged 16-bit checkpoint into downstream DPO/GRPO/other stages.",
+                {"transform_kind": kind_norm},
+            )
+        )
+
+    # 8c. init_adapter_path continuation leaves new embeddings frozen
+    if init_adapter_path is not None and str(init_adapter_path).strip():
+        out.append(
+            (
+                "vocab_adapt_init_adapter_incompatible",
+                "init_adapter_path",
+                "`vocab_adapt` cannot combine with `transform.init_adapter_path` because linear-only adapter continuation leaves newly resized embedding rows frozen.",
+                "Merge the prior adapter first (or drop `transform.init_adapter_path`), then run `vocab_adapt` with `export_mode: merged`.",
+                {"init_adapter_path": str(init_adapter_path)},
+            )
+        )
+
+    # 8d. safety_audit / epistemic pre-resize baseline not yet wired for vocab_adapt
+    if safety_audit or epistemic:
+        flags = [name for name, on in (("safety_audit", safety_audit), ("epistemic", epistemic)) if on]
+        out.append(
+            (
+                "vocab_adapt_safety_epistemic_incompatible",
+                "+".join(flags),
+                f"`vocab_adapt` cannot combine with {', '.join(flags)} in v1 because pre-resize safety/epistemic baseline capture is not yet wired (scoring the base arm after resizing would misreport the baseline).",
+                "Disable `safety_audit`/`epistemic` during the `vocab_adapt` SFT run and run safety/epistemic evaluation afterward against the untouched base and merged adapted models.",
+                {"safety_audit": bool(safety_audit), "epistemic": bool(epistemic)},
+            )
+        )
+
+    # 8e. embedding_training enforcement (modules_to_save vs full + actgra)
+    emb_train = str(va_map.get("embedding_training") or "modules_to_save").strip().lower()
+    optim_norm = str(optim or "").strip().lower()
+    if emb_train == "modules_to_save" and has_lora is False:
+        out.append(
+            (
+                "vocab_adapt_embedding_training_requires_lora",
+                "embedding_training:modules_to_save",
+                "`vocab_adapt.embedding_training: modules_to_save` requires a `lora:` configuration, but none was provided.",
+                "Add a `lora:` block or set `vocab_adapt.embedding_training: full` for full fine-tuning.",
+                {"embedding_training": emb_train, "has_lora": False},
+            )
+        )
+    elif emb_train == "full":
+        if has_lora is True:
+            out.append(
+                (
+                    "vocab_adapt_embedding_training_full_conflicts_lora",
+                    "embedding_training:full",
+                    "`vocab_adapt.embedding_training: full` requires full fine-tuning (`lora: null`), but a `lora:` block is configured.",
+                    "Remove `lora:` for full fine-tuning or set `vocab_adapt.embedding_training: modules_to_save`.",
+                    {"embedding_training": emb_train, "has_lora": True},
+                )
+            )
+        if optim_norm == "actgra":
+            out.append(
+                (
+                    "vocab_adapt_full_actgra_incompatible",
+                    "optim:actgra",
+                    "`vocab_adapt.embedding_training: full` cannot combine with `training.optim: actgra` because ActGRA freezes embedding parameters.",
+                    "Use a standard optimizer (such as `adamw_torch` or `adamw_8bit`) when training resized embeddings with `embedding_training: full`.",
+                    {"embedding_training": emb_train, "optim": optim_norm},
+                )
+            )
+
+    # 8f. Gradient routing (GRAFT / training.route_flagged) freezes embeddings even under full fine-tuning
+    if route_flagged:
+        out.append(
+            (
+                "vocab_adapt_graft_incompatible",
+                "training:route_flagged",
+                "`vocab_adapt` cannot combine with `training.route_flagged` (GRAFT) because GRAFT freezes embedding parameters even under `embedding_training: full`.",
+                "Remove `training.route_flagged` when using `vocab_adapt` (or merge the adapted model first and run GRAFT in a subsequent stage).",
+                {"route_flagged": True},
+            )
+        )
+
+    # 9. Composing with an existing cartridge whose tokenizer_fingerprint mismatches
+    cart_mismatch = False
+    if cartridge_tokenizer_fingerprint is not None:
+        if (
+            adapted_tokenizer_fingerprint is None
+            or cartridge_tokenizer_fingerprint != adapted_tokenizer_fingerprint
+        ):
+            cart_mismatch = True
+    elif cartridge_present or kind_norm == "cartridge":
+        cart_mismatch = True
+    if cart_mismatch:
+        out.append(
+            (
+                "vocab_adapt_cartridge_fingerprint_mismatch",
+                "cartridge",
+                "`vocab_adapt` alters the tokenizer fingerprint and cannot compose with an existing soft-prompt cartridge whose `tokenizer_fingerprint` does not match the adapted tokenizer.",
+                "Remove `vocab_adapt` when loading an existing cartridge, or re-train the cartridge on the merged adapted model.",
+                {
+                    "cartridge_tokenizer_fingerprint": cartridge_tokenizer_fingerprint,
+                    "adapted_tokenizer_fingerprint": adapted_tokenizer_fingerprint,
+                },
+            )
+        )
+
+    # 10. Placement after core_train, merge_base, or quantize
+    bad_prior_stages = {
+        "core_train",
+        "train",
+        "sft",
+        "dpo",
+        "grpo",
+        "merge_base",
+        "merge_adapter",
+        "merge",
+        "quantize",
+        "quantize_gguf",
+        "dynamic_gguf",
+        "quantize_vllm",
+        "quantize_torchao",
+        "quantize_mlx",
+    }
+    after_norm = str(after_stage or "").strip().lower().replace("-", "_")
+    if has_prior_train or after_norm in bad_prior_stages:
+        out.append(
+            (
+                "vocab_adapt_stage_order_invalid",
+                after_norm or "core_train",
+                f"`vocab_adapt` must run before `core_train`, `merge_base`, and `quantize` (cannot be placed after {after_norm or 'core_train'!r}).",
+                "Declare `vocab_adapt` on the training recipe so it runs strictly after untouched-base baseline evaluation and before training.",
+                {"after_stage": after_norm or "core_train", "has_prior_train": bool(has_prior_train)},
+            )
+        )
+
+    # 11. expand_k > 0 on non-BPE base tokenizer
+    raw_expand_k = va_map.get("expand_k", 0)
+    expand_k_val = (
+        int(raw_expand_k)
+        if isinstance(raw_expand_k, int) and not isinstance(raw_expand_k, bool)
+        else 0
+    )
+    if expand_k_val > 0:
+        detected_tok = str(tokenizer_type or "").strip() or None
+        if detected_tok is None and tokenizer_source:
+            from actuator.compress.vocab_adapt import inspect_tokenizer_model_type
+
+            detected_tok = inspect_tokenizer_model_type(tokenizer_source, allow_hub=False)
+        if detected_tok is not None and detected_tok != "BPE":
+            out.append(
+                (
+                    "vocab_adapt_non_bpe_tokenizer",
+                    f"tokenizer:{detected_tok}",
+                    f"`vocab_adapt.expand_k={expand_k_val}` requires a fast BPE base tokenizer (`model.type == 'BPE'`), but detected {detected_tok!r}.",
+                    "Set `vocab_adapt.expand_k: 0` and use explicit `add_tokens`/`add_special_tokens`, or use a BPE base tokenizer.",
+                    {"expand_k": expand_k_val, "detected_tokenizer_type": detected_tok},
+                )
+            )
+
+    return out
+
+
 def validate_block(
     block: str,
     traits: ModelTraits,
@@ -2361,6 +2746,92 @@ def validate_block(
         )
 
         from actuator.recipes.schema import offload_layers_active as _offload_active
+
+        va_opt = opts.get("vocab_adapt")
+        if va_opt is not None and va_opt is not False:
+            va_gpus = int(
+                _as_int(opts.get("gpus") or training_cfg.get("gpus") or os.environ.get("WORLD_SIZE"))
+                or 1
+            )
+            va_fsdp = bool(
+                opts.get("fsdp")
+                or training_cfg.get("fsdp")
+                or trainer_args.get("fsdp")
+                or trainer_args.get("fsdp_config")
+                or os.environ.get("ACCELERATE_USE_FSDP")
+                or os.environ.get("FSDP_SHARDING_STRATEGY")
+            )
+            va_exp = (
+                export_dict.get("format")
+                or opts.get("export_mode")
+                or opts.get("export_format")
+                or "adapter"
+            )
+            va_cart_fp = opts.get("cartridge_tokenizer_fingerprint") or _read_cartridge_tokenizer_fingerprint(
+                opts.get("cartridge")
+            )
+            va_has_lora: bool | None = (
+                (opts.get("lora") is not None and opts.get("lora") is not False)
+                if "lora" in opts
+                else None
+            )
+            va_eval_opt = opts.get("evaluation") if isinstance(opts.get("evaluation"), Mapping) else {}
+            va_canary_opt = va_eval_opt.get("canary") or opts.get("canary") or ()
+            va_canary_set = (
+                {str(va_canary_opt).strip().lower()}
+                if isinstance(va_canary_opt, str)
+                else {str(c).strip().lower() for c in va_canary_opt}
+                if isinstance(va_canary_opt, Sequence)
+                else set()
+            )
+            for code, _block_b, msg, rem, facts in _collect_vocab_adapt_findings(
+                vocab_adapt=va_opt,
+                is_gguf=bool(traits.artifact_kind == "gguf" or opts.get("is_gguf") or training_cfg.get("gguf_packed") is True),
+                engine=engine or training_cfg.get("engine"),
+                quantization=opts.get("quantization"),
+                gpus=va_gpus,
+                fsdp_enabled=va_fsdp,
+                distributed=bool(opts.get("distributed") or training_cfg.get("distributed")),
+                export_mode=str(va_exp),
+                has_hashed_ple=bool(traits.has_ple or opts.get("has_hashed_ple")),
+                ple_ngram_size=opts.get("ple_ngram_size") if opts.get("ple_ngram_size") is not None else traits.ple_ngram_size,
+                use_vllm=bool(use_vllm_opt),
+                vllm_mode=vllm_mode_opt,
+                transform_kind=method,
+                teacher_model_kind=opts.get("teacher_model_kind") or training_cfg.get("teacher_model_kind"),
+                distill_teacher_source=opts.get("distill_teacher_source") or training_cfg.get("distill_teacher_source"),
+                cartridge_present=bool(opts.get("cartridge") or method == "cartridge"),
+                cartridge_tokenizer_fingerprint=va_cart_fp,
+                adapted_tokenizer_fingerprint=opts.get("adapted_tokenizer_fingerprint"),
+                after_stage=opts.get("after_stage"),
+                has_prior_train=has_prior_train,
+                tokenizer_source=opts.get("tokenizer") or traits.source,
+                tokenizer_type=opts.get("tokenizer_type"),
+                init_adapter_path=opts.get("init_adapter_path") or opts.get("init_adapter"),
+                safety_audit=bool(
+                    opts.get("safety_audit")
+                    or va_eval_opt.get("safety_audit")
+                    or ("safety" in va_canary_set)
+                ),
+                epistemic=bool(
+                    opts.get("epistemic")
+                    or va_eval_opt.get("epistemic")
+                    or ("science" in va_canary_set)
+                ),
+                has_lora=va_has_lora,
+                optim=opts.get("optim") or training_cfg.get("optim"),
+                route_flagged=uses_graft,
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code=code,
+                        block=block,
+                        message=msg,
+                        remedy=rem,
+                        facts=facts,
+                    )
+                )
 
         if method == "cartridge":
             from actuator.adapters.specialist.cartridge import unsupported_cartridge_export_targets
@@ -4268,6 +4739,99 @@ def validate_block(
                     block=block,
                     message=sf.message,
                     remedy=sf.remedy,
+                )
+            )
+
+    elif block == "vocab_adapt":
+        tr_va = opts.get("training") if isinstance(opts.get("training"), Mapping) else {}
+        exp_va = opts.get("export") if isinstance(opts.get("export"), Mapping) else {}
+        tr_args_va = opts.get("trainer_args") if isinstance(opts.get("trainer_args"), Mapping) else {}
+        va_payload = opts.get("vocab_adapt") if isinstance(opts.get("vocab_adapt"), Mapping) else opts
+        va_gpus = int(
+            _as_int(opts.get("gpus") or tr_va.get("gpus") or os.environ.get("WORLD_SIZE")) or 1
+        )
+        va_fsdp = bool(
+            opts.get("fsdp")
+            or tr_va.get("fsdp")
+            or tr_args_va.get("fsdp")
+            or tr_args_va.get("fsdp_config")
+            or os.environ.get("ACCELERATE_USE_FSDP")
+            or os.environ.get("FSDP_SHARDING_STRATEGY")
+        )
+        va_exp = (
+            exp_va.get("format")
+            or opts.get("export_mode")
+            or opts.get("export_format")
+            or "adapter"
+        )
+        va_cart_fp = opts.get("cartridge_tokenizer_fingerprint") or _read_cartridge_tokenizer_fingerprint(
+            opts.get("cartridge")
+        )
+        va_after = opts.get("after_stage")
+        if va_after is None and traits.artifact_kind in ("gguf", "compressed-tensors", "torchao", "mlx"):
+            va_after = "quantize"
+        elif va_after is None and traits.artifact_kind == "peft-adapter":
+            va_after = "core_train"
+        va_has_lora2: bool | None = (
+            (opts.get("lora") is not None and opts.get("lora") is not False)
+            if "lora" in opts
+            else None
+        )
+        va_eval2 = opts.get("evaluation") if isinstance(opts.get("evaluation"), Mapping) else {}
+        va_canary2 = va_eval2.get("canary") or opts.get("canary") or ()
+        va_canary_set2 = (
+            {str(va_canary2).strip().lower()}
+            if isinstance(va_canary2, str)
+            else {str(c).strip().lower() for c in va_canary2}
+            if isinstance(va_canary2, Sequence)
+            else set()
+        )
+        for code, _block_b, msg, rem, facts in _collect_vocab_adapt_findings(
+            vocab_adapt=va_payload,
+            is_gguf=bool(traits.artifact_kind == "gguf" or opts.get("is_gguf") or tr_va.get("gguf_packed") is True),
+            engine=opts.get("engine") or tr_va.get("engine"),
+            quantization=opts.get("quantization"),
+            gpus=va_gpus,
+            fsdp_enabled=va_fsdp,
+            distributed=bool(opts.get("distributed") or tr_va.get("distributed")),
+            export_mode=str(va_exp),
+            has_hashed_ple=bool(traits.has_ple or opts.get("has_hashed_ple")),
+            ple_ngram_size=opts.get("ple_ngram_size") if opts.get("ple_ngram_size") is not None else traits.ple_ngram_size,
+            use_vllm=bool(opts.get("use_vllm") or tr_va.get("use_vllm") or tr_args_va.get("use_vllm")),
+            vllm_mode=opts.get("vllm_mode") or tr_va.get("vllm_mode") or tr_args_va.get("vllm_mode"),
+            transform_kind=opts.get("transform_kind") or opts.get("method"),
+            teacher_model_kind=opts.get("teacher_model_kind") or tr_va.get("teacher_model_kind"),
+            distill_teacher_source=opts.get("distill_teacher_source") or tr_va.get("distill_teacher_source"),
+            cartridge_present=bool(opts.get("cartridge") or (opts.get("transform_kind") == "cartridge")),
+            cartridge_tokenizer_fingerprint=va_cart_fp,
+            adapted_tokenizer_fingerprint=opts.get("adapted_tokenizer_fingerprint"),
+            after_stage=va_after,
+            has_prior_train=has_prior_train,
+            tokenizer_source=opts.get("tokenizer") or traits.source,
+            tokenizer_type=opts.get("tokenizer_type"),
+            init_adapter_path=opts.get("init_adapter_path") or opts.get("init_adapter"),
+            safety_audit=bool(
+                opts.get("safety_audit")
+                or va_eval2.get("safety_audit")
+                or ("safety" in va_canary_set2)
+            ),
+            epistemic=bool(
+                opts.get("epistemic")
+                or va_eval2.get("epistemic")
+                or ("science" in va_canary_set2)
+            ),
+            has_lora=va_has_lora2,
+            optim=opts.get("optim") or tr_va.get("optim"),
+            route_flagged=bool(opts.get("route_flagged") or tr_va.get("route_flagged")),
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code=code,
+                    block=block,
+                    message=msg,
+                    remedy=rem,
+                    facts=facts,
                 )
             )
 
@@ -6456,6 +7020,16 @@ def _spec(
 
 
 BLOCK_SPECS: dict[str, BlockSpec] = {
+    # Stage 1 (sub-stage 0): pre-train vocabulary adaptation (strictly before core_train / merge / quantize)
+    "vocab_adapt": _spec(
+        "vocab_adapt",
+        "train",
+        "0",
+        "hf_16bit",
+        "hf_16bit",
+        True,
+        "Opt-in 1-GPU 16-bit vocabulary adaptation (explicit tokens + additive BPE merges) before training.",
+    ),
     # Stage 1: train (methods + in-loop hooks share the training stage)
     "sft": _spec(
         "sft",
@@ -6900,7 +7474,7 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         "gguf_quantized",
         "gguf_quantized",
         True,
-        "Rule-P BPE vocabulary trimming via byte-for-byte quantized row copy (drops unused vocab entries).",
+        "Multi-format GGUF vocabulary trimming (gpt2/bpe/gemma4 Rule-P, llama Rule-L, t5 Rule-U) via byte-for-byte quantized row copy with llama-tokenize parity verification.",
     ),
     # Stage 6: draft_head
     "draft_head": _spec(
@@ -7013,6 +7587,12 @@ _BLOCK_ALIASES: dict[str, str] = {
     "vocab_trim": "trim_vocab",
     "vocab-trim": "trim_vocab",
     "trim-vocab": "trim_vocab",
+    "vocab-adapt": "vocab_adapt",
+    "core_train": "sft",
+    "core-train": "sft",
+    "merge_base": "merge_adapter",
+    "merge-base": "merge_adapter",
+    "quantize": "quantize_gguf",
     "draft-head": "draft_head",
     "verdict": "eval_verdict",
     "diff": "eval_diff",
@@ -7023,6 +7603,7 @@ _BLOCK_ALIASES: dict[str, str] = {
 }
 
 _SUB_STAGE_RANK: dict[str, int] = {
+    "0": -1,
     "1": 0,
     "2b": 1,
     "2c": 2,
@@ -7487,7 +8068,7 @@ def _check_vocab_trim(
                 blocks=("trim_vocab",),
                 code="vocab_trim_hashed_ple",
                 message=(
-                    "Rule-P BPE vocabulary trimming is incompatible with hashed "
+                    "GGUF vocabulary trimming (gpt2/bpe/gemma4/llama/t5) is incompatible with hashed "
                     "n-gram per-layer embedding architectures because renumbering token IDs "
                     "invalidates the n-gram hash table."
                 ),
@@ -7514,6 +8095,47 @@ def _check_chain_ordering(
         return first in pos and second in pos and max(pos[first]) > min(pos[second])
 
     # Specific high-signal ordering diagnostics
+    if "vocab_adapt" in pos:
+        for prior in (
+            "sft",
+            "dpo",
+            "orpo",
+            "simpo",
+            "kto",
+            "grpo",
+            "es",
+            "embed",
+            "rerank",
+            "distill",
+            "self_distill",
+            "sdpo",
+            "mopd",
+            "safe_sft",
+            "circuit_breaker",
+            "qat",
+            "recovery_qat",
+            "graft",
+            "merge_adapter",
+            *sorted(_PTQ_BLOCKS),
+        ):
+            if _appears_after("vocab_adapt", prior):
+                specific_hit = True
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("vocab_adapt", prior),
+                        code="vocab_adapt_stage_order_invalid",
+                        message=(
+                            f"`vocab_adapt` must run before `core_train`, `merge_base`, and `quantize` "
+                            f"(cannot be placed after {prior!r})."
+                        ),
+                        remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                        stage_order=canonical,
+                        enforced_blocking=True,
+                    )
+                )
+                break
+
     for surg in sorted(_SURGERY_BLOCKS):
         if _appears_after(surg, "heal"):
             specific_hit = True
@@ -8070,6 +8692,14 @@ def _collect_vllm_sharing_and_custom_optim_findings(
     vllm_weight_sharing: str | None,
     optim: str | None,
     lora_present: bool,
+    lora_obj: Any = None,
+    lora_args: Mapping[str, Any] | None = None,
+    lora_merge_aware: Any = None,
+    init_adapter_path: Any = None,
+    uni_mopd_adapters: Sequence[Any] | None = None,
+    uni_mopd_merge_method: str | None = "svd",
+    uni_mopd_target_rank: int | None = None,
+    model_args: Mapping[str, Any] | None = None,
     quantization: str | None,
     is_gguf: bool,
     experts_in_4bit: bool,
@@ -8111,6 +8741,59 @@ def _collect_vllm_sharing_and_custom_optim_findings(
     # Rule 1: vllm_weight_sharing: shared|sleep scope check.
     from actuator.adapters.trl.vllm_placement import is_non_colocated_vllm
 
+    colocated_vllm_eligible = (
+        raw_use_vllm is not False
+        and not is_non_colocated_vllm(vllm_mode, use_vllm=True)
+        and engine not in ("mlx", "unsloth")
+        and not has_harness
+        and (kind in ("grpo", "sdpo") or (kind == "distill" and distill_on_policy))
+    )
+    bad_colocated_model_args = unsupported_shared_vllm_model_args(model_args)
+    colocated_lora_blockers = (
+        lora_colocated_vllm_ineligible_reasons(
+            lora_obj,
+            lora_args=lora_args,
+            init_adapter_path=init_adapter_path,
+            uni_mopd_adapters=uni_mopd_adapters,
+        )
+        if (lora_present or init_adapter_path or uni_mopd_adapters)
+        else []
+    )
+
+    if colocated_vllm_eligible and (bad_colocated_model_args or colocated_lora_blockers):
+        colocated_reasons: list[str] = []
+        if bad_colocated_model_args:
+            colocated_reasons.append(
+                "model_args contains override(s) not forwarded to colocated vLLM: "
+                + ", ".join(bad_colocated_model_args)
+            )
+        colocated_reasons.extend(colocated_lora_blockers)
+        out.append(
+            _SharedVllmOptimFinding(
+                rule_id="colocated_vllm_config_incompatible",
+                blocks=("use_vllm", kind),
+                block_a="vllm_mode:colocate",
+                block_b="model_or_lora_args",
+                state="incompatible",
+                message=(
+                    "Colocated vLLM cannot honor these model/LoRA settings "
+                    f"({'; '.join(colocated_reasons)})."
+                ),
+                remedy=(
+                    "Set training.use_vllm: false (native generation), or remove the "
+                    "unsupported model_args / lora_bias overrides."
+                ),
+                plain=(
+                    "Fast colocated vLLM rollouts cannot apply these model or LoRA bias "
+                    "overrides. Disable vLLM rollouts or remove those overrides."
+                ),
+                remedies=(
+                    {"set": {"use_vllm": False}, "label": "Use native rollout generation"},
+                ),
+                blocks_run=True,
+            )
+        )
+
     if sharing in ("shared", "sleep"):
         scope_reasons: list[str] = []
         if raw_use_vllm is False:
@@ -8123,6 +8806,12 @@ def _collect_vllm_sharing_and_custom_optim_findings(
             scope_reasons.append("distill is off-policy (training.distill_on_policy is false)")
         if has_harness:
             scope_reasons.append("transform.harness uses managed HTTP vLLM servers")
+        if bad_colocated_model_args:
+            scope_reasons.append(
+                "model_args contains override(s) not forwarded to colocated vLLM: "
+                + ", ".join(bad_colocated_model_args)
+            )
+        scope_reasons.extend(colocated_lora_blockers)
         if scope_reasons:
             out.append(
                 _SharedVllmOptimFinding(
@@ -8168,8 +8857,24 @@ def _collect_vllm_sharing_and_custom_optim_findings(
             shared_reasons.append("packed GGUF base weights")
         if experts_in_4bit:
             shared_reasons.append("training.experts_in_4bit is true")
-        if lora_present:
-            shared_reasons.append("lora adapter is enabled")
+        if lora_present or init_adapter_path or uni_mopd_adapters:
+            shared_reasons.extend(
+                lora_shared_vllm_ineligible_reasons(
+                    lora_obj,
+                    lora_args=lora_args,
+                    lora_merge_aware=lora_merge_aware,
+                    init_adapter_path=init_adapter_path,
+                    uni_mopd_adapters=uni_mopd_adapters,
+                    uni_mopd_merge_method=uni_mopd_merge_method,
+                    uni_mopd_target_rank=uni_mopd_target_rank,
+                )
+            )
+        bad_model_args = unsupported_shared_vllm_model_args(model_args)
+        if bad_model_args:
+            shared_reasons.append(
+                "model_args contains override(s) not forwarded by zero-copy shared vLLM: "
+                + ", ".join(bad_model_args)
+            )
         if is_vlm:
             shared_reasons.append("vision-language (VLM) architecture")
         if is_moe:
@@ -8178,7 +8883,7 @@ def _collect_vllm_sharing_and_custom_optim_findings(
             shared_reasons.append("hybrid / linear-attention architecture")
         if dtype == "float32":
             shared_reasons.append("training.dtype is float32")
-        elif not dtype and custom_opt is None:
+        elif not dtype and not lora_present and custom_opt is None:
             shared_reasons.append(
                 "training.dtype is unset on stock full-weight training (loads FP32; set training.dtype: bfloat16 or float16)"
             )
@@ -8209,11 +8914,22 @@ def _collect_vllm_sharing_and_custom_optim_findings(
                 f"training.fp8_training ({fp8_training!r}) swaps linear modules after load"
             )
         if shared_reasons:
+            colocated_blockers = bool(bad_model_args) or bool(
+                lora_colocated_vllm_ineligible_reasons(
+                    lora_obj,
+                    lora_args=lora_args,
+                    init_adapter_path=init_adapter_path,
+                    uni_mopd_adapters=uni_mopd_adapters,
+                )
+                if (lora_present or init_adapter_path or uni_mopd_adapters)
+                else False
+            )
             can_sleep = (
                 gpus <= 1
                 and not fsdp_enabled
                 and engine not in ("mlx", "unsloth")
                 and not is_gguf
+                and not colocated_blockers
             )
             remedy_list: tuple[Mapping[str, Any], ...] = (
                 (
@@ -8233,17 +8949,18 @@ def _collect_vllm_sharing_and_custom_optim_findings(
                     block_b="model_or_training",
                     state="incompatible",
                     message=(
-                        "training.vllm_weight_sharing: shared requires a single-GPU full-weight "
-                        "dense BF16/FP16 text-only causal LM on actuator or trl "
-                        f"({'; '.join(shared_reasons)})."
+                        "training.vllm_weight_sharing: shared requires a single-GPU dense "
+                        "BF16/FP16 text-only causal LM (full-weight or compatible LoRA) on "
+                        f"actuator or trl ({'; '.join(shared_reasons)})."
                     ),
                     remedy=(
-                        "Use training.vllm_weight_sharing: sleep (or auto) for LoRA, 4-bit, "
-                        "or non-dense architectures, or drop the conflicting setting."
+                        "Use training.vllm_weight_sharing: sleep (or auto) for 4-bit, GGUF, "
+                        "non-dense architectures, or unsupported LoRA options, or drop the "
+                        "conflicting setting."
                     ),
                     plain=(
-                        "Zero-copy vLLM weight sharing works on single-GPU full-weight dense "
-                        "text models in 16-bit precision. Switch to sleep mode or turn it off."
+                        "Zero-copy vLLM weight sharing works on single-GPU 16-bit dense text "
+                        "models (full-weight or compatible LoRA). Switch to sleep mode or turn it off."
                     ),
                     remedies=remedy_list,
                     blocks_run=True,
@@ -8336,13 +9053,12 @@ def _collect_vllm_sharing_and_custom_optim_findings(
             )
         )
 
-    # Rule 5: custom_opt vs multi-GPU, FSDP2, DeepSpeed, offload_layers, activation_offloading.
+    # Rule 5: custom_opt vs multi-GPU (when not DDP-safe), FSDP2, DeepSpeed, offload_layers, activation_offloading.
     dist_reasons: list[str] = []
-    if (not custom_opt.fsdp2_safe) and (gpus > 1 or fsdp_enabled):
-        if fsdp_enabled:
-            dist_reasons.append("FSDP2 sharding is enabled")
-        if gpus > 1:
-            dist_reasons.append(f"--gpus {gpus} multi-GPU training is requested")
+    if (not custom_opt.fsdp2_safe) and fsdp_enabled:
+        dist_reasons.append("FSDP2 sharding is enabled")
+    if (not custom_opt.ddp_safe) and gpus > 1:
+        dist_reasons.append(f"--gpus {gpus} multi-GPU training is requested")
     if deepspeed_enabled:
         dist_reasons.append("DeepSpeed is enabled")
     if offload_layers_on:
@@ -8358,19 +9074,20 @@ def _collect_vllm_sharing_and_custom_optim_findings(
                 block_b="distributed_or_offload",
                 state="incompatible",
                 message=(
-                    f"training.optim: {opt_name} runs on a single CUDA GPU without FSDP2, "
-                    f"DeepSpeed, layer streaming, or activation offloading ({'; '.join(dist_reasons)})."
+                    f"training.optim: {opt_name} runs on single-GPU or multi-GPU DDP CUDA "
+                    f"without FSDP2, DeepSpeed, layer streaming, or activation offloading "
+                    f"({'; '.join(dist_reasons)})."
                 ),
                 remedy=(
-                    "Run with --gpus 1 and disable FSDP2/DeepSpeed/offload_layers/activation_offloading, "
-                    "or switch training.optim to adamw_torch for multi-GPU FSDP2."
+                    "Disable FSDP2/DeepSpeed/offload_layers/activation_offloading (using single-GPU "
+                    "or DDP), or switch training.optim to adamw_torch for FSDP2."
                 ),
                 plain=(
-                    f"The {opt_name} optimizer runs on one GPU without layer streaming or CPU "
-                    "offloading. Train on one GPU or switch to the standard optimizer."
+                    f"The {opt_name} optimizer does not support FSDP2 sharding, DeepSpeed, layer "
+                    "streaming, or activation offloading. Train with DDP/single GPU or switch to "
+                    "the standard optimizer."
                 ),
                 remedies=(
-                    {"set": {"gpus": 1}, "label": "Train on one GPU"},
                     {"set": {"optim": "adamw_torch"}, "label": "Use standard AdamW optimizer"},
                 ),
                 blocks_run=True,
@@ -8670,6 +9387,7 @@ def validate_recipe_compatibility(
             "has_processor": traits_obj.has_processor,
             "has_engram": traits_obj.has_engram,
             "has_ple": traits_obj.has_ple,
+            "ple_ngram_size": traits_obj.ple_ngram_size,
         }
     else:
         traits = dict(model_traits or {})
@@ -9882,14 +10600,93 @@ def validate_recipe_compatibility(
         _check_vocab_trim(traits, findings=findings)
 
     engine_args_map = _as_mapping(_get_attr_or_key(recipe, "engine_args"))
-    gpus_val = _as_int(training.get("gpus") or _get_attr_or_key(recipe, "gpus")) or 1
+    gpus_val = _as_int(
+        training.get("gpus")
+        or _get_attr_or_key(recipe, "gpus")
+        or traits.get("gpus")
+        or traits.get("num_processes")
+        or os.environ.get("WORLD_SIZE")
+    ) or 1
     fsdp_val = bool(
         training.get("fsdp")
         or trainer_args.get("fsdp")
         or trainer_args.get("fsdp_config")
+        or traits.get("fsdp_enabled")
         or os.environ.get("ACCELERATE_USE_FSDP")
         or os.environ.get("FSDP_SHARDING_STRATEGY")
     )
+
+    vocab_adapt_cfg = _get_attr_or_key(recipe, "vocab_adapt")
+    if vocab_adapt_cfg is not None:
+        cart_raw = transform.get("cartridge") or _get_attr_or_key(recipe, "cartridge") or traits.get("cartridge")
+        cart_fp = (
+            traits.get("cartridge_tokenizer_fingerprint")
+            or _read_cartridge_tokenizer_fingerprint(cart_raw)
+        )
+        tok_spec = _get_attr_or_key(recipe, "tokenizer") or model_spec
+        va_export_mode = (
+            _get_attr_or_key(recipe, "export_mode")
+            or export.get("format")
+            or ("bundle" if kind == "cartridge" else "adapter")
+        )
+        va_eval_rec = _as_mapping(_get_attr_or_key(recipe, "evaluation"))
+        va_canary_rec = va_eval_rec.get("canary") or ()
+        va_canary_rec_set = (
+            {str(va_canary_rec).strip().lower()}
+            if isinstance(va_canary_rec, str)
+            else {str(c).strip().lower() for c in va_canary_rec}
+            if isinstance(va_canary_rec, Sequence)
+            else set()
+        )
+        va_lora_rec = _get_attr_or_key(recipe, "lora")
+        for code, block_b, msg, rem, _facts in _collect_vocab_adapt_findings(
+            vocab_adapt=vocab_adapt_cfg,
+            is_gguf=bool(is_gguf or training.get("gguf_packed") is True),
+            engine=engine,
+            quantization=quantization,
+            gpus=gpus_val,
+            fsdp_enabled=fsdp_val,
+            distributed=bool(training.get("distributed") or traits.get("distributed")),
+            export_mode=str(va_export_mode),
+            has_hashed_ple=bool(traits.get("has_ple") or traits.get("has_hashed_ple")),
+            ple_ngram_size=traits.get("ple_ngram_size"),
+            use_vllm=bool(use_vllm_req),
+            vllm_mode=str(vllm_mode_req) if vllm_mode_req is not None else None,
+            transform_kind=kind,
+            teacher_model_kind=transform.get("teacher_model_kind") or training.get("teacher_model_kind"),
+            distill_teacher_source=training.get("distill_teacher_source") or transform.get("distill_teacher_source"),
+            cartridge_present=bool(cart_raw is not None or kind == "cartridge"),
+            cartridge_tokenizer_fingerprint=cart_fp,
+            adapted_tokenizer_fingerprint=traits.get("adapted_tokenizer_fingerprint"),
+            after_stage=traits.get("after_stage"),
+            has_prior_train=bool(traits.get("has_prior_train")),
+            tokenizer_source=str(tok_spec) if tok_spec is not None else None,
+            tokenizer_type=traits.get("tokenizer_type"),
+            init_adapter_path=transform.get("init_adapter_path"),
+            safety_audit=bool(
+                _get_attr_or_key(recipe, "safety_audit")
+                or va_eval_rec.get("safety_audit")
+                or ("safety" in va_canary_rec_set)
+            ),
+            epistemic=bool(
+                _get_attr_or_key(recipe, "epistemic")
+                or va_eval_rec.get("epistemic")
+                or ("science" in va_canary_rec_set)
+            ),
+            has_lora=va_lora_rec is not None and va_lora_rec is not False,
+            optim=training.get("optim"),
+            route_flagged=bool(training.get("route_flagged")),
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("vocab_adapt", block_b),
+                    code=code,
+                    message=msg,
+                    remedy=rem,
+                    enforced_blocking=True,
+                )
+            )
     grpo_beta_val = (
         float(recipe.effective_grpo_beta())
         if hasattr(recipe, "effective_grpo_beta") and callable(recipe.effective_grpo_beta)
@@ -9898,6 +10695,14 @@ def validate_recipe_compatibility(
             if _as_float(training.get("beta")) is not None
             else (_as_float(trainer_args.get("beta")) or kl_coef or 0.0)
         )
+    )
+    lora_args_map = _as_mapping(_get_attr_or_key(recipe, "lora_args"))
+    model_args_map = _as_mapping(_get_attr_or_key(recipe, "model_args"))
+    raw_uni_compat = transform.get("uni_mopd_init_adapters")
+    uni_compat_adapters = (
+        tuple(raw_uni_compat)
+        if isinstance(raw_uni_compat, (list, tuple))
+        else ((raw_uni_compat,) if isinstance(raw_uni_compat, str) and raw_uni_compat.strip() else ())
     )
     shared_optim_findings = _collect_vllm_sharing_and_custom_optim_findings(
         kind=kind,
@@ -9909,6 +10714,14 @@ def validate_recipe_compatibility(
         vllm_weight_sharing=training.get("vllm_weight_sharing"),
         optim=training.get("optim") or trainer_args.get("optim"),
         lora_present=lora is not None,
+        lora_obj=lora,
+        lora_args=lora_args_map,
+        lora_merge_aware=training.get("lora_merge_aware"),
+        init_adapter_path=transform.get("init_adapter_path"),
+        uni_mopd_adapters=uni_compat_adapters,
+        uni_mopd_merge_method=str(transform.get("uni_mopd_merge_method") or "svd"),
+        uni_mopd_target_rank=_as_int(transform.get("uni_mopd_target_rank")),
+        model_args=model_args_map,
         quantization=quantization,
         is_gguf=bool(is_gguf or training.get("gguf_packed") is True),
         experts_in_4bit=training.get("experts_in_4bit") is True,
@@ -10185,7 +10998,7 @@ def validate_export_compatibility(
     if drop_subblocks:
         _check_drop_subblocks(allow_custom_runtime=allow_custom_runtime, findings=findings)
 
-    # 6. Rule-P BPE vocabulary trimming
+    # 6. Multi-format GGUF vocabulary trimming (gpt2/bpe/gemma4, llama, t5)
     unquantized_only = (
         not is_quantized_input
         and not is_dynamic_gguf
@@ -10198,7 +11011,7 @@ def validate_export_compatibility(
                     state="incompatible",
                     blocks=("trim_vocab", fmt),
                     code="vocab_trim_requires_gguf",
-                    message="Rule-P BPE vocabulary trimming operates on quantized GGUF files.",
+                    message="Multi-format GGUF vocabulary trimming (gpt2/bpe/gemma4/llama/t5) operates on quantized GGUF files.",
                     remedy="Use --gguf with --trim-vocab.",
                 )
             )
@@ -10209,7 +11022,7 @@ def validate_export_compatibility(
                     blocks=("trim_vocab", "quantize_gguf"),
                     code="vocab_trim_after_quantization",
                     message=(
-                        "Rule-P BPE vocabulary trimming must run after quantization "
+                        "Multi-format GGUF vocabulary trimming must run after quantization "
                         "so kept quantized tensor rows are copied byte-for-byte without requantizing."
                     ),
                     remedy="Quantize the GGUF (for example q4_k_m or --target-vram) before applying --trim-vocab.",
@@ -10251,7 +11064,7 @@ def validate_export_compatibility(
                 blocks=("trim_vocab", "draft_head"),
                 code="vocab_trim_before_draft_head",
                 message=(
-                    "Rule-P BPE vocabulary trimming must run after quantization "
+                    "Multi-format GGUF vocabulary trimming must run after quantization "
                     "and before draft-head training so the draft head matches the final vocabulary."
                 ),
                 remedy=f"Execute in canonical order: {' -> '.join(canonical)}.",
@@ -12939,6 +13752,8 @@ def check_recipe_compatibility(
         or trainer_args.get("fsdp")
         or trainer_args.get("fsdp_config")
     )
+    lora_args_ctx = _as_mapping(_attr(recipe, "lora_args"))
+    model_args_ctx = _as_mapping(_attr(recipe, "model_args"))
     shared_optim_ctx_findings = _collect_vllm_sharing_and_custom_optim_findings(
         kind=kind,
         distill_on_policy=on_policy_distill_flag,
@@ -12949,6 +13764,18 @@ def check_recipe_compatibility(
         vllm_weight_sharing=raw_sharing_ctx,
         optim=raw_optim_ctx,
         lora_present=lora is not None,
+        lora_obj=lora,
+        lora_args=lora_args_ctx,
+        lora_merge_aware=(
+            _attr(raw_training, "lora_merge_aware")
+            if _attr(raw_training, "lora_merge_aware") is not None
+            else training.get("lora_merge_aware")
+        ),
+        init_adapter_path=_attr(transform, "init_adapter_path"),
+        uni_mopd_adapters=uni_adapters,
+        uni_mopd_merge_method=str(_attr(transform, "uni_mopd_merge_method") or "svd"),
+        uni_mopd_target_rank=_as_int(_attr(transform, "uni_mopd_target_rank")),
+        model_args=model_args_ctx,
         quantization=quantization,
         is_gguf=is_gguf_ctx,
         experts_in_4bit=(
@@ -13477,6 +14304,106 @@ def check_recipe_compatibility(
                 ),
             )
         )
+
+    vocab_adapt_chk = _attr(recipe, "vocab_adapt")
+    if vocab_adapt_chk is not None:
+        raw_exp_chk = _attr(recipe, "export")
+        exp_fmt_chk = (
+            _attr(recipe, "export_mode")
+            or _attr(raw_exp_chk, "format")
+            or ("bundle" if kind == "cartridge" else "adapter")
+        )
+        ctx_traits = ctx.model_traits
+        ctx_traits_map = (
+            _as_mapping(ctx_traits)
+            if isinstance(ctx_traits, Mapping)
+            else {
+                "has_ple": bool(getattr(ctx_traits, "has_ple", False)),
+                "ple_ngram_size": getattr(ctx_traits, "ple_ngram_size", None),
+                "artifact_kind": getattr(ctx_traits, "artifact_kind", None),
+            }
+            if ctx_traits is not None
+            else {}
+        )
+        if not ctx_traits_map and model_name:
+            inspected_va = inspect_model_traits(
+                model_name, allow_hub=False, gguf_file=gguf_file_str
+            )
+            ctx_traits_map = {
+                "has_ple": bool(inspected_va.has_ple),
+                "ple_ngram_size": inspected_va.ple_ngram_size,
+                "artifact_kind": inspected_va.artifact_kind,
+            }
+        va_cart_raw = _attr(transform, "cartridge") or _attr(recipe, "cartridge") or ctx_traits_map.get("cartridge")
+        va_cart_fp = (
+            ctx_traits_map.get("cartridge_tokenizer_fingerprint")
+            or _read_cartridge_tokenizer_fingerprint(va_cart_raw)
+        )
+        va_tok_src = _attr(recipe, "tokenizer") or model_name
+        va_gpus_chk = max(
+            int(ctx.num_processes or 1),
+            int(_as_int(training.get("gpus") or _attr(recipe, "gpus")) or 1),
+        )
+        va_eval_chk = _as_mapping(_attr(recipe, "evaluation"))
+        va_canary_chk = va_eval_chk.get("canary") or ()
+        va_canary_chk_set = (
+            {str(va_canary_chk).strip().lower()}
+            if isinstance(va_canary_chk, str)
+            else {str(c).strip().lower() for c in va_canary_chk}
+            if isinstance(va_canary_chk, Sequence)
+            else set()
+        )
+        va_lora_chk = _attr(recipe, "lora")
+        for code, block_b, msg, rem, _facts in _collect_vocab_adapt_findings(
+            vocab_adapt=vocab_adapt_chk,
+            is_gguf=bool(is_gguf_ctx or ctx_traits_map.get("artifact_kind") == "gguf"),
+            engine=engine,
+            quantization=quantization,
+            gpus=va_gpus_chk,
+            fsdp_enabled=bool(ctx.fsdp_enabled),
+            distributed=bool(training.get("distributed")),
+            export_mode=str(exp_fmt_chk),
+            has_hashed_ple=bool(ctx_traits_map.get("has_ple") or ctx_traits_map.get("has_hashed_ple")),
+            ple_ngram_size=ctx_traits_map.get("ple_ngram_size"),
+            use_vllm=bool(eff_use_vllm),
+            vllm_mode=str(eff_vllm_mode) if eff_vllm_mode is not None else None,
+            transform_kind=kind,
+            teacher_model_kind=_attr(transform, "teacher_model_kind") or training.get("teacher_model_kind"),
+            distill_teacher_source=_attr(transform, "distill_teacher_source") or training.get("distill_teacher_source"),
+            cartridge_present=bool(va_cart_raw is not None or kind == "cartridge"),
+            cartridge_tokenizer_fingerprint=va_cart_fp,
+            adapted_tokenizer_fingerprint=ctx_traits_map.get("adapted_tokenizer_fingerprint"),
+            after_stage=ctx_traits_map.get("after_stage"),
+            has_prior_train=bool(ctx_traits_map.get("has_prior_train")),
+            tokenizer_source=str(va_tok_src) if va_tok_src else None,
+            tokenizer_type=ctx_traits_map.get("tokenizer_type"),
+            init_adapter_path=_attr(transform, "init_adapter_path"),
+            safety_audit=bool(
+                _attr(recipe, "safety_audit")
+                or va_eval_chk.get("safety_audit")
+                or ("safety" in va_canary_chk_set)
+            ),
+            epistemic=bool(
+                _attr(recipe, "epistemic")
+                or va_eval_chk.get("epistemic")
+                or ("science" in va_canary_chk_set)
+            ),
+            has_lora=va_lora_chk is not None and va_lora_chk is not False,
+            optim=training.get("optim"),
+            route_flagged=bool(_attr(raw_training, "route_flagged") or training.get("route_flagged")),
+        ):
+            findings.append(
+                CompatFinding(
+                    rule_id=code,
+                    block_a="vocab_adapt",
+                    block_b=block_b,
+                    state="incompatible",
+                    message=msg,
+                    remedy=rem,
+                    blocks_run=True,
+                    plain=msg,
+                )
+            )
 
     # Rule 22: the canonical stage order (an ordering note, never shown).
     stages = resolve_stage_order(recipe, context=ctx)

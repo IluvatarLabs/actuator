@@ -186,14 +186,15 @@ class _Walks:
     def parameter_count(self, model: Any) -> int | None:
         """``model.num_parameters(exclude_embeddings=True)``, as transformers' estimate asks for it
         (``None`` for a model without it), recomputed for another model or after a registration."""
+        base = _unwrap_model(model)
         counted = self.counted
-        if counted is None or counted[0] is not model or counted[1] != _REGISTERED[0]:
+        if counted is None or counted[0] is not base or counted[1] != _REGISTERED[0]:
             count = (
-                model.num_parameters(exclude_embeddings=True)
-                if hasattr(model, "num_parameters")
+                base.num_parameters(exclude_embeddings=True)
+                if hasattr(base, "num_parameters")
                 else None
             )
-            counted = self.counted = (model, _REGISTERED[0], count)
+            counted = self.counted = (base, _REGISTERED[0], count)
         return counted[2]
 
     def attach(self, model: Any) -> None:
@@ -253,6 +254,24 @@ class _Walks:
                 delattr(model, name)
 
 
+def _unwrap_model(model: Any) -> Any:
+    """Unwrap DDP and ``torch.compile`` wrappers via ``._orig_mod`` and ``.module``."""
+    current = model
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "_orig_mod", None)
+        if inner is not None and callable(getattr(inner, "parameters", None)):
+            current = inner
+            continue
+        inner = getattr(current, "module", None)
+        if inner is not None and callable(getattr(inner, "parameters", None)):
+            current = inner
+            continue
+        break
+    return current
+
+
 def _unwrap_custom_grad_optimizer(trainer: Any) -> Any:
     """Unwrap ``trainer.optimizer`` (including Accelerate wrappers) if it owns custom gradients."""
     opt = getattr(trainer, "optimizer", None)
@@ -293,7 +312,7 @@ class _LeanStep:
     def floating_point_ops(self, inputs: Any) -> int:
         """transformers' estimate, six times the input tokens times the parameter count
         (``trainer.py:3941-3945``), with the count computed once."""
-        main_input = getattr(self.model, "main_input_name", "input_ids")
+        main_input = getattr(_unwrap_model(self.model), "main_input_name", "input_ids")
         if main_input not in inputs:
             return 0
         count = self._actuator_lean_step.parameter_count(self.model)
@@ -302,7 +321,8 @@ class _LeanStep:
     def _clip_grad_norm(self, model: Any) -> Any:
         custom_opt = _unwrap_custom_grad_optimizer(self)
         if custom_opt is not None:
-            return custom_opt.clip_grad_norm_(float(self.args.max_grad_norm))
+            max_norm = float(getattr(self.args, "max_grad_norm", 0.0) or 0.0)
+            return custom_opt.clip_grad_norm_(max_norm)
         # accelerate's clip (it unscales an fp16 loss scale first), at the bound in force now:
         # Actuator's optim.max_grad_norm knob writes args.max_grad_norm between steps.
         parameters = self._actuator_lean_step.of(model).parameters
@@ -526,7 +546,7 @@ def _checkpoint_bypasses_no_grad(trainer: Any) -> bool:
     """Whether ``trainer.model``'s gradient checkpointing already short-circuits under
     ``torch.no_grad()`` without emitting reentrant warnings, avoiding two full module-tree walks
     per micro-batch for ``disable_gradient_checkpointing``."""
-    model = trainer.model
+    model = _unwrap_model(trainer.model)
     if not getattr(model, "is_gradient_checkpointing", False):
         return True
     try:

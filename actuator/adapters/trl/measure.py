@@ -109,6 +109,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import math
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -713,6 +714,32 @@ def _ended(answer: Any, eos: str) -> Any:
     return answer
 
 
+def _raw_answer_utf8_bytes(answer: Any, row: Mapping[str, Any]) -> int:
+    """Exact UTF-8 byte length of the raw reference answer text (never decoded token text)."""
+    if "messages" in row:
+        if isinstance(answer, Sequence) and not isinstance(answer, str):
+            text = "\n".join(
+                str(turn.get("content", "")) if isinstance(turn, Mapping) else str(turn)
+                for turn in answer
+            )
+        else:
+            text = str(answer or "")
+        return len(text.encode("utf-8"))
+    if "prompt" in row and "completion" in row:
+        raw_comp = row["completion"]
+        if isinstance(raw_comp, str):
+            text = raw_comp
+        elif isinstance(raw_comp, Sequence):
+            text = "\n".join(
+                str(turn.get("content", "")) if isinstance(turn, Mapping) else str(turn)
+                for turn in raw_comp
+            )
+        else:
+            text = str(raw_comp or "")
+        return len(text.encode("utf-8"))
+    return len(str(row.get("text", "")).encode("utf-8"))
+
+
 def _answered_turns(row: Mapping[str, Any], eos: str) -> list[tuple[Any, Any]]:
     """The ``(prompt, answer)`` pairs the ``nll`` check scores in one row: every assistant turn
     of a conversation given the turns before it, a prompt-completion row's completion, or a
@@ -876,6 +903,8 @@ def _heldout(
 
     scorer = None  # which sums the NLL: one choice for this model (_fused_completion_nll)
     spelt: list[int | None] = []  # each pair's scored bytes, for bits per byte (nll rows only)
+    raw_bytes_list: list[int | None] = []  # raw reference answer UTF-8 bytes (nll rows only)
+    trunc_list: list[bool] = []  # True whenever max_length truncated answer tokens (nll rows only)
 
     def logps(
         pairs: Sequence[tuple[Any, Any, Mapping[str, Any]]], *, spell: bool = False
@@ -885,6 +914,8 @@ def _heldout(
             scorer = "unfused"
             if spell:  # the processor's labels are not kept here: no bytes, no bits per byte
                 spelt.extend(None for _ in pairs)
+                raw_bytes_list.extend(None for _ in pairs)
+                trunc_list.extend(False for _ in pairs)
             encoded = (
                 _encode_images(
                     processor,
@@ -897,22 +928,29 @@ def _heldout(
                 for prompt, answer, row in pairs
             )
             return [(-nll_sum, tokens) for nll_sum, tokens in _image_nll(model, encoded, device)]
-        examples = [
-            _answer_kept(
-                *encode(
-                    tokenizer,
-                    prompt,
-                    answer,
-                    None,
-                    tools=_tools(row),
-                    template=row.get("chat_template_kwargs"),
-                ),
-                min(plan["max_length"], _context(model)),
+        limit = min(plan["max_length"], _context(model))
+        examples: list[tuple[list[int], list[int]]] = []
+        for prompt, answer, row in pairs:
+            full_ids, full_labels = encode(
+                tokenizer,
+                prompt,
+                answer,
+                None,
+                tools=_tools(row),
+                template=row.get("chat_template_kwargs"),
             )
-            for prompt, answer, row in pairs
-        ]
-        if spell:
-            spelt.extend(_scored_bytes(tokenizer, labels) for _, labels in examples)
+            kept_ids, kept_labels = _answer_kept(full_ids, full_labels, limit)
+            examples.append((kept_ids, kept_labels))
+            if spell:
+                spelt.append(_scored_bytes(tokenizer, kept_labels))
+                raw_bytes_list.append(_raw_answer_utf8_bytes(answer, row))
+                # Causal shift drops position 0 (`logits[:-1]` predicts `labels[1:]`). When
+                # `prompt_len == 0` (no prompt or BOS before the first answer token), position 0
+                # is an answer token that was never scored; mark it truncated alongside any
+                # prompt or answer `max_length` truncation so BPB never divides partial NLL by
+                # full raw UTF-8 bytes.
+                first_token_dropped = bool(kept_labels and kept_labels[0] != -100)
+                trunc_list.append(len(kept_ids) < len(full_ids) or first_token_dropped)
         scored = _fused_completion_nll(model, examples, batch, device, pad)
         scorer = "unfused" if scored is None else "fused"
         if scored is None:  # Liger cannot run here: the unfused scorer
@@ -920,23 +958,60 @@ def _heldout(
         return [(-nll_sum, tokens) for nll_sum, tokens in scored]
 
     values: list[float | None]
-    counted: dict[str, list[int | None]] = {}
+    counted: dict[str, list[Any]] = {}
     if metric == "nll":
         turns = [
             [(prompt, answer, row) for prompt, answer in _answered_turns(row, eos)]
             for row in rows
         ]
         flat, values = logps([pair for pairs in turns for pair in pairs], spell=True), []
-        counted = {"tokens": [], "bytes": []}
+        counted = {
+            "tokens": [],
+            "bytes": [],
+            "raw_answer_utf8_bytes": [],
+            "total_nll_nats": [],
+            "was_truncated": [],
+            "row_bpb": [],
+        }
+        ln2 = math.log(2.0)
         for pairs in turns:
             mine, flat = flat[: len(pairs)], flat[len(pairs) :]
             spelt_here, spelt[:] = spelt[: len(pairs)], spelt[len(pairs) :]
+            raw_here, raw_bytes_list[:] = (
+                raw_bytes_list[: len(pairs)],
+                raw_bytes_list[len(pairs) :],
+            )
+            trunc_here, trunc_list[:] = trunc_list[: len(pairs)], trunc_list[len(pairs) :]
             tokens = sum(count for _, count in mine)
-            values.append(-sum(logp for logp, _ in mine) / tokens if tokens else None)
+            total_nll = -sum(logp for logp, _ in mine) if tokens else None
+            values.append(total_nll / tokens if tokens and total_nll is not None else None)
+            was_trunc = any(trunc_here)
+            raw_b = (
+                None
+                if (not raw_here or None in raw_here)
+                else sum(n for n in raw_here if n is not None)
+            )
+            if (
+                total_nll is not None
+                and not was_trunc
+                and raw_b is not None
+                and raw_b > 0
+            ):
+                row_bpb = (
+                    (total_nll / ln2) / raw_b
+                    if math.isfinite(total_nll)
+                    else float(total_nll)
+                )
+            else:
+                row_bpb = None
             counted["tokens"].append(tokens)
             counted["bytes"].append(
                 None if None in spelt_here else sum(n for n in spelt_here if n is not None)
             )
+            counted["raw_answer_utf8_bytes"].append(raw_b)
+            counted["total_nll_nats"].append(total_nll)
+            counted["was_truncated"].append(was_trunc)
+            counted["row_bpb"].append(row_bpb)
     elif "chosen" in rows[0]:  # preference pairs: DPO, ORPO, KTO
         # Score chosen and rejected in one length-sorted pass to minimize padding waste.
         both = logps(
@@ -973,12 +1048,19 @@ def _heldout(
         else:
             answers.append("")
             answers_eos.append(True)
+    from actuator.compress.vocab_adapt import compute_tokenizer_fingerprint
+
+    try:
+        tok_fp: str | None = compute_tokenizer_fingerprint(tokenizer)
+    except Exception:  # noqa: BLE001
+        tok_fp = None
     return {
         "metric": metric,
         "values": values,
         "answers": answers,
         "answers_eos": answers_eos,
         "scorer": scorer,
+        "tokenizer_fingerprint": tok_fp,
         **counted,
     }
 
@@ -2424,6 +2506,11 @@ def score_in_process(
         answers_eos=answers_eos,
         answer_tokens=tuple(raw.get("tokens") or ()),
         answer_bytes=tuple(raw.get("bytes") or ()),
+        raw_answer_utf8_bytes=tuple(raw.get("raw_answer_utf8_bytes") or ()),
+        total_nll_nats=tuple(raw.get("total_nll_nats") or ()),
+        was_truncated=tuple(bool(x) for x in (raw.get("was_truncated") or ())),
+        row_bpb=tuple(raw.get("row_bpb") or ()),
+        tokenizer_fingerprint=raw.get("tokenizer_fingerprint"),
     )
 
 

@@ -2,16 +2,19 @@
 
 Single-GPU colocated rollout generation (GRPO, on-policy distillation, SDPO) normally
 loads two full copies of the model: one in the trainer and one inside vLLM. This module
-eliminates that duplicate copy for dense 16-bit full-weight causal language models by:
+eliminates that duplicate copy for dense 16-bit causal language models (both full-weight
+and LoRA) by:
 
 1. Loading vLLM first inside the trainer process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``,
    ``enforce_eager=True``, ``enable_prefix_caching=False``, ``enable_sleep_mode=False``),
    holding a temporary reservation for persistent optimizer state while vLLM profiles
-   available VRAM.
+   available VRAM. When a LoRA configuration is supplied, vLLM starts with
+   ``enable_lora=True`` so adapter weights sync in-memory on GPU with zero disk writes.
 2. Building the Hugging Face policy on the ``meta`` device and binding every parameter
    directly onto vLLM's backing CUDA storage (handling packed projections via vLLM's
-   ``packed_modules_mapping``, padded vocabulary tables via ``org_vocab_size``, tied
-   embeddings, and non-persistent buffers such as rotary embeddings).
+   ``packed_modules_mapping``, vLLM LoRA ``base_layer`` wrappers, padded vocabulary
+   tables via ``org_vocab_size``, tied embeddings, and non-persistent buffers such as
+   rotary embeddings).
 3. Immediately releasing vLLM's KV-cache storage to zero bytes before trainer setup,
    baseline evaluation, and backward passes, then restoring and zeroing KV storage only
    for the duration of each rollout call.
@@ -54,12 +57,14 @@ __all__ = [
     "load_shared_weights_inplace",
     "make_shared_vllm_trainer_cls",
     "save_shared_checkpoint_model",
+    "validate_shared_vllm_peft_model",
 ]
 
 SHARED_VLLM_ATTR = "_actuator_shared_vllm"
 """Attribute name under which a policy stores its live :class:`SharedVLLMHandle`."""
 
 _INPROCESS_ENV_KEY = "VLLM_ENABLE_V1_MULTIPROCESSING"
+_VLLM_MAX_LORA_RANKS: tuple[int, ...] = (1, 8, 16, 32, 64, 128, 256, 320, 512)
 _PATCHABLE_TRAINER_MODULES: tuple[str, ...] = (
     "trl.trainer.grpo_trainer",
     "trl.trainer.distillation_trainer",
@@ -71,8 +76,130 @@ _SHARED_GENERATION_BASE_CLS: type | None = None
 _SHARED_TRAINER_CLS_CACHE: dict[type, type] = {}
 
 
+def _round_vllm_lora_rank(r: int) -> int:
+    """Round LoRA rank *r* up to the smallest rank allowed by vLLM ``MaxLoRARanks``."""
+    if isinstance(r, bool) or not isinstance(r, int) or r <= 0 or r > _VLLM_MAX_LORA_RANKS[-1]:
+        raise ActuatorRefusal(
+            f"Shared-weight colocated vLLM LoRA requires 1 <= lora.r <= "
+            f"{_VLLM_MAX_LORA_RANKS[-1]}, got {r!r}. Lower lora.r or set "
+            "training.vllm_weight_sharing: sleep.",
+            code="incompatible",
+            facts={"lora_r": r, "max_vllm_lora_rank": _VLLM_MAX_LORA_RANKS[-1]},
+        )
+    for allowed in _VLLM_MAX_LORA_RANKS:
+        if allowed >= r:
+            return allowed
+    raise ActuatorRefusal(
+        f"Unsupported LoRA rank {r!r} for shared-weight colocated vLLM.",
+        code="incompatible",
+        facts={"lora_r": r},
+    )
+
+
+def _normalize_shared_lora_config(lora_config: Any) -> dict[str, Any] | None:
+    """Validate and normalize a recipe LoRA config (``LoRASettings``, ``LoraConfig``, or dict)."""
+    if lora_config is None:
+        return None
+
+    from actuator.recipes.optimizers import lora_shared_vllm_ineligible_reasons
+
+    reasons = lora_shared_vllm_ineligible_reasons(lora_config)
+    if reasons:
+        raise ActuatorRefusal(
+            "Shared-weight colocated vLLM LoRA cannot use this adapter configuration "
+            f"({'; '.join(reasons)}). Remove the unsupported option or set "
+            "training.vllm_weight_sharing: sleep.",
+            code="incompatible",
+            facts={"ineligible_reasons": reasons},
+            remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+        )
+
+    def _get(key: str, *aliases: str, default: Any = None) -> Any:
+        for name in (key, *aliases):
+            if isinstance(lora_config, Mapping):
+                if name in lora_config:
+                    return lora_config[name]
+            else:
+                sentinel = object()
+                val = getattr(lora_config, name, sentinel)
+                if val is not sentinel:
+                    return val
+        return default
+
+    raw_r = _get("r")
+    if isinstance(raw_r, bool) or not isinstance(raw_r, int):
+        raise ActuatorRefusal(
+            f"Shared-weight colocated vLLM LoRA requires an integer lora.r, got {raw_r!r}.",
+            code="incompatible",
+            facts={"lora_r": raw_r},
+        )
+    max_lora_rank = _round_vllm_lora_rank(raw_r)
+
+    raw_alpha = _get("lora_alpha", "alpha", default=raw_r)
+    alpha_val = float(raw_r if raw_alpha is None else raw_alpha)
+    lora_alpha: int | float = int(alpha_val) if alpha_val.is_integer() else alpha_val
+
+    raw_targets = _get("target_modules", "targets", default="all-linear")
+    if isinstance(raw_targets, str):
+        target_modules: str | list[str] = raw_targets
+    elif raw_targets is None:
+        target_modules = "all-linear"
+    else:
+        target_modules = [str(item) for item in raw_targets]
+
+    return {
+        "r": raw_r,
+        "max_lora_rank": max_lora_rank,
+        "lora_alpha": lora_alpha,
+        "target_modules": target_modules,
+        "use_rslora": bool(_get("use_rslora", default=False)),
+        "use_dora": False,
+        "bias": "none",
+    }
+
+
+def _next_peft_inner(cur: Any) -> Any:
+    """Return the wrapped model beneath a PEFT adapter wrapper, or ``None`` for plain HF models."""
+    get_base = getattr(cur, "get_base_model", None)
+    if callable(get_base):
+        with contextlib.suppress(Exception):
+            inner = get_base()
+            if inner is not None and inner is not cur:
+                return inner
+    is_peft_wrapper = hasattr(cur, "peft_config") or not hasattr(cur, "base_model_prefix")
+    if is_peft_wrapper:
+        base_mod = getattr(cur, "base_model", None)
+        if base_mod is not None and base_mod is not cur:
+            base_inner = getattr(base_mod, "model", None)
+            if base_inner is not None and base_inner is not cur:
+                return base_inner
+            return base_mod
+        if hasattr(cur, "peft_config"):
+            inner_model = getattr(cur, "model", None)
+            if inner_model is not None and inner_model is not cur:
+                return inner_model
+    return None
+
+
+def _unwrap_compiled_or_ddp(model: Any) -> Any:
+    """Unwrap ``torch.compile`` / DDP wrappers while keeping a ``PeftModel`` intact."""
+    cur = model
+    seen: set[int] = set()
+    for _ in range(12):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        nxt = getattr(cur, "_orig_mod", None)
+        if nxt is None:
+            nxt = getattr(cur, "module", None)
+        if nxt is None or nxt is cur:
+            return cur
+        cur = nxt
+    return cur
+
+
 def get_shared_vllm_handle(obj: Any) -> SharedVLLMHandle | None:
-    """Return the :class:`SharedVLLMHandle` attached to a model, wrapper, or trainer."""
+    """Return the :class:`SharedVLLMHandle` attached to a model, PEFT wrapper, or trainer."""
     if isinstance(obj, SharedVLLMHandle):
         return obj
     if obj is None:
@@ -82,7 +209,7 @@ def get_shared_vllm_handle(obj: Any) -> SharedVLLMHandle | None:
         return direct
     cur = getattr(obj, "model", None) if hasattr(obj, "args") and hasattr(obj, "model") else obj
     seen: set[int] = set()
-    for _ in range(8):
+    for _ in range(16):
         if cur is None or id(cur) in seen:
             break
         seen.add(id(cur))
@@ -92,6 +219,8 @@ def get_shared_vllm_handle(obj: Any) -> SharedVLLMHandle | None:
         nxt = getattr(cur, "_orig_mod", None)
         if nxt is None:
             nxt = getattr(cur, "module", None)
+        if nxt is None:
+            nxt = _next_peft_inner(cur)
         cur = nxt
     return None
 
@@ -144,31 +273,38 @@ def close_shared_vllm(model_or_trainer: Any) -> bool:
     handle = get_shared_vllm_handle(model_or_trainer)
     if handle is None:
         return False
-    target = getattr(model_or_trainer, "model", model_or_trainer)
+    target = (
+        getattr(model_or_trainer, "model", None)
+        if hasattr(model_or_trainer, "args") and hasattr(model_or_trainer, "model")
+        else model_or_trainer
+    )
     unwrapped = _unwrap_policy(target)
     try:
         handle.close()
     finally:
-        for candidate in (target, unwrapped):
-            if candidate is not None and hasattr(candidate, SHARED_VLLM_ATTR):
+        for candidate in (model_or_trainer, target, unwrapped):
+            if candidate is not None and SHARED_VLLM_ATTR in getattr(candidate, "__dict__", {}):
                 with contextlib.suppress(Exception):
                     setattr(candidate, SHARED_VLLM_ATTR, None)
     return True
 
 
 def _unwrap_policy(model: Any) -> Any:
+    """Unwrap ``torch.compile``, DDP, and PEFT wrappers to reach the base HF policy."""
     cur = model
     seen: set[int] = set()
-    for _ in range(8):
+    for _ in range(16):
         if cur is None or id(cur) in seen:
             break
         seen.add(id(cur))
-        if isinstance(getattr(cur, SHARED_VLLM_ATTR, None), SharedVLLMHandle):
+        if isinstance(getattr(cur, "__dict__", {}).get(SHARED_VLLM_ATTR), SharedVLLMHandle):
             return cur
         nxt = getattr(cur, "_orig_mod", None)
         if nxt is None:
             nxt = getattr(cur, "module", None)
         if nxt is None:
+            nxt = _next_peft_inner(cur)
+        if nxt is None or nxt is cur:
             return cur
         cur = nxt
     return cur
@@ -391,14 +527,35 @@ def _lookup_vllm_module(
     return None
 
 
+def _unwrap_vllm_lora_layer(path: str, mod: Any) -> tuple[str, Any]:
+    """Unwrap vLLM ``*WithLoRA`` wrappers so ``base_layer`` holds the underlying weights."""
+    seen: set[int] = set()
+    cur_path = path
+    cur_mod = mod
+    while cur_mod is not None and id(cur_mod) not in seen:
+        seen.add(id(cur_mod))
+        base_layer = getattr(cur_mod, "base_layer", None)
+        if base_layer is None or base_layer is cur_mod:
+            break
+        cur_path = f"{cur_path}.base_layer" if cur_path else "base_layer"
+        cur_mod = base_layer
+    return cur_path, cur_mod
+
+
 def _lookup_vllm_param(
     vllm_params: Mapping[str, Any],
     vllm_modules: Mapping[str, Any],
     full_name: str,
 ) -> tuple[str, Any, Any] | None:
-    candidates = [full_name, f"language_model.{full_name}"]
+    base_candidates = [full_name, f"language_model.{full_name}"]
     if full_name.startswith("language_model."):
-        candidates.append(full_name.removeprefix("language_model."))
+        base_candidates.append(full_name.removeprefix("language_model."))
+    candidates: list[str] = []
+    for cand in base_candidates:
+        candidates.append(cand)
+        parent, sep, attr = cand.rpartition(".")
+        if sep:
+            candidates.append(f"{parent}.base_layer.{attr}")
     for key in candidates:
         param = vllm_params.get(key)
         if param is not None:
@@ -534,16 +691,20 @@ def bind_hf_to_vllm(
         policy_modules = dict(policy.named_modules())
 
         bound_params: set[str] = set()
+        all_bindings: list[tuple[str, str, tuple[int, int] | None]] = []
         probes_by_kind: dict[str, tuple[str, str, tuple[int, int] | None]] = {}
 
-        def _record_probe(
-            kind: str,
+        def _record_binding(
             hf_name: str,
             vllm_name: str,
             slice_spec: tuple[int, int] | None,
+            *,
+            probe_kind: str | None = None,
         ) -> None:
-            if kind not in probes_by_kind:
-                probes_by_kind[kind] = (hf_name, vllm_name, slice_spec)
+            spec = (hf_name, vllm_name, slice_spec)
+            all_bindings.append(spec)
+            if probe_kind is not None and probe_kind not in probes_by_kind:
+                probes_by_kind[probe_kind] = spec
 
         # 1. Bind packed modules (len(subs) == 1 as 1:1 alias; len(subs) > 1 via narrow views).
         if packed_map:
@@ -557,7 +718,7 @@ def bind_hf_to_vllm(
                     found = _lookup_vllm_module(vllm_modules, parent_path, packed_name)
                     if found is None:
                         continue
-                    vllm_packed_path, vllm_packed_mod = found
+                    vllm_packed_path, vllm_packed_mod = _unwrap_vllm_lora_layer(*found)
 
                     if len(subs) == 1:
                         sub = subs[0]
@@ -578,8 +739,14 @@ def bind_hf_to_vllm(
                             bound = _make_alias_param(hf_param, v_param, name=hf_full)
                             setattr(hf_child, attr, bound)
                             bound_params.add(hf_full)
-                            if attr == "weight" and bound.ndim >= 2:
-                                _record_probe("linear_1to1", hf_full, v_full, None)
+                            _record_binding(
+                                hf_full,
+                                v_full,
+                                None,
+                                probe_kind="linear_1to1"
+                                if (attr == "weight" and bound.ndim >= 2)
+                                else None,
+                            )
                         continue
 
                     # Multi-projection packed tensor (e.g. qkv_proj, gate_up_proj).
@@ -624,23 +791,20 @@ def bind_hf_to_vllm(
                             bound = _make_alias_param(hf_param, view, name=hf_full)
                             setattr(children[sub], attr, bound)
                             bound_params.add(hf_full)
+                            probe_key: str | None = None
                             if attr == "weight" and bound.ndim >= 2:
                                 low_packed = packed_name.lower()
                                 if "qkv" in low_packed:
                                     probe_key = "qkv_narrow" if idx == 0 else "qkv_narrow_offset"
-                                    _record_probe(probe_key, hf_full, v_full, (offset, rows))
                                 elif "gate" in low_packed or "up" in low_packed:
                                     probe_key = (
                                         "gate_up_narrow" if idx == 0 else "gate_up_narrow_offset"
                                     )
-                                    _record_probe(probe_key, hf_full, v_full, (offset, rows))
                                 else:
-                                    _record_probe(
-                                        f"packed_{packed_name}_{idx}",
-                                        hf_full,
-                                        v_full,
-                                        (offset, rows),
-                                    )
+                                    probe_key = f"packed_{packed_name}_{idx}"
+                            _record_binding(
+                                hf_full, v_full, (offset, rows), probe_kind=probe_key
+                            )
                             offset += rows
 
         # 2. Identify input/output embeddings for tied weights & Gemma-style omitted lm_head.
@@ -672,7 +836,7 @@ def bind_hf_to_vllm(
                 if int(v_emb_param.data.shape[0]) != int(input_emb.weight.shape[0])
                 else None
             )
-            _record_probe("embed", input_weight_name, v_emb_name, slice_spec)
+            _record_binding(input_weight_name, v_emb_name, slice_spec, probe_kind="embed")
 
         if (
             output_emb is not None
@@ -697,6 +861,9 @@ def bind_hf_to_vllm(
                         )
                 output_emb.weight = input_emb.weight
                 bound_params.add(output_weight_name)
+                if input_weight_name in bound_params and "embed" in probes_by_kind:
+                    _, v_emb_name_tied, emb_slice_spec = probes_by_kind["embed"]
+                    _record_binding(output_weight_name, v_emb_name_tied, emb_slice_spec)
             elif found_head is None:
                 raise RuntimeError(
                     f"Shared vLLM binding could not find untied output head "
@@ -711,6 +878,12 @@ def bind_hf_to_vllm(
                     output_emb.weight, head_slice, name=output_weight_name
                 )
                 bound_params.add(output_weight_name)
+                head_slice_spec = (
+                    (0, int(output_emb.weight.shape[0]))
+                    if int(v_head_param.data.shape[0]) != int(output_emb.weight.shape[0])
+                    else None
+                )
+                _record_binding(output_weight_name, v_head_name, head_slice_spec)
 
         # 3. Bind all remaining parameters 1:1.
         for full_name, hf_param in list(policy.named_parameters()):
@@ -730,17 +903,24 @@ def bind_hf_to_vllm(
             setattr(parent, attr, bound)
             bound_params.add(full_name)
 
+            slice_spec_1to1 = (
+                (0, int(bound.shape[0]))
+                if int(v_param.data.shape[0]) != int(bound.shape[0])
+                else None
+            )
+            probe_kind_1to1: str | None = None
             if bound.ndim >= 2 and full_name not in (input_weight_name, output_weight_name):
-                _record_probe("linear_1to1", full_name, v_name, None)
+                probe_kind_1to1 = "linear_1to1"
             elif bound.ndim == 1 and "norm" in full_name.lower():
-                _record_probe("norm", full_name, v_name, None)
+                probe_kind_1to1 = "norm"
+            _record_binding(full_name, v_name, slice_spec_1to1, probe_kind=probe_kind_1to1)
 
         if "norm" not in probes_by_kind:
             for full_name, hf_param in policy.named_parameters():
                 if hf_param.ndim == 1:
                     found = _lookup_vllm_param(vllm_params, vllm_modules, full_name)
                     if found is not None:
-                        _record_probe("norm", full_name, found[0], None)
+                        probes_by_kind["norm"] = (full_name, found[0], None)
                         break
 
         # 4. Materialize every remaining meta buffer (rotary_emb, rotary_emb_local, masks, etc.).
@@ -782,15 +962,332 @@ def bind_hf_to_vllm(
             "norm",
             "embed",
         )
-        alias_probes: list[tuple[str, Any, Any]] = [
-            probes_by_kind[k] for k in ordered_kinds if k in probes_by_kind
-        ]
+        probe_set: set[tuple[str, Any, Any]] = set()
+        ordered_bindings: list[tuple[str, Any, Any]] = []
+        for k in ordered_kinds:
+            if k in probes_by_kind:
+                spec = probes_by_kind[k]
+                if spec not in probe_set:
+                    probe_set.add(spec)
+                    ordered_bindings.append(spec)
         for k, spec in probes_by_kind.items():
-            if k not in ordered_kinds:
-                alias_probes.append(spec)
-        if not alias_probes:
+            if k not in ordered_kinds and spec not in probe_set:
+                probe_set.add(spec)
+                ordered_bindings.append(spec)
+        for spec in all_bindings:
+            if spec not in probe_set:
+                probe_set.add(spec)
+                ordered_bindings.append(spec)
+        if not ordered_bindings:
             raise RuntimeError("Shared vLLM binding produced zero alias probes.")
-        return alias_probes
+        return ordered_bindings
+
+
+def _resolve_hf_param(policy_params: Mapping[str, Any], hf_name: str) -> Any | None:
+    """Resolve an unadapted HF parameter name across plain, PEFT ``base_layer``, and compiled layouts."""
+    parent, sep, attr = hf_name.rpartition(".")
+    candidates = [hf_name]
+    if sep:
+        candidates.append(f"{parent}.base_layer.{attr}")
+    candidates.append(f"base_model.model.{hf_name}")
+    if sep:
+        candidates.append(f"base_model.model.{parent}.base_layer.{attr}")
+    candidates.append(f"base_model.{hf_name}")
+    if sep:
+        candidates.append(f"base_model.{parent}.base_layer.{attr}")
+    for key in candidates:
+        if key in policy_params:
+            return policy_params[key]
+    for param_name, param in policy_params.items():
+        cleaned = param_name.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        if cleaned in candidates:
+            return param
+    return None
+
+
+def _resolve_active_adapter_name(peft_model: Any) -> str:
+    """Return the single active PEFT adapter name on *peft_model*."""
+    peft_cfgs = getattr(peft_model, "peft_config", None)
+    if not isinstance(peft_cfgs, Mapping) or not peft_cfgs:
+        raise RuntimeError(
+            f"Shared-weight LoRA sync expected a PEFT model with peft_config, got "
+            f"{type(peft_model).__name__}."
+        )
+    active = getattr(peft_model, "active_adapter", None)
+    if isinstance(active, (list, tuple)):
+        if len(active) != 1:
+            raise RuntimeError(
+                f"Shared-weight LoRA sync requires exactly 1 active adapter, got {list(active)!r}."
+            )
+        active = active[0]
+    if isinstance(active, str) and active in peft_cfgs:
+        return active
+    if len(peft_cfgs) == 1:
+        return str(next(iter(peft_cfgs)))
+    if "default" in peft_cfgs:
+        return "default"
+    raise RuntimeError(
+        f"Could not determine active PEFT adapter from active_adapter={active!r} and "
+        f"peft_config keys={list(peft_cfgs)!r}."
+    )
+
+
+def _clean_module_path(path: str) -> str:
+    parts = [segment for segment in path.split(".") if segment and segment != "_orig_mod"]
+    return ".".join(parts)
+
+
+def _adapter_container_has(container: Any, key: str, container_types: tuple[type, ...]) -> bool:
+    return isinstance(container, container_types) and key in container
+
+
+def _adapter_container_get(
+    container: Any,
+    key: str,
+    container_types: tuple[type, ...],
+    default: Any = None,
+) -> Any:
+    if isinstance(container, container_types) and key in container:
+        return container[key]
+    return default
+
+
+def validate_shared_vllm_peft_model(
+    model: Any,
+    *,
+    handle: SharedVLLMHandle | None = None,
+) -> None:
+    """Validate a live attached PEFT model against zero-copy shared vLLM adapter restrictions."""
+    resolved = handle or get_shared_vllm_handle(model)
+    if resolved is None:
+        return
+    peft_model = _unwrap_compiled_or_ddp(model)
+    if not hasattr(peft_model, "peft_config"):
+        return
+    if not resolved.lora_enabled:
+        raise ActuatorRefusal(
+            "A PEFT LoRA adapter was attached to a shared-weight vLLM model whose vLLM engine "
+            "was started without enable_lora=True. Set training.vllm_weight_sharing: sleep or "
+            "ensure the adapter configuration is declared before model load.",
+            code="incompatible",
+            remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+        )
+
+    from actuator.recipes.optimizers import lora_shared_vllm_ineligible_reasons
+
+    active_adapter = _resolve_active_adapter_name(peft_model)
+    peft_cfg = peft_model.peft_config[active_adapter]
+    reasons = lora_shared_vllm_ineligible_reasons(peft_cfg)
+    if reasons:
+        raise ActuatorRefusal(
+            "Attached PEFT adapter is incompatible with zero-copy shared-weight vLLM "
+            f"({'; '.join(reasons)}). Remove the unsupported option or set "
+            "training.vllm_weight_sharing: sleep.",
+            code="incompatible",
+            facts={"active_adapter": active_adapter, "ineligible_reasons": reasons},
+            remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+        )
+
+    raw_r = getattr(peft_cfg, "r", None)
+    allocated_max = None
+    if isinstance(resolved.lora_config, Mapping):
+        allocated_max = resolved.lora_config.get("max_lora_rank")
+    lora_manager = getattr(resolved.runner, "lora_manager", None)
+    vllm_lora_cfg = getattr(lora_manager, "lora_config", None)
+    engine_max = getattr(vllm_lora_cfg, "max_lora_rank", None)
+    if isinstance(engine_max, int) and engine_max > 0:
+        allocated_max = engine_max if allocated_max is None else min(int(allocated_max), engine_max)
+
+    if (
+        isinstance(raw_r, int)
+        and not isinstance(raw_r, bool)
+        and isinstance(allocated_max, int)
+        and raw_r > allocated_max
+    ):
+        raise ActuatorRefusal(
+            f"Attached PEFT adapter rank r={raw_r} exceeds the shared vLLM engine's allocated "
+            f"max_lora_rank={allocated_max}. Increase lora.r, align the adapter rank, or set "
+            "training.vllm_weight_sharing: sleep.",
+            code="incompatible",
+            facts={"adapter_r": raw_r, "allocated_max_lora_rank": allocated_max},
+            remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+        )
+
+
+def _extract_active_lora_tensors(
+    peft_model: Any,
+    active_adapter: str,
+    *,
+    device: Any,
+    dtype: Any,
+) -> dict[str, Any]:
+    """Extract the active adapter's LoRA tensors directly on GPU (cloned, zero CPU round-trip).
+
+    Keys follow standard PEFT ``base_model.model.<path>.lora_A.weight`` / ``lora_B.weight``
+    (and ``lora_embedding_A`` / ``lora_embedding_B`` when present), compatible with vLLM's
+    ``parse_fine_tuned_lora_name``. Handles PEFT's ``nn.ModuleDict`` and ``nn.ParameterDict``
+    containers (neither of which subclasses ``collections.abc.Mapping``) as well as plain
+    mappings. Tensors are cloned on GPU because vLLM's ``LoRALayerWeights.optimize()`` scales
+    ``lora_b`` in-place when ``scaling != 1``.
+    """
+    import torch
+    from torch import nn
+
+    container_types: tuple[type, ...] = (Mapping, nn.ModuleDict, nn.ParameterDict)
+    base_model = (
+        peft_model.get_base_model()
+        if callable(getattr(peft_model, "get_base_model", None))
+        else peft_model
+    )
+    tensors: dict[str, Any] = {}
+    with torch.no_grad():
+        for mod_path, mod in base_model.named_modules():
+            mts_map = getattr(mod, "modules_to_save", None)
+            if _adapter_container_has(mts_map, active_adapter, container_types):
+                raise ActuatorRefusal(
+                    f"Shared-weight LoRA module {mod_path!r} uses modules_to_save for "
+                    f"adapter {active_adapter!r}, which vLLM LoRA does not support.",
+                    code="incompatible",
+                    facts={"module": mod_path, "active_adapter": active_adapter},
+                    remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+                )
+
+            lora_a_map = getattr(mod, "lora_A", None)
+            lora_b_map = getattr(mod, "lora_B", None)
+            has_a = _adapter_container_has(lora_a_map, active_adapter, container_types)
+            has_b = _adapter_container_has(lora_b_map, active_adapter, container_types)
+            if has_a != has_b:
+                raise RuntimeError(
+                    f"Shared-weight LoRA layer {mod_path!r} has an incomplete adapter pair for "
+                    f"{active_adapter!r} (lora_A={has_a}, lora_B={has_b})."
+                )
+            if has_a and has_b:
+                if getattr(mod, "merged", False):
+                    raise RuntimeError(
+                        f"Shared-weight LoRA layer {mod_path!r} is already merged into base "
+                        "weights; refusing to double-apply adapter in vLLM."
+                    )
+                if (
+                    _adapter_container_get(
+                        getattr(mod, "lora_variant", None), active_adapter, container_types
+                    )
+                    is not None
+                    or _adapter_container_get(
+                        getattr(mod, "lora_magnitude_vector", None),
+                        active_adapter,
+                        container_types,
+                    )
+                    is not None
+                ):
+                    raise ActuatorRefusal(
+                        f"Shared-weight LoRA layer {mod_path!r} uses an unsupported LoRA variant "
+                        "(such as DoRA).",
+                        code="incompatible",
+                        remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+                    )
+                if _adapter_container_get(
+                    getattr(mod, "lora_bias", None), active_adapter, container_types, False
+                ):
+                    raise ActuatorRefusal(
+                        f"Shared-weight LoRA layer {mod_path!r} has adapter bias enabled, which "
+                        "colocated vLLM does not support.",
+                        code="incompatible",
+                        remedies=({"set": {"use_vllm": False}},),
+                    )
+                if getattr(mod, "fan_in_fan_out", False):
+                    raise ActuatorRefusal(
+                        f"Shared-weight LoRA layer {mod_path!r} uses fan_in_fan_out=True, which "
+                        "is unsupported by zero-copy vLLM LoRA sync.",
+                        code="incompatible",
+                        remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+                    )
+                a_mod = lora_a_map[active_adapter]
+                b_mod = lora_b_map[active_adapter]
+                if (
+                    getattr(a_mod, "bias", None) is not None
+                    or getattr(b_mod, "bias", None) is not None
+                ):
+                    raise ActuatorRefusal(
+                        f"Shared-weight LoRA layer {mod_path!r} has non-empty adapter bias "
+                        "parameters, which vLLM LoRA does not support.",
+                        code="incompatible",
+                        remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+                    )
+                a_weight = getattr(a_mod, "weight", a_mod)
+                b_weight = getattr(b_mod, "weight", b_mod)
+                if not isinstance(a_weight, torch.Tensor) or not isinstance(
+                    b_weight, torch.Tensor
+                ):
+                    raise RuntimeError(
+                        f"Shared-weight LoRA layer {mod_path!r} returned non-tensor adapter "
+                        f"weights ({type(a_weight).__name__}, {type(b_weight).__name__})."
+                    )
+                clean_path = _clean_module_path(mod_path)
+                prefix = f"base_model.model.{clean_path}" if clean_path else "base_model.model"
+                tensors[f"{prefix}.lora_A.weight"] = (
+                    a_weight.detach()
+                    .to(device=device, dtype=dtype, copy=True)
+                    .contiguous()
+                )
+                tensors[f"{prefix}.lora_B.weight"] = (
+                    b_weight.detach()
+                    .to(device=device, dtype=dtype, copy=True)
+                    .contiguous()
+                )
+
+            emb_a_map = getattr(mod, "lora_embedding_A", None)
+            emb_b_map = getattr(mod, "lora_embedding_B", None)
+            has_emb_a = _adapter_container_has(emb_a_map, active_adapter, container_types)
+            has_emb_b = _adapter_container_has(emb_b_map, active_adapter, container_types)
+            if has_emb_a != has_emb_b:
+                raise RuntimeError(
+                    f"Shared-weight embedding LoRA layer {mod_path!r} has an incomplete adapter "
+                    f"pair for {active_adapter!r} "
+                    f"(lora_embedding_A={has_emb_a}, lora_embedding_B={has_emb_b})."
+                )
+            if has_emb_a and has_emb_b:
+                if getattr(mod, "merged", False):
+                    raise RuntimeError(
+                        f"Shared-weight embedding LoRA layer {mod_path!r} is already merged."
+                    )
+                if (
+                    _adapter_container_get(
+                        getattr(mod, "lora_variant", None), active_adapter, container_types
+                    )
+                    is not None
+                ):
+                    raise ActuatorRefusal(
+                        f"Shared-weight embedding LoRA layer {mod_path!r} uses an unsupported "
+                        "LoRA variant.",
+                        code="incompatible",
+                        remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+                    )
+                emb_a = emb_a_map[active_adapter]
+                emb_b = emb_b_map[active_adapter]
+                if not isinstance(emb_a, torch.Tensor) or not isinstance(emb_b, torch.Tensor):
+                    raise RuntimeError(
+                        f"Shared-weight embedding LoRA layer {mod_path!r} returned non-tensor "
+                        f"weights ({type(emb_a).__name__}, {type(emb_b).__name__})."
+                    )
+                clean_path = _clean_module_path(mod_path)
+                prefix = f"base_model.model.{clean_path}" if clean_path else "base_model.model"
+                tensors[f"{prefix}.lora_embedding_A"] = (
+                    emb_a.detach()
+                    .to(device=device, dtype=dtype, copy=True)
+                    .contiguous()
+                )
+                tensors[f"{prefix}.lora_embedding_B"] = (
+                    emb_b.detach()
+                    .to(device=device, dtype=dtype, copy=True)
+                    .contiguous()
+                )
+
+    if not tensors:
+        raise RuntimeError(
+            f"Shared-weight LoRA sync extracted 0 adapter tensors for active adapter "
+            f"{active_adapter!r} from {type(peft_model).__name__}."
+        )
+    return tensors
 
 
 class SharedVLLMHandle:
@@ -806,6 +1303,8 @@ class SharedVLLMHandle:
         gpu_memory_utilization: float,
         vram_limit_bytes: int | None,
         alias_probes: list[tuple[str, Any, Any]],
+        lora_enabled: bool = False,
+        lora_config: Any = None,
     ) -> None:
         self.llm = llm
         self.runner = runner
@@ -817,6 +1316,17 @@ class SharedVLLMHandle:
         self.vram_limit_bytes: int | None = vram_limit_bytes
         self.alias_probes: list[tuple[str, Any, Any]] = list(alias_probes)
         self.last_released_bytes: int = 0
+        self.lora_enabled: bool = bool(lora_enabled)
+        self.lora_config: Any = lora_config
+        self._active_lora_id: int | None = None
+        self._next_lora_id: int = 1
+        self._active_lora_request: Any = None
+        self.lora_sync_count: int = 0
+
+    @property
+    def active_lora_request(self) -> Any:
+        """Current in-memory vLLM ``LoRARequest`` when ``lora_enabled=True``, else ``None``."""
+        return self._active_lora_request
 
     def _resolve_policy(self, policy: Any | None) -> Any:
         if policy is not None:
@@ -839,12 +1349,18 @@ class SharedVLLMHandle:
             raise RuntimeError("SharedVLLMHandle has no alias probes configured.")
 
         live_policy = self._resolve_policy(policy)
-        policy_params = dict(live_policy.named_parameters())
-        vllm_params = dict(self.rollout_model.named_parameters())
+        policy_params = dict(live_policy.named_parameters(remove_duplicate=False))
+        cleaned_policy_params: dict[str, Any] = {}
+        for pname, pval in policy_params.items():
+            cleaned = pname.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+            cleaned_policy_params.setdefault(cleaned, pval)
+        vllm_params = dict(self.rollout_model.named_parameters(remove_duplicate=False))
 
+        mutation_probe_limit = min(8, len(self.alias_probes))
         with torch.no_grad():
-            for hf_name, vllm_name, slice_spec in self.alias_probes:
-                if hf_name not in policy_params:
+            for probe_idx, (hf_name, vllm_name, slice_spec) in enumerate(self.alias_probes):
+                trainer_param = _resolve_hf_param(cleaned_policy_params, hf_name)
+                if trainer_param is None:
                     raise RuntimeError(
                         f"Shared vLLM alias check failed: policy parameter {hf_name!r} disappeared."
                     )
@@ -852,7 +1368,6 @@ class SharedVLLMHandle:
                     raise RuntimeError(
                         f"Shared vLLM alias check failed: vLLM parameter {vllm_name!r} disappeared."
                     )
-                trainer_param = policy_params[hf_name]
                 vllm_tensor = vllm_params[vllm_name].data
                 if slice_spec is not None:
                     row_offset, row_count = slice_spec
@@ -865,6 +1380,18 @@ class SharedVLLMHandle:
                         f"Shared vLLM alias broken for {hf_name!r}: data_ptr "
                         f"{trainer_param.data_ptr()} != vLLM {rollout_view.data_ptr()}."
                     )
+                if (
+                    tuple(trainer_param.shape) != tuple(rollout_view.shape)
+                    or trainer_param.dtype != rollout_view.dtype
+                ):
+                    raise RuntimeError(
+                        f"Shared vLLM alias metadata mismatch for {hf_name!r}: "
+                        f"policy=({tuple(trainer_param.shape)}, {trainer_param.dtype}) != "
+                        f"vLLM=({tuple(rollout_view.shape)}, {rollout_view.dtype})."
+                    )
+
+                if probe_idx >= mutation_probe_limit:
+                    continue
 
                 idx: tuple[int, ...] = (0,) * max(1, int(trainer_param.ndim))
                 saved = trainer_param[idx].clone()
@@ -880,6 +1407,276 @@ class SharedVLLMHandle:
                         f"Shared vLLM round-trip alias probe failed on {hf_name!r} -> {vllm_name!r} "
                         f"(moved={moved}, restored={restored})."
                     )
+
+    def sync_lora_weights(self, policy: Any) -> Any:
+        """Inject live GPU LoRA weights from *policy* directly into vLLM's adapter manager."""
+        import torch
+
+        if not self.lora_enabled:
+            raise RuntimeError(
+                "sync_lora_weights() called on a SharedVLLMHandle without lora_enabled=True."
+            )
+        if self.llm is None or self.runner is None or self.rollout_model is None:
+            raise RuntimeError("Cannot sync LoRA weights on a closed SharedVLLMHandle.")
+
+        try:
+            from vllm.lora.lora_model import LoRAModel
+        except ImportError:
+            from vllm.lora.models import LoRAModel  # type: ignore[no-redef]
+        from vllm.lora.peft_helper import PEFTHelper
+        from vllm.lora.request import LoRARequest
+
+        lora_manager = getattr(self.runner, "lora_manager", None)
+        adapter_manager = getattr(lora_manager, "_adapter_manager", None)
+        if lora_manager is None or adapter_manager is None:
+            raise RuntimeError(
+                "Shared-weight vLLM runner has no active lora_manager._adapter_manager. "
+                "Ensure vLLM started with enable_lora=True."
+            )
+
+        peft_model = _unwrap_compiled_or_ddp(policy)
+        validate_shared_vllm_peft_model(peft_model, handle=self)
+        active_adapter = _resolve_active_adapter_name(peft_model)
+        peft_cfg = peft_model.peft_config[active_adapter]
+
+        vllm_lora_cfg = getattr(lora_manager, "lora_config", None)
+        first_param = next(self.rollout_model.parameters(), None)
+        target_device = first_param.device if first_param is not None else torch.device("cuda")
+        raw_vllm_dtype = getattr(vllm_lora_cfg, "lora_dtype", None)
+        if isinstance(raw_vllm_dtype, torch.dtype):
+            target_dtype = raw_vllm_dtype
+        elif isinstance(raw_vllm_dtype, str) and raw_vllm_dtype in ("bfloat16", "float16"):
+            target_dtype = getattr(torch, raw_vllm_dtype)
+        elif first_param is not None:
+            target_dtype = first_param.dtype
+        else:
+            target_dtype = torch.bfloat16
+
+        tensors = _extract_active_lora_tensors(
+            peft_model,
+            active_adapter,
+            device=target_device,
+            dtype=target_dtype,
+        )
+
+        raw_r = int(getattr(peft_cfg, "r"))
+        raw_alpha = getattr(peft_cfg, "lora_alpha", raw_r)
+        alpha_float = float(raw_r if raw_alpha is None else raw_alpha)
+        lora_alpha: int | float = int(alpha_float) if alpha_float.is_integer() else alpha_float
+        raw_targets = getattr(peft_cfg, "target_modules", "all-linear")
+        if isinstance(raw_targets, str):
+            target_modules: str | list[str] = raw_targets
+        elif raw_targets is None:
+            target_modules = "all-linear"
+        else:
+            target_modules = [str(item) for item in raw_targets]
+
+        modules_to_save = getattr(peft_cfg, "modules_to_save", None)
+        helper_dict: dict[str, Any] = {
+            "r": raw_r,
+            "lora_alpha": lora_alpha,
+            "target_modules": target_modules,
+            "bias": str(getattr(peft_cfg, "bias", "none") or "none"),
+            "modules_to_save": list(modules_to_save) if modules_to_save else None,
+            "use_rslora": bool(getattr(peft_cfg, "use_rslora", False)),
+            "use_dora": bool(getattr(peft_cfg, "use_dora", False)),
+            "vllm_max_position_embeddings": getattr(
+                lora_manager, "max_position_embeddings", None
+            ),
+        }
+        peft_helper = PEFTHelper.from_dict(helper_dict)
+        if vllm_lora_cfg is not None:
+            peft_helper.validate_legal(vllm_lora_cfg)
+
+        vllm_model = getattr(adapter_manager, "model", None) or self.rollout_model
+        hf_to_vllm_mapper = getattr(vllm_model, "hf_to_vllm_mapper", None)
+        if hf_to_vllm_mapper is not None and callable(
+            getattr(hf_to_vllm_mapper, "get_rename_mapper", None)
+        ):
+            hf_to_vllm_mapper = hf_to_vllm_mapper.get_rename_mapper()
+        vocab_size = getattr(lora_manager, "vocab_size", None) or getattr(
+            getattr(peft_model, "config", None), "vocab_size", None
+        )
+        skip_prefixes = getattr(vllm_model, "lora_skip_prefixes", None)
+
+        next_id = self._next_lora_id
+        from_tensors_kwargs: dict[str, Any] = {
+            "lora_model_id": next_id,
+            "tensors": tensors,
+            "peft_helper": peft_helper,
+            "device": str(target_device),
+            "dtype": target_dtype,
+            "model_vocab_size": vocab_size,
+            "weights_mapper": hf_to_vllm_mapper,
+        }
+        try:
+            ft_params = inspect.signature(LoRAModel.from_lora_tensors).parameters
+        except (TypeError, ValueError):
+            ft_params = {}
+        if "skip_prefixes" in ft_params and skip_prefixes is not None:
+            from_tensors_kwargs["skip_prefixes"] = skip_prefixes
+
+        lora_model = LoRAModel.from_lora_tensors(**from_tensors_kwargs)
+        raw_loras = getattr(lora_model, "loras", None) or {}
+        raw_embs = getattr(lora_model, "embeddings", None) or {}
+        lora_names: set[str] = {str(k) for k in raw_loras}
+        emb_names: set[str] = {str(k) for k in raw_embs}
+        all_parsed_names: set[str] = lora_names | emb_names
+        if not all_parsed_names:
+            raise RuntimeError(
+                f"LoRAModel.from_lora_tensors() produced 0 LoRA layers from {len(tensors)} "
+                "extracted tensors."
+            )
+        expected_pairs = len(tensors) // 2
+        if len(all_parsed_names) < expected_pairs:
+            raise ActuatorRefusal(
+                "Shared-weight vLLM LoRA parser dropped trained adapter module(s): "
+                f"extracted {expected_pairs} module pair(s) from the trainer, but vLLM "
+                f"parsed only {len(all_parsed_names)}. Restrict lora.targets or switch to "
+                "training.vllm_weight_sharing: sleep.",
+                code="incompatible",
+                facts={
+                    "extracted_pairs": expected_pairs,
+                    "parsed_modules": len(all_parsed_names),
+                },
+                remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+            )
+
+        prev_id = self._active_lora_id
+        if prev_id is not None:
+            adapter_manager.remove_adapter(prev_id)
+            self._active_lora_id = None
+            self._active_lora_request = None
+
+        capacity = getattr(adapter_manager, "capacity", None)
+        if (
+            capacity is not None
+            and len(adapter_manager) >= int(capacity)
+            and callable(getattr(adapter_manager, "remove_oldest_adapter", None))
+        ):
+            adapter_manager.remove_oldest_adapter()
+
+        added = adapter_manager.add_adapter(lora_model)
+        if not added:
+            raise RuntimeError(
+                f"vLLM adapter_manager.add_adapter() returned False for lora_id={next_id}."
+            )
+
+        vllm_lora_modules = getattr(adapter_manager, "modules", None)
+        vllm_emb_modules = getattr(adapter_manager, "embeddings_modules", None)
+        get_layer_weights = getattr(adapter_manager, "_get_lora_layer_weights", None)
+        if vllm_lora_modules is None or not hasattr(vllm_lora_modules, "keys"):
+            adapter_manager.remove_adapter(next_id)
+            raise RuntimeError(
+                "Shared-weight vLLM adapter_manager has no inspectable .modules registry; "
+                "cannot verify full LoRA target coverage."
+            )
+
+        packed_modules = getattr(adapter_manager, "packed_modules", None)
+        packed_mapping = getattr(adapter_manager, "packed_modules_mapping", None)
+        if not isinstance(packed_mapping, Mapping):
+            packed_mapping = getattr(vllm_model, "packed_modules_mapping", None)
+
+        covered: set[str] = set()
+        for mod_name_raw in vllm_lora_modules:
+            mod_name = str(mod_name_raw)
+            layer_weights = (
+                get_layer_weights(lora_model, mod_name)
+                if callable(get_layer_weights)
+                else None
+            )
+            if mod_name in all_parsed_names and (
+                not callable(get_layer_weights) or layer_weights is not None
+            ):
+                covered.add(mod_name)
+
+            sub_names: list[str] = []
+            if isinstance(packed_modules, Mapping) and mod_name in packed_modules:
+                parent, sep, _ = mod_name.rpartition(".")
+                for sub in packed_modules[mod_name]:
+                    sub_str = str(sub)
+                    sub_names.append(
+                        sub_str if ("." in sub_str or not sep) else f"{parent}.{sub_str}"
+                    )
+            elif isinstance(packed_mapping, Mapping):
+                parent, sep, leaf = mod_name.rpartition(".")
+                if leaf in packed_mapping:
+                    raw_subs = packed_mapping[leaf]
+                    subs_iter = (
+                        raw_subs if isinstance(raw_subs, (list, tuple)) else (raw_subs,)
+                    )
+                    for sub in subs_iter:
+                        sub_str = str(sub)
+                        sub_names.append(f"{parent}.{sub_str}" if sep else sub_str)
+
+            if sub_names:
+                present_subs = [
+                    (idx, sub_full)
+                    for idx, sub_full in enumerate(sub_names)
+                    if sub_full in all_parsed_names
+                ]
+                if present_subs and (not callable(get_layer_weights) or layer_weights is not None):
+                    subloras = getattr(layer_weights, "subloras", None)
+                    for idx, sub_full in present_subs:
+                        if isinstance(subloras, (list, tuple)) and idx < len(subloras):
+                            if subloras[idx] is not None:
+                                covered.add(sub_full)
+                        else:
+                            covered.add(sub_full)
+
+        if vllm_emb_modules is not None and hasattr(vllm_emb_modules, "keys"):
+            for mod_name_raw in vllm_emb_modules:
+                mod_name = str(mod_name_raw)
+                if mod_name in all_parsed_names:
+                    emb_weights = (
+                        get_layer_weights(lora_model, mod_name)
+                        if callable(get_layer_weights)
+                        else None
+                    )
+                    if (
+                        not callable(get_layer_weights)
+                        or emb_weights is not None
+                        or mod_name in emb_names
+                    ):
+                        covered.add(mod_name)
+
+        uncovered = sorted(all_parsed_names - covered)
+        if uncovered:
+            adapter_manager.remove_adapter(next_id)
+            preview = ", ".join(uncovered[:8])
+            suffix = f" (+{len(uncovered) - 8} more)" if len(uncovered) > 8 else ""
+            raise ActuatorRefusal(
+                "Shared-weight vLLM LoRA sync did not cover all trained adapter modules "
+                f"({len(uncovered)}/{len(all_parsed_names)} uncovered: {preview}{suffix}). "
+                "Restrict lora.targets to modules supported by vLLM LoRA or switch to "
+                "training.vllm_weight_sharing: sleep.",
+                code="incompatible",
+                facts={
+                    "uncovered_modules": uncovered[:16],
+                    "uncovered_count": len(uncovered),
+                    "total_lora_modules": len(all_parsed_names),
+                },
+                remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+            )
+
+        activated = adapter_manager.activate_adapter(lora_model.id)
+        if not activated:
+            adapter_manager.remove_adapter(next_id)
+            raise RuntimeError(
+                f"vLLM adapter_manager.activate_adapter() returned False for lora_id={next_id}."
+            )
+
+        lora_request = LoRARequest(
+            lora_name=f"actuator_lora_{next_id}",
+            lora_int_id=next_id,
+            lora_path="in-memory://actuator",
+        )
+        self._next_lora_id = next_id + 1
+        self._active_lora_id = next_id
+        self._active_lora_request = lora_request
+        self.lora_sync_count += 1
+        self.llm.reset_prefix_cache()
+        return lora_request
 
     def release(self) -> int:
         """Resize every vLLM KV-cache CUDA storage to 0 bytes and empty CUDA cache."""
@@ -907,6 +1704,12 @@ class SharedVLLMHandle:
             for b in self.rollout_model.buffers()
             if b is not None
         )
+        for mod in self.rollout_model.modules():
+            for attr in ("lora_a_stacked", "lora_b_stacked"):
+                stacked = getattr(mod, attr, None)
+                if stacked is not None:
+                    for t in _iter_tensors(stacked):
+                        protected_ptrs.add(int(t.untyped_storage().data_ptr()))
 
         kv_container = getattr(self.runner, "kv_caches", None)
         if not kv_container:
@@ -1015,6 +1818,8 @@ class SharedVLLMHandle:
                 self.release()
         self._kv = []
         self.alias_probes = []
+        self._active_lora_request = None
+        self._active_lora_id = None
         self.rollout_model = None
         self.runner = None
         self.llm = None
@@ -1041,11 +1846,14 @@ def load_shared_vllm_policy(
     max_num_batched_tokens: int = 4096,
     max_num_seqs: int | None = None,
     attn_implementation: str | None = None,
+    lora_config: Any = None,
 ) -> tuple[Any, SharedVLLMHandle]:
     """Load one CUDA weight copy via in-process vLLM and return ``(policy, handle)``.
 
     KV cache is released to ``0 B`` before returning so trainer construction, fastpath
-    installation, and baseline evaluation run with zero KV-cache overhead.
+    installation, and baseline evaluation run with zero KV-cache overhead. When
+    *lora_config* is supplied, vLLM starts with ``enable_lora=True`` so adapter weights
+    sync directly into GPU memory with zero disk writes.
     """
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig
@@ -1058,6 +1866,7 @@ def load_shared_vllm_policy(
         )
 
     torch_dtype, dtype_str = _normalize_dtype(dtype)
+    norm_lora = _normalize_shared_lora_config(lora_config)
     root = Path(snapshot_path)
     if config is None:
         config = AutoConfig.from_pretrained(str(root), trust_remote_code=bool(trust_remote_code))
@@ -1141,6 +1950,13 @@ def load_shared_vllm_policy(
             llm_kwargs["enable_extensible_kv_cache"] = False
         if "return_sampling_mask" in supported:
             llm_kwargs["return_sampling_mask"] = bool(return_sampling_mask)
+        if norm_lora is not None:
+            llm_kwargs["enable_lora"] = True
+            llm_kwargs["max_lora_rank"] = int(norm_lora["max_lora_rank"])
+            llm_kwargs["max_loras"] = 1
+            llm_kwargs["max_cpu_loras"] = 2
+            if "lora_dtype" in supported:
+                llm_kwargs["lora_dtype"] = dtype_str
 
         llm = LLM(**llm_kwargs)
     finally:
@@ -1180,6 +1996,8 @@ def load_shared_vllm_policy(
             gpu_memory_utilization=util,
             vram_limit_bytes=vram_limit_bytes,
             alias_probes=alias_probes,
+            lora_enabled=bool(norm_lora is not None),
+            lora_config=norm_lora,
         )
         handle.check_alias(policy)
         handle.release()
@@ -1196,6 +2014,39 @@ def load_shared_vllm_policy(
                 with contextlib.suppress(Exception):
                     torch.cuda.empty_cache()
         raise
+
+
+class _LoRAForwardingLLM:
+    """Thin proxy over ``vllm.LLM`` injecting the active in-memory ``LoRARequest``."""
+
+    def __init__(self, handle: SharedVLLMHandle) -> None:
+        self._actuator_shared_handle = handle
+
+    def _target(self) -> Any:
+        llm = self._actuator_shared_handle.llm
+        if llm is None:
+            raise RuntimeError("SharedVLLMHandle is already closed.")
+        return llm
+
+    def generate(self, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("lora_request") is None:
+            req = self._actuator_shared_handle.active_lora_request
+            if req is None:
+                raise RuntimeError(
+                    "Shared-weight LoRA rollout called before LoRA weights were synced."
+                )
+            kwargs["lora_request"] = req
+        return self._target().generate(*args, **kwargs)
+
+    def chat(self, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("lora_request") is None:
+            req = self._actuator_shared_handle.active_lora_request
+            if req is not None:
+                kwargs["lora_request"] = req
+        return self._target().chat(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
 
 
 def _shared_vllm_generation_base() -> type:
@@ -1234,7 +2085,7 @@ def _shared_vllm_generation_base() -> type:
                     code="incompatible",
                     facts={"vllm_mode": self.mode},
                 )
-            self.llm = handle.llm
+            self.llm = _LoRAForwardingLLM(handle) if handle.lora_enabled else handle.llm
             self.enable_sleep_mode = False
             self._llm_weights_sleeping = False
             want_mask = bool(getattr(self, "return_sampling_mask", False))
@@ -1260,11 +2111,17 @@ def _shared_vllm_generation_base() -> type:
             self.accelerator.wait_for_everyone()
 
         def sync_weights(self) -> None:
-            # Trainer weights directly alias vLLM's CUDA storage; zero copy required.
+            handle = self._actuator_shared_handle
+            if handle.lora_enabled:
+                handle.sync_lora_weights(self.model)
+                return
+            # Full-weight trainer parameters directly alias vLLM's CUDA storage; zero copy required.
             self.llm.reset_prefix_cache()
 
         def generate(self, *args: Any, **kwargs: Any) -> Any:
             handle = self._actuator_shared_handle
+            if handle.lora_enabled and handle.active_lora_request is None:
+                handle.sync_lora_weights(self.model)
             handle.restore()
             try:
                 return super().generate(*args, **kwargs)
@@ -1325,7 +2182,13 @@ def install_shared_vllm_generation(trainer: Any, handle: SharedVLLMHandle) -> An
                 "Trainer vllm_generation is already bound to a different SharedVLLMHandle."
             )
         return generation
-    if generation is not None and getattr(generation, "llm", None) is not handle.llm:
+    gen_llm = getattr(generation, "llm", None)
+    gen_target_llm = (
+        gen_llm._actuator_shared_handle.llm
+        if isinstance(gen_llm, _LoRAForwardingLLM)
+        else gen_llm
+    )
+    if generation is not None and gen_target_llm is not handle.llm:
         raise RuntimeError(
             "Trainer already constructed an independent vllm.LLM instance; wrap trainer "
             "construction with intercept_shared_vllm_generation(handle) instead."
@@ -1333,7 +2196,7 @@ def install_shared_vllm_generation(trainer: Any, handle: SharedVLLMHandle) -> An
     if generation is not None:
         base_cls = _shared_vllm_generation_base()
         generation._actuator_shared_handle = handle
-        generation.llm = handle.llm
+        generation.llm = _LoRAForwardingLLM(handle) if handle.lora_enabled else handle.llm
         generation.enable_sleep_mode = False
         generation._llm_weights_sleeping = False
         generation.__class__ = base_cls
@@ -1388,25 +2251,31 @@ def save_shared_checkpoint_model(
     if accelerator is not None:
         model = accelerator.unwrap_model(trainer.model, keep_torch_compile=False)
     else:
-        model = _unwrap_policy(trainer.model)
-
-    safe_state = (
-        materialize_shared_state_dict(model)
-        if state_dict is None
-        else _materialize_state_dict_mapping(state_dict)
-    )
+        model = _unwrap_compiled_or_ddp(trainer.model)
 
     save_pretrained = getattr(model, "save_pretrained", None)
-    if callable(save_pretrained):
-        save_pretrained(target_dir, state_dict=safe_state, safe_serialization=True)
+    if hasattr(model, "peft_config") and callable(save_pretrained):
+        # PEFT rolling checkpoints persist only adapter weights (zero base-weight copy).
+        save_kwargs: dict[str, Any] = {"safe_serialization": True}
+        if state_dict is not None:
+            save_kwargs["state_dict"] = state_dict
+        save_pretrained(target_dir, **save_kwargs)
     else:
-        import safetensors.torch
-
-        safetensors.torch.save_file(
-            safe_state,
-            os.path.join(target_dir, "model.safetensors"),
-            metadata={"format": "pt"},
+        safe_state = (
+            materialize_shared_state_dict(model)
+            if state_dict is None
+            else _materialize_state_dict_mapping(state_dict)
         )
+        if callable(save_pretrained):
+            save_pretrained(target_dir, state_dict=safe_state, safe_serialization=True)
+        else:
+            import safetensors.torch
+
+            safetensors.torch.save_file(
+                safe_state,
+                os.path.join(target_dir, "model.safetensors"),
+                metadata={"format": "pt"},
+            )
 
     processing_class = getattr(trainer, "processing_class", None)
     if processing_class is not None and callable(getattr(processing_class, "save_pretrained", None)):
@@ -1470,6 +2339,31 @@ def _iter_checkpoint_tensors(source: str | Path | Mapping[str, Any]) -> Iterator
     )
 
 
+def _load_peft_adapter_state_dict(source: str | Path | Mapping[str, Any]) -> dict[str, Any]:
+    import torch
+
+    if isinstance(source, Mapping):
+        return {str(k): v for k, v in source.items() if isinstance(v, torch.Tensor)}
+
+    ckpt = Path(source)
+    adapter_safe = ckpt / "adapter_model.safetensors"
+    if adapter_safe.is_file():
+        import safetensors.torch
+
+        return dict(safetensors.torch.load_file(str(adapter_safe), device="cpu"))
+
+    adapter_bin = ckpt / "adapter_model.bin"
+    if adapter_bin.is_file():
+        loaded = torch.load(str(adapter_bin), map_location="cpu", weights_only=True)
+        if isinstance(loaded, Mapping):
+            return {str(k): v for k, v in loaded.items() if isinstance(v, torch.Tensor)}
+
+    raise FileNotFoundError(
+        f"No supported PEFT adapter checkpoint weights (adapter_model.safetensors or "
+        f"adapter_model.bin) found in {ckpt}."
+    )
+
+
 def load_shared_weights_inplace(
     model: Any,
     source: str | Path | Mapping[str, Any],
@@ -1479,12 +2373,48 @@ def load_shared_weights_inplace(
     """Load checkpoint weights into *model* via in-place ``.copy_()`` to preserve vLLM aliasing."""
     import torch
 
-    target = _unwrap_policy(model)
+    unwrapped = _unwrap_compiled_or_ddp(model)
+    if hasattr(unwrapped, "peft_config"):
+        from peft import set_peft_model_state_dict
+
+        active_adapter = _resolve_active_adapter_name(unwrapped)
+        adapter_state = _load_peft_adapter_state_dict(source)
+        if not adapter_state:
+            raise RuntimeError(
+                f"Empty PEFT adapter checkpoint loaded from {source!r} for shared-vLLM model."
+            )
+        incompatible = set_peft_model_state_dict(
+            unwrapped,
+            adapter_state,
+            adapter_name=active_adapter,
+        )
+        unexpected = list(getattr(incompatible, "unexpected_keys", ()) or ())
+        missing_adapter = [
+            key
+            for key in (getattr(incompatible, "missing_keys", ()) or ())
+            if f".{active_adapter}." in key
+            and (".lora_" in key or ".lora_embedding_" in key)
+        ]
+        if unexpected or missing_adapter:
+            raise RuntimeError(
+                "Incomplete PEFT adapter reload into shared-vLLM model: "
+                f"missing_adapter={missing_adapter[:8]}, unexpected={unexpected[:8]}."
+            )
+        resolved = handle or get_shared_vllm_handle(unwrapped)
+        if resolved is not None:
+            resolved.check_alias(unwrapped)
+            if resolved.lora_enabled:
+                resolved.sync_lora_weights(unwrapped)
+            elif resolved.llm is not None:
+                resolved.llm.reset_prefix_cache()
+        return {"loaded": len(adapter_state), "unexpected": unexpected}
+
+    target = _unwrap_policy(unwrapped)
     param_map = dict(target.named_parameters())
     buf_map = dict(target.named_buffers())
     loaded_ptrs: set[int] = set()
     loaded_keys: set[str] = set()
-    unexpected: list[str] = []
+    unexpected = []
 
     with torch.no_grad():
         for key, tensor in _iter_checkpoint_tensors(source):

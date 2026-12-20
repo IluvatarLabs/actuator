@@ -1190,11 +1190,14 @@ class _FoldingGeneration(VLLMGeneration):
 
 
 def _keeps_whole_weights(generation: VLLMGeneration) -> bool:
+    from actuator.adapters.trl.vllm_shared import is_shared_vllm_generation
+
     return (
         generation.mode == "colocate"
         and not generation.enable_sleep_mode
         and not generation._dist.is_zero3
         and not generation._dist.is_fsdp
+        and not is_shared_vllm_generation(generation)
         and is_peft_model(generation.model)
     )
 

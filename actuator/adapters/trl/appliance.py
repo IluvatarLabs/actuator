@@ -4183,11 +4183,122 @@ def experts_held(model: Any) -> tuple[int, int]:
     return held, total
 
 
+def _row_to_vocab_adapt_text(row: Any) -> str:
+    if isinstance(row, str):
+        return row
+    if not isinstance(row, Mapping):
+        return ""
+    if "messages" in row and isinstance(row["messages"], Sequence):
+        parts = [
+            str(turn.get("content", ""))
+            for turn in row["messages"]
+            if isinstance(turn, Mapping) and turn.get("content")
+        ]
+        return "\n".join(parts)
+    parts: list[str] = []
+    for key in ("prompt", "completion", "chosen", "rejected", "text"):
+        val = row.get(key)
+        if isinstance(val, str) and val:
+            parts.append(val)
+        elif isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+            for turn in val:
+                if isinstance(turn, Mapping) and turn.get("content"):
+                    parts.append(str(turn["content"]))
+    return "\n".join(parts)
+
+
+def _extract_vocab_adapt_texts(recipe: ApplianceRecipe, dataset: Any) -> list[str]:
+    cfg = recipe.vocab_adapt
+    if cfg is None or cfg.expand_k <= 0:
+        return []
+    src = cfg.expand_from_data
+    if src is not None and src != "training_data":
+        path = Path(src).expanduser()
+        if not path.is_file():
+            raise ActuatorRefusal(
+                f"vocab_adapt.expand_from_data path does not exist: {src!r}",
+                code="vocab_adapt_data_missing",
+            )
+        texts: list[str] = []
+        if path.suffix.lower() in (".jsonl", ".json"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    texts.append(stripped)
+                    continue
+                txt = _row_to_vocab_adapt_text(parsed)
+                if txt:
+                    texts.append(txt)
+        else:
+            texts = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return texts
+    if dataset is None:
+        return []
+    texts = []
+    for row in dataset:
+        txt = _row_to_vocab_adapt_text(row)
+        if txt:
+            texts.append(txt)
+    return texts
+
+
+def _preflight_vocab_adapt_tokenizer(recipe: ApplianceRecipe, tokenizer: Any) -> None:
+    cfg = recipe.vocab_adapt
+    if cfg is None or cfg.expand_k <= 0:
+        return
+    from actuator.compress.vocab_adapt import is_bpe_fast_tokenizer
+
+    is_bpe, detected = is_bpe_fast_tokenizer(tokenizer)
+    if not is_bpe:
+        raise ActuatorRefusal(
+            f"vocab_adapt.expand_k={cfg.expand_k} requires a fast BPE base tokenizer "
+            f"(model.type == 'BPE'), but detected {detected!r}. "
+            "Use explicit add_tokens/add_special_tokens (expand_k: 0) for non-BPE tokenizers, "
+            "or switch to a fast BPE tokenizer.",
+            code="vocab_adapt_non_bpe_tokenizer",
+            facts={"detected_tokenizer_type": detected, "expand_k": cfg.expand_k},
+        )
+
+
+def _apply_vocab_adapt(
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    *,
+    dataset: Any = None,
+) -> tuple[Any, dict[str, Any]]:
+    from actuator.compress.vocab_adapt import adapt_tokenizer, apply_vocab_adapt_to_model
+
+    cfg = recipe.vocab_adapt
+    assert cfg is not None
+    is_proc = hasattr(tokenizer, "tokenizer")
+    base_text_tok = tokenizer.tokenizer if is_proc else tokenizer
+    texts = _extract_vocab_adapt_texts(recipe, dataset)
+    adapted_text_tok, plan = adapt_tokenizer(base_text_tok, cfg, training_texts=texts)
+    va_receipt = apply_vocab_adapt_to_model(model, base_text_tok, adapted_text_tok, plan, cfg)
+    if is_proc:
+        import copy as _copy
+
+        adapted_tokenizer = _copy.copy(tokenizer)
+        adapted_tokenizer.tokenizer = adapted_text_tok
+    else:
+        adapted_tokenizer = adapted_text_tok
+    return adapted_tokenizer, va_receipt.as_dict()
+
+
 def build_trainer(
     recipe: ApplianceRecipe,
     *,
     steps: int | None = None,
     run_dir: Path | None = None,
+    preloaded_model: Any = None,
+    preloaded_tokenizer: Any = None,
+    preloaded_dataset: Any = None,
+    vocab_adapt_receipt: Mapping[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     """Return ``(trainer, tokenizer)`` for *recipe*'s transform.
 
@@ -4224,10 +4335,19 @@ def build_trainer(
     engine = settings.engine or "trl"
     kind = recipe.transform.kind
     images = _images(recipe)
-    tokenizer = _tokenizer(recipe, images=images, allow_gguf_download=True)
+    tokenizer = (
+        preloaded_tokenizer
+        if preloaded_tokenizer is not None
+        else _tokenizer(recipe, images=images, allow_gguf_download=True)
+    )
+    if preloaded_model is None and recipe.vocab_adapt is not None:
+        _preflight_vocab_adapt_tokenizer(recipe, tokenizer)
     harness = kind == "grpo" and trains_on_harness(recipe)
     defer_model_load = harness and not uses_harness_sleep_wake(recipe)
-    if defer_model_load:
+    if preloaded_model is not None:
+        model = preloaded_model
+        keep_router = _loaded_router_config(model)
+    elif defer_model_load:
         # 2+ GPU HarnessAsyncGRPOTrainer loads its model from path inside TRL's constructor.
         model = None
 
@@ -4254,7 +4374,18 @@ def build_trainer(
             prepare_actgra_model(model, _actgra_config_for(recipe))
     tasks = trains_on_tasks(recipe)
     managed_env = (trains_on_managed_env(recipe) or harness) and recipe.transform.dataset is None
-    dataset = None if (tasks or managed_env) else load_dataset_for(recipe)
+    dataset = (
+        preloaded_dataset
+        if preloaded_dataset is not None
+        else (None if (tasks or managed_env) else load_dataset_for(recipe))
+    )
+    va_receipt_dict: dict[str, Any] | None = (
+        dict(vocab_adapt_receipt) if vocab_adapt_receipt is not None else None
+    )
+    if recipe.vocab_adapt is not None and va_receipt_dict is None and model is not None:
+        tokenizer, va_receipt_dict = _apply_vocab_adapt(
+            recipe, model, tokenizer, dataset=dataset
+        )
     workdir = tempfile.TemporaryDirectory(
         prefix=f"actuator-{recipe.run.id}-", ignore_cleanup_errors=True
     )
@@ -4317,8 +4448,14 @@ def build_trainer(
         # The reloads by name are done: the model, and every adapter the run saves, is named as
         # the recipe names it, not by the snapshot folder a load read it from.
         from actuator.adapters.trl.methods import name_as_recipe
+        from actuator.adapters.trl.vllm_shared import (
+            check_shared_vllm_alias,
+            get_shared_vllm_handle,
+        )
 
         name_as_recipe(recipe, trainer.model)
+        if get_shared_vllm_handle(trainer.model) is not None:
+            check_shared_vllm_alias(trainer.model)
         if isinstance(trainer.model, PeftModel):
             # No adapter the run saves writes an embedding layer nothing trained: each checkpoint
             # (Trainer._save calls this model's save_pretrained, transformers 5.15.1
@@ -4428,9 +4565,12 @@ def build_trainer(
         trainer.actuator_trainer_args = tuple(recipe.trainer_args)
         trainer.actuator_lora_args = tuple(recipe.lora_args)
         trainer.actuator_qat_state = qat_state
+        if va_receipt_dict is not None:
+            trainer.actuator_vocab_adapt = dict(va_receipt_dict)
         trainer.actuator_loaded = {
             "model_args": dict(recipe.model_args),
             "engine_args": dict(recipe.engine_args),
+            **({"vocab_adapt": dict(va_receipt_dict)} if va_receipt_dict is not None else {}),
             "qat_scheme": settings.qat_scheme,
             "qat_warmup_steps": int(settings.qat_warmup_steps or 0),
             "fp8_training": settings.fp8_training,
@@ -4483,7 +4623,14 @@ def build_trainer(
         if engine == "actuator":
             from actuator.adapters.trl.fastpath import install
 
-            install(trainer, recipe)
+            fastpath_recipe = (
+                recipe.model_copy(
+                    update={"engine_args": {**recipe.engine_args, "fused_loss": False}}
+                )
+                if recipe.vocab_adapt is not None
+                else recipe
+            )
+            install(trainer, fastpath_recipe)
         from actuator.adapters.trl.vllm_shared import (
             check_shared_vllm_alias,
             get_shared_vllm_handle,
@@ -4832,6 +4979,21 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
             compute_shared_vllm_return_sampling_mask,
             load_shared_vllm_policy,
         )
+        from actuator.recipes.optimizers import (
+            resolve_effective_shared_lora_config,
+            unsupported_shared_vllm_model_args,
+        )
+
+        bad_model_args = unsupported_shared_vllm_model_args(recipe.model_args)
+        if bad_model_args:
+            raise ActuatorRefusal(
+                "Zero-copy shared-weight colocated vLLM cannot apply model_args override(s): "
+                f"{', '.join(bad_model_args)}. Remove those model_args overrides or set "
+                "training.vllm_weight_sharing: sleep.",
+                code="incompatible",
+                facts={"unsupported_model_args": bad_model_args},
+                remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+            )
 
         trust_remote_code = bool(recipe.model_args.get("trust_remote_code", False))
         snapshot_path = pinned_snapshot(recipe.model, HF_WEIGHTS)
@@ -4916,6 +5078,27 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
         elif shared_attn is None and settings.padding_free:
             shared_attn = PADDING_FREE_ATTENTION
 
+        transform = recipe.transform
+        uni_mopd_adapters = getattr(transform, "uni_mopd_init_adapters", ()) or ()
+        shared_lora_config, lora_ineligible = resolve_effective_shared_lora_config(
+            recipe.lora,
+            lora_args=recipe.lora_args,
+            lora_merge_aware=settings.lora_merge_aware,
+            init_adapter_path=getattr(transform, "init_adapter_path", None),
+            uni_mopd_adapters=uni_mopd_adapters,
+            uni_mopd_merge_method=getattr(transform, "uni_mopd_merge_method", "svd"),
+            uni_mopd_target_rank=getattr(transform, "uni_mopd_target_rank", None),
+        )
+        if lora_ineligible:
+            raise ActuatorRefusal(
+                "Zero-copy shared-weight colocated vLLM LoRA cannot use this adapter configuration "
+                f"({'; '.join(lora_ineligible)}). Remove the unsupported option or set "
+                "training.vllm_weight_sharing: sleep.",
+                code="incompatible",
+                facts={"ineligible_reasons": lora_ineligible},
+                remedies=({"set": {"vllm_weight_sharing": "sleep"}},),
+            )
+
         policy, _handle = load_shared_vllm_policy(
             snapshot_path,
             config=cfg,
@@ -4929,6 +5112,7 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
             return_sampling_mask=return_sampling_mask,
             max_num_seqs=max_num_seqs,
             attn_implementation=shared_attn,
+            lora_config=shared_lora_config,
         )
         name_as_recipe(recipe, policy)
         return policy
@@ -5750,6 +5934,7 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     settings = recipe.trainer_settings
     device = appliance_device(recipe)
     actgra_active = is_actgra_optimizer(settings.optim)
+    vocab_adapt_active = recipe.vocab_adapt is not None
     liger_requested = bool(settings.use_liger_kernel)
     if actgra_active and liger_requested:
         logger.info(
@@ -5757,10 +5942,14 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
             "Actuator fused_loss stays active.",
             settings.optim,
         )
-    effective_liger = False if actgra_active else settings.use_liger_kernel
+    effective_liger = False if (actgra_active or vocab_adapt_active) else settings.use_liger_kernel
     toggles = {
         "gradient_checkpointing": settings.gradient_checkpointing,
-        "use_liger_kernel": False if (actgra_active and liger_requested) else (effective_liger or None),
+        "use_liger_kernel": (
+            False
+            if (vocab_adapt_active or (actgra_active and liger_requested))
+            else (effective_liger or None)
+        ),
         # DPO alone reaches it beside the unsloth engine (unsloth.unsloth_unavailable).
         "liger_kernel_config": (
             dict(LIGER_KERNELS_OFF)
@@ -5787,10 +5976,10 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         if recipe.trainer_args
         else {}
     )
-    if actgra_active and coerced_trainer_args.get("use_liger_kernel"):
+    if (actgra_active or vocab_adapt_active) and coerced_trainer_args.get("use_liger_kernel"):
         logger.info(
-            "Disabling trainer_args.use_liger_kernel for optim=%s because ActGRA freezes lm_head.",
-            settings.optim,
+            "Disabling trainer_args.use_liger_kernel for %s.",
+            "vocab_adapt" if vocab_adapt_active else f"optim={settings.optim}",
         )
         coerced_trainer_args = {**coerced_trainer_args, "use_liger_kernel": False}
     if settings.cpu_offload_activations:
@@ -5973,6 +6162,10 @@ def _sft(
                 code="compat_conflict",
             )
     liger = own and bool(arguments.pop("use_liger_kernel", False))
+    if recipe.vocab_adapt is not None:
+        liger = False
+        arguments["use_liger_kernel"] = False
+        arguments["loss_type"] = "nll"
     if switched:
         arguments.pop("padding_free", None)
     if fsdp_offloaded() and arguments.get("loss_type") is None:
@@ -6031,11 +6224,54 @@ def _sft(
             sft_cls = make_actgra_trainer_class(sft_cls)
             actgra_cfg = _actgra_config_for(recipe)
             sft_extra["actgra_config"] = actgra_cfg
+        eval_ds = dev_dataset_for(recipe) if settings.select_best else None
+        fast_tok_mode = str(getattr(settings, "fast_tokenizer", "off") or "off").strip()
+        is_packing = bool(getattr(args, "packing", False))
+        tr_args = recipe.trainer_args or {}
+        eos_override = tr_args.get("eos_token")
+        trunc_mode = str(
+            tr_args.get("truncation_mode") or getattr(args, "truncation_mode", "") or ""
+        ).strip().lower()
+        eval_packing_raw = (
+            tr_args.get("eval_packing")
+            if "eval_packing" in tr_args
+            else getattr(args, "eval_packing", None)
+        )
+        is_eval_packing = is_packing if eval_packing_raw is None else bool(eval_packing_raw)
+        trunc_side = str(getattr(tokenizer, "truncation_side", "right") or "right").strip().lower()
+        if (
+            not images
+            and fast_tok_mode.lower() not in ("", "off", "none", "false")
+            and not args.assistant_only_loss
+            and not is_packing
+            and trunc_side != "left"
+            and not (eos_override is not None and str(eos_override) != "")
+            and trunc_mode != "keep_end"
+        ):
+            from actuator.data.rows import pretokenize_text_dataset_fast
+
+            dataset, _ = pretokenize_text_dataset_fast(
+                dataset,
+                tokenizer,
+                fast_tokenizer=fast_tok_mode,
+                max_length=args.max_length,
+                packing=is_packing,
+                trainer_args=tr_args,
+            )
+            if eval_ds is not None and not is_eval_packing:
+                eval_ds, _ = pretokenize_text_dataset_fast(
+                    eval_ds,
+                    tokenizer,
+                    fast_tokenizer=fast_tok_mode,
+                    max_length=args.max_length,
+                    packing=is_eval_packing,
+                    trainer_args=tr_args,
+                )
         trainer = sft_cls(
             model=model,
             args=args,
             train_dataset=dataset,
-            eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
+            eval_dataset=eval_ds,
             processing_class=tokenizer,
             peft_config=sft_peft_config,
             **sft_extra,
@@ -7312,6 +7548,54 @@ def run_single_process(
     # --canary science runs paired epistemic calibration alongside the 48-prompt science canary,
     # reusing its abstention and grounding completions so zero extra generation is spent.
     want_epistemic = bool(epistemic) or want_science_canary
+    if recipe.vocab_adapt is not None:
+        if recipe.transform.kind != "sft":
+            raise ActuatorRefusal(
+                f"`vocab_adapt` supports only `transform.kind: sft` in v1 (got {recipe.transform.kind!r}).",
+                code="vocab_adapt_transform_unsupported",
+                facts={"transform_kind": recipe.transform.kind},
+            )
+        if recipe.transform.init_adapter_path is not None:
+            raise ActuatorRefusal(
+                "`vocab_adapt` cannot combine with `transform.init_adapter_path` because linear-only "
+                "adapter continuation leaves newly resized embedding rows frozen.",
+                code="vocab_adapt_init_adapter_incompatible",
+            )
+        if want_safety_audit or want_epistemic:
+            raise ActuatorRefusal(
+                "`vocab_adapt` cannot combine with safety_audit or epistemic evaluation in v1 "
+                "because pre-resize safety/epistemic baseline capture is not yet wired.",
+                code="vocab_adapt_safety_epistemic_incompatible",
+                facts={"safety_audit": want_safety_audit, "epistemic": want_epistemic},
+            )
+        emb_train = str(recipe.vocab_adapt.embedding_training or "modules_to_save").strip().lower()
+        if emb_train == "modules_to_save" and recipe.lora is None:
+            raise ActuatorRefusal(
+                "`vocab_adapt.embedding_training: modules_to_save` requires a `lora:` block; "
+                "set `embedding_training: full` for full fine-tuning.",
+                code="vocab_adapt_embedding_training_requires_lora",
+            )
+        if emb_train == "full" and recipe.lora is not None:
+            raise ActuatorRefusal(
+                "`vocab_adapt.embedding_training: full` requires full fine-tuning (`lora: null`).",
+                code="vocab_adapt_embedding_training_full_conflicts_lora",
+            )
+        if (
+            emb_train == "full"
+            and str(recipe.trainer_settings.optim or "").strip().lower() == "actgra"
+        ):
+            raise ActuatorRefusal(
+                "`vocab_adapt.embedding_training: full` cannot combine with `training.optim: actgra` "
+                "because ActGRA freezes embedding parameters.",
+                code="vocab_adapt_full_actgra_incompatible",
+            )
+        if recipe.trainer_settings.route_flagged is not None:
+            raise ActuatorRefusal(
+                "`vocab_adapt` cannot combine with `training.route_flagged` (GRAFT) because "
+                "GRAFT freezes embedding parameters even under `embedding_training: full`.",
+                code="vocab_adapt_graft_incompatible",
+                facts={"route_flagged": recipe.trainer_settings.route_flagged},
+            )
     is_circuit_breaker = recipe.transform.kind == "circuit_breaker"
 
     stages: list[StageRecord] = []
@@ -7319,19 +7603,187 @@ def run_single_process(
     cb_cfg = None
     cb_rows: list[dict[str, str]] = []
     cb_retain_rows: list[dict[str, str]] = []
+    vocab_adapt_receipt: dict[str, Any] | None = None
+    pre_resize_baseline_done = False
+
+    baseline_heldout = None
+    trained_heldout = None
+    baseline_scores: dict[str, Any] = {}
+    trained_scores: dict[str, Any] = {}
+    final_completions: dict[str, list[str]] = {}
+    baseline_canary = None
+    trained_canary = None
+    canary_comparison = None
+    baseline_science_canary = None
+    trained_science_canary = None
+    science_canary_comparison = None
+    baseline_epistemic = None
+    trained_epistemic = None
+    epistemic_report = None
+    safety_audit_result = None
+    judge_verdict = None
+    bits_per_byte: dict[str, Any] | None = None
+    integrity_audit: dict[str, Any] | None = None
+
+    effective_reward = _effective_reward(recipe)
+    heldout_reward = effective_reward or (
+        recipe.transform.environment.strip()
+        if isinstance(recipe.transform.environment, str)
+        and recipe.transform.environment.strip().startswith("env:")
+        else None
+    )
+    declared_eval_batch = (
+        recipe.evaluation.batch_size if recipe.evaluation is not None else None
+    )
+
     if is_circuit_breaker:
         trainer, tokenizer, cb_cfg, cb_rows, cb_retain_rows = _prepare_circuit_breaker(recipe)
+        stages.append(
+            StageRecord(
+                "load model",
+                "completed",
+                time.perf_counter() - load_started,
+                recipe.model,
+            )
+        )
+    elif recipe.vocab_adapt is not None:
+        from actuator.adapters.trl.environments import (
+            trains_on_harness,
+            trains_on_managed_env,
+            trains_on_tasks,
+        )
+
+        images = _images(recipe)
+        base_tokenizer = _tokenizer(recipe, images=images, allow_gguf_download=True)
+        _preflight_vocab_adapt_tokenizer(recipe, base_tokenizer)
+        base_model = _load_model(recipe, base_tokenizer, images=images)
+        stages.append(
+            StageRecord(
+                "load model",
+                "completed",
+                time.perf_counter() - load_started,
+                recipe.model,
+            )
+        )
+        base_is_proc = hasattr(base_tokenizer, "tokenizer")
+        base_text_tok = base_tokenizer.tokenizer if base_is_proc else base_tokenizer
+        base_proc = base_tokenizer if base_is_proc else None
+        pre_reading = run_profile(base_model, recipe.run.seed)
+        pre_eval_batch = (
+            declared_eval_batch
+            if declared_eval_batch is not None
+            else (recipe.evaluation.batch if recipe.evaluation is not None else 4)
+        )
+        pre_canary_batch = (
+            declared_eval_batch
+            if declared_eval_batch is not None
+            else (recipe.evaluation.batch if recipe.evaluation is not None else 16)
+        )
+        # Measure the ENTIRE untouched-base baseline (held-out scoring + greedy generation sanity
+        # + probe packs + canaries) STRICTLY BEFORE resizing embeddings or adapting the tokenizer.
+        if eval_mode == "fast":
+            pre_started = time.perf_counter()
+            _phase(run_dir, "measure_original", "started")
+            if heldout_plan is not None:
+                with _eval_generation_guard(base_model, enable_cache=True, toggle_adapter=False):
+                    baseline_heldout = measure.baseline_in_process(
+                        base_model,
+                        base_text_tok,
+                        heldout_plan,
+                        batch_size=pre_eval_batch,
+                        reward=heldout_reward,
+                        processor=base_proc,
+                        seed=recipe.run.seed,
+                    )
+            if packs:
+                with _eval_generation_guard(base_model, use_adapter=False, enable_cache=True):
+                    base_comp = generate_with(
+                        base_model, base_text_tok, packs, profile=pre_reading
+                    )
+                baseline_scores = {
+                    name: packs[name].score(list(base_comp[name])) for name in packs
+                }
+            if want_general_canary:
+                baseline_canary = run_canary_in_process(
+                    base_model,
+                    base_text_tok,
+                    use_adapter=False,
+                    batch_size=pre_canary_batch,
+                )
+            if want_science_canary:
+                from actuator.eval.canary_science import run_science_canary_in_process
+
+                baseline_science_canary = run_science_canary_in_process(
+                    base_model,
+                    base_text_tok,
+                    use_adapter=False,
+                    batch_size=pre_canary_batch,
+                )
+            if want_epistemic:
+                from actuator.eval.epistemic import run_epistemic_in_process
+
+                ab_comp, gr_comp = (
+                    _slice_science_canary_completions(baseline_science_canary)
+                    if baseline_science_canary is not None
+                    else (None, None)
+                )
+                baseline_epistemic = run_epistemic_in_process(
+                    base_model,
+                    base_text_tok,
+                    use_adapter=False,
+                    batch_size=pre_canary_batch,
+                    abstention_completions=ab_comp,
+                    grounding_completions=gr_comp,
+                )
+            _phase(run_dir, "measure_original", "done")
+            stages.append(
+                StageRecord(
+                    "baseline (pre-resize untouched base)",
+                    "measured",
+                    time.perf_counter() - pre_started,
+                    f"{pre_reading.device}/{pre_reading.dtype}, pre-resize untouched base",
+                )
+            )
+            pre_resize_baseline_done = True
+
+        va_started = time.perf_counter()
+        kind = recipe.transform.kind
+        harness_va = kind == "grpo" and trains_on_harness(recipe)
+        tasks_va = trains_on_tasks(recipe)
+        managed_va = (trains_on_managed_env(recipe) or harness_va) and recipe.transform.dataset is None
+        pre_dataset = None if (tasks_va or managed_va) else load_dataset_for(recipe)
+        adapted_tokenizer, vocab_adapt_receipt = _apply_vocab_adapt(
+            recipe, base_model, base_tokenizer, dataset=pre_dataset
+        )
+        stages.append(
+            StageRecord(
+                "vocab_adapt",
+                "completed",
+                time.perf_counter() - va_started,
+                f"{vocab_adapt_receipt['original_vocab_size']} -> {vocab_adapt_receipt['adapted_vocab_size']} "
+                f"(+{vocab_adapt_receipt['added_count']} tokens, {vocab_adapt_receipt['init_method']})",
+            )
+        )
+        trainer, tokenizer = build_trainer(
+            recipe,
+            run_dir=run_dir,
+            preloaded_model=base_model,
+            preloaded_tokenizer=adapted_tokenizer,
+            preloaded_dataset=pre_dataset,
+            vocab_adapt_receipt=vocab_adapt_receipt,
+        )
+        trainer.add_callback(ProgressCallback(run_dir / PROGRESS_FILE))
     else:
         trainer, tokenizer = build_trainer(recipe, run_dir=run_dir)
         trainer.add_callback(ProgressCallback(run_dir / PROGRESS_FILE))
-    stages.append(
-        StageRecord(
-            "load model",
-            "completed",
-            time.perf_counter() - load_started,
-            recipe.model,
+        stages.append(
+            StageRecord(
+                "load model",
+                "completed",
+                time.perf_counter() - load_started,
+                recipe.model,
+            )
         )
-    )
 
     eval_profile = recipe.evaluation
     if eval_profile is not None and eval_profile.batch_only:
@@ -7371,9 +7823,6 @@ def run_single_process(
     streamed_eval = is_layer_streamed(trainer.model) or offload_layers_active(
         recipe.trainer_settings.offload_layers
     )
-    declared_eval_batch = (
-        recipe.evaluation.batch_size if recipe.evaluation is not None else None
-    )
     eval_batch = (
         declared_eval_batch
         if declared_eval_batch is not None
@@ -7384,39 +7833,12 @@ def run_single_process(
         if declared_eval_batch is not None
         else (1 if streamed_eval else (recipe.evaluation.batch if recipe.evaluation is not None else 16))
     )
-    effective_reward = _effective_reward(recipe)
     reading = run_profile(trainer.model, recipe.run.seed)
     if declared_eval_batch is None and streamed_eval:
         from dataclasses import replace
 
         reading = replace(reading, batch_size=1)
     numerics = {"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch}
-
-    baseline_heldout = None
-    trained_heldout = None
-    baseline_scores: dict[str, Any] = {}
-    trained_scores: dict[str, Any] = {}
-    final_completions: dict[str, list[str]] = {}
-    baseline_canary = None
-    trained_canary = None
-    canary_comparison = None
-    baseline_science_canary = None
-    trained_science_canary = None
-    science_canary_comparison = None
-    baseline_epistemic = None
-    trained_epistemic = None
-    epistemic_report = None
-    safety_audit_result = None
-    judge_verdict = None
-    bits_per_byte: dict[str, Any] | None = None
-    integrity_audit: dict[str, Any] | None = None
-
-    heldout_reward = effective_reward or (
-        recipe.transform.environment.strip()
-        if isinstance(recipe.transform.environment, str)
-        and recipe.transform.environment.strip().startswith("env:")
-        else None
-    )
 
     if llama_eval_backend is not None:
         from actuator.adapters.trl.sequential_grpo import _get_layer_stream_handle
@@ -7443,7 +7865,7 @@ def run_single_process(
     llama_base_safety_completions: tuple[list[str], list[bool]] | None = None
 
     try:
-        if eval_mode == "fast":
+        if eval_mode == "fast" and not pre_resize_baseline_done:
             started = time.perf_counter()
             _phase(run_dir, "measure_original", "started")
             from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
@@ -7643,10 +8065,13 @@ def run_single_process(
                 ("actuator_skald", "skald"),
                 ("actuator_uni_mopd", "uni_mopd"),
                 ("actuator_sequential", "sequential"),
+                ("actuator_vocab_adapt", "vocab_adapt"),
             ):
                 meta_val = getattr(trainer, meta_attr, None)
                 if isinstance(meta_val, Mapping):
                     training[key] = dict(meta_val)
+            if vocab_adapt_receipt is not None and "vocab_adapt" not in training:
+                training["vocab_adapt"] = dict(vocab_adapt_receipt)
             if control_session.attached or safety_anchor_obj is not None:
                 control_summary = (
                     dict(control_session.state_dict()) if control_session.attached else {}
@@ -7919,27 +8344,74 @@ def run_single_process(
         "export": export_block,
         "numerics": numerics,
         "stages": stages,
+        **({"vocab_adapt": dict(vocab_adapt_receipt)} if vocab_adapt_receipt is not None else {}),
     }
 
 
 def heldout_bits_per_byte(original: Any, trained: Any) -> dict[str, Any] | None:
-    """Each model's bits per byte on the held-out answers, from the scorer's exact sums: per row
-    its summed NLL in nats (its value, the mean per scored token, times
-    ``HeldoutScore.answer_tokens``) over the UTF-8 bytes those tokens spell
-    (``HeldoutScore.answer_bytes``, ``measure._scored_bytes``), totalled over the rows both
-    models were scored on, ``sum(NLL) / ln 2 / sum(bytes)``. Comparable across tokenizers, unlike
-    the per-token NLL the verdict tests. ``None`` on any other check, or where the scorer kept no
-    byte counts (rows with images, the Mac engine's scorer): never estimated."""
+    """Each model's bits per byte on the held-out answers, from the scorer's exact sums.
+
+    When raw reference answer UTF-8 bytes and truncation flags are present, sums exact
+    ``total_nll_nats`` over ``raw_answer_utf8_bytes`` strictly on rows not truncated on either arm
+    (recording ``truncated_rows_excluded_from_bpb`` and ``primary_metric='bits_per_byte'`` when
+    tokenizer fingerprints differ). Falls back seamlessly to ``values * answer_tokens`` over
+    ``answer_bytes`` for scores lacking the raw-byte/truncation fields.
+    """
     if (
         original is None
         or trained is None
-        or getattr(original, "metric", None) != "nll"
-        or getattr(trained, "metric", None) != "nll"
+        or getattr(original, "metric", None) not in ("nll", "bits_per_byte")
+        or getattr(trained, "metric", None) not in ("nll", "bits_per_byte")
     ):
         return None
     from actuator.audit.receipt import compute_bits_per_byte
+    from actuator.eval.heldout import uses_bpb_comparison
 
     sides = (original, trained)
+    bpb_primary = uses_bpb_comparison(original, trained)
+    has_raw_fields = all(
+        len(getattr(side, "raw_answer_utf8_bytes", ())) == side.n
+        and len(getattr(side, "total_nll_nats", ())) == side.n
+        for side in sides
+    )
+    if has_raw_fields:
+        nats, spelt = [0.0, 0.0], [0, 0]
+        truncated_excluded = 0
+        for index in range(original.n):
+            trunc_o = index < len(original.was_truncated) and bool(original.was_truncated[index])
+            trunc_t = index < len(trained.was_truncated) and bool(trained.was_truncated[index])
+            if trunc_o or trunc_t:
+                truncated_excluded += 1
+                continue
+            rows = [
+                (side.total_nll_nats[index], side.raw_answer_utf8_bytes[index])
+                for side in sides
+            ]
+            if any(
+                nll is None or not math.isfinite(float(nll)) or count is None or int(count) <= 0
+                for nll, count in rows
+            ):
+                continue
+            for at, (nll, count) in enumerate(rows):
+                nats[at] += float(nll)
+                spelt[at] += int(count)
+        if not spelt[0] or not spelt[1]:
+            return None
+        before = compute_bits_per_byte(nats[0], spelt[0])
+        after = compute_bits_per_byte(nats[1], spelt[1])
+        if before is None or after is None:
+            return None
+        result: dict[str, Any] = {
+            "original": before,
+            "trained": after,
+            "delta": after - before,
+            "utf8_bytes": spelt[1],
+            "truncated_rows_excluded_from_bpb": truncated_excluded,
+        }
+        if bpb_primary:
+            result["primary_metric"] = "bits_per_byte"
+        return result
+
     if any(
         len(side.answer_tokens) != side.n or len(side.answer_bytes) != side.n for side in sides
     ):
@@ -8179,6 +8651,11 @@ def _save_single_process_artifact(
             return base
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.state.clear()
+        from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
+
+        shared_handle = get_shared_vllm_handle(model)
+        if shared_handle is not None:
+            shared_handle.release()
         model = merge_lora(model, merged_dtype(recipe))
 
     from actuator.adapters.trl.graft import fold_graft_branches, has_graft_branches

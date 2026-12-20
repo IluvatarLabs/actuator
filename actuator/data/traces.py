@@ -25,8 +25,11 @@ from actuator.data.rows import DataRefusal
 from actuator.eval.providers import mask_pii_and_secrets
 
 __all__ = [
+    "SWARM_TRACE_SCHEMA",
     "TRACE_SCHEMA",
+    "convert_swarm_traces",
     "convert_traces",
+    "import_swarm_traces",
     "import_traces",
     "is_sitrep_stream",
     "load_trace_records",
@@ -34,6 +37,7 @@ __all__ = [
 ]
 
 TRACE_SCHEMA = "actuator.agent-traces/v1"
+SWARM_TRACE_SCHEMA = "actuator.swarm-traces/v1"
 
 _PASS_STATUSES = frozenset({"passed", "pass", "success", "succeeded", "ok", "completed_ok"})
 _FAIL_STATUSES = frozenset(
@@ -915,4 +919,414 @@ def import_traces(
         staged.unlink(missing_ok=True)
         raise
     summary["out"] = str(target)
+    return summary
+
+
+def _agent_passed_swarm(
+    agent: Mapping[str, Any], *, min_reward: float, require_pass: bool = True
+) -> tuple[bool, float, bool]:
+    """Return ``(accepted, score, passed)`` for one agent record, failing closed on bad/missing scores."""
+    raw_score = agent.get("score")
+    score_val: float | None = None
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        fval = float(raw_score)
+        if not math.isfinite(fval):
+            return False, 0.0, False
+        score_val = fval
+    raw_passed = agent.get("passed")
+    if isinstance(raw_passed, bool):
+        actual_passed = raw_passed and (score_val is None or score_val >= min_reward)
+        effective_score = score_val if score_val is not None else (1.0 if raw_passed else 0.0)
+    elif score_val is not None:
+        actual_passed = score_val >= min_reward
+        effective_score = score_val
+    else:
+        actual_passed = False
+        effective_score = 0.0
+
+    if require_pass:
+        return actual_passed, effective_score, actual_passed
+    return True, effective_score, actual_passed
+
+
+def _sanitize_swarm_agent_messages(
+    raw_messages: Sequence[Any],
+    *,
+    agent_id: str,
+    peer_board_texts: frozenset[str],
+    peer_prefixed_lines: frozenset[str],
+) -> list[dict[str, Any]]:
+    """Normalize one agent's conversation so strictly ZERO teammate or tool turns have role='assistant'."""
+    own_id_norm = agent_id.strip().lower()
+    cleaned: list[dict[str, Any]] = []
+    for raw in raw_messages:
+        if not isinstance(raw, Mapping):
+            continue
+        speaker_raw = (
+            raw.get("agent_id")
+            or raw.get("author")
+            or raw.get("speaker")
+            or raw.get("name")
+        )
+        is_foreign_speaker = (
+            isinstance(speaker_raw, str)
+            and bool(speaker_raw.strip())
+            and speaker_raw.strip().lower() not in (own_id_norm, "assistant", "user", "system", "tool")
+        )
+        source_tag = str(raw.get("source") or "").strip().lower()
+        is_board_or_tool_source = source_tag in ("board", "peer", "teammate", "tool", "observation")
+
+        turns = _normalize_turn(raw)
+        for turn in turns:
+            role = turn.get("role")
+            content = str(turn.get("content") or "")
+            stripped = content.strip()
+
+            if role == "assistant":
+                # Enforce strict own-turn loss masking: never leave teammate/board/tool
+                # text inside an assistant turn.
+                if (
+                    is_foreign_speaker
+                    or is_board_or_tool_source
+                    or stripped.startswith("[Shared Board Updates")
+                    or (stripped and stripped in peer_board_texts)
+                    or (stripped and stripped in peer_prefixed_lines)
+                ):
+                    turn = {"role": "user", "content": content}
+                else:
+                    # Keep only standard TRL keys on assistant turns.
+                    clean_turn: dict[str, Any] = {"role": "assistant", "content": content}
+                    if turn.get("tool_calls"):
+                        clean_turn["tool_calls"] = turn["tool_calls"]
+                    turn = clean_turn
+            elif role == "tool":
+                clean_tool: dict[str, Any] = {"role": "tool", "content": content}
+                if turn.get("tool_call_id"):
+                    clean_tool["tool_call_id"] = turn["tool_call_id"]
+                if turn.get("name"):
+                    clean_tool["name"] = turn["name"]
+                turn = clean_tool
+            elif role in ("system", "user"):
+                turn = {"role": role, "content": content}
+            else:
+                continue
+
+            if turn["content"].strip() or turn.get("tool_calls"):
+                if (
+                    turn.get("role") == "user"
+                    and cleaned
+                    and cleaned[-1].get("role") == "user"
+                ):
+                    prev = str(cleaned[-1].get("content") or "").rstrip()
+                    nxt = str(turn.get("content") or "").lstrip()
+                    cleaned[-1] = {
+                        "role": "user",
+                        "content": f"{prev}\n\n{nxt}" if (prev and nxt) else (prev or nxt),
+                    }
+                else:
+                    cleaned.append(turn)
+    return cleaned
+
+
+def convert_swarm_traces(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    min_reward: float = 1.0,
+    min_active_agents: int = 2,
+    min_board_messages: int = 2,
+    require_pass: bool = True,
+    redact_secrets: bool = True,
+    drop_leaked: bool = False,
+    strip_reasoning_blobs: bool = True,
+    source: str = "swarm",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filter collaborative winning swarm transcripts and expand per-agent own-turn masked rows.
+
+    Every emitted row represents one participating, passing agent's view of a winning
+    collaborative task:
+    - Teammate board messages and tool outputs are strictly outside ``role == "assistant"``
+      so TRL's ``assistant_only_loss`` computes loss only on the target agent's own turns.
+    - Top-level ``task_id`` is preserved so ``actuator data split --group-by task_id`` keeps
+      all agent perspectives of a task on the same side of the train/eval split.
+    """
+    kept_rows: list[dict[str, Any]] = []
+    dropped_failed = 0
+    dropped_silent = 0
+    dropped_invalid = 0
+    dropped_leaked = 0
+    redacted_rows = 0
+    rows_with_encrypted_reasoning = 0
+    encrypted_reasoning_blocks_stripped = 0
+    encrypted_reasoning_blocks_detected = 0
+    pii_totals = {cat: 0 for cat in PII_CATEGORIES}
+
+    for idx, rec in enumerate(records):
+        raw_agents = rec.get("agents")
+        if not isinstance(raw_agents, list) or not raw_agents:
+            dropped_invalid += 1
+            continue
+        agents = [a for a in raw_agents if isinstance(a, Mapping)]
+        if not agents:
+            dropped_invalid += 1
+            continue
+
+        raw_board = rec.get("board")
+        board_entries = (
+            [b for b in raw_board if isinstance(b, Mapping) and str(b.get("text") or "").strip()]
+            if isinstance(raw_board, list)
+            else []
+        )
+        board_messages = len(board_entries)
+
+        # Count active (non-silent) agents from both agent records and board authorship.
+        board_authors = {
+            str(b.get("agent_id") or "").strip()
+            for b in board_entries
+            if str(b.get("agent_id") or "").strip()
+        }
+        active_agents = 0
+        passing_agents: list[tuple[Mapping[str, Any], float, int, bool]] = []
+        any_passed = False
+        for agent in agents:
+            aid = str(agent.get("agent_id") or "").strip()
+            raw_posted = agent.get("posted_count")
+            if isinstance(raw_posted, int) and not isinstance(raw_posted, bool):
+                posted_count = raw_posted
+            else:
+                posted_count = sum(
+                    1 for b in board_entries if str(b.get("agent_id") or "").strip() == aid
+                )
+            is_silent = bool(agent.get("silent")) if "silent" in agent else (posted_count <= 0)
+            if posted_count > 0 and not is_silent:
+                active_agents += 1
+            accepted, score_val, actual_passed = _agent_passed_swarm(
+                agent, min_reward=min_reward, require_pass=require_pass
+            )
+            if accepted:
+                any_passed = True
+                if posted_count > 0 and not is_silent:
+                    passing_agents.append((agent, score_val, posted_count, actual_passed))
+
+        effective_active = max(active_agents, len(board_authors))
+        if not any_passed:
+            dropped_failed += 1
+            continue
+        if effective_active < min_active_agents or board_messages < min_board_messages:
+            dropped_silent += 1
+            continue
+        if not passing_agents:
+            dropped_silent += 1
+            continue
+
+        task_id = str(rec.get("task_id") or rec.get("id") or f"swarm-task-{idx}")
+        env_name = str(rec.get("env_name") or "env:math-verify")
+
+        for agent, score_val, posted_count, actual_passed in passing_agents:
+            agent_id = str(agent.get("agent_id") or "Agent A").strip() or "Agent A"
+            own_norm = agent_id.lower()
+            peer_board_texts = frozenset(
+                str(b.get("text") or "").strip()
+                for b in board_entries
+                if str(b.get("agent_id") or "").strip().lower() != own_norm
+                and str(b.get("text") or "").strip()
+            )
+            peer_prefixed_lines = frozenset(
+                f"{str(b.get('agent_id') or '').strip()}: {str(b.get('text') or '').strip()}"
+                for b in board_entries
+                if str(b.get("agent_id") or "").strip().lower() != own_norm
+                and str(b.get("text") or "").strip()
+            )
+
+            stripped_count = 0
+            if strip_reasoning_blobs:
+                cleaned_agent, stripped_count = strip_encrypted_reasoning_blocks(agent)
+                working_agent: Mapping[str, Any] = (
+                    cleaned_agent if isinstance(cleaned_agent, Mapping) else agent
+                )
+                if stripped_count:
+                    rows_with_encrypted_reasoning += 1
+                    encrypted_reasoning_blocks_stripped += stripped_count
+                    encrypted_reasoning_blocks_detected += stripped_count
+            else:
+                working_agent = agent
+                detected = detect_encrypted_reasoning_blocks(agent)
+                if detected:
+                    rows_with_encrypted_reasoning += 1
+                    encrypted_reasoning_blocks_detected += len(detected)
+
+            raw_msgs = working_agent.get("messages")
+            if not isinstance(raw_msgs, list) or not raw_msgs:
+                dropped_invalid += 1
+                continue
+
+            messages = _sanitize_swarm_agent_messages(
+                raw_msgs,
+                agent_id=agent_id,
+                peer_board_texts=peer_board_texts,
+                peer_prefixed_lines=peer_prefixed_lines,
+            )
+            has_user = any(m.get("role") == "user" for m in messages)
+            has_nonempty_assistant = any(
+                m.get("role") == "assistant" and str(m.get("content") or "").strip()
+                for m in messages
+            )
+            if not messages or not has_user or not has_nonempty_assistant:
+                dropped_invalid += 1
+                continue
+
+            leak_counts: dict[str, int] = {}
+            redacted_messages = _redact_structure(messages, leak_counts)
+            had_leak = bool(leak_counts)
+            if had_leak:
+                for cat, n in leak_counts.items():
+                    pii_totals[cat] = pii_totals.get(cat, 0) + n
+                if drop_leaked:
+                    dropped_leaked += 1
+                    continue
+                if redact_secrets:
+                    messages = redacted_messages
+                    redacted_rows += 1
+
+            kept_rows.append(
+                {
+                    "task_id": task_id,
+                    "messages": messages,
+                    "provenance": {
+                        "schema": SWARM_TRACE_SCHEMA,
+                        "source": str(rec.get("_source_file") or source),
+                        "task_id": task_id,
+                        "agent_id": agent_id,
+                        "env_name": env_name,
+                        "score": score_val,
+                        "passed": bool(actual_passed),
+                        "active_agents": effective_active,
+                        "board_messages": board_messages,
+                        "posted_count": posted_count,
+                        "secrets_redacted": bool(had_leak and redact_secrets),
+                        "encrypted_reasoning_stripped": bool(stripped_count > 0),
+                    },
+                }
+            )
+
+    summary: dict[str, Any] = {
+        "schema": SWARM_TRACE_SCHEMA,
+        "source": str(source),
+        "total_transcripts": len(records),
+        "kept": len(kept_rows),
+        "dropped_failed": dropped_failed,
+        "dropped_silent": dropped_silent,
+        "dropped_invalid": dropped_invalid,
+        "dropped_leaked": dropped_leaked,
+        "redacted_rows": redacted_rows,
+        "pii_counts": pii_totals,
+        "total_pii_findings": sum(pii_totals.values()),
+        "min_reward": min_reward,
+        "min_active_agents": min_active_agents,
+        "min_board_messages": min_board_messages,
+        "require_pass": bool(require_pass),
+        "redact_secrets": bool(redact_secrets),
+        "drop_leaked": bool(drop_leaked),
+        "strip_reasoning_blobs": bool(strip_reasoning_blobs),
+        "rows_with_encrypted_reasoning": rows_with_encrypted_reasoning,
+        "encrypted_reasoning_blocks_detected": encrypted_reasoning_blocks_detected,
+        "encrypted_reasoning_blocks_stripped": encrypted_reasoning_blocks_stripped,
+    }
+    return kept_rows, summary
+
+
+def _load_swarm_rollout_records(input_path: str | Path) -> list[dict[str, Any]]:
+    """Read swarm rollout records from ``rollouts.jsonl`` (or a directory containing it)."""
+    from actuator.data.jsonl import iter_jsonl_lines
+
+    path = Path(input_path).expanduser()
+    if not path.exists():
+        raise DataRefusal(f"{path}: swarm rollout file or directory not found")
+    if path.is_dir():
+        rollouts_file = path / "rollouts.jsonl"
+        if rollouts_file.is_file():
+            path = rollouts_file
+        else:
+            return load_trace_records(path)
+    if path.suffix.lower() in (".jsonl", ".ndjson"):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DataRefusal(f"{path}: cannot read swarm rollouts as UTF-8: {exc}") from None
+        records: list[dict[str, Any]] = []
+        for idx, line in enumerate(iter_jsonl_lines(text), start=1):
+            try:
+                parsed = json.loads(line)
+            except ValueError as exc:
+                raise DataRefusal(f"{path}:{idx}: invalid JSONL rollout line: {exc}") from None
+            if not isinstance(parsed, Mapping):
+                raise DataRefusal(f"{path}:{idx}: rollout line must be a JSON object")
+            rec = dict(parsed)
+            rec.setdefault("_source_file", path.name)
+            records.append(rec)
+        if not records:
+            raise DataRefusal(f"{path}: contains no swarm rollout records")
+        return records
+    return load_trace_records(path)
+
+
+def import_swarm_traces(
+    input_path: str | Path,
+    out_path: str | Path,
+    *,
+    min_reward: float = 1.0,
+    min_active_agents: int = 2,
+    min_board_messages: int = 2,
+    require_pass: bool = True,
+    redact_secrets: bool = True,
+    drop_leaked: bool = False,
+    strip_reasoning_blobs: bool = True,
+) -> dict[str, Any]:
+    """Import collaborative passing swarm rollouts from ``input_path`` into own-turn masked JSONL."""
+    from actuator.audit.evidence import digest_file
+
+    target = Path(out_path).expanduser()
+    if target.is_dir():
+        raise DataRefusal(
+            f"{target}: --out must be a file path, not an existing directory "
+            f"(e.g. {target / 'swarm_traces.jsonl'})"
+        )
+
+    records = _load_swarm_rollout_records(input_path)
+    kept_rows, summary = convert_swarm_traces(
+        records,
+        min_reward=min_reward,
+        min_active_agents=min_active_agents,
+        min_board_messages=min_board_messages,
+        require_pass=require_pass,
+        redact_secrets=redact_secrets,
+        drop_leaked=drop_leaked,
+        strip_reasoning_blobs=strip_reasoning_blobs,
+        source=str(input_path),
+    )
+    if not kept_rows:
+        raise DataRefusal(
+            f"{input_path}: 0 collaborative passing agent perspectives kept out of "
+            f"{len(records)} transcripts (failed: {summary['dropped_failed']}, "
+            f"silent/non-collaborative: {summary['dropped_silent']}, "
+            f"invalid: {summary['dropped_invalid']}, "
+            f"leaked/dropped: {summary['dropped_leaked']}); no output file was written"
+        )
+
+    staged = target.with_name(target.name + ".partial")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        staged.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in kept_rows),
+            encoding="utf-8",
+        )
+        staged.replace(target)
+    except OSError as exc:
+        staged.unlink(missing_ok=True)
+        raise DataRefusal(f"{target}: could not write swarm trace output file: {exc}") from None
+    except Exception:
+        staged.unlink(missing_ok=True)
+        raise
+
+    summary["out"] = str(target)
+    summary["sha256"] = digest_file(target)
     return summary

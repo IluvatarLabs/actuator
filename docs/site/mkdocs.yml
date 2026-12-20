@@ -56,6 +56,7 @@ nav:
           - On-Policy Distillation (SDFT/SDPO/MOPD): docs/university/general/g13-on-policy-distillation.md
           - Visual Lego Pipelines: docs/university/general/g14-visual-lego-pipelines.md
           - Tri-Axis RSI, Forge & Kernel-Opt: docs/university/general/g15-triaxis-forge-and-kernel-opt.md
+          - Train a Local Multi-Agent Swarm: docs/university/general/g16-train-a-local-swarm.md
       - Scientific AI & Life Sciences:
           - Overview: docs/university/life-sciences/index.md
           - Lab Protocols Assistant: docs/university/life-sciences/l1-lab-protocols-assistant.md
@@ -124,6 +125,7 @@ exclude_docs: |
   !/docs/university/general/g13-on-policy-distillation.md
   !/docs/university/general/g14-visual-lego-pipelines.md
   !/docs/university/general/g15-triaxis-forge-and-kernel-opt.md
+  !/docs/university/general/g16-train-a-local-swarm.md
   !/docs/university/life-sciences/index.md
   !/docs/university/life-sciences/l1-lab-protocols-assistant.md
   !/docs/university/life-sciences/l2-literature-qa-citations.md

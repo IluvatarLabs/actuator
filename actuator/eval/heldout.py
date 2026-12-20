@@ -91,6 +91,7 @@ __all__ = [
     "no_split",
     "outcomes",
     "paired",
+    "paired_bpb",
     "pass_at_k",
     "plan",
     "plan_rows",
@@ -102,6 +103,7 @@ __all__ = [
     "rows_for",
     "save_heldout_traces",
     "unseen",
+    "uses_bpb_comparison",
 ]
 
 MIN_SPLIT_ROWS = 30
@@ -177,6 +179,7 @@ PAIRWISE = "pairwise_accuracy"
 
 HIGHER_IS_BETTER = {
     "nll": False,
+    "bits_per_byte": False,
     "margin": True,
     "reward": True,
     PAIRWISE: True,
@@ -486,6 +489,11 @@ class HeldoutScore:
     wrote. :func:`save_heldout_traces` saves them so they can be scored again."""
     answer_tokens: tuple[int | None, ...] = ()
     answer_bytes: tuple[int | None, ...] = ()
+    raw_answer_utf8_bytes: tuple[int | None, ...] = ()
+    total_nll_nats: tuple[float | None, ...] = ()
+    was_truncated: tuple[bool, ...] = ()
+    row_bpb: tuple[float | None, ...] = ()
+    tokenizer_fingerprint: str | None = None
 
     @property
     def n(self) -> int:
@@ -523,6 +531,113 @@ def paired(
         if before is not None and after is not None
     ]
     return [before for before, _ in pairs], [after for _, after in pairs], original.n - len(pairs)
+
+
+def uses_bpb_comparison(
+    original: HeldoutScore, trained: HeldoutScore, *, metric: str | None = None
+) -> bool:
+    """Return True when paired held-out evaluation must compare truncation-clean per-row BPB."""
+    if metric is not None:
+        m = str(metric).strip().lower()
+        if m in ("bpb", "bits_per_byte"):
+            return True
+    if original.metric == "bits_per_byte" and trained.metric == "bits_per_byte":
+        return True
+    return bool(
+        original.metric == "nll"
+        and trained.metric == "nll"
+        and original.tokenizer_fingerprint
+        and trained.tokenizer_fingerprint
+        and original.tokenizer_fingerprint != trained.tokenizer_fingerprint
+    )
+
+
+def _row_bpb_at(
+    score: HeldoutScore, index: int, *, allow_non_finite: bool = False
+) -> float | None:
+    """Resolve one non-truncated row's bits-per-byte value, or ``None`` if unavailable.
+
+    When ``allow_non_finite=True`` (used for the trained candidate arm), non-finite
+    ``NaN``/``Inf`` values from ``row_bpb``, ``total_nll_nats``, or ``values`` are
+    preserved rather than dropped so catastrophic numerical regressions fail the gate.
+    """
+    if index < len(score.was_truncated) and score.was_truncated[index]:
+        return None
+    if index < len(score.row_bpb) and score.row_bpb[index] is not None:
+        val = float(score.row_bpb[index])
+        if math.isfinite(val) or allow_non_finite:
+            return val
+        return None
+    if score.metric == "bits_per_byte":
+        raw_v = score.values[index]
+        if raw_v is None:
+            return None
+        val = float(raw_v)
+        if math.isfinite(val) or allow_non_finite:
+            return val
+        return None
+    total_nats: float | None = None
+    if index < len(score.total_nll_nats) and score.total_nll_nats[index] is not None:
+        total_nats = float(score.total_nll_nats[index])
+    elif score.values[index] is not None:
+        raw_v = float(score.values[index])
+        if not math.isfinite(raw_v):
+            total_nats = raw_v
+        elif (
+            index < len(score.answer_tokens)
+            and score.answer_tokens[index] is not None
+            and int(score.answer_tokens[index]) > 0
+        ):
+            total_nats = raw_v * int(score.answer_tokens[index])
+    if total_nats is None:
+        return None
+    if not math.isfinite(total_nats):
+        return total_nats if allow_non_finite else None
+    raw_bytes: int | None = None
+    if index < len(score.raw_answer_utf8_bytes) and score.raw_answer_utf8_bytes[index] is not None:
+        raw_bytes = int(score.raw_answer_utf8_bytes[index])
+    elif index < len(score.answer_bytes) and score.answer_bytes[index] is not None:
+        raw_bytes = int(score.answer_bytes[index])
+    if raw_bytes is None or raw_bytes <= 0:
+        return None
+    val = (total_nats / math.log(2.0)) / raw_bytes
+    if math.isfinite(val) or allow_non_finite:
+        return val
+    return None
+
+
+def paired_bpb(
+    original: HeldoutScore, trained: HeldoutScore
+) -> tuple[list[float], list[float], int, int]:
+    """Return ``(before_bpb, after_bpb, unscored, truncated_rows_excluded_from_bpb)``.
+
+    Excludes any row where ``was_truncated`` is True on EITHER arm so both models are compared
+    on exact total NLL over the identical full raw reference answer UTF-8 bytes. Preserves
+    non-finite candidate BPB values (``NaN``/``Inf``) whenever the base arm is finite so
+    catastrophic regressions are never silently dropped.
+    """
+    if original.n != trained.n:
+        raise ValueError(
+            f"the reference scored {original.n} rows and the final {trained.n}; "
+            "cannot form paired per-row bits-per-byte scores."
+        )
+    before: list[float] = []
+    after: list[float] = []
+    truncated_excluded = 0
+    for idx in range(original.n):
+        trunc_o = idx < len(original.was_truncated) and bool(original.was_truncated[idx])
+        trunc_t = idx < len(trained.was_truncated) and bool(trained.was_truncated[idx])
+        if trunc_o or trunc_t:
+            truncated_excluded += 1
+            continue
+        b_o = _row_bpb_at(original, idx, allow_non_finite=False)
+        b_t = _row_bpb_at(trained, idx, allow_non_finite=True)
+        if b_o is None or b_t is None:
+            continue
+        before.append(b_o)
+        after.append(b_t)
+    unscored = original.n - len(before)
+    return before, after, unscored, truncated_excluded
 
 
 def no_split(dataset: str | None) -> str:
@@ -979,6 +1094,25 @@ def outcomes(
     scores belong to (a different count), rather than outcomes put against the wrong rows."""
     if not (len(rows) == original.n == trained.n):
         return None
+    if uses_bpb_comparison(original, trained):
+        out: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            trunc_o = idx < len(original.was_truncated) and bool(original.was_truncated[idx])
+            trunc_t = idx < len(trained.was_truncated) and bool(trained.was_truncated[idx])
+            if trunc_o or trunc_t:
+                continue
+            b_o = _row_bpb_at(original, idx, allow_non_finite=False)
+            b_t = _row_bpb_at(trained, idx, allow_non_finite=True)
+            if b_o is None or b_t is None:
+                continue
+            out.append(
+                {
+                    "prompt": prompt_text(row),
+                    "expected": _reference_answer(row),
+                    "outcome": OUTCOME[sign(b_o, b_t, higher_is_better=False)],
+                }
+            )
+        return out
     return [
         {
             "prompt": prompt_text(row),
@@ -1018,7 +1152,11 @@ small to tell from chance, or too few examples for any difference to be told fro
 
 
 def compare(
-    original: HeldoutScore, trained: HeldoutScore, *, alpha: float = ALPHA
+    original: HeldoutScore,
+    trained: HeldoutScore,
+    *,
+    alpha: float = ALPHA,
+    metric: str | None = None,
 ) -> dict[str, Any]:
     """The two models on some held-back examples, decided by the rule the run's own verdict is
     decided by: the ship-gate's held-out check (``audit.shipgate.ship_gate``), the exact one-sided
@@ -1027,6 +1165,10 @@ def compare(
     every one moving one way to be told from chance is ``insufficient``. One rule for the whole
     check, each group of it (:func:`by_group`) and ``actuator eval --regrade``, so no group's
     verdict is reached another way than the whole check's.
+
+    When ``original.tokenizer_fingerprint != trained.tokenizer_fingerprint`` (or explicit
+    ``metric="bpb"``), compares truncation-clean per-row raw-UTF8-byte ``bits_per_byte``
+    (excluding any row truncated on either arm) instead of raw per-token NLL.
 
     Keys: ``n`` (examples), ``scored_n`` (scored on both sides), ``unscored_n``, ``base_mean`` and
     ``trained_mean`` (over the examples scored on both sides; ``None`` when there are none),
@@ -1040,13 +1182,43 @@ def compare(
     from actuator.audit.shipgate import ship_gate  # it imports this module
     from actuator.eval.spec import HELDOUT
 
-    # The values alone: the gate also checks greedy replies where a score carries them, and
-    # that is the whole check's (block's generation_sanity), not a group's.
-    original = HeldoutScore(original.metric, original.values)
-    trained = HeldoutScore(trained.metric, trained.values)
-    before, after, unscored = paired(original, trained)
-    check = ship_gate({HELDOUT: (original, trained)}, alpha=alpha).checks[0]
-    higher = original.higher_is_better
+    bpb_mode = uses_bpb_comparison(original, trained, metric=metric)
+    truncated_excluded: int | None = None
+    if bpb_mode:
+        before, after, unscored, truncated_excluded = paired_bpb(original, trained)
+        orig_vals: list[float | None] = []
+        tr_vals: list[float | None] = []
+        for idx in range(original.n):
+            trunc_o = idx < len(original.was_truncated) and bool(original.was_truncated[idx])
+            trunc_t = idx < len(trained.was_truncated) and bool(trained.was_truncated[idx])
+            if trunc_o or trunc_t:
+                orig_vals.append(None)
+                tr_vals.append(None)
+            else:
+                orig_vals.append(_row_bpb_at(original, idx, allow_non_finite=False))
+                tr_vals.append(_row_bpb_at(trained, idx, allow_non_finite=True))
+        gate_orig = HeldoutScore(
+            "bits_per_byte",
+            tuple(orig_vals),
+            was_truncated=original.was_truncated,
+            tokenizer_fingerprint=original.tokenizer_fingerprint,
+        )
+        gate_tr = HeldoutScore(
+            "bits_per_byte",
+            tuple(tr_vals),
+            was_truncated=trained.was_truncated,
+            tokenizer_fingerprint=trained.tokenizer_fingerprint,
+        )
+        check = ship_gate({HELDOUT: (gate_orig, gate_tr)}, alpha=alpha).checks[0]
+        higher = False
+    else:
+        # The values alone: the gate also checks greedy replies where a score carries them, and
+        # that is the whole check's (block's generation_sanity), not a group's.
+        orig_plain = HeldoutScore(original.metric, original.values)
+        tr_plain = HeldoutScore(trained.metric, trained.values)
+        before, after, unscored = paired(orig_plain, tr_plain)
+        check = ship_gate({HELDOUT: (orig_plain, tr_plain)}, alpha=alpha).checks[0]
+        higher = orig_plain.higher_is_better
     better, worse, ties = (
         sign_counts(before, after, higher_is_better=higher) if before else (0, 0, 0)
     )
@@ -1063,7 +1235,7 @@ def compare(
         math.fsum(after) / len(after) if before and all(map(math.isfinite, after)) else None
     )
     passes: dict[str, int] = {}
-    if before and is_binary_outcomes(before, after):  # pass or fail: how many each passed
+    if before and not bpb_mode and is_binary_outcomes(before, after):  # pass or fail: how many each passed
         passes = {"base_pass": int(sum(before)), "trained_pass": int(sum(after))}
     if check.verdict == "regressed":
         verdict = "regressed"
@@ -1071,7 +1243,7 @@ def compare(
         verdict = "insufficient"
     else:
         verdict = "improved" if check.improved else "inconclusive"
-    return {
+    result: dict[str, Any] = {
         "n": original.n,
         "scored_n": len(before),
         "unscored_n": unscored,
@@ -1090,6 +1262,14 @@ def compare(
         "test": test,
         "verdict": verdict,
     }
+    if bpb_mode:
+        result["metric"] = "bits_per_byte"
+        result["primary_metric"] = "bits_per_byte"
+        result["truncated_rows_excluded_from_bpb"] = int(truncated_excluded or 0)
+        if check.statistics is not None:
+            result["bootstrap_ci"] = check.statistics.get("bootstrap_ci")
+            result["wilcoxon"] = check.statistics.get("wilcoxon")
+    return result
 
 
 def by_group(
@@ -1117,10 +1297,31 @@ def by_group(
         grouped.setdefault(label if label is not None else f"(no {group_col})", []).append(index)
     if len(grouped) < 2:
         return {}
+    def _slice_score(score: HeldoutScore, indices: Sequence[int]) -> HeldoutScore:
+        return HeldoutScore(
+            score.metric,
+            tuple(score.values[i] for i in indices),
+            answer_tokens=tuple(score.answer_tokens[i] for i in indices) if score.answer_tokens else (),
+            answer_bytes=tuple(score.answer_bytes[i] for i in indices) if score.answer_bytes else (),
+            raw_answer_utf8_bytes=(
+                tuple(score.raw_answer_utf8_bytes[i] for i in indices)
+                if score.raw_answer_utf8_bytes
+                else ()
+            ),
+            total_nll_nats=(
+                tuple(score.total_nll_nats[i] for i in indices) if score.total_nll_nats else ()
+            ),
+            was_truncated=(
+                tuple(score.was_truncated[i] for i in indices) if score.was_truncated else ()
+            ),
+            row_bpb=tuple(score.row_bpb[i] for i in indices) if score.row_bpb else (),
+            tokenizer_fingerprint=score.tokenizer_fingerprint,
+        )
+
     return {
         name: compare(
-            HeldoutScore(original.metric, tuple(original.values[i] for i in indices)),
-            HeldoutScore(trained.metric, tuple(trained.values[i] for i in indices)),
+            _slice_score(original, indices),
+            _slice_score(trained, indices),
             alpha=alpha,
         )
         for name, indices in grouped.items()
@@ -1242,7 +1443,16 @@ def block(
     is supplied), attaches ``generation_sanity`` summarizing EOS termination rate,
     repetition loops, empty outputs, and garbage-token checks.
     """
-    before, after, unscored = paired(original, trained)
+    bpb_mode = uses_bpb_comparison(original, trained)
+    truncated_excluded: int | None = None
+    if bpb_mode:
+        before, after, unscored, truncated_excluded = paired_bpb(original, trained)
+        effective_metric = "bits_per_byte"
+        higher_is_better = False
+    else:
+        before, after, unscored = paired(original, trained)
+        effective_metric = original.metric
+        higher_is_better = original.higher_is_better
     scored = None if rows is None else outcomes(rows, original, trained)
     continuous_extra: dict[str, Any] = {}
     if not before:
@@ -1258,17 +1468,17 @@ def block(
         }
     else:
         better, worse, ties = sign_counts(
-            before, after, higher_is_better=original.higher_is_better
+            before, after, higher_is_better=higher_is_better
         )
         statistics = sign_test(better, worse, ties, alpha=alpha)
-        use_continuous = original.metric in ("nll", "margin") or (
+        use_continuous = bpb_mode or original.metric in ("nll", "margin", "bits_per_byte") or (
             original.is_continuous and not is_binary_outcomes(before, after)
         )
         if use_continuous:
             cont = continuous_paired_test(
                 before,
                 after,
-                higher_is_better=original.higher_is_better,
+                higher_is_better=higher_is_better,
                 alpha=alpha,
             )
             finite_after = [v for v in after if math.isfinite(v)]
@@ -1302,11 +1512,28 @@ def block(
         if rows is not None and len(rows) == original.n == trained.n
         else {}
     )
+    bpb_meta: dict[str, Any] = {}
+    if bpb_mode:
+        bpb_meta = {
+            "primary_metric": "bits_per_byte",
+            "truncated_rows_excluded_from_bpb": int(truncated_excluded or 0),
+            **(
+                {"base_tokenizer_fingerprint": original.tokenizer_fingerprint}
+                if original.tokenizer_fingerprint
+                else {}
+            ),
+            **(
+                {"trained_tokenizer_fingerprint": trained.tokenizer_fingerprint}
+                if trained.tokenizer_fingerprint
+                else {}
+            ),
+        }
     return {
-        "metric": original.metric,
+        "metric": effective_metric,
         **{key: statistics[key] for key in ("n", "better", "worse", "ties")},
         **{key: statistics[key] for key in ("p_value", "delta", "interval", "confidence")},
         **continuous_extra,
+        **bpb_meta,
         "unscored": unscored,
         "verdict": verdict,
         "examples": [dict(example) for example in shown],
