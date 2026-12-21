@@ -2,12 +2,12 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/actuator-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/actuator-logo-light.svg">
-    <img alt="Actuator" src="docs/assets/actuator-logo-light.svg" width="280" style="max-width: 100%;">
+    <img alt="Actuator" src="docs/assets/actuator-logo-light.svg" width="380" style="max-width: 100%;">
   </picture>
 </p>
 
 <h3 align="center">
-  Train, compress, verify, and ship any language or vision model on your own data and hardware — and know immediately whether it actually got better.
+  Post-train, evaluate, and export open-weight models on your own hardware.
 </h3>
 
 <p align="center">
@@ -21,35 +21,26 @@
 <p align="center">
   <a href="#install">Install</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#free-colab-notebooks">Colab</a> •
-  <a href="#what-actuator-can-do">Features</a> •
-  <a href="https://iluvatarlabs.com/actuator/docs/quickstart/">Documentation</a> •
-  <a href="docs/university/index.md">University</a>
+  <a href="#capabilities">Capabilities</a> •
+  <a href="#free-colab-notebooks">Notebooks</a> •
+  <a href="#documentation">Docs</a>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/studio-verdict-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/studio-verdict-light.png">
-    <img alt="Actuator Studio showing a paired Before/After Verdict on held-back demo examples" src="docs/assets/studio-verdict-light.png" width="900" style="max-width: 100%;">
+    <img alt="Actuator Studio showing a Before/After Verdict and side-by-side reply comparison" src="docs/assets/studio-verdict-light.png" width="900" style="max-width: 100%;">
   </picture>
   <br>
-  <sub><em>Actuator Studio (demo data): automatic Before/After Verdict, loop checks, and side-by-side comparison on every run.</em></sub>
+  <sub><em>Actuator Studio: Before/After Verdict and side-by-side reply comparison.</em></sub>
 </p>
-
----
-
-| World's fastest end-to-end | World's best trained & compressed models | Point-and-click simple, Lego-block modular |
-| --- | --- | --- |
-| Single-process training and evaluation with model-agnostic Triton kernels, FSDP2 scaling, native Apple Silicon MLX, and vLLM RL — fitting 7B–8B QLoRA on 8–16 GB GPUs and free Colab GPUs. | Proven defaults across SFT, DPO, GRPO, distillation, and full-stack quantization, backed by an honest paired **Before/After Verdict** on every run. | Run a 1-click recipe in the **Desktop App** or **Web UI**, or snap together modular blocks in the **CLI**, **YAML**, or **Python SDK**. |
-
----
 
 ## Install
 
-### Desktop App (Windows, macOS, Linux)
+### Desktop App
 
-Download **Actuator Desktop** from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest) — no terminal required. Drop in files or PDFs, click **Start Training**, read the Verdict, compare replies side by side, and export to Ollama, vLLM, MLX, or Hugging Face.
+Download **Actuator Desktop** from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest) to train, compare replies, and export without touching a terminal.
 
 | Platform | Installer |
 | --- | --- |
@@ -60,40 +51,38 @@ Download **Actuator Desktop** from [GitHub Releases](https://github.com/Iluvatar
 ### Python (`pip` or `uv`, Python 3.11+)
 
 ```bash
-# NVIDIA GPU (Linux / WSL2) — Apache-2.0 core + AGPL-3.0 Studio Web UI
+# NVIDIA GPU (Linux / WSL2): Apache-2.0 core + AGPL-3.0 Studio Web UI
 pip install "actuator-train[cuda,app]"
 
-# Apple Silicon Mac (native MLX training + evaluation)
+# Apple Silicon Mac (native MLX training and evaluation + Studio Web UI)
 pip install "actuator-train[mlx,app]"
 
-# Core CLI & Python SDK only (pure Apache-2.0, without Studio)
+# Core CLI and Python SDK only (Apache-2.0, without Studio)
 pip install "actuator-train[cuda]"   # or "actuator-train[mlx]"
 ```
 
-For older CUDA drivers or a source checkout, run `sh scripts/install.sh --source .` to auto-detect your hardware and PyTorch build. See the [Quickstart](docs/quickstart.md) for optional extras (`[rl]`, `[harness]`, `[documents]`, `[proxy]`, `[embed]`, `[science]`, `[merge]`) and [Cloud & Docker](docs/cloud.md) for container and remote GPU setups.
-
----
+For CUDA 12 drivers, ROCm, or a source checkout, run `sh scripts/install.sh --source .`. See the [Quickstart](docs/quickstart.md) for optional extras (`[rl]`, `[harness]`, `[documents]`, `[proxy]`, `[embed]`, `[science]`, `[merge]`) and [Cloud & Docker](docs/cloud.md) for container and remote GPU setups.
 
 ## Quick Start
 
-### 1. Visual Web UI or Desktop App
+### 1. Studio (Web UI or Desktop App)
 
 ```bash
 actuator ui
 ```
 
-Open **Actuator Studio** in your browser (or launch **Actuator Desktop**) to train from files or PDFs, compose visual pipelines, shrink models to a target VRAM budget, compare answers live, and export. See the [Desktop & Web UI Guide](docs/desktop.md).
+Opens **Actuator Studio** in your browser to drop in datasets or PDFs, build multi-step pipelines, compare before/after answers, and export. See the [Desktop & Web UI Guide](docs/desktop.md).
 
-### 2. One-Command CLI
+### 2. CLI
 
 ```bash
-# Train any Hugging Face model on your data (auto-fits hardware and computes a Verdict)
+# Train a Hugging Face model on your data (fits hardware automatically and computes a Verdict)
 actuator train my-data.jsonl --model Qwen/Qwen3-4B --out runs/my-data
 
-# Compare your trained model side-by-side against the original
+# Compare trained replies side by side against the base model
 actuator chat runs/my-data --compare
 
-# Export to Dynamic GGUF sized for an 8 GB VRAM budget (add --ollama my-model to register in Ollama)
+# Export to Dynamic GGUF for an 8 GB VRAM budget (add --ollama my-model to register in Ollama)
 actuator export runs/my-data --gguf --target-vram 8GB --imatrix --out my-model-gguf
 ```
 
@@ -112,24 +101,20 @@ print(run.chat("What is your refund policy?"))
 run.export(gguf="q4_k_m", out="my-model-gguf")
 ```
 
----
+## Capabilities
 
-## Free Colab Notebooks
-
-Try Actuator on a **free 15 GB Colab GPU** with zero local setup — browse all notebooks in [notebooks/](notebooks/README.md).
-
-| Notebook | Launch |
+| Area | What is supported |
 | --- | --- |
-| **Actuator Studio Web UI** on Free Colab | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/00-actuator-studio-colab.ipynb) |
-| **Qwen3-4B QLoRA SFT** + instant Verdict | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/01-qwen3-4b-sft-qlora.ipynb) |
-| **GRPO Math Reasoning** (1-GPU RL on GSM8K) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/07-grpo-reasoning-gsm8k.ipynb) |
-| **PDFs & Docs → Private Model → Ollama** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/09-own-documents-to-model.ipynb) |
+| **Training methods** | SFT (LoRA, QLoRA, full weights, packed-GGUF 3-tier streaming), Vision SFT, DPO, KTO, ORPO, SimPO, GRPO and Async RL, On-Policy Distillation, Embeddings and Rerankers, Compression, and Directional Surgery |
+| **Engines & hardware** | `actuator` (default CUDA/Triton/FSDP2), `mlx` (Apple Silicon), `trl`, and `unsloth`; single 8 to 24 GB consumer GPUs through multi-GPU FSDP2 nodes on Linux, macOS, and Windows (Desktop App or WSL2) |
+| **Models** | Hugging Face causal LM, vision-language, MoE, and hybrid linear-attention architectures (Llama, Qwen, Gemma, Mistral, DeepSeek, and more) |
+| **Evaluation & control** | Held-out paired Before/After Verdict, greedy EOS and loop checks, LLM judges, forgetting canaries, safety audits, and optional KL / A-GEM regularization |
+| **Export & serving** | Dynamic GGUF and Ollama, vLLM (`llm-compressor` FP8 / NVFP4 / W4A16), Apple Silicon MLX, merged Hugging Face weights, and LoRA adapters |
+| **Agents & tooling** | Local trace capture proxy, agent-harness co-optimization (Linux + Docker 28+), coding-agent instructions ([SKILL.md](SKILL.md)), and local allowlisted MCP server (`actuator serve --mcp`) |
 
----
+## Before/After Verdict
 
-## The Verdict: Know If Your Model Actually Improved
-
-Every run holds back an unseen slice of your data, scores the untouched and trained models row by row with paired statistics, checks greedy outputs for repetition loops and clean endings, and prints a plain-English Verdict:
+By default, every training run holds back an unseen slice of your data, scores the base and trained models row by row with paired statistics, and checks greedy generations for repetition loops and clean endings:
 
 ```text
 Result    On the 30 examples you held back, token-fit (NLL) improved on 30 and worsened on 0
@@ -142,51 +127,72 @@ Next      actuator chat runs/my-data
           actuator explain runs/my-data --plain   (how the run went, in plain words)
 ```
 
-Verdicts are advisory by default so you can always inspect and chat with your model; add `--strict-gate` in CI pipelines to fail on regressions, or opt into `--eval judge:<model>`, `--canary`, or `--no-eval`. See [Quickstart](docs/quickstart.md) for details.
+Verdicts are advisory by default so you can always inspect and chat with your checkpoint. Add `--strict-gate` in CI to fail on regressions, or configure `--eval judge:<model>`, `--canary`, or `--no-eval`.
 
----
-
-## What Actuator Can Do
+## Pipelines & Recipes
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/studio-pipeline-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/studio-pipeline-light.png">
-    <img alt="Actuator Studio Build a Pipeline visual block editor with live compatibility checks" src="docs/assets/studio-pipeline-light.png" width="900" style="max-width: 100%;">
+    <img alt="Actuator Studio visual pipeline builder with pre-run compatibility checks" src="docs/assets/studio-pipeline-light.png" width="900" style="max-width: 100%;">
   </picture>
   <br>
-  <sub><em>Build a Pipeline (demo data): snap modular blocks together or load a recipe with live pre-run compatibility and stage-order checks.</em></sub>
+  <sub><em>Actuator Studio: visual pipeline builder with pre-run compatibility checks.</em></sub>
 </p>
 
-- **Model-Agnostic Engines:** Works across Llama, Qwen, Gemma, Mistral, MoE, hybrid linear-attention, and Vision-Language architectures on `actuator` (default), `mlx`, `trl`, or `unsloth`. → [Recipes & Engines](docs/recipes.md)
-- **Every Post-Training Method:** SFT (LoRA, QLoRA, full weights, packed-GGUF streaming), Vision SFT, DPO / KTO / ORPO / SimPO, 1-GPU GRPO & multi-GPU Async RL, Evolution Strategies, On-Policy Distillation, and Embeddings & Rerankers. → [RL & Agents](docs/rl.md) · [Embeddings](docs/embed.md)
-- **Agent Harnesses & Trace Capture:** Optimize agent models, harnesses, or both in turns; capture local agent sessions with `actuator proxy`; build access-controlled knowledge stores with Company Brain. → [Agent Harnesses](docs/harness.md) · [Company Brain](docs/company-brain.md)
-- **Modular Compression & Export:** Dynamic GGUF/Ollama, vLLM `llm-compressor` (FP8/NVFP4), Apple Silicon MLX, QAT, pruning, long-context conversion, and post-quantization quality checks. → [Compression](docs/compress.md) · [Export & Transform](docs/export.md)
-- **Safety, Surgery & Control:** Refusal and topic surgery, circuit breakers, bidirectional activation steering, model diffing, and optional fused zero-VRAM-overhead KL forgetting control. → [Safety & Values](docs/university/safety-and-preference/index.md) · [Forgetting Study](docs/forgetting-study.md)
-- **89 Ready-to-Run YAML Recipes:** Preconfigured training, specialist, RL, compression, and agent-harness pipelines browseable with `actuator recipes list`. → [Recipe Catalog](recipes/catalog/README.md)
-- **Built for Coding Agents:** Load [SKILL.md](SKILL.md) into Claude Code, Codex, or Cursor, or enable the allowlisted local MCP server (`actuator serve --mcp`). → [Python SDK & API](docs/python-sdk.md)
+Every workflow in Actuator can run from a plain YAML recipe or be assembled from ordered pipeline blocks (`steps:` / `stages:`) with pre-run hardware and compatibility validation. Browse built-in recipes with `actuator recipes list`, preview any run with `actuator run <recipe> --dry-run`, or read the [Recipe Catalog](recipes/catalog/README.md).
 
-**Platform support:** Tested on Linux with NVIDIA GPUs and on Apple Silicon Macs (native MLX); Windows is supported via the Desktop App and WSL2. Containerized agent-harness tasks require Linux with Docker 28+.
+## Free Colab Notebooks
 
----
+Run Actuator on a free 15 GB Colab GPU with no local setup. See [notebooks/README.md](notebooks/README.md) for the full list.
+
+| Notebook | Launch |
+| --- | --- |
+| **Actuator Studio Web UI** on Colab | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/00-actuator-studio-colab.ipynb) |
+| **Qwen3-4B QLoRA SFT** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/01-qwen3-4b-sft-qlora.ipynb) |
+| **Llama-3.1-8B QLoRA SFT** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/02-llama3.1-8b-sft-qlora.ipynb) |
+| **Gemma 4 E2B Vision SFT** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/05-vision-sft-gemma4.ipynb) |
+| **GRPO Math Reasoning** (GSM8K) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/07-grpo-reasoning-gsm8k.ipynb) |
+| **PDFs and Docs to Ollama** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/09-own-documents-to-model.ipynb) |
+| **Qwen4-35B-A3B MoE in 8 GB VRAM** (Packed-GGUF) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/qwen4-35b-gguf-8gb-t4.ipynb) |
+| **DPO Preference Alignment** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/06-dpo-alignment.ipynb) |
 
 ## Documentation
 
-Browse the full docs at **[iluvatarlabs.com/actuator](https://iluvatarlabs.com/actuator/docs/quickstart/)** or jump directly to a guide:
+Full docs are hosted at [iluvatarlabs.com/actuator](https://iluvatarlabs.com/actuator/docs/quickstart/) or available directly in this repository:
 
 | Guide | Topic |
 | --- | --- |
 | [Quickstart](docs/quickstart.md) | Installation, data formats, first training run, and reading the Verdict |
 | [Desktop App & Web UI](docs/desktop.md) | Native app, Visual Pipeline Builder, Shrink a Model, remote GPU attach, and MCP |
-| [Recipes & YAML Catalog](docs/recipes.md) | 89 recipes, presets, pre-run compatibility checks, engines, FSDP2, and distillation |
-| [Reinforcement Learning & Agents](docs/rl.md) | GRPO, Async RL, built-in & OpenEnv / Verifiers / Harbor environments, and judges |
-| [Agent Harnesses](docs/harness.md) | Co-optimizing models and harnesses, trace capture proxy, and offline repair |
-| [Modular Compression & Export](docs/compress.md) | Dynamic GGUF, vLLM quantization, MLX, QAT, pruning, and [Export Guide](docs/export.md) |
-| [Actuator University](docs/university/index.md) | Hands-on tutorials across post-training, life sciences, safety, and compression |
-| [Cloud GPUs & Docker](docs/cloud.md) | Docker, RunPod, Modal, Hugging Face Jobs, Colab, and SSH GPU boxes |
-| [CLI & Reference Hub](docs/usage.md) | Complete CLI command index, [Python SDK](docs/python-sdk.md), and [Changelog](CHANGELOG.md) |
+| [Recipes & YAML Catalog](docs/recipes.md) | Recipe schema, presets, compatibility checks, engines, FSDP2, and distillation |
+| [Reinforcement Learning](docs/rl.md) | GRPO, Async RL, built-in / OpenEnv / Verifiers / Harbor environments, and judges |
+| [Agent Harnesses](docs/harness.md) | Co-optimizing models and harnesses, capture proxy, and offline trace repair |
+| [Compression & Export](docs/compress.md) | Dynamic GGUF, vLLM quantization, MLX, QAT, pruning, and [Export Guide](docs/export.md) |
+| [Embeddings & Company Brain](docs/embed.md) | Bi-encoder / cross-encoder training and [Company Brain](docs/company-brain.md) |
+| [Actuator University](docs/university/index.md) | Tutorials covering post-training, life sciences, safety, and compression |
+| [Cloud GPUs & Docker](docs/cloud.md) | Docker, RunPod, Modal, Hugging Face Jobs, Colab, and SSH GPU hosts |
+| [CLI & SDK Reference](docs/usage.md) | Command index, [Python SDK](docs/python-sdk.md), [Examples](examples/README.md), and [Changelog](CHANGELOG.md) |
 
----
+## Contributing
+
+Bug reports, feature requests, and pull requests are welcome. Open an issue at [github.com/IluvatarLabs/actuator/issues](https://github.com/IluvatarLabs/actuator/issues).
+
+## Acknowledgements
+
+Actuator builds on and integrates with open-source work from Hugging Face (`transformers`, `trl`, `peft`, `datasets`), `vLLM`, `llama.cpp`, Apple (`mlx`, `mlx-lm`), PyTorch, `bitsandbytes`, `mergekit`, and `llm-compressor`.
+
+## Citation
+
+```bibtex
+@software{actuator2026,
+  title  = {Actuator},
+  author = {{Iluvatar Labs}},
+  year   = {2026},
+  url    = {https://github.com/IluvatarLabs/actuator}
+}
+```
 
 ## License
 
@@ -195,4 +201,4 @@ Actuator ships as two open-source packages:
 - **`actuator-train`** (CLI, Python SDK, training engines, and recipes): [Apache-2.0](LICENSE)
 - **`actuator-studio`** (`actuator ui`, `actuator serve`, and the Desktop App): [AGPL-3.0-only](COPYING)
 
-See [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for details. Models you train with Actuator follow your base model's license and your own data.
+See [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for details. Models trained with Actuator follow their base model's license and your data's terms.

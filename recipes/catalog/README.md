@@ -1,8 +1,8 @@
-# Actuator Production Recipe Catalog
+# Actuator Recipe Catalog
 
-Ready-to-run YAML recipes (89 total across 10 categories: 67 training, decision/router specialist, preference, RL/ES, embeddings/rerankers, safety, science & distillation + 11 compression/quantization + 11 agent-harness pipelines) across **33M to 70B+** models, single consumer GPUs (including 8–16 GB packed-GGUF 3-tier streaming), multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Runnable YAML recipes covering 33M to 70B+ models across single consumer GPUs (including 8-16 GB packed-GGUF 3-tier streaming), multi-GPU FSDP2 clusters, agent-harness pipelines, and Apple Silicon Macs. Every file in this catalog runs directly with `actuator run`.
 
-Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
+Recipes inherit Actuator's standard training defaults (`r=16`, `alpha=16`, `dropout=0.0`, `weight_decay=0.01`, effective batch 8 for SFT; `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints, and a held-out **Before/After Verdict** wherever a dataset is provided. Run `actuator run RECIPE --dry-run` to preview GPU requirements and held-out split size before training.
 
 ## Browse & Fetch from the CLI
 
