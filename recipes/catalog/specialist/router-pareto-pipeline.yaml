@@ -1,0 +1,68 @@
+# ACL-Governed Cost-Quality Model Router Pipeline (acl_filter -> router -> bundle)
+# Multi-step modular `steps:` starter that filters incoming trace records to `org:public`,
+# trains a calibrated frozen-backbone cost-quality `router` head solving the upper-envelope
+# Pareto frontier within `max_quality_drop`, and packages the verified `router_bundle` into
+# a SHA-256 sealed delivery bundle.
+#
+# Replace `acl_filter.config.dataset` with your own per-(prompt, model) trace JSONL, then run:
+#   actuator run recipes/catalog/specialist/router-pareto-pipeline.yaml --dry-run
+#   actuator run recipes/catalog/specialist/router-pareto-pipeline.yaml
+
+run:
+  id: router-pareto-pipeline
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+acl_scope: org
+
+steps:
+  - id: filter_traces
+    kind: acl_filter
+    config:
+      dataset: example:specialist-router
+      target_acl_scope: org:public
+      mode: brightendata
+
+  - id: train_router
+    kind: router
+    inputs:
+      dataset:
+        from_step: filter_traces
+        artifact: acl_filtered_dataset
+    config:
+      dataset: "$acl_filter"
+      candidates:
+        - small-fast
+        - medium-balanced
+        - frontier-fallback
+      fallback: frontier-fallback
+      pricing:
+        small-fast: 0.0005
+        medium-balanced: 0.003
+        frontier-fallback: 0.015
+      max_quality_drop: 0.02
+      score_range:
+        - 0.0
+        - 1.0
+      layer: auto
+      max_seq_len: 4096
+      hidden_dim: 256
+      dropout: 0.15
+      select_fraction: 0.15
+      report_fraction: 0.15
+      batch_size: 64
+      lrs:
+        - 0.0003
+        - 0.001
+
+  - id: package_bundle
+    kind: bundle
+    inputs:
+      router_bundle:
+        from_step: train_router
+        artifact: router_bundle
+    config:
+      include_verifiers_manifest: true
+
+deliver: package_bundle
+report: runs/router-pareto-pipeline/

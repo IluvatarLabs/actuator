@@ -38,6 +38,7 @@ from typing import Any
 
 from actuator import errors
 from actuator.errors import ActuatorRefusal
+from actuator.io.atomic import atomic_write_json
 
 __all__ = [
     "ABLITERATION_LOCKED_REASON",
@@ -82,15 +83,19 @@ _TRUE = {"1", "ON", "YES", "TRUE"}  # huggingface_hub's ENV_VARS_TRUE_VALUES
 _IGNORED = {".DS_Store"}
 _LOCK = ".serve.lock"  # jobs.LOCK_NAME: a folder a server has kept jobs in
 
-_started: dict[str, dict[str, Any]] | None = None
-"""Per setting, as the server found it when it started (:func:`apply`): ``set_by``, ``missing``
-and ``applied`` (the saved value it started with)."""
+_started_by_path: dict[Path, dict[str, dict[str, Any]]] = {}
+"""Per resolved ``settings.json`` path, as the server found each setting when it started
+(:func:`apply`): ``set_by``, ``missing`` and ``applied`` (the saved value it started with)."""
 
 
 def path() -> Path:
     from actuator.server.cli import runtime_dir
 
     return runtime_dir().parent / "settings.json"
+
+
+def _state_key() -> Path:
+    return path().resolve(strict=False)
 
 
 def saved() -> dict[str, Any]:
@@ -121,7 +126,6 @@ def apply(root: str | None) -> None:
     """At the server's start, before anything reads them: each saved setting no variable (or
     ``--root``, given as ``root``) decides becomes its variable in this process's environment,
     which every job inherits; a saved folder that is not there is left out and noted."""
-    global _started
     chosen = saved()
     started: dict[str, dict[str, Any]] = {}
     for name in NAMES:
@@ -137,12 +141,11 @@ def apply(root: str | None) -> None:
             pass  # Read live without requiring a server restart.
         elif value is not None:
             if Path(value).is_dir():
-                variable = "HF_HUB_CACHE" if name == "models_folder" else "ACTUATOR_HOME"
-                os.environ[variable] = value
+                os.environ["HF_HUB_CACHE" if name == "models_folder" else "ACTUATOR_HOME"] = value
             else:
                 missing = True
         started[name] = {"set_by": set_by, "missing": missing, "applied": value}
-    _started = started
+    _started_by_path[_state_key()] = started
 
 
 def offline_now() -> bool:
@@ -207,12 +210,12 @@ def state(root: Path, *, flags: Mapping[str, str] | None = None) -> dict[str, An
     ``null`` for the default), ``set_by`` (the variable, or ``--root``, that decided it where the
     server was started, so the file is not read for it), ``missing`` (the saved folder was not
     there when the server started, so the default is in use) and ``pending`` (the saved choice
-    takes effect when the server starts again; always ``false`` for ``allow_abliteration`` and
+    takes effect when the server starts again; always ``false`` for ``allow_abliteration``,
     ``allow_vocab_trim``, and ``allow_mcp``, which take effect immediately). ``flags`` names a
     switch the server was started with that turns a setting on for as long as it runs
     (``{"allow_mcp": "--mcp"}``): that setting is on, and ``set_by`` is the flag."""
     chosen = saved()
-    started = _started or {
+    started = _started_by_path.get(_state_key()) or {
         name: {"set_by": _set_by(name), "missing": False, "applied": None} for name in NAMES
     }
     now: dict[str, Any] = {
@@ -224,7 +227,7 @@ def state(root: Path, *, flags: Mapping[str, str] | None = None) -> dict[str, An
         "allow_mcp": mcp_allowed(),
     }
     flagged = dict(flags or {})
-    shown: dict[str, Any] = {}
+    shown = {}
     for name in NAMES:
         mine = chosen.get(name)
         if name in ("allow_abliteration", "allow_vocab_trim", "allow_mcp"):
@@ -296,7 +299,9 @@ def save(
     are not Actuator's."""
     unknown = sorted(set(changes) - set(NAMES))
     if unknown:
-        raise ActuatorRefusal(f"{', '.join(unknown)}: not a setting; the settings are {', '.join(NAMES)}.")
+        raise ActuatorRefusal(
+            f"{', '.join(unknown)}: not a setting; the settings are {', '.join(NAMES)}."
+        )
     current = state(root, flags=flags)
     chosen = saved()
     for name, value in changes.items():
@@ -313,14 +318,5 @@ def save(
             chosen[name] = value
         else:
             chosen[name] = _folder(name, value)
-    where = path()
-    where.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(dir=where.parent, prefix=".settings-", suffix=".json")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
-            out.write(json.dumps(chosen, indent=2) + "\n")
-        os.replace(temporary, where)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
+    atomic_write_json(path(), chosen, indent=2)
     return state(root, flags=flags)

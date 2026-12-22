@@ -1,19 +1,4 @@
-"""Layered GPU kernel proposer: deterministic autotuner, PTX hook, and Fork-and-Flush synthesis.
-
-Three composable stages:
-1. **Deterministic on-device knob autotuner (<60s):** bounded search over
-   ``BLOCK_M``, ``BLOCK_N``, ``BLOCK_K``, ``num_warps``, ``num_stages``, and
-   ``prefetch_depth`` cached deterministically by
-   ``(model_sha, gpu_arch, driver_ver, op_family, shape_sig)``.
-2. **Optional ``emmy-ml`` PTX compiler hook + Merkle-hash AST dedup:** skips
-   cleanly when ``emmy-ml`` is not installed; deduplicates structurally
-   identical Triton/CUDA candidates via bottom-up AST/token Merkle hashing
-   before burning GPU seconds.
-3. **Fork-and-Flush LLM/agent synthesis:** generates candidates from fresh
-   context forks seeded exclusively with the op specification and a live
-   run-local evidence board (no static pre-authored playbooks), streaming
-   structured JSONL trajectories ``(prompt, passing_kernel, failing_kernel,
-   error_class, speedup)`` ready for ``actuator forge``.
+"""Layered GPU kernel proposer: deterministic autotuner, PTX feedback hook, and Fork-and-Flush synthesis.
 
 Pure stdlib at import time; zero top-level ``torch`` imports.
 """
@@ -28,11 +13,16 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from actuator.kernels._templates import (
+    build_proposal_generator,
+    mutate_kernel_source,
+    propose_builtin_variants,
+)
 from actuator.kernels.verifier import KnobSpec, VerificationReceipt, validate_knobs
 
 __all__ = [
@@ -47,7 +37,10 @@ __all__ = [
     "ForgeTrajectoryRecord",
     "RunLocalBoard",
     "SynthesisReport",
+    "build_proposal_generator",
     "merkle_ast_hash",
+    "mutate_kernel_source",
+    "propose_builtin_variants",
 ]
 
 DEFAULT_KNOB_SPECS: dict[str, KnobSpec] = {
@@ -61,44 +54,40 @@ DEFAULT_KNOB_SPECS: dict[str, KnobSpec] = {
 
 
 def _strip_comments_and_whitespace(source: str) -> list[str]:
-    no_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)
-    no_line = re.sub(r"//[^\n]*|#[^\n]*", " ", no_block)
-    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\.[0-9]+)?|[^\sA-Za-z0-9_]", no_line)
+    cleaned = re.sub(r"//[^\n]*|#[^\n]*", " ", re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL))
+    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\.[0-9]+)?|[^\sA-Za-z0-9_]", cleaned)
 
 
 def _merkle_node_hash(node: ast.AST) -> str:
-    """Compute a structural Merkle SHA-256 hash for a Python AST subtree.
-
-    Ignores comments, formatting, line numbers, and standalone string docstrings
-    while preserving exact control flow, operators, constants, and structure.
-    """
     if isinstance(node, ast.Constant):
-        payload = f"CONST:{type(node.value).__name__}:{node.value!r}"
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-    parts: list[str] = [type(node).__name__]
-    for field_name, value in ast.iter_fields(node):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
-            if field_name == "body" and isinstance(value, list) and value:
-                first = value[0]
-                if (
-                    isinstance(first, ast.Expr)
-                    and isinstance(first.value, ast.Constant)
-                    and isinstance(first.value.value, str)
-                ):
-                    value = value[1:]
-        if isinstance(value, ast.AST):
-            parts.append(f"{field_name}={_merkle_node_hash(value)}")
-        elif isinstance(value, list):
-            child_hashes = [
-                _merkle_node_hash(item) if isinstance(item, ast.AST) else repr(item)
-                for item in value
-            ]
-            parts.append(f"{field_name}=[{','.join(child_hashes)}]")
+        return hashlib.sha256(
+            f"CONST:{type(node.value).__name__}:{node.value!r}".encode()
+        ).hexdigest()
+    parts = [type(node).__name__]
+    for fn, val in ast.iter_fields(node):
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module))
+            and fn == "body"
+            and isinstance(val, list)
+            and val
+            and isinstance(val[0], ast.Expr)
+            and isinstance(val[0].value, ast.Constant)
+            and isinstance(val[0].value.value, str)
+        ):
+            val = val[1:]
+        if isinstance(val, ast.AST):
+            parts.append(f"{fn}={_merkle_node_hash(val)}")
+        elif isinstance(val, list):
+            parts.append(
+                (
+                    f"{fn}=["
+                    f"{','.join(_merkle_node_hash(x) if isinstance(x, ast.AST) else repr(x) for x in val)}"
+                    "]"
+                )
+            )
         else:
-            parts.append(f"{field_name}={value!r}")
-
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+            parts.append(f"{fn}={val!r}")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
 def merkle_ast_hash(source: str) -> str:
@@ -107,23 +96,21 @@ def merkle_ast_hash(source: str) -> str:
     if not text:
         return hashlib.sha256(b"").hexdigest()
     try:
-        tree = ast.parse(text)
+        return _merkle_node_hash(ast.parse(text))
     except SyntaxError:
-        tokens = _strip_comments_and_whitespace(text)
-        # Pairwise Merkle folding over normalized non-Python tokens (CUDA C++ / PTX).
-        leaves = [hashlib.sha256(tok.encode("utf-8")).hexdigest() for tok in tokens]
+        leaves = [
+            hashlib.sha256(tok.encode()).hexdigest() for tok in _strip_comments_and_whitespace(text)
+        ]
         if not leaves:
             return hashlib.sha256(b"").hexdigest()
-        level = leaves
-        while len(level) > 1:
-            nxt: list[str] = []
-            for idx in range(0, len(level), 2):
-                left = level[idx]
-                right = level[idx + 1] if idx + 1 < len(level) else left
-                nxt.append(hashlib.sha256(f"{left}:{right}".encode("utf-8")).hexdigest())
-            level = nxt
-        return level[0]
-    return _merkle_node_hash(tree)
+        while len(leaves) > 1:
+            leaves = [
+                hashlib.sha256(
+                    f"{leaves[i]}:{leaves[i + 1] if i + 1 < len(leaves) else leaves[i]}".encode()
+                ).hexdigest()
+                for i in range(0, len(leaves), 2)
+            ]
+        return leaves[0]
 
 
 @dataclass(frozen=True)
@@ -137,28 +124,12 @@ class AutotuneCacheKey:
     shape_sig: str = "default"
 
     def digest(self) -> str:
-        payload = json.dumps(
-            {
-                "model_sha": self.model_sha,
-                "gpu_arch": self.gpu_arch,
-                "driver_ver": self.driver_ver,
-                "op_family": self.op_family,
-                "shape_sig": self.shape_sig,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return hashlib.sha256(
+            json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
 
     def as_dict(self) -> dict[str, str]:
-        return {
-            "model_sha": self.model_sha,
-            "gpu_arch": self.gpu_arch,
-            "driver_ver": self.driver_ver,
-            "op_family": self.op_family,
-            "shape_sig": self.shape_sig,
-            "digest": self.digest(),
-        }
+        return {**asdict(self), "digest": self.digest()}
 
 
 @dataclass(frozen=True)
@@ -202,9 +173,11 @@ class DeterministicKnobAutotuner:
         self.max_seconds = float(max_seconds)
 
     def _cache_path(self, key: AutotuneCacheKey) -> Path | None:
-        if self.cache_dir is None:
-            return None
-        return self.cache_dir / f"autotune_{key.digest()[:24]}.json"
+        return (
+            None
+            if self.cache_dir is None
+            else self.cache_dir / f"autotune_{key.digest()[:24]}.json"
+        )
 
     def load_cached(self, key: AutotuneCacheKey) -> dict[str, Any] | None:
         path = self._cache_path(key)
@@ -214,39 +187,41 @@ class DeterministicKnobAutotuner:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        if not isinstance(doc, dict):
-            return None
-        if (doc.get("cache_key") or {}).get("digest") != key.digest():
-            return None
-        return doc
+        return (
+            doc
+            if isinstance(doc, dict) and (doc.get("cache_key") or {}).get("digest") == key.digest()
+            else None
+        )
 
-    def save_cached(self, key: AutotuneCacheKey, best_knobs: Mapping[str, Any], best_us: float) -> None:
+    def save_cached(
+        self, key: AutotuneCacheKey, best_knobs: Mapping[str, Any], best_us: float
+    ) -> None:
         path = self._cache_path(key)
         if path is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "cache_key": key.as_dict(),
-            "best_knobs": dict(best_knobs),
-            "best_latency_us": float(best_us),
-            "saved_at": datetime.now(UTC).isoformat(),
-        }
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        path.write_text(
+            json.dumps(
+                {
+                    "cache_key": key.as_dict(),
+                    "best_knobs": dict(best_knobs),
+                    "best_latency_us": float(best_us),
+                    "saved_at": datetime.now(UTC).isoformat(),
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
 
     def expand_grid(
-        self,
-        search_space: Mapping[str, Sequence[Any]],
-        *,
-        max_configs: int = 64,
+        self, search_space: Mapping[str, Sequence[Any]], *, max_configs: int = 64
     ) -> list[dict[str, Any]]:
-        """Deterministically expand a knob grid and validate every config against ``knob_specs``."""
         keys = sorted(search_space.keys())
-        value_lists = [list(search_space[k]) for k in keys]
         configs: list[dict[str, Any]] = []
-        for combo in itertools.product(*value_lists):
+        for combo in itertools.product(*(list(search_space[k]) for k in keys)):
             cfg = dict(zip(keys, combo, strict=True))
-            ok, _errs = validate_knobs(cfg, self.knob_specs)
-            if ok:
+            if validate_knobs(cfg, self.knob_specs)[0]:
                 configs.append(cfg)
             if len(configs) >= max_configs:
                 break
@@ -261,61 +236,53 @@ class DeterministicKnobAutotuner:
         max_configs: int = 64,
         use_cache: bool = True,
     ) -> AutotuneResult:
-        """Run bounded deterministic knob search, caching verified winners."""
         if use_cache:
             cached = self.load_cached(cache_key)
-            if cached is not None and isinstance(cached.get("best_knobs"), dict):
+            if cached and (isinstance(cached.get("best_knobs"), dict)):
                 return AutotuneResult(
-                    cache_key=cache_key,
-                    best_knobs=dict(cached["best_knobs"]),
-                    best_latency_us=float(cached["best_latency_us"]),
-                    cache_hit=True,
-                    trials_evaluated=0,
-                    trials_passed=1,
-                    elapsed_s=0.0,
-                    budget_exhausted=False,
+                    cache_key,
+                    dict(cached["best_knobs"]),
+                    float(cached["best_latency_us"]),
+                    True,
+                    0,
+                    1,
+                    0.0,
+                    False,
                 )
-
-        t_start = time.monotonic()
-        configs = self.expand_grid(search_space, max_configs=max_configs)
+        t0 = time.monotonic()
         best_knobs: dict[str, Any] | None = None
         best_us: float | None = None
-        evaluated = 0
-        passed = 0
-        budget_exhausted = False
-
-        for cfg in configs:
-            if (time.monotonic() - t_start) >= self.max_seconds:
-                budget_exhausted = True
+        evaluated = passed = 0
+        exhausted = False
+        for cfg in self.expand_grid(search_space, max_configs=max_configs):
+            if (time.monotonic() - t0) >= self.max_seconds:
+                exhausted = True
                 break
             evaluated += 1
-            receipt = evaluate_fn(cfg)
+            rec = evaluate_fn(cfg)
             if (
-                receipt.correct
-                and receipt.status == "PASS"
-                and receipt.timing is not None
-                and receipt.timing.valid
-                and receipt.timing.candidate_us is not None
+                rec.correct
+                and rec.status == "PASS"
+                and rec.timing
+                and rec.timing.valid
+                and rec.timing.candidate_us is not None
             ):
                 passed += 1
-                cand_us = float(receipt.timing.candidate_us)
-                if best_us is None or cand_us < best_us:
-                    best_us = cand_us
+                cu = float(rec.timing.candidate_us)
+                if best_us is None or cu < best_us:
+                    best_us = cu
                     best_knobs = dict(cfg)
-
-        elapsed = time.monotonic() - t_start
         if best_knobs is not None and best_us is not None and use_cache:
             self.save_cached(cache_key, best_knobs, best_us)
-
         return AutotuneResult(
-            cache_key=cache_key,
-            best_knobs=best_knobs,
-            best_latency_us=best_us,
-            cache_hit=False,
-            trials_evaluated=evaluated,
-            trials_passed=passed,
-            elapsed_s=elapsed,
-            budget_exhausted=budget_exhausted,
+            cache_key,
+            best_knobs,
+            best_us,
+            False,
+            evaluated,
+            passed,
+            time.monotonic() - t0,
+            exhausted,
         )
 
 
@@ -329,20 +296,27 @@ class EmmyCompileResult:
     merkle_hash: str
     ptx_source: str = ""
     notes: str = ""
+    compiled_ok: bool = True
+    error_message: str = ""
+    ptx_metrics: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "available": self.available,
-            "skipped": self.skipped,
-            "deduplicated": self.deduplicated,
-            "merkle_hash": self.merkle_hash,
-            "has_ptx": bool(self.ptx_source),
-            "notes": self.notes,
-        }
+        d = asdict(self)
+        d["has_ptx"] = bool(d.pop("ptx_source"))
+        return d
+
+
+def _summarize_ptx_metrics(ptx: str) -> dict[str, Any]:
+    lines = ptx.splitlines()
+    return {
+        "ptx_lines": len(lines),
+        "reg_decls": sum(1 for ln in lines if ln.lstrip().startswith(".reg ")),
+        "local_spills": sum(1 for ln in lines if ".local" in ln),
+    }
 
 
 class EmmyPtxHook:
-    """Optional ``emmy-ml`` PTX compiler hook with Merkle structural dedup."""
+    """Optional ``emmy-ml`` PTX compiler hook with Merkle structural dedup and error feedback."""
 
     def __init__(self) -> None:
         self._seen_hashes: set[str] = set()
@@ -354,52 +328,48 @@ class EmmyPtxHook:
             or importlib.util.find_spec("emmy") is not None
         )
 
-    def compile_or_skip(
-        self,
-        source: str,
-        *,
-        target_sm: str = "sm_90",
-    ) -> EmmyCompileResult:
-        """Deduplicate by Merkle AST hash and invoke ``emmy-ml`` only when installed."""
+    def compile_or_skip(self, source: str, *, target_sm: str = "sm_90") -> EmmyCompileResult:
         digest = merkle_ast_hash(source)
         if digest in self._seen_hashes:
             return EmmyCompileResult(
-                available=self.is_available(),
-                skipped=True,
-                deduplicated=True,
-                merkle_hash=digest,
-                notes="skipped duplicate candidate matching prior Merkle AST hash",
+                self.is_available(), True, True, digest, notes="skipped duplicate Merkle AST hash"
             )
         self._seen_hashes.add(digest)
-
         if not self.is_available():
             return EmmyCompileResult(
-                available=False,
-                skipped=True,
-                deduplicated=False,
-                merkle_hash=digest,
-                notes="emmy-ml not installed; skipped optional PTX lowering cleanly",
+                False, True, False, digest, notes="emmy-ml not installed; skipped PTX lowering"
             )
-
         mod_name = "emmy_ml" if importlib.util.find_spec("emmy_ml") is not None else "emmy"
-        mod = __import__(mod_name)
-        compile_fn = getattr(mod, "compile_ptx", None)
+        compile_fn = getattr(__import__(mod_name), "compile_ptx", None)
         if not callable(compile_fn):
             return EmmyCompileResult(
-                available=True,
-                skipped=True,
-                deduplicated=False,
-                merkle_hash=digest,
-                notes=f"{mod_name} does not expose compile_ptx; skipped",
+                True, True, False, digest, notes=f"{mod_name} does not expose compile_ptx; skipped"
             )
-        ptx = str(compile_fn(source, target=target_sm))
+        try:
+            ptx = str(compile_fn(source, target=target_sm))
+        except Exception as exc:
+            return EmmyCompileResult(
+                True,
+                False,
+                False,
+                digest,
+                compiled_ok=False,
+                error_message=f"{type(exc).__name__}: {exc}",
+                notes=f"{mod_name}.compile_ptx failed ({target_sm})",
+            )
+        metrics = _summarize_ptx_metrics(ptx)
         return EmmyCompileResult(
-            available=True,
-            skipped=False,
-            deduplicated=False,
-            merkle_hash=digest,
+            True,
+            False,
+            False,
+            digest,
             ptx_source=ptx,
-            notes=f"compiled via {mod_name}.compile_ptx ({target_sm})",
+            compiled_ok=True,
+            ptx_metrics=metrics,
+            notes=(
+                f"compiled ({target_sm}); regs={metrics['reg_decls']} spills="
+                f"{metrics['local_spills']}"
+            ),
         )
 
 
@@ -418,26 +388,11 @@ class BoardEntry:
     created_at: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "fork_id": self.fork_id,
-            "op_family": self.op_family,
-            "merkle_hash": self.merkle_hash,
-            "status": self.status,
-            "error_class": self.error_class,
-            "speedup": self.speedup,
-            "candidate_us": self.candidate_us,
-            "summary": self.summary,
-            "created_at": self.created_at,
-        }
+        return asdict(self)
 
 
 class RunLocalBoard:
-    """Live run-local message board holding only measured evidence from this run.
-
-    Intentionally stores NO static pre-authored playbooks or handwritten hints;
-    every fresh synthesis fork reads only verified runtime telemetry, failure
-    classes, and current frontier timings recorded during this run.
-    """
+    """Live run-local message board holding only measured evidence from this run."""
 
     def __init__(self, board_path: str | Path | None = None) -> None:
         self.board_path = Path(board_path).expanduser() if board_path is not None else None
@@ -445,15 +400,15 @@ class RunLocalBoard:
 
     def post(self, entry: BoardEntry) -> None:
         stamped = BoardEntry(
-            fork_id=entry.fork_id,
-            op_family=entry.op_family,
-            merkle_hash=entry.merkle_hash,
-            status=entry.status,
-            error_class=entry.error_class,
-            speedup=entry.speedup,
-            candidate_us=entry.candidate_us,
-            summary=entry.summary,
-            created_at=entry.created_at or datetime.now(UTC).isoformat(),
+            entry.fork_id,
+            entry.op_family,
+            entry.merkle_hash,
+            entry.status,
+            entry.error_class,
+            entry.speedup,
+            entry.candidate_us,
+            entry.summary,
+            entry.created_at or datetime.now(UTC).isoformat(),
         )
         self.entries.append(stamped)
         if self.board_path is not None:
@@ -462,23 +417,27 @@ class RunLocalBoard:
                 fh.write(json.dumps(stamped.as_dict(), separators=(",", ":")) + "\n")
 
     def render_frontier(self, *, max_entries: int = 8) -> str:
-        """Render concise measured frontier + recent failures for a fresh fork context."""
         if not self.entries:
             return "Run-local board: no measured candidates yet."
-        passing = [e for e in self.entries if e.status == "PASS" and e.speedup is not None]
-        passing.sort(key=lambda e: -(e.speedup or 0.0))
-        lines: list[str] = ["Run-local measured evidence board:"]
+        passing = sorted(
+            (e for e in self.entries if e.status == "PASS" and e.speedup is not None),
+            key=lambda e: -(e.speedup or 0.0),
+        )
+        lines = ["Run-local measured evidence board:"]
         if passing:
-            best = passing[0]
+            b = passing[0]
             lines.append(
-                f"- Best verified kernel: fork={best.fork_id} speedup={best.speedup:.3f}x "
-                f"latency_us={best.candidate_us} hash={best.merkle_hash[:12]}"
+                (
+                    f"- Best verified kernel: fork={b.fork_id} speedup={b.speedup:.3f}x "
+                    f"latency_us={b.candidate_us} hash={b.merkle_hash[:12]}"
+                )
             )
-        recent = self.entries[-max_entries:]
-        for item in recent:
+        for item in self.entries[-max_entries:]:
             lines.append(
-                f"- [{item.status}] fork={item.fork_id} err={item.error_class or 'none'} "
-                f"speedup={item.speedup} note={item.summary}"
+                (
+                    f"- [{item.status}] fork={item.fork_id} err={item.error_class or 'none'} "
+                    f"speedup={item.speedup} note={item.summary}"
+                )
             )
         return "\n".join(lines)
 
@@ -502,21 +461,7 @@ class ForgeTrajectoryRecord:
     merkle_hash: str
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "run_id": self.run_id,
-            "op_family": self.op_family,
-            "task_id": self.task_id,
-            "prompt": self.prompt,
-            "passing_kernel": self.passing_kernel,
-            "failing_kernel": self.failing_kernel,
-            "error_class": self.error_class,
-            "speedup": self.speedup,
-            "candidate_us": self.candidate_us,
-            "baseline_us": self.baseline_us,
-            "isolation_mode": self.isolation_mode,
-            "verified": self.verified,
-            "merkle_hash": self.merkle_hash,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -555,13 +500,7 @@ class SynthesisReport:
 
 
 class ForkAndFlushProposer:
-    """Fork-and-Flush kernel synthesizer with live run-local board and Forge streaming.
-
-    Each fork receives a clean, flushed prompt constructed strictly from the
-    target op specification plus the current run-local board summary (zero
-    accumulated conversation drift and zero static playbooks). Every verified
-    attempt is posted to the board and appended to ``forge_trajectories.jsonl``.
-    """
+    """Fork-and-Flush kernel synthesizer with PTX feedback pruning, live board, and Forge streaming."""
 
     def __init__(
         self,
@@ -579,15 +518,9 @@ class ForkAndFlushProposer:
         self._seen_hashes: set[str] = set()
 
     def build_fork_prompt(self, *, op_family: str, op_spec: str, fork_index: int) -> str:
-        """Build a flushed fork prompt from the op spec and live run-local evidence."""
-        frontier = self.board.render_frontier()
         return (
-            f"Target op family: {op_family}\n"
-            f"Fork index: {fork_index}\n"
-            f"Specification:\n{op_spec.strip()}\n\n"
-            f"{frontier}\n\n"
-            f"Write a standalone optimized GPU kernel defining `run_kernel` that passes "
-            f"strict parent-graded parity and minimizes HBM traffic."
+            f"Target op family: {op_family}\nFork index: {fork_index}\nSpecification:\n{op_spec.strip()}\n\n"
+            f"{self.board.render_frontier()}\n\nWrite a standalone optimized GPU kernel defining `run_kernel`."
         )
 
     def _append_trajectory(self, record: ForgeTrajectoryRecord) -> None:
@@ -604,141 +537,179 @@ class ForkAndFlushProposer:
         verify_fn: Callable[[str], VerificationReceipt],
         num_forks: int = 4,
     ) -> SynthesisReport:
-        """Execute ``num_forks`` flushed synthesis forks and stream Forge trajectories."""
-        best_source: str | None = None
-        best_speedup: float | None = None
-        best_us: float | None = None
+        best_source = last_fail = None
+        best_speedup = best_us = None
         best_receipt: VerificationReceipt | None = None
-        last_failing_source: str | None = None
+        unique = dups = passing = 0
+        trajs: list[ForgeTrajectoryRecord] = []
 
-        unique_count = 0
-        dup_count = 0
-        passing_count = 0
-        trajectories: list[ForgeTrajectoryRecord] = []
-
-        for fork_idx in range(max(1, int(num_forks))):
-            fork_id = f"fork-{fork_idx:03d}"
-            prompt = self.build_fork_prompt(
-                op_family=op_family,
-                op_spec=op_spec,
-                fork_index=fork_idx,
-            )
-            candidate_source = str(generator_fn(prompt, fork_idx) or "")
-            m_hash = merkle_ast_hash(candidate_source)
-            if not candidate_source.strip() or m_hash in self._seen_hashes:
-                dup_count += 1
+        for idx in range(max(1, int(num_forks))):
+            fid = f"fork-{idx:03d}"
+            prompt = self.build_fork_prompt(op_family=op_family, op_spec=op_spec, fork_index=idx)
+            src = str(generator_fn(prompt, idx) or "")
+            mh = merkle_ast_hash(src)
+            if not src.strip() or mh in self._seen_hashes:
+                dups += 1
                 self.board.post(
                     BoardEntry(
-                        fork_id=fork_id,
-                        op_family=op_family,
-                        merkle_hash=m_hash,
-                        status="DUPLICATE",
-                        error_class="duplicate_candidate",
-                        speedup=None,
-                        candidate_us=None,
-                        summary="deduplicated via Merkle AST hash before verification",
+                        fid,
+                        op_family,
+                        mh,
+                        "DUPLICATE",
+                        "duplicate_candidate",
+                        None,
+                        None,
+                        "deduplicated via Merkle AST hash",
                     )
                 )
                 continue
+            self._seen_hashes.add(mh)
+            unique += 1
 
-            self._seen_hashes.add(m_hash)
-            unique_count += 1
-
-            # Optional stage-2 PTX lowering check (clean no-op when emmy-ml is absent).
-            _ptx_res = self.emmy_hook.compile_or_skip(candidate_source)
-
-            receipt = verify_fn(candidate_source)
-            timing = receipt.timing
-            speedup = timing.speedup if (timing and timing.valid) else None
-            cand_us = timing.candidate_us if (timing and timing.valid) else None
-            base_us = timing.baseline_us if timing else None
-
-            if receipt.correct and receipt.status == "PASS" and timing and timing.valid:
-                passing_count += 1
+            ptx_res = self.emmy_hook.compile_or_skip(src)
+            if ptx_res.deduplicated:
+                dups += 1
                 self.board.post(
                     BoardEntry(
-                        fork_id=fork_id,
-                        op_family=op_family,
-                        merkle_hash=m_hash,
-                        status="PASS",
-                        error_class="",
-                        speedup=speedup,
-                        candidate_us=cand_us,
-                        summary=f"verified ({receipt.isolation_mode}); speedup={speedup}",
+                        fid,
+                        op_family,
+                        mh,
+                        "DUPLICATE",
+                        "duplicate_candidate",
+                        None,
+                        None,
+                        "deduplicated by EmmyPtxHook",
+                    )
+                )
+                continue
+            if not ptx_res.skipped and not ptx_res.compiled_ok:
+                last_fail = src
+                self.board.post(
+                    BoardEntry(
+                        fid,
+                        op_family,
+                        mh,
+                        "PTX_FAIL",
+                        "ptx_compile_error",
+                        None,
+                        None,
+                        f"pruned by EmmyPtxHook: {(ptx_res.error_message or ptx_res.notes)[:180]}",
+                    )
+                )
+                rec = ForgeTrajectoryRecord(
+                    self.run_id,
+                    op_family,
+                    task_id,
+                    prompt,
+                    best_source,
+                    src,
+                    "ptx_compile_error",
+                    None,
+                    None,
+                    None,
+                    "emmy_ptx",
+                    False,
+                    mh,
+                )
+                trajs.append(rec)
+                self._append_trajectory(rec)
+                continue
+
+            ptx_note = f"; {ptx_res.notes}" if (not ptx_res.skipped and ptx_res.ptx_metrics) else ""
+            receipt = verify_fn(src)
+            tm = receipt.timing
+            sp = tm.speedup if (tm and tm.valid) else None
+            cu = tm.candidate_us if (tm and tm.valid) else None
+            bu = tm.baseline_us if tm else None
+            if receipt.correct and receipt.status == "PASS" and tm and tm.valid:
+                passing += 1
+                self.board.post(
+                    BoardEntry(
+                        fid,
+                        op_family,
+                        mh,
+                        "PASS",
+                        "",
+                        sp,
+                        cu,
+                        f"verified ({receipt.isolation_mode}); speedup={sp}{ptx_note}",
                     )
                 )
                 is_better = (
-                    best_us is None
-                    or (cand_us is not None and cand_us < best_us)
-                    or (speedup is not None and (best_speedup is None or speedup > best_speedup))
+                    best_receipt is None
+                    or (sp is not None and (best_speedup is None or sp > best_speedup))
+                    or (
+                        sp is None
+                        and best_speedup is None
+                        and cu is not None
+                        and (best_us is None or cu < best_us)
+                    )
                 )
                 if is_better:
-                    best_source = candidate_source
-                    best_speedup = speedup
-                    best_us = cand_us
+                    best_source = src
+                    best_speedup = sp
+                    best_us = cu
                     best_receipt = receipt
-
                 rec = ForgeTrajectoryRecord(
-                    run_id=self.run_id,
-                    op_family=op_family,
-                    task_id=task_id,
-                    prompt=prompt,
-                    passing_kernel=candidate_source,
-                    failing_kernel=last_failing_source,
-                    error_class="",
-                    speedup=speedup,
-                    candidate_us=cand_us,
-                    baseline_us=base_us,
-                    isolation_mode=receipt.isolation_mode,
-                    verified=True,
-                    merkle_hash=m_hash,
+                    self.run_id,
+                    op_family,
+                    task_id,
+                    prompt,
+                    src,
+                    last_fail,
+                    "",
+                    sp,
+                    cu,
+                    bu,
+                    receipt.isolation_mode,
+                    True,
+                    mh,
                 )
             else:
-                last_failing_source = candidate_source
-                err_cls = receipt.error_class or (timing.reason if timing else "verification_failed")
+                last_fail = src
+                ec = receipt.error_class or (tm.reason if tm else "verification_failed")
                 self.board.post(
                     BoardEntry(
-                        fork_id=fork_id,
-                        op_family=op_family,
-                        merkle_hash=m_hash,
-                        status=receipt.status,
-                        error_class=err_cls,
-                        speedup=None,
-                        candidate_us=None,
-                        summary=receipt.error_message[:200],
+                        fid,
+                        op_family,
+                        mh,
+                        receipt.status,
+                        ec,
+                        None,
+                        None,
+                        f"{receipt.error_message[:180]}{ptx_note}",
                     )
                 )
                 rec = ForgeTrajectoryRecord(
-                    run_id=self.run_id,
-                    op_family=op_family,
-                    task_id=task_id,
-                    prompt=prompt,
-                    passing_kernel=best_source,
-                    failing_kernel=candidate_source,
-                    error_class=err_cls,
-                    speedup=None,
-                    candidate_us=None,
-                    baseline_us=base_us,
-                    isolation_mode=receipt.isolation_mode,
-                    verified=False,
-                    merkle_hash=m_hash,
+                    self.run_id,
+                    op_family,
+                    task_id,
+                    prompt,
+                    best_source,
+                    src,
+                    ec,
+                    None,
+                    None,
+                    bu,
+                    receipt.isolation_mode,
+                    False,
+                    mh,
                 )
-
-            trajectories.append(rec)
+            trajs.append(rec)
             self._append_trajectory(rec)
 
         return SynthesisReport(
-            run_id=self.run_id,
-            op_family=op_family,
-            forks_run=max(1, int(num_forks)),
-            unique_candidates=unique_count,
-            duplicates_skipped=dup_count,
-            passing_candidates=passing_count,
-            best_source=best_source,
-            best_speedup=best_speedup,
-            best_latency_us=best_us,
-            best_receipt=best_receipt,
-            board_path=str(self.board.board_path) if self.board.board_path else None,
-            trajectories_path=str(self.trajectories_path),
-            trajectories=trajectories,
+            self.run_id,
+            op_family,
+            max(1, int(num_forks)),
+            unique,
+            dups,
+            passing,
+            best_source,
+            best_speedup,
+            best_us,
+            best_receipt,
+            str(self.board.board_path) if self.board.board_path else None,
+            str(self.trajectories_path),
+            trajs,
         )

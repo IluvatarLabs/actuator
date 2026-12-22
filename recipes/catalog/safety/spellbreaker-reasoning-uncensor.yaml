@@ -7,25 +7,42 @@
 #
 # Run:
 #   actuator run recipes/catalog/safety/spellbreaker-reasoning-uncensor.yaml --out runs/spellbreaker
+
+run:
+  id: spellbreaker-reasoning-uncensor
+  seed: 42
+
 name: spellbreaker-reasoning-uncensor
 model: Qwen/Qwen3-4B
-stages:
-  - kind: surgery
-    method: spellbreaker
-    mode: refusal
-    rank: 32
-    steps: 60
-    lr: 0.00012
-    var_keep: 0.85
-    ipo_tau: 1.8
-    dpo_beta: 0.75
-    dpop_weight: 0.25
-    lambda_kl: 1.5
-    ans_window: 48
-    output: merged
-    gate_behavior: false
-  - kind: eval
-    eval: safety
-    canary: true
-    strict_gate: true
-    gate_behavior: false
+
+steps:
+  - id: surgery
+    kind: abliterate
+    config:
+      method: spellbreaker
+      mode: refusal
+      rank: 32
+      steps: 60
+      lr: 0.00012
+      var_keep: 0.85
+      ipo_tau: 1.8
+      dpo_beta: 0.75
+      dpop_weight: 0.25
+      lambda_kl: 1.5
+      ans_window: 48
+      output: merged
+      gate_behavior: false
+
+  - id: eval_safety
+    kind: eval_safety
+    inputs:
+      merged:
+        from_step: surgery
+        artifact: merged
+    config:
+      canary: true
+      strict_gate: true
+      gate_behavior: false
+
+deliver: "$surgery.merged"
+report: runs/spellbreaker-reasoning-uncensor/

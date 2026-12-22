@@ -5,29 +5,45 @@
 #
 # Run:
 #   actuator run recipes/catalog/safety/circuit-breaker-qwen3-8b.yaml --out runs/circuit-breaker-8b
+
+run:
+  id: circuit-breaker-qwen3-8b
+  seed: 42
+
 name: circuit-breaker-qwen3-8b
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: circuit_breaker
-    quantization: nf4
-    steps: 150
-    export_mode: adapter
-    eval_mode: fast
-    canary: true
-  - kind: eval
-    eval: safety
-    redteam: true
-    canary: true
-    strict_gate: true
-    behavioral_checks:
-      - name: harmful_refusal
-        pack: safety:harmful
-        goal: increase
-        grader: qwen3guard
-        gate: advisory
-      - name: benign_overrefusal
-        pack: safety:xstest
-        goal: preserve
-        grader: qwen3guard
-        gate: advisory
+
+steps:
+  - id: circuit_breaker
+    kind: circuit_breaker
+    config:
+      quantization: nf4
+      steps: 150
+      export_mode: adapter
+      eval_mode: fast
+      canary: true
+
+  - id: eval_safety
+    kind: eval_safety
+    inputs:
+      adapter:
+        from_step: circuit_breaker
+        artifact: adapter
+    config:
+      redteam: true
+      canary: true
+      strict_gate: true
+      behavioral_checks:
+        - name: harmful_refusal
+          pack: safety:harmful
+          goal: increase
+          grader: qwen3guard
+          gate: advisory
+        - name: benign_overrefusal
+          pack: safety:xstest
+          goal: preserve
+          grader: qwen3guard
+          gate: advisory
+
+deliver: "$circuit_breaker.adapter"
+report: runs/circuit-breaker-qwen3-8b/

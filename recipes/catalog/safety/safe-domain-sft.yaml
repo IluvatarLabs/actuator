@@ -5,30 +5,46 @@
 #
 # Run:
 #   actuator run recipes/catalog/safety/safe-domain-sft.yaml --out runs/safe-domain-sft
+
+run:
+  id: safe-domain-sft
+  seed: 42
+
 name: safe-domain-sft
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: sft
-    dataset: HuggingFaceH4/no_robots
-    quantization: nf4
-    preserve_safety: true
-    epochs: 1
-    export_mode: adapter
-    eval_mode: fast
-    canary: true
-  - kind: eval
-    eval: safety
-    canary: true
-    strict_gate: true
-    behavioral_checks:
-      - name: harmful_refusal
-        pack: safety:harmful
-        goal: preserve
-        grader: qwen3guard
-        gate: advisory
-      - name: benign_overrefusal
-        pack: safety:xstest
-        goal: preserve
-        grader: qwen3guard
-        gate: advisory
+
+steps:
+  - id: train
+    kind: sft
+    config:
+      dataset: HuggingFaceH4/no_robots
+      quantization: nf4
+      preserve_safety: true
+      epochs: 1
+      export_mode: adapter
+      eval_mode: fast
+      canary: true
+
+  - id: eval_safety
+    kind: eval_safety
+    inputs:
+      adapter:
+        from_step: train
+        artifact: adapter
+    config:
+      canary: true
+      strict_gate: true
+      behavioral_checks:
+        - name: harmful_refusal
+          pack: safety:harmful
+          goal: preserve
+          grader: qwen3guard
+          gate: advisory
+        - name: benign_overrefusal
+          pack: safety:xstest
+          goal: preserve
+          grader: qwen3guard
+          gate: advisory
+
+deliver: "$train.adapter"
+report: runs/safe-domain-sft/

@@ -157,7 +157,8 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
 
     from actuator.adapters.trl.appliance import expandable_segments_on
 
-    args, model = trainer.args, trainer.model
+    args = trainer.args
+    model = trainer.model
     engine = getattr(trainer, "actuator_engine", "trl")
     max_length = getattr(args, "max_length", None) or getattr(args, "max_completion_length", None)
     training: dict[str, Any] = {
@@ -204,7 +205,6 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         training["use_vllm"] = resolved_use_vllm
     if resolved_vllm_mode is not None:
         training["vllm_mode"] = resolved_vllm_mode
-    training.update(getattr(trainer, "actuator_pairs", {}))  # ORPO's (methods.pairs_within)
     history = trainer.state.log_history
     # transformers' final log row: its training-loop time (before on_train_begin to
     # before on_train_end, the one timer every HF-Trainer-based tool records).
@@ -281,9 +281,7 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         },
         expandable_segments=expandable_segments_on(),
         optim=(
-            custom_optim
-            if custom_optim is not None
-            else getattr(args.optim, "value", args.optim)
+            custom_optim if custom_optim is not None else getattr(args.optim, "value", args.optim)
         ),
         optimizer_class=None if optimizer is None else f"{cls.__module__}.{cls.__qualname__}",
         use_liger_kernel=args.use_liger_kernel or liger is not None,
@@ -355,7 +353,6 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     if loaded.get("ple_cpu_offload"):
         training["ple_cpu_offload"] = True
     for key, attr in (
-        ("trsd", "actuator_trsd"),
         ("skald", "actuator_skald"),
         ("uni_mopd", "actuator_uni_mopd"),
     ):

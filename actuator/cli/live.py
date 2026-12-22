@@ -51,7 +51,10 @@ class ProgressView:
     names both and is true while it shows."""
 
     def __init__(self, path: Path, out: TextIO, *, plain: bool = False, tty: bool = True) -> None:
-        self.path, self.out, self.plain, self.tty = Path(path), out, plain, tty
+        self.path = Path(path)
+        self.out = out
+        self.plain = plain
+        self.tty = tty
         self.offset = self.path.stat().st_size if self.path.exists() else 0
         self.partial = b""
         self.latest: dict[str, Any] = {}
@@ -97,7 +100,8 @@ class ProgressView:
                 self.latest.update({k: v for k, v in row.items() if v is not None})
                 share = (row.get("extra") or {}).get(UNSCORED_SHARE)
                 if isinstance(share, (int, float)):
-                    self.unscored, self.shared_at = (self.shared_at, float(share)), row.get("step")
+                    self.unscored = (self.shared_at, float(share))
+                    self.shared_at = row.get("step")
         if lines and not self.ended:
             self._draw()
 
@@ -168,7 +172,8 @@ class ProgressView:
             self.out.flush()
             return
         self._row(status)
-        step, total = self.latest.get("step"), self.latest.get("max_steps")
+        step = self.latest.get("step")
+        total = self.latest.get("max_steps")
         if isinstance(step, int) and isinstance(total, int) and step >= total:
             self.out.write("\n")  # the last step: the run's own output follows on a new line
             self.ended = True

@@ -1,6 +1,6 @@
 # MoE Domain Specialist (24 GB Workstation Training -> 4 GB Stock GGUF)
 # Fine-tunes OLMoE-1B-7B-0125-Instruct (6.9B total / 1.3B active, 64 routed
-# experts) with 4-bit NF4 QLoRA (~6.2 GiB train peak), damped live-batch KL
+# experts) with 4-bit NF4 QLoRA (~6.2 GiB train peak), static live-batch KL
 # preservation + A-GEM conflict projection, then merges in 16-bit (GPU merge/
 # eval peaks near ~27 GiB; on 24 GB cards 16-bit merge spills to host RAM/CPU,
 # so plan for >=32 GB system RAM or a 32-48 GB GPU for all-GPU merge), runs
@@ -69,13 +69,6 @@ control:
     every_n_steps: 4
     step_mean: true
     project_conflicts: true
-  adaptive_kl:
-    target: 0.08
-    ema_alpha: 0.25
-    factor: 1.15
-    warmup_steps: 4
-    min_value: 0.01
-    max_value: 2.0
 
 export:
   format: gguf

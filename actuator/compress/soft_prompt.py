@@ -337,9 +337,7 @@ def compose_soft_prompts(
         )
 
     total_prefix_tokens = sum(b.num_prefix_tokens for b in loaded)
-    eff_max_model_len = _effective_max_model_len(
-        loaded, max_model_len, model_config=model_config
-    )
+    eff_max_model_len = _effective_max_model_len(loaded, max_model_len, model_config=model_config)
     remaining_context = eff_max_model_len - total_prefix_tokens
     if remaining_context < min_rem:
         raise ActuatorRefusal(
@@ -403,7 +401,10 @@ def compose_soft_prompts(
     expected_shape = (total_prefix_tokens, ref_hidden)
     if tuple(composed.shape) != expected_shape:
         raise ActuatorRefusal(
-            f"Internal composition shape error: got {tuple(composed.shape)}, expected {expected_shape}."
+            (
+                f"Internal composition shape error: got {tuple(composed.shape)}, expected "
+                f"{expected_shape}."
+            )
         )
 
     forward_dtype = ref.config.get("forward_dtype") or "bfloat16"
@@ -434,7 +435,11 @@ def compose_soft_prompts(
         "max_position_embeddings": int(eff_max_model_len),
         "remaining_context": int(remaining_context),
         **({"system_header_token_ids": list(ref_sys_hdr)} if ref_sys_hdr else {}),
-        **({"bos_token_id": int(ref_bos)} if isinstance(ref_bos, int) and not isinstance(ref_bos, bool) else {}),
+        **(
+            {"bos_token_id": int(ref_bos)}
+            if isinstance(ref_bos, int) and not isinstance(ref_bos, bool)
+            else {}
+        ),
         "components": components,
         "weights_file": CARTRIDGE_WEIGHTS_FILENAME,
         "supported_outputs": list(CARTRIDGE_SUPPORTED_OUTPUTS),
@@ -442,11 +447,11 @@ def compose_soft_prompts(
     }
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = Path(
-        tempfile.mkdtemp(prefix=f".{dest.name}.staging.", dir=str(dest.parent))
-    )
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{dest.name}.staging.", dir=str(dest.parent)))
     try:
-        st_np.save_file({"prefix_embeddings": composed}, str(stage_dir / CARTRIDGE_WEIGHTS_FILENAME))
+        st_np.save_file(
+            {"prefix_embeddings": composed}, str(stage_dir / CARTRIDGE_WEIGHTS_FILENAME)
+        )
         (stage_dir / CARTRIDGE_CONFIG_FILENAME).write_text(
             json.dumps(config_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

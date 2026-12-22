@@ -95,7 +95,7 @@ On NVIDIA Ada/Hopper (SM89+) or Blackwell (SM100+/SM120) GPUs:
 | --- | --- | --- | --- |
 | **MoE Prune + Long-Context Recipe** | `compress/moe-long-context-12gb` | Apache-2.0 | REAP 25% MoE prune → 12 GB GGUF (`cpu_moe: auto`) → Long-Context Verdict |
 | **MoE Domain Specialist Recipe** | `compress/moe-specialist-24gb` | Apache-2.0 | `OLMoE-1B-7B` QLoRA + KL/A-GEM → pure-GGUF uniform pruning (`64→48`) → 4 GB GGUF |
-| **Blackwell QAT + EAGLE-3 Recipe** | `compress/blackwell-nvfp4-eagle3` | Apache-2.0 | Native `NVFP4` QAT → vLLM `NVFP4` → SpecForge EAGLE-3 draft head |
+| **Blackwell QAT Recipe** | `compress/blackwell-nvfp4-qat` | Apache-2.0 | Native `NVFP4` QAT → vLLM `NVFP4` → vLLM Verdict |
 | **EoRA Recovery (`compress/eora.py`)** | Built-in clean-room implementation | Apache-2.0 | Strictly gated to dense `compressed-tensors` checkpoints paired with 16-bit reference |
 
 ---
@@ -113,20 +113,20 @@ Never judge a pruned model in isolation — run the exact same held-out evaluati
 
 - **EoRA on GGUF or MoE checkpoints:** `actuator compress recover` is strictly for dense `compressed-tensors` (`--vllm`) checkpoints and refuses GGUF or MoE inputs pre-load (`artifact_kind_mismatch`). For pruned GGUF models, run short LoRA recovery in 16-bit *before* final GGUF quantization (as shown in `compress/moe-specialist-24gb`).
 - **Pruning without an importance matrix:** Weight-magnitude pruning alone destroys active experts and sensitive MLP channels — Actuator blocks `slice-mlp` without `--imatrix` and blocks promoted cuts exceeding `--max-kld 0.05` (`exit 2`).
-- **Stage ordering mistakes:** Rotating or quantizing before merging a LoRA adapter, or mutating weights after `recover` or `draft_head`, invalidates the transform. Run `actuator validate` before executing — it catches every ordering error pre-load.
+- **Stage ordering mistakes:** Rotating or quantizing before merging a LoRA adapter, or mutating weights after `recover`, invalidates the transform. Run `actuator validate` before executing — it catches every ordering error pre-load.
 
 ---
 
 ## 6. Reproduce
 
-- **Catalog Recipes:** `compress/moe-specialist-24gb`, `compress/moe-long-context-12gb`, `compress/blackwell-nvfp4-eagle3`, `compress/speculative-speedup`
+- **Catalog Recipes:** `compress/moe-specialist-24gb`, `compress/moe-long-context-12gb`, `compress/blackwell-nvfp4-qat`
 - **Reference Docs:** [Modular Compression & Quantization](../../compress.md)
 
 ### Coding-Agent Runbook Prompt
 
 ```text
 Task: Benchmark pruning + recovery against a smaller native base model for our 12 GB VRAM serving budget.
-1. Run `actuator doctor` to check GPU compute capability (SM86 vs. SM89+ vs. SM100+) and installed add-ons (`vllm-export`, `speculative`).
+1. Run `actuator doctor` to check GPU compute capability (SM86 vs. SM89+ vs. SM100+) and installed add-ons (`vllm-export`).
 2. Validate `recipes/catalog/compress/moe-long-context-12gb.yaml` (or `compress/moe-specialist-24gb.yaml`) with `actuator validate --json`.
 3. Preview the pipeline with `--dry-run` using strictly disjoint ./cal.jsonl and ./eval.jsonl and wait for approval.
 4. Compare the pruned+compressed model's Quantized Verdict and held-out task score against a native smaller model fitting the same VRAM budget, and recommend the winner with exact numbers.

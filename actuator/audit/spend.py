@@ -19,16 +19,18 @@ import json
 import math
 import os
 import threading
+import time
 import urllib.parse
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_fcntl: Any
 try:
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - Windows fallback
-    _fcntl = None  # type: ignore[assignment]
+    _fcntl = None
 
 from actuator.errors import ActuatorRefusal
 
@@ -44,6 +46,7 @@ __all__ = [
     "UnknownPriceError",
     "active_spend_ledger",
     "is_local_endpoint",
+    "spend_scope",
     "use_spend_ledger",
 ]
 
@@ -549,8 +552,12 @@ class SpendLedger:
         )
         gpu_rate = self._resolve_gpu_rate(gpu_sec, gpu_hourly_usd)
 
-        api_worst = price.cost_usd(max_input_tokens, max_output_tokens) if price is not None else 0.0
-        gpu_worst = (gpu_sec / 3600.0) * gpu_rate if (gpu_sec > 0.0 and gpu_rate is not None) else 0.0
+        api_worst = (
+            price.cost_usd(max_input_tokens, max_output_tokens) if price is not None else 0.0
+        )
+        gpu_worst = (
+            (gpu_sec / 3600.0) * gpu_rate if (gpu_sec > 0.0 and gpu_rate is not None) else 0.0
+        )
         worst_usd = api_worst + gpu_worst
 
         model_key = _normalize_model_key(provider_or_model) or str(provider_or_model)
@@ -671,7 +678,9 @@ class SpendLedger:
         gpu_rate = self._resolve_gpu_rate(gpu_sec, gpu_hourly_usd)
 
         api_cost = price.cost_usd(in_tok, out_tok) if price is not None else 0.0
-        gpu_cost = (gpu_sec / 3600.0) * gpu_rate if (gpu_sec > 0.0 and gpu_rate is not None) else 0.0
+        gpu_cost = (
+            (gpu_sec / 3600.0) * gpu_rate if (gpu_sec > 0.0 and gpu_rate is not None) else 0.0
+        )
         call_usd = api_cost + gpu_cost
         model_key = _normalize_model_key(provider_or_model) or str(provider_or_model)
 
@@ -833,3 +842,53 @@ def use_spend_ledger(ledger: SpendLedger | None) -> Iterator[SpendLedger | None]
         yield ledger
     finally:
         _ACTIVE_LEDGER.reset(token)
+
+
+@contextlib.contextmanager
+def spend_scope(recipe: Any, run_dir: Path | None) -> Iterator[SpendLedger | None]:
+    """Bind a run-scoped :class:`SpendLedger` (resuming an existing ``spend.json`` if present)."""
+    existing = active_spend_ledger()
+    if existing is not None:
+        yield existing
+        return
+    budget = getattr(recipe, "budget", None) if recipe is not None else None
+    max_cost = getattr(budget, "max_cost_usd", None)
+    gpu_hourly = getattr(budget, "gpu_hourly_usd", None)
+    env_p = os.environ.get(SPEND_LEDGER_PATH_ENV, "").strip()
+    run_path = Path(run_dir) if run_dir is not None else None
+    has_existing = run_path is not None and (run_path / "spend.json").is_file()
+    if max_cost is None and gpu_hourly is None and not env_p and not has_existing:
+        yield None
+        return
+    target = Path(env_p) if env_p else ((run_path / "spend.json") if run_path is not None else None)
+    ledger = SpendLedger.from_env_or_create(
+        max_cost_usd=max_cost, gpu_hourly_usd=gpu_hourly, ledger_path=target
+    )
+    prev = os.environ.get(SPEND_LEDGER_PATH_ENV)
+    if target is not None:
+        os.environ[SPEND_LEDGER_PATH_ENV] = str(target)
+    entry_s = ledger.gpu_seconds
+    t0 = time.perf_counter()
+    with use_spend_ledger(ledger):
+        try:
+            yield ledger
+        finally:
+            eff_hr = gpu_hourly if gpu_hourly is not None else ledger.gpu_hourly_usd
+            if eff_hr is not None:
+                unm = max(0.0, time.perf_counter() - t0 - max(0.0, ledger.gpu_seconds - entry_s))
+                if (unm) > 0.0:
+                    ledger.record_gpu_seconds(unm, gpu_hourly_usd=eff_hr, raise_on_exceed=False)
+            try:
+                if target is not None and target.parent.is_dir():
+                    ledger.write_json(target)
+                if (
+                    run_path is not None
+                    and run_path.is_dir()
+                    and (target is None or (run_path / "spend.json") != target)
+                ):
+                    ledger.write_json(run_path / "spend.json")
+            finally:
+                if prev is None:
+                    os.environ.pop(SPEND_LEDGER_PATH_ENV, None)
+                else:
+                    os.environ[SPEND_LEDGER_PATH_ENV] = prev

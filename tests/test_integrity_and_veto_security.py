@@ -81,7 +81,10 @@ def test_veto_assembly_never_lets_a_judge_add_reward() -> None:
             totals = [t + weight * s for t, s in zip(totals, func(**asked), strict=True)]
         assert totals == [0.0, 0.5, 1.0], (transform, totals)
     for mode, key in (("sequential", "stages"), ("weighted_sum", "rewards")):
-        combinator = {"mode": mode, key: [{"reward": "judge:ollama/x"}, {"reward": "env:math-verify"}]}
+        combinator = {
+            "mode": mode,
+            key: [{"reward": "judge:ollama/x"}, {"reward": "env:math-verify"}],
+        }
         try:
             _apply_reward_combinator(
                 recipe(rubric_mode="veto", reward_combinator=combinator), [checker, generous], None
@@ -149,7 +152,9 @@ def test_external_agent_pre_verifier_scrubs_planted_and_modified_hooks(tmp_path:
         planted_git_hook,
         planted_symlink,
     ):
-        assert not removed.exists() and not removed.is_symlink(), f"Expected {removed} to be deleted"
+        assert not removed.exists() and not removed.is_symlink(), (
+            f"Expected {removed} to be deleted"
+        )
     assert untouched_conftest.read_text(encoding="utf-8") == "# legitimate pre-existing fixture\n"
     assert sample_hook.is_file()
     assert legit_code.read_text(encoding="utf-8") == "ANSWER = 42\n"
@@ -209,4 +214,3 @@ def test_harbor_container_hook_script_compiles_and_scrubs_safely() -> None:
     # Root was attempted first and fell back cleanly to container default user.
     assert any(kw.get("user") == "root" for _, kw in calls)
     assert any("user" not in kw for _, kw in calls)
-

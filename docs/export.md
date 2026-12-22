@@ -168,7 +168,7 @@ actuator train my-data.jsonl --model Qwen/Qwen3-4B --export merged
 
 ## 4. Standalone Structural & Pre-Quantization Transforms (`actuator compress`)
 
-`actuator compress` exposes 16-bit Hugging Face transforms (`rotate`, `prune`, requiring `--with-llmcompressor`), zero-PyTorch pure-GGUF structural transforms (`prune-gguf`, `slice-mlp`, `trim-vocab`), training-free EoRA recovery (`recover`), SpecForge speculative draft-head training (`draft-head`), and Optuna Pareto quantization search (`search`). See [Modular Compression & Quantization](compress.md) for full details.
+`actuator compress` exposes 16-bit Hugging Face transforms (`rotate`, `prune`, requiring `--with-llmcompressor`), zero-PyTorch pure-GGUF structural transforms (`prune-gguf`, `slice-mlp`, `trim-vocab`), and training-free EoRA recovery (`recover`). See [Modular Compression & Quantization](compress.md) for full details.
 
 ### Offline Weight Rotation (`rotate`)
 

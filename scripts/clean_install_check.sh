@@ -175,7 +175,16 @@ serve_check() {
   done
   [ -n "$url" ] && [ -n "$token" ] \
     && curl -fsS -H "Authorization: Bearer $token" -o /dev/null "$url" \
-    && curl -fsS -H "Authorization: Bearer $token" "${url}v0/version" && rc=0
+    && curl -fsS -H "Authorization: Bearer $token" "${url}v0/version" \
+    && curl -fsS -H "Authorization: Bearer $token" "${url}v0/pipeline/blocks" -o "$TMP/pipeline-blocks.json" \
+    && "$PY" -I -c 'import json, pathlib, sys
+doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+kinds = {b["kind"] for b in doc.get("blocks") or [] if isinstance(b, dict) and "kind" in b}
+stages = doc.get("stages") or []
+need = {"acl_filter", "company_brain", "decision", "router", "cartridge", "soft_prompt_compose", "quantize", "eval_quantized", "bundle"}
+missing = sorted(need - kinds)
+assert stages and len(kinds) >= 41 and not missing, (len(stages), len(kinds), missing)
+print("pipeline blocks api ok:", len(kinds), "blocks,", len(stages), "stages")' "$TMP/pipeline-blocks.json" && rc=0
   kill -TERM "$pid" 2>/dev/null || true
   wait "$pid" || rc=1
   cat "$out"
@@ -242,6 +251,27 @@ step "$VENV/bin/python" -I -c 'import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 assert "actuator-studio" in text and "AGPL-3.0-only" in text, text
 print("studio refusal verified")' "$SERVE_REFUSAL_LOG"
+# Zero-PyTorch / zero-GPU core-wheel smoke checks (corpus builder, CSPD prompt composition,
+# specialist/CSPD pipeline recipe validation, and pipeline block registry without torch).
+step "$VENV/bin/actuator" corpus --help
+step "$VENV/bin/actuator" corpus vibe "support ticket triage" --method sft --rows 20 --heldout 5 \
+  --out "$TMP/vibe-spec.yaml" --json
+step "$VENV/bin/actuator" corpus pull "$REPO/actuator/examples/specialist-triage.jsonl" \
+  --shape decision --out "$TMP/corpus-decision" --json
+step "$VENV/bin/actuator" corpus inspect "$TMP/corpus-decision" --preview 1 --json
+step "$VENV/bin/actuator" compress compose-prompts --help
+# Core wheel ships without huggingface_hub; scope offline mode off for catalog validation
+# subprocesses only, preserving HF_HUB_OFFLINE for subsequent fixture training steps.
+step env HF_HUB_OFFLINE=0 ACTUATOR_OFFLINE=0 "$VENV/bin/actuator" validate "$REPO/recipes/catalog/specialist/decision-triage-pipeline.yaml"
+step env HF_HUB_OFFLINE=0 ACTUATOR_OFFLINE=0 "$VENV/bin/actuator" validate "$REPO/recipes/catalog/specialist/router-pareto-pipeline.yaml"
+step env HF_HUB_OFFLINE=0 ACTUATOR_OFFLINE=0 "$VENV/bin/actuator" validate "$REPO/recipes/catalog/distill/cspd-compose-qwen3-4b.yaml"
+step "$VENV/bin/python" -I -c 'import sys
+from actuator.recipes.stages import EXECUTABLE_BLOCK_KINDS
+assert "torch" not in sys.modules, "core pipeline block registry imported torch"
+need = {"acl_filter", "company_brain", "decision", "router", "cartridge", "soft_prompt_compose", "merge_base", "qat", "circuit_breaker", "rotate", "prune_moe", "quantize", "eval_safety", "eval_quantized", "bundle"}
+missing = sorted(need - set(EXECUTABLE_BLOCK_KINDS))
+assert len(EXECUTABLE_BLOCK_KINDS) >= 43 and not missing, (len(EXECUTABLE_BLOCK_KINDS), missing)
+print("zero-torch pipeline blocks verified:", len(EXECUTABLE_BLOCK_KINDS))'
 step "$VENV/bin/python" -m pip install --find-links "$TMP/dist" "${WHEEL}[trl,search,app,docs]"
 [ "$FAILED" -eq 0 ] || finish
 # The journey: independent commands, each recorded.

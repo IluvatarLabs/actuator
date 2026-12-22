@@ -5,14 +5,14 @@
 
 The app installs ``actuator-train[app,documents]==<version>`` (which pulls
 ``actuator-studio==<version>``; ``desktop/src-tauri/src/install.rs``), so the app
-(``tauri.conf.json``, ``Cargo.toml`` and its lock, ``package.json``), both Python packages
-(``pyproject.toml``, ``studio/pyproject.toml``, and their cross-package ``==`` pins) and the
-tag the installers are attached to must all name the same version. A pushed tag that is not
-``v<version>`` (a release of the Python packages alone, say) builds and attaches nothing.
+(``tauri.conf.json``, ``Cargo.toml`` and its lock, ``package.json`` and its lock), both Python
+packages (``pyproject.toml``, ``studio/pyproject.toml``, and their cross-package ``==`` pins)
+and the tag the installers are attached to must all name the same version. A pushed tag that is
+not ``v<version>`` (a release of the Python packages alone, say) builds and attaches nothing.
 
-The app and ``scripts/install.sh`` each download a pinned uv release and use its archive only
-when its SHA-256 is the one they carry, so the two must also pin the same uv: the same
-``UV_VERSION``, and for every archive ``install.sh`` names, the hash ``install.rs`` gives it.
+The app, ``scripts/install.sh``, and ``deploy/Dockerfile`` each pin a uv release (and the app
+and ``install.sh`` check each archive's SHA-256), so all three must pin the same ``UV_VERSION``,
+and for every archive ``install.sh`` names, ``install.rs`` must carry the same hash.
 
     python3 desktop/scripts/check_versions.py [--tag TAG] [--root DIR]
 
@@ -43,13 +43,16 @@ def versions(root: Path) -> dict[str, str]:
     """Each file and cross-package pin that names the app's version, with the version it names."""
     shell = root / "desktop" / "src-tauri"
     lock = tomllib.loads((shell / "Cargo.lock").read_text(encoding="utf-8"))
+    desktop_package_lock = json.loads(
+        (root / "desktop" / "package-lock.json").read_text(encoding="utf-8")
+    )
     root_pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     studio_pyproject = tomllib.loads(
         (root / "studio" / "pyproject.toml").read_text(encoding="utf-8")
     )
     app_extra = root_pyproject["project"]["optional-dependencies"]["app"]
     studio_deps = studio_pyproject["project"]["dependencies"]
-    return {
+    found = {
         "desktop/src-tauri/tauri.conf.json": json.loads(
             (shell / "tauri.conf.json").read_text(encoding="utf-8")
         )["version"],
@@ -62,30 +65,53 @@ def versions(root: Path) -> dict[str, str]:
         "desktop/package.json": json.loads(
             (root / "desktop" / "package.json").read_text(encoding="utf-8")
         )["version"],
-        "pyproject.toml": root_pyproject["project"]["version"],
-        "pyproject.toml [app] actuator-studio pin": _exact_pin(
-            app_extra, "actuator-studio", "pyproject.toml [app]"
-        ),
-        "studio/pyproject.toml": studio_pyproject["project"]["version"],
-        "studio/pyproject.toml actuator-train pin": _exact_pin(
-            studio_deps, "actuator-train", "studio/pyproject.toml"
-        ),
+        "desktop/package-lock.json": desktop_package_lock["version"],
     }
+    lock_packages = desktop_package_lock.get("packages")
+    if isinstance(lock_packages, dict) and "" in lock_packages:
+        lock_root = lock_packages[""]
+        if (
+            not isinstance(lock_root, dict)
+            or not isinstance(lock_root.get("version"), str)
+            or not lock_root["version"].strip()
+        ):
+            raise ValueError('desktop/package-lock.json packages[""] must declare version')
+        found['desktop/package-lock.json packages[""]'] = lock_root["version"]
+    found.update(
+        {
+            "pyproject.toml": root_pyproject["project"]["version"],
+            "pyproject.toml [app] actuator-studio pin": _exact_pin(
+                app_extra, "actuator-studio", "pyproject.toml [app]"
+            ),
+            "studio/pyproject.toml": studio_pyproject["project"]["version"],
+            "studio/pyproject.toml actuator-train pin": _exact_pin(
+                studio_deps, "actuator-train", "studio/pyproject.toml"
+            ),
+        }
+    )
+    return found
 
 
 _RS_UV_VERSION = re.compile(r'^const UV_VERSION: &str = "([^"]+)";$', re.MULTILINE)
 _RS_UV_ASSET = re.compile(r'\("(uv-[^"]+)",\s*"([^"]+)"\)')
 _SH_UV_VERSION = re.compile(r"^UV_VERSION=(\S+)$", re.MULTILINE)
 _SH_UV_ASSET = re.compile(r"UV_ASSET=(\S+)\s+UV_SHA256=(\S+)")
+_DOCKER_UV_VERSION = re.compile(r"ghcr\.io/astral-sh/uv:([^\s/]+)")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def uv_pin_errors(root: Path) -> list[str]:
-    """Where ``scripts/install.sh``'s pinned uv differs from the app's (``install.rs``)."""
-    rs_path, sh_path = "desktop/src-tauri/src/install.rs", "scripts/install.sh"
+    """Where ``scripts/install.sh`` or ``deploy/Dockerfile``'s pinned uv differs from ``install.rs``."""
+    rs_path, sh_path, docker_path = (
+        "desktop/src-tauri/src/install.rs",
+        "scripts/install.sh",
+        "deploy/Dockerfile",
+    )
     rs = (root / rs_path).read_text(encoding="utf-8")
     sh = (root / sh_path).read_text(encoding="utf-8")
+    docker = (root / docker_path).read_text(encoding="utf-8")
     rs_versions, sh_versions = _RS_UV_VERSION.findall(rs), _SH_UV_VERSION.findall(sh)
+    docker_versions = _DOCKER_UV_VERSION.findall(docker)
     rs_pairs, sh_assets = _RS_UV_ASSET.findall(rs), _SH_UV_ASSET.findall(sh)
     rs_assets = dict(rs_pairs)
     errors = []
@@ -96,6 +122,15 @@ def uv_pin_errors(root: Path) -> list[str]:
         )
     elif rs_versions != sh_versions:
         errors.append(f"{rs_path} pins uv {rs_versions[0]} and {sh_path} pins uv {sh_versions[0]}")
+    if len(docker_versions) != 1:
+        errors.append(
+            f"one ghcr.io/astral-sh/uv:<version> pin could not be read from {docker_path} "
+            f"({docker_versions or 'none'})"
+        )
+    elif len(rs_versions) == 1 and docker_versions[0] != rs_versions[0]:
+        errors.append(
+            f"{docker_path} pins uv {docker_versions[0]} and {rs_path} pins uv {rs_versions[0]}"
+        )
     if not rs_assets or not sh_assets:
         errors.append(f"no uv archive and SHA-256 could be read from {rs_path} or {sh_path}")
     sh_asset_defs = len(re.findall(r"\bUV_ASSET=", sh))
@@ -140,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         uv_errors = [f"the pinned uv could not be read: {exc!r}"]
     if uv_errors:
         print(
-            "error: the app and scripts/install.sh must pin the same uv release and hashes:",
+            "error: the app, scripts/install.sh, and deploy/Dockerfile must pin the same uv release and hashes:",
             file=sys.stderr,
         )
         for line in uv_errors:

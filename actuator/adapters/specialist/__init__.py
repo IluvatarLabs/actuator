@@ -71,7 +71,9 @@ class SpecialistRunResult:
     output_dir: Path
     bundle_dir: Path
     bundle_manifest_sha256: str
-    artifact_kind: str  # "decision_bundle" | "router_bundle" | "cartridge_bundle" | "reward_head_bundle"
+    artifact_kind: (
+        str  # "decision_bundle" | "router_bundle" | "cartridge_bundle" | "reward_head_bundle"
+    )
     steps_completed: int
     train_loss: float | None
     elapsed_seconds: float

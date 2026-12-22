@@ -25,7 +25,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--against",
         default=None,
         metavar="BASE",
-        help="base model directory or Hugging Face repo id (auto-resolved from receipt/adapter when omitted)",
+        help=(
+            "base model directory or Hugging Face repo id (auto-resolved from "
+            "receipt/adapter when omitted)"
+        ),
     )
     parser.add_argument(
         "--data",

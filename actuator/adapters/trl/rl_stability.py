@@ -66,7 +66,11 @@ _MERGE_AWARE_FN: Any = None
 
 def make_cache_salt(run_id: str, policy_version: int) -> str:
     """Build a deterministic vLLM ``cache_salt`` scoped to ``run_id`` and ``policy_version``."""
-    if isinstance(policy_version, bool) or not isinstance(policy_version, int) or policy_version < 0:
+    if (
+        isinstance(policy_version, bool)
+        or not isinstance(policy_version, int)
+        or policy_version < 0
+    ):
         raise ValueError(f"policy_version must be a non-negative integer, got {policy_version!r}")
     clean_run_id = str(run_id).strip() if run_id is not None else ""
     if not clean_run_id:
@@ -436,9 +440,9 @@ def _get_merge_aware_bf16_linear_fn() -> Any:
             ctx.save_for_backward(x, base_weight, base_bias, lora_a_weight, lora_b_weight)
             dev_type = _autocast_device_type(base_weight)
             with torch.amp.autocast(device_type=dev_type, enabled=False):
-                delta_bf16 = (
-                    (lora_b_weight.float() @ lora_a_weight.float()) * ctx.scale
-                ).to(torch.bfloat16)
+                delta_bf16 = ((lora_b_weight.float() @ lora_a_weight.float()) * ctx.scale).to(
+                    torch.bfloat16
+                )
                 w_eff = (base_weight.to(torch.bfloat16) + delta_bf16).to(torch.bfloat16)
                 bias_bf16 = base_bias.to(torch.bfloat16) if base_bias is not None else None
                 out = torch.nn.functional.linear(x.to(torch.bfloat16), w_eff, bias_bf16)
@@ -457,9 +461,9 @@ def _get_merge_aware_bf16_linear_fn() -> Any:
                 dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
 
                 if ctx.needs_input_grad[0]:
-                    delta_bf16 = (
-                        (lora_b_weight.float() @ lora_a_weight.float()) * scale
-                    ).to(torch.bfloat16)
+                    delta_bf16 = ((lora_b_weight.float() @ lora_a_weight.float()) * scale).to(
+                        torch.bfloat16
+                    )
                     w_eff = (base_weight.to(torch.bfloat16) + delta_bf16).to(torch.bfloat16)
                     grad_x = (dy_2d.to(torch.bfloat16) @ w_eff).to(orig_dtype).reshape(x.shape)
 

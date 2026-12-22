@@ -1,0 +1,48 @@
+# Native Blackwell NVFP4 quantization-aware training -> vLLM NVFP4 compressed-tensors export
+# -> vLLM FP8-KV quantized verdict.
+# Run on a Blackwell (SM100+) Linux CUDA GPU with disjoint training and evaluation files:
+#   actuator run recipes/catalog/compress/blackwell-nvfp4-qat.yaml \
+#     --data train.jsonl --eval-data eval.jsonl --out runs/blackwell-nvfp4-qat
+
+run:
+  id: blackwell-nvfp4-qat
+  seed: 42
+
+name: blackwell-nvfp4-qat
+model: Qwen/Qwen3-8B
+calibration_data: null
+eval_data: null
+
+steps:
+  - id: qat_train
+    kind: qat
+    config:
+      engine: actuator
+      epochs: 1
+      qat_scheme: nvfp4
+      qat_warmup_steps: 20
+      export_mode: merged
+
+  - id: quantize
+    kind: quantize
+    inputs:
+      merged:
+        from_step: qat_train
+        artifact: merged
+    config:
+      format: vllm
+      scheme: NVFP4
+      kv_quant: fp8
+
+  - id: eval_quantized
+    kind: eval_quantized
+    inputs:
+      vllm:
+        from_step: quantize
+        artifact: vllm
+    config:
+      runtime: vllm
+      kv_quant: fp8
+
+deliver: "$quantize.model"
+report: runs/blackwell-nvfp4-qat/

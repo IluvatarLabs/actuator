@@ -4,17 +4,15 @@
 """A finished export's files sent to a browser, which may be on another computer (Colab, a
 remote server): its one file as it is, or its folder as one ``.zip`` made while it is sent.
 
-The zip stores each file as it is (model weights do not compress), so its whole length is known
-before the first byte and is sent as ``Content-Length``, as the one file's is: a download cut
-short (the export removed while it is sent, a file changed) raises :class:`Aborted`, and the
-server (uvicorn) closes a response that ends short of its ``Content-Length``, so the browser sees
-the download fail, never a whole-looking file or archive that lacks part of it. Each file's
-CRC-32 is read before the file is sent and written in its header, with no data descriptor, so a
-reader that reads an archive front to back (macOS's) needs nothing from its end; the Zip64
-records are written past the standard library's own threshold (2 GiB), as ``zipfile`` writes
-them. Each file is read again as it is sent and must give the same length and CRC-32, or the
-download is cut off. Memory stays at one chunk whatever the size, and nothing is written to
-disk.
+The zip stores each file as it is (model weights do not compress) in a single streaming read pass
+using standard APPNOTE bit-3 data descriptors (``0x0008``), so the first byte streams immediately
+with zero double-read TTFB stall while the whole archive length is still known upfront and sent
+as ``Content-Length``. A download cut short (the export removed while it is sent, or a file
+shrinking or growing mid-stream) raises :class:`Aborted`, and uvicorn closes the response short
+of ``Content-Length`` so the browser sees the failure. Zip64 headers, 64-bit data descriptors,
+and Zip64 end-of-central-directory records are written past the standard library's 2 GiB limit
+(matching Python ``zipfile``, ``/usr/bin/unzip``, and macOS ``ditto``). Memory stays at one chunk
+whatever the size, and nothing is written to disk.
 
 Nothing outside the export's folder is ever sent: a link is never followed or sent (a folder that
 holds one is refused, naming it), only regular files are sent, each must resolve inside the
@@ -25,10 +23,8 @@ file alone."""
 from __future__ import annotations
 
 import errno
-import hmac
 import os
 import re
-import secrets
 import stat
 import struct
 import threading
@@ -41,6 +37,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from actuator.errors import ActuatorRefusal
+from actuator.net.auth import constant_time_equal, generate_token
 
 __all__ = [
     "ARTIFACT_PATH",
@@ -67,7 +64,8 @@ _LINK_TAGS = (
     getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
 )
 """Windows' links: a symbolic link and a junction (``st_reparse_tag``, set on Windows alone)."""
-_UTF8_NAMES = 0x800
+_DATA_DESCRIPTOR = 0x0008
+_UTF8_NAMES = 0x0800
 _UNIX = 3
 _FILE_MODE = (stat.S_IFREG | 0o644) << 16
 
@@ -127,7 +125,8 @@ def plan(target: Path, root: Path, name: str) -> Download:
     files = _files(target, base)
     if not files:
         raise _refuse(f"The export's folder {target} holds no files.")
-    members, offset = [], 0
+    members = []
+    offset = 0
     for relative, path, each in files:
         member = Member(
             f"{name}/{relative}".encode(),
@@ -139,7 +138,7 @@ def plan(target: Path, root: Path, name: str) -> Download:
             offset,
         )
         members.append(member)
-        offset += len(_local(member, 0)) + member.size
+        offset += len(_local(member)) + member.size + _descriptor_size(member)
     end = _end(members, offset)
     return Download(target, f"{name}.zip", offset + len(end), tuple(members), found)
 
@@ -184,30 +183,34 @@ def _dos_time(mtime: float) -> tuple[int, int]:
 
 
 def _flags(member: Member) -> int:
-    return 0 if member.name.isascii() else _UTF8_NAMES
+    return _DATA_DESCRIPTOR | (0 if member.name.isascii() else _UTF8_NAMES)
 
 
 def _version(member: Member) -> int:
     return 45 if member.size > LIMIT or member.offset > LIMIT else 20
 
 
-def _local(member: Member, crc: int) -> bytes:
-    """The member's local header: its CRC-32 and sizes in it, a Zip64 record holding both sizes
-    where the file is past :data:`LIMIT`."""
+def _descriptor_size(member: Member) -> int:
+    return 24 if member.size > LIMIT else 16
+
+
+def _local(member: Member) -> bytes:
+    """The member's local header for single-pass streaming: CRC-32 and sizes are deferred to the
+    trailing data descriptor (bit 3), with a Zip64 extra placeholder past :data:`LIMIT`."""
     big = member.size > LIMIT
-    extra = struct.pack("<HHQQ", 1, 16, member.size, member.size) if big else b""
-    size = 0xFFFFFFFF if big else member.size
+    extra = struct.pack("<HHQQ", 1, 16, 0, 0) if big else b""
+    size = 0xFFFFFFFF if big else 0
     clock, day = _dos_time(member.mtime)
     return (
         struct.pack(
             "<IHHHHHIIIHH",
             0x04034B50,
-            _version(member),
+            45 if big else 20,
             _flags(member),
             zipfile.ZIP_STORED,
             clock,
             day,
-            crc,
+            0,
             size,
             size,
             len(member.name),
@@ -216,6 +219,13 @@ def _local(member: Member, crc: int) -> bytes:
         + member.name
         + extra
     )
+
+
+def _descriptor(member: Member, crc: int) -> bytes:
+    """Trailing data descriptor (``PK\\x07\\x08``) written right after the streamed file data."""
+    if member.size > LIMIT:
+        return struct.pack("<IIQQ", 0x08074B50, crc, member.size, member.size)
+    return struct.pack("<IIII", 0x08074B50, crc, member.size, member.size)
 
 
 def _central(member: Member, crc: int) -> bytes:
@@ -257,7 +267,9 @@ def _central(member: Member, crc: int) -> bytes:
     )
 
 
-def _end(members: list[Member] | tuple[Member, ...], start: int, crcs: list[int] | None = None) -> bytes:
+def _end(
+    members: list[Member] | tuple[Member, ...], start: int, crcs: list[int] | None = None
+) -> bytes:
     """The central directory, from ``start``, and the end records; the Zip64 end record and its
     locator where the count, the directory's offset or its size is past what the end record
     holds (the standard library's rule). ``crcs`` ``None``: zeros, for its length alone."""
@@ -265,13 +277,17 @@ def _end(members: list[Member] | tuple[Member, ...], start: int, crcs: list[int]
         _central(member, 0 if crcs is None else crc)
         for member, crc in zip(members, crcs or [0] * len(members), strict=True)
     )
-    count, size = len(members), len(directory)
+    count = len(members)
+    size = len(directory)
     tail = b""
     if count > COUNT_LIMIT or start > LIMIT or size > LIMIT:
         record = start + size
         tail = struct.pack(
             "<IQHHIIQQQQ", 0x06064B50, 44, (_UNIX << 8) | 45, 45, 0, 0, count, count, size, start
         ) + struct.pack("<IIQI", 0x07064B50, 0, record, 1)
+    eocd_count = 0xFFFF if count > COUNT_LIMIT else count
+    eocd_size = 0xFFFFFFFF if size > LIMIT else size
+    eocd_start = 0xFFFFFFFF if start > LIMIT else start
     return (
         directory
         + tail
@@ -280,10 +296,10 @@ def _end(members: list[Member] | tuple[Member, ...], start: int, crcs: list[int]
             0x06054B50,
             0,
             0,
-            min(count, 0xFFFF),
-            min(count, 0xFFFF),
-            min(size, 0xFFFFFFFF),
-            min(start, 0xFFFFFFFF),
+            eocd_count,
+            eocd_count,
+            eocd_size,
+            eocd_start,
             0,
         )
     )
@@ -333,7 +349,8 @@ def open_file(download: Download) -> BinaryIO:
             raise _refuse(f"{download.path} is a link, so it is not sent.") from None
         raise _refuse(f"{download.path} could not be opened ({exc.strerror or exc}).") from None
     try:
-        now, found = os.fstat(handle), download.found
+        now = os.fstat(handle)
+        found = download.found
         if not (
             stat.S_ISREG(now.st_mode)
             and (now.st_dev, now.st_ino, now.st_size) == (found.st_dev, found.st_ino, found.st_size)
@@ -355,32 +372,32 @@ def file_stream(stream: BinaryIO, download: Download) -> Iterator[bytes]:
 
 
 def zip_stream(download: Download) -> Iterator[bytes]:
-    """The folder of ``download`` as a zip, chunk by chunk: each file read once for its CRC-32
-    (an empty chunk after each block, where a client that left can end it), then its header and
-    the file again, which must match. :class:`Aborted` where it cannot be sent whole."""
+    """Stream ``download``'s folder as a Zip64 archive in a single disk read pass per file,
+    emitting a data descriptor after each member. Raises :class:`Aborted` on any file swap or
+    mid-stream size change."""
     assert download.members is not None
     crcs: list[int] = []
     sent = 0
     for member in download.members:
         with _open(member) as stream:
+            header = _local(member)
+            yield header
             crc = 0
             for block in _blocks(stream, member.size, member.path):
                 crc = zlib.crc32(block, crc)
-                yield b""
-            stream.seek(0)
-            header = _local(member, crc)
-            yield header
-            again = 0
-            for block in _blocks(stream, member.size, member.path):
-                again = zlib.crc32(block, again)
                 yield block
-            if again != crc:
+            now = os.fstat(stream.fileno())
+            if now.st_size != member.size or stream.read(1):
                 raise Aborted(f"{member.path} changed while it was sent")
+            desc = _descriptor(member, crc)
+            yield desc
         crcs.append(crc)
-        sent += len(header) + member.size
+        sent += len(header) + member.size + len(desc)
     end = _end(download.members, sent, crcs)
     if sent + len(end) != download.size:
-        raise Aborted(f"the archive came to {sent + len(end)} bytes, not the {download.size} planned")
+        raise Aborted(
+            f"the archive came to {sent + len(end)} bytes, not the {download.size} planned"
+        )
     yield end
 
 
@@ -398,7 +415,7 @@ class Tickets:
         self._live: list[tuple[bytes, str, float]] = []
 
     def issue(self, job_id: str) -> str:
-        ticket = secrets.token_urlsafe(32)
+        ticket = generate_token(32)
         now = time.monotonic()
         with self._lock:
             kept = [held for held in self._live if held[2] > now]
@@ -413,7 +430,7 @@ class Tickets:
         with self._lock:
             match = None
             for index, (held, job, until) in enumerate(self._live):
-                if hmac.compare_digest(held, given) and job == job_id and until > now:
+                if constant_time_equal(held, given) and job == job_id and until > now:
                     match = index
             if match is None:
                 return False

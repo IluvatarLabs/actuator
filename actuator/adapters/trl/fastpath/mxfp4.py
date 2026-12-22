@@ -152,11 +152,27 @@ def multiply(x: Any, blocks: Any, scales: Any, counts: Any, transpose: bool) -> 
     grid = (-(-rows // block_m) + min(experts, rows), -(-columns // block_n))
     with torch.cuda.device(x.device):
         _kernel()[grid](
-            x, blocks, scales, out, counts,
-            experts, outputs, groups, inner, columns, x.stride(0), out.stride(0),
-            TRANSPOSE=transpose, EXPERTS=1 << (experts - 1).bit_length(),
-            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, DECODE=decode_mode,
-            num_warps=warps, num_stages=stages, enable_fp_fusion=decode_mode > 0,
+            x,
+            blocks,
+            scales,
+            out,
+            counts,
+            experts,
+            outputs,
+            groups,
+            inner,
+            columns,
+            x.stride(0),
+            out.stride(0),
+            TRANSPOSE=transpose,
+            EXPERTS=1 << (experts - 1).bit_length(),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            DECODE=decode_mode,
+            num_warps=warps,
+            num_stages=stages,
+            enable_fp_fusion=decode_mode > 0,
         )
     return out
 
@@ -396,10 +412,23 @@ def _kernel() -> Any:
 
         @triton.jit
         def grouped(
-            x, blocks, scales, out, counts,
-            E, R, G, K, N, stride_x, stride_out,
-            TRANSPOSE: tl.constexpr, EXPERTS: tl.constexpr,
-            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+            x,
+            blocks,
+            scales,
+            out,
+            counts,
+            E,
+            R,
+            G,
+            K,
+            N,
+            stride_x,
+            stride_out,
+            TRANSPOSE: tl.constexpr,
+            EXPERTS: tl.constexpr,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
             DECODE: tl.constexpr,
         ):
             # This program's expert and tile of rows, from the counts: tiles are numbered expert
@@ -432,17 +461,20 @@ def _kernel() -> Any:
                     offs_k = k0 + tl.arange(0, BLOCK_K)
                     a = tl.load(
                         x_rows + offs_k[None, :],
-                        mask=mask_m[:, None] & (offs_k[None, :] < K), other=0.0,
+                        mask=mask_m[:, None] & (offs_k[None, :] < K),
+                        other=0.0,
                     )
                     offs_b = k0 // 2 + tl.arange(0, BLOCK_K // 2)
                     packed = tl.load(
                         blocks + packed_rows[:, None] * (G * 16) + offs_b[None, :],
-                        mask=mask_n[:, None] & (offs_b[None, :] < G * 16), other=0,
+                        mask=mask_n[:, None] & (offs_b[None, :] < G * 16),
+                        other=0,
                     )
                     offs_g = k0 // 32 + tl.arange(0, BLOCK_K // 32)
                     exponent = tl.load(
                         scales + packed_rows[:, None] * G + offs_g[None, :],
-                        mask=mask_n[:, None] & (offs_g[None, :] < G), other=127,
+                        mask=mask_n[:, None] & (offs_g[None, :] < G),
+                        other=127,
                     )
                     if DECODE == 2:
                         weights = decode_cvt(packed, exponent)
@@ -467,11 +499,13 @@ def _kernel() -> Any:
                     packed_rows = first_row + offs_k
                     packed = tl.load(
                         blocks + packed_rows[:, None] * (G * 16) + offs_b[None, :],
-                        mask=mask_k[:, None] & (offs_b[None, :] < G * 16), other=0,
+                        mask=mask_k[:, None] & (offs_b[None, :] < G * 16),
+                        other=0,
                     )
                     exponent = tl.load(
                         scales + packed_rows[:, None] * G + offs_g[None, :],
-                        mask=mask_k[:, None] & (offs_g[None, :] < G), other=127,
+                        mask=mask_k[:, None] & (offs_g[None, :] < G),
+                        other=127,
                     )
                     if DECODE > 0:
                         weights = decode_asm(packed, exponent)
@@ -495,7 +529,8 @@ class PackedExperts(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, x: Any, counts: Any, blocks: Any, scales: Any) -> Any:
-        ctx.blocks, ctx.scales = blocks, scales
+        ctx.blocks = blocks
+        ctx.scales = scales
         ctx.save_for_backward(counts)
         return multiply(x, blocks, scales, counts, transpose=True)
 
@@ -583,12 +618,13 @@ def install(model: Any) -> dict[str, Any]:
     a packed load is always computable: transformers' own forward cannot read a packed
     parameter)."""
     found = [
-        module
-        for _, module in model.named_modules()
-        if _is_mxfp4_experts(module, packed=True)
+        module for _, module in model.named_modules() if _is_mxfp4_experts(module, packed=True)
     ]
     if not found:
-        why = "The model holds no compatible MoE experts module whose expert stacks are kept in MXFP4."
+        why = (
+            "The model holds no compatible MoE experts module whose expert stacks are kept "
+            "in MXFP4."
+        )
         return {"active": False, "modules": 0, "why_not": why, "dense": 0}
     first = found[0]
     why = prove({name: _operands(getattr(first, name)) for name in _PROJECTIONS})
@@ -707,7 +743,8 @@ def _apply_experts_gate(module: Any, projected: Any) -> Any:
     alpha = getattr(module, "alpha", None)
     limit = getattr(module, "limit", None)
     if alpha is not None and limit is not None:
-        gate, up = projected[..., ::2], projected[..., 1::2]
+        gate = projected[..., ::2]
+        up = projected[..., 1::2]
         gate = gate.clamp(min=None, max=limit)
         up = up.clamp(min=-limit, max=limit)
         return (up + 1) * (gate * torch.sigmoid(gate * alpha))
@@ -741,26 +778,28 @@ def _forward(
     on_gpu = expert_ids.device.type == "cuda"
     counts = torch.histc(
         expert_ids.int() if on_gpu else expert_ids.float(),
-        bins=self.num_experts, min=0, max=self.num_experts - 1,
+        bins=self.num_experts,
+        min=0,
+        max=self.num_experts - 1,
     ).to(torch.int32)
     offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
     sentinel_mask = None
     if getattr(self, "_is_expert_parallel", False):
         sentinel_mask = (expert_ids >= self.num_experts).unsqueeze(-1)
-        expert_ids.clamp_(max=self.num_experts - 1)
-        x.masked_fill_(sentinel_mask, 0.0)
+        expert_ids = expert_ids.clamp(max=self.num_experts - 1)
+        x = x.masked_fill(sentinel_mask, 0.0)
 
     projected = _project(self, "gate_up_proj", x, counts, offsets)
     gate_up_bias = getattr(self, "gate_up_proj_bias", None)
     if gate_up_bias is not None:
-        projected.add_(gate_up_bias[expert_ids])
+        projected = projected + gate_up_bias[expert_ids]
     if sentinel_mask is not None:
         projected = projected.masked_fill(sentinel_mask, 0.0)
     projected = _apply_experts_gate(self, projected)
     out = _project(self, "down_proj", projected, counts, offsets)
     down_bias = getattr(self, "down_proj_bias", None)
     if down_bias is not None:
-        out.add_(down_bias[expert_ids])
+        out = out + down_bias[expert_ids]
     if sentinel_mask is not None:
         out = out.masked_fill(sentinel_mask, 0.0)
     if getattr(self, "has_post_expert_norm", False):
@@ -825,7 +864,9 @@ def _fit_smem(
     block_m: int, block_n: int, block_k: int, stages: int, elt: int, limit: int, wgrad: bool
 ) -> tuple[int, int, int]:
     """Clamp stages and tile size to fit shared memory (``moe_grouped_fp16.py:439-449``)."""
-    while (stages - 1) * (block_m * (block_n + block_k) if wgrad else block_k * (block_m + block_n)) * elt > limit:
+    while (stages - 1) * (
+        block_m * (block_n + block_k) if wgrad else block_k * (block_m + block_n)
+    ) * elt > limit:
         if stages > 2:
             stages -= 1
         elif not wgrad and block_k > 16:
@@ -851,11 +892,23 @@ def _grouped_kernels() -> tuple[Any, Any]:
 
         @triton.jit
         def grouped_gemm(
-            a_ptr, b_ptr, c_ptr, counts_ptr,
-            E, K, N,
-            stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm,
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            counts_ptr,
+            E,
+            K,
+            N,
+            stride_am,
+            stride_ak,
+            stride_be,
+            stride_bk,
+            stride_bn,
+            stride_cm,
             EXPERTS: tl.constexpr,
-            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
         ):
             pid_m = tl.program_id(0)
             pid_n = tl.program_id(1)
@@ -882,11 +935,13 @@ def _grouped_kernels() -> tuple[Any, Any]:
                 mask_k = offs_k < K
                 a = tl.load(
                     a_ptr + offs_m64[:, None] * stride_am + offs_k[None, :] * stride_ak,
-                    mask=mask_m[:, None] & mask_k[None, :], other=0.0,
+                    mask=mask_m[:, None] & mask_k[None, :],
+                    other=0.0,
                 )
                 b = tl.load(
                     b_base + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
-                    mask=mask_k[:, None] & mask_n[None, :], other=0.0,
+                    mask=mask_k[:, None] & mask_n[None, :],
+                    other=0.0,
                 )
                 acc = tl.dot(a, b, acc)
             out_at = c_ptr + offs_m64[:, None] * stride_cm + offs_n[None, :]
@@ -894,11 +949,22 @@ def _grouped_kernels() -> tuple[Any, Any]:
 
         @triton.jit
         def grouped_wgrad(
-            x_ptr, g_ptr, dw_ptr, counts_ptr,
-            E, K, N,
-            stride_xm, stride_gm, stride_de, stride_dk, stride_dn,
+            x_ptr,
+            g_ptr,
+            dw_ptr,
+            counts_ptr,
+            E,
+            K,
+            N,
+            stride_xm,
+            stride_gm,
+            stride_de,
+            stride_dk,
+            stride_dn,
             EXPERTS: tl.constexpr,
-            BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr,
+            BLOCK_M: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+            BLOCK_N: tl.constexpr,
         ):
             # dw[e, k, n] = sum_{m in expert e} x[m, k] * g[m, n]; zero for an empty expert.
             e = tl.program_id(0)
@@ -920,16 +986,20 @@ def _grouped_kernels() -> tuple[Any, Any]:
                 offs_m64 = offs_m.to(tl.int64)
                 x = tl.load(
                     x_ptr + offs_m64[None, :] * stride_xm + offs_k[:, None],
-                    mask=mask_k[:, None] & mask_m[None, :], other=0.0,
+                    mask=mask_k[:, None] & mask_m[None, :],
+                    other=0.0,
                 )
                 g = tl.load(
                     g_ptr + offs_m64[:, None] * stride_gm + offs_n[None, :],
-                    mask=mask_m[:, None] & mask_n[None, :], other=0.0,
+                    mask=mask_m[:, None] & mask_n[None, :],
+                    other=0.0,
                 )
                 acc = tl.dot(x, g, acc)
             dw_at = (
-                dw_ptr + e.to(tl.int64) * stride_de
-                + offs_k[:, None] * stride_dk + offs_n[None, :] * stride_dn
+                dw_ptr
+                + e.to(tl.int64) * stride_de
+                + offs_k[:, None] * stride_dk
+                + offs_n[None, :] * stride_dn
             )
             tl.store(dw_at, acc.to(dw_ptr.dtype.element_ty), mask=mask_k[:, None] & mask_n[None, :])
 
@@ -952,7 +1022,10 @@ def _grouped_gemm(a: Any, b: Any, counts: Any) -> Any:
         bm, bk, warps, stages = (32, 256, 4, 3) if per_expert <= 128 else (64, 128, 4, 3)
     elif inner <= 32:
         bk = max(16, _pow2(inner))
-        bm, bn, warps, stages = 32, 256, 4, 2
+        bm = 32
+        bn = 256
+        warps = 4
+        stages = 2
     else:
         bm, bn, bk, warps, stages = (
             (32, 128, 64, 4, 3) if per_expert <= 128 else (128, 256, 64, 8, 3)
@@ -964,11 +1037,25 @@ def _grouped_gemm(a: Any, b: Any, counts: Any) -> Any:
     gemm, _ = _grouped_kernels()
     with torch.cuda.device(a.device):
         gemm[grid](
-            a, b, out, counts,
-            experts, inner, cols,
-            a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2), out.stride(0),
-            EXPERTS=_pow2(experts), BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
-            num_warps=warps, num_stages=stages,
+            a,
+            b,
+            out,
+            counts,
+            experts,
+            inner,
+            cols,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            b.stride(2),
+            out.stride(0),
+            EXPERTS=_pow2(experts),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            num_warps=warps,
+            num_stages=stages,
         )
     return out
 
@@ -987,12 +1074,22 @@ def _grouped_wgrad(x: Any, grad: Any, counts: Any) -> Any:
         grad = grad.contiguous()
     if cols <= 32:
         bn = max(16, _pow2(cols))
-        bm, bk, warps, stages = 32, 128, 4, 3
+        bm = 32
+        bk = 128
+        warps = 4
+        stages = 3
     elif inner <= 32:
         bk = max(16, _pow2(inner))
-        bm, bn, warps, stages = 32, 128, 4, 3
+        bm = 32
+        bn = 128
+        warps = 4
+        stages = 3
     else:
-        bm, bk, bn, warps, stages = 32, 128, 128, 8, 3
+        bm = 32
+        bk = 128
+        bn = 128
+        warps = 8
+        stages = 3
     bk = max(16, min(bk, _pow2(inner))) if inner > 32 else bk
     bn = max(16, min(bn, _pow2(cols))) if cols > 32 else bn
     bm, bk, stages = _fit_smem(bm, bn, bk, stages, x.element_size(), _smem_limit(x.device), True)
@@ -1000,11 +1097,24 @@ def _grouped_wgrad(x: Any, grad: Any, counts: Any) -> Any:
     _, wgrad = _grouped_kernels()
     with torch.cuda.device(x.device):
         wgrad[grid](
-            x, grad, dw, counts,
-            experts, inner, cols,
-            x.stride(0), grad.stride(0), dw.stride(0), dw.stride(1), dw.stride(2),
-            EXPERTS=_pow2(experts), BLOCK_M=bm, BLOCK_K=bk, BLOCK_N=bn,
-            num_warps=warps, num_stages=stages,
+            x,
+            grad,
+            dw,
+            counts,
+            experts,
+            inner,
+            cols,
+            x.stride(0),
+            grad.stride(0),
+            dw.stride(0),
+            dw.stride(1),
+            dw.stride(2),
+            EXPERTS=_pow2(experts),
+            BLOCK_M=bm,
+            BLOCK_K=bk,
+            BLOCK_N=bn,
+            num_warps=warps,
+            num_stages=stages,
         )
     return dw
 
@@ -1028,7 +1138,8 @@ class _GroupedLinear(torch.autograd.Function):
             x, weight, counts = ctx.saved_tensors
         else:
             (counts,) = ctx.saved_tensors
-            x, weight = None, ctx.weight
+            x = None
+            weight = ctx.weight
         grad_x = grad_w = None
         if ctx.needs_input_grad[0]:
             grad_x = _grouped_gemm(grad, weight.transpose(-2, -1), counts)
@@ -1057,13 +1168,13 @@ def _grouped_ok(device: Any) -> bool:
                     x0 = torch.randn(total, k, generator=gen, device=dev).to(torch.bfloat16)
                     w0 = torch.randn(8, k, n, generator=gen, device=dev).to(torch.bfloat16)
                     dy = torch.randn(total, n, generator=gen, device=dev).to(torch.bfloat16)
-                    x, w = x0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+                    x = x0.clone().requires_grad_(True)
+                    w = w0.clone().requires_grad_(True)
                     y = _GroupedLinear.apply(x, w, counts)
                     gx, gw = torch.autograd.grad(y, (x, w), dy)
-                    xr, wr = x0.float().requires_grad_(True), w0.float().requires_grad_(True)
-                    parts = [
-                        xe @ wr[e] for e, xe in enumerate(xr.split(rows)) if xe.shape[0]
-                    ]
+                    xr = x0.float().requires_grad_(True)
+                    wr = w0.float().requires_grad_(True)
+                    parts = [xe @ wr[e] for e, xe in enumerate(xr.split(rows)) if xe.shape[0]]
                     yr = torch.cat(parts, dim=0)
                     gxr, gwr = torch.autograd.grad(yr, (xr, wr), dy.float())
                     for a, b in ((y, yr), (gx, gxr), (gw, gwr)):
@@ -1091,7 +1202,8 @@ def _lora_term(x: Any, factors: Any, counts: Any, offsets: Any) -> Any:
         and x.dtype in (torch.bfloat16, torch.float16)
         and _grouped_ok(x.device)
     ):
-        lhs_d, rhs_d = lhs.to(x.dtype), rhs.to(x.dtype)
+        lhs_d = lhs.to(x.dtype)
+        rhs_d = rhs.to(x.dtype)
         if torch.is_grad_enabled() and (x.requires_grad or lhs.requires_grad or rhs.requires_grad):
             mid = _GroupedLinear.apply(x, lhs_d, counts)
             return _GroupedLinear.apply(mid, rhs_d, counts) * scaling
@@ -1099,7 +1211,8 @@ def _lora_term(x: Any, factors: Any, counts: Any, offsets: Any) -> Any:
 
     from transformers.integrations.moe import _grouped_mm
 
-    lhs, rhs = lhs.to(x.dtype).contiguous(), rhs.to(x.dtype).contiguous()
+    lhs = lhs.to(x.dtype).contiguous()
+    rhs = rhs.to(x.dtype).contiguous()
     pad = -lhs.shape[-1] % 8
     if pad:
         lhs = torch.nn.functional.pad(lhs, (0, pad))
@@ -1151,11 +1264,13 @@ def _probe(blocks: Any, scales: Any) -> str | None:
     generator = torch.Generator(device=blocks.device).manual_seed(0)
     x = torch.randn(sum(rows), groups * 32, generator=generator, device=blocks.device)
     grad = torch.randn(sum(rows), outputs, generator=generator, device=blocks.device)
-    x, grad = x.to(torch.bfloat16), grad.to(torch.bfloat16)
+    x = x.to(torch.bfloat16)
+    grad = grad.to(torch.bfloat16)
     got = multiply(x, blocks, scales, counts, transpose=True).float()
     got_t = multiply(grad, blocks, scales, counts, transpose=False).float()
     dense = convert_moe_packed_tensors(blocks[chosen], scales[chosen]).float()  # (n, C, R)
-    want, want_t = [], []
+    want = []
+    want_t = []
     for i, (x_e, g_e) in enumerate(zip(x.split(rows), grad.split(rows))):
         want.append(x_e.float() @ dense[i])
         want_t.append(g_e.float() @ dense[i].T)

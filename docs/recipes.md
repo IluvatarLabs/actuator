@@ -386,7 +386,7 @@ List current compression recipes with `actuator recipes list --category compress
 - `compress/domain-specialist-tiny`: `Qwen3-4B` rank-32 rsLoRA + KL/A-GEM -> `kl-surrogate` 4 GB Dynamic GGUF + Rule-P BPE vocab trim (`auto`).
 - `compress/long-context-12gb`: `Qwen3-8B` 8K NF4 QLoRA -> 12 GB Dynamic GGUF budgeted for `32,768`-token `q8_0` KV cache.
 - `compress/moe-long-context-12gb`: `Qwen3-30B-A3B` REAP 25% pruning -> 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) -> 32K Long-Context Verdict.
-- `compress/blackwell-nvfp4-eagle3`: `Qwen3-8B` `NVFP4` QAT (`20`-step warmup) -> vLLM `NVFP4` (`fp8` KV) -> EAGLE-3 draft head -> vLLM Verdict.
+- `compress/blackwell-nvfp4-qat`: `Qwen3-8B` `NVFP4` QAT (`20`-step warmup) -> vLLM `NVFP4` (`fp8` KV) -> vLLM Verdict.
 - `compress/convert-hybrid-gguf`: `Qwen3-1.7B` dense-to-hybrid Gated DeltaNet (`standard`, 4x smaller KV cache) -> Dynamic GGUF (`max_kld: 0.05`, `32K` ctx) -> Long-Context Verdict.
 - `compress/convert-hybrid-mlx`: `Qwen3-1.7B` dense-to-hybrid Gated DeltaNet (`standard`) -> 4-bit affine MLX export -> MLX Verdict.
 - `compress/vocab-trim-gemma4-gguf`: `google/gemma-4-E2B-it` quantized GGUF + zero-requantization multi-format vocab trim (`llama-tokenize` parity gate) -> trim-aware Verdict.

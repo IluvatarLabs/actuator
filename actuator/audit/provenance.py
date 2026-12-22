@@ -87,11 +87,7 @@ def _git_cached(cwd_text: str) -> tuple[str | None, bool | None, str | None]:
 
     root = run("rev-parse", "--show-toplevel")
     sha = run("rev-parse", "--verify", "HEAD") if root is not None else None
-    status = (
-        run("status", "--porcelain", "--untracked-files=normal")
-        if root is not None
-        else None
-    )
+    status = run("status", "--porcelain", "--untracked-files=normal") if root is not None else None
     return sha, None if status is None else bool(status), root
 
 

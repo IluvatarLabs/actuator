@@ -29,9 +29,8 @@ Security is fail-closed:
 
 from __future__ import annotations
 
-import hmac
-import ipaddress
 import json
+import logging
 import math
 import os
 import posixpath
@@ -45,17 +44,21 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from actuator.errors import ActuatorRefusal
+from actuator.net.auth import verify_bearer_token
+from actuator.net.ssrf import is_loopback_host
 from actuator.recipes.compat import (
     STAGE_LABELS,
     STAGE_ORDER,
     check_mcp_network_policy,
 )
 
+logger = logging.getLogger(__name__)
+
 try:
     from fastapi import Request, Response
 except ModuleNotFoundError:  # pragma: no cover - optional [app] extra
-    Request = Any  # type: ignore[assignment,misc]
-    Response = Any  # type: ignore[assignment,misc]
+    Request = Any
+    Response = Any
 
 __all__ = [
     "MCP_API_ROUTES",
@@ -88,7 +91,11 @@ MCP_DISABLED_REASON = (
 
 MCP_API_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/v0/version", "Actuator's version"),
-    ("GET", "/v0/doctor", "This computer: graphics cards, memory, installed parts, which models fit"),
+    (
+        "GET",
+        "/v0/doctor",
+        "This computer: graphics cards, memory, installed parts, which models fit",
+    ),
     ("GET", "/v0/settings", "The person's settings, read only"),
     ("GET", "/v0/models", "The models Actuator lists for this computer, and the recommended one"),
     ("GET", "/v0/local-models", "Models already on this computer"),
@@ -110,9 +117,17 @@ MCP_API_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/v0/jobs/{job_id}/documents", "A run's record (receipt) and verdict"),
     ("GET", "/v0/jobs/{job_id}/explain", "A run's verdict, checked against its files, in words"),
     ("GET", "/v0/jobs/{job_id}/export/options", "The ways a run's model can be exported"),
-    ("POST", "/v0/jobs/{job_id}/stop", "Stop a run after its current step, keep its model, judge it"),
+    (
+        "POST",
+        "/v0/jobs/{job_id}/stop",
+        "Stop a run after its current step, keep its model, judge it",
+    ),
     ("POST", "/v0/jobs/{job_id}/cancel", "Cancel a job"),
-    ("POST", "/v0/jobs/{job_id}/regrade", "Score a finished run's held-back answers with another checker"),
+    (
+        "POST",
+        "/v0/jobs/{job_id}/regrade",
+        "Score a finished run's held-back answers with another checker",
+    ),
     ("GET", "/v0/uploads", "Files sent to this server"),
     ("GET", "/v0/cache", "Downloaded models and free disk space"),
     ("GET", "/v0/addons", "Add-ons and whether each is installed"),
@@ -127,9 +142,7 @@ projects, chat, and this setup's own route."""
 _ROUTE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (
         method,
-        re.compile(
-            "^" + re.sub(r"\\{[a-z_]+\\}", "[^/]+", re.escape(path)) + "$"
-        ),
+        re.compile("^" + re.sub(r"\\{[a-z_]+\\}", "[^/]+", re.escape(path)) + "$"),
     )
     for method, path, _summary in MCP_API_ROUTES
 )
@@ -150,7 +163,9 @@ def mcp_client_setup() -> dict[str, Any]:
     command that adds it (``claude mcp add``, ``codex mcp add``)."""
     python = Path(sys.executable)
     program = python.with_name("actuator.exe" if os.name == "nt" else "actuator")
-    argv = [str(program), "mcp"] if program.is_file() else [str(python), "-m", "actuator.cli", "mcp"]
+    argv = (
+        [str(program), "mcp"] if program.is_file() else [str(python), "-m", "actuator.cli", "mcp"]
+    )
     joined = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
     return {
         "command": argv,
@@ -187,33 +202,15 @@ def _resolve_token(provider: str | None | Callable[[], str | None]) -> str | Non
 
 
 def is_loopback_client(host: str | None, *, trust_testclient: bool = False) -> bool:
-    """Return ``True`` only for genuine loopback host/IP strings.
-
-    Handles ``localhost``, IPv4 loopback (``127.0.0.0/8``), IPv6 loopback
-    (``::1``), and IPv4-mapped IPv6 loopback (``::ffff:127.0.0.1``). Starlette's
-    synthetic ``"testclient"`` peer name is rejected unless ``trust_testclient``
-    is explicitly ``True``.
-    """
+    """Return ``True`` only for genuine loopback host/IP strings (rejects ``testclient`` by default)."""
     if not host or not isinstance(host, str):
         return False
     text = host.strip().lower()
-    if not text:
+    if not text or "%" in text:
         return False
-    if text.startswith("[") and text.endswith("]"):
-        text = text[1:-1]
-    if text == "localhost":
-        return True
     if trust_testclient and text == "testclient":
         return True
-    try:
-        addr = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    if addr.is_loopback:
-        return True
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped.is_loopback
-    return False
+    return is_loopback_host(text)
 
 
 def _is_loopback_origin(origin: str, *, trust_testclient: bool = False) -> bool:
@@ -328,18 +325,17 @@ def _collect_catalog_summary() -> list[dict[str, Any]]:
         from actuator.recipes.catalog import list_catalog
 
         entries = list_catalog()
-    except Exception:  # noqa: BLE001 - optional catalog lookup must never break MCP skill output
+    except (ImportError, OSError, ValueError) as exc:
+        logger.debug("Optional catalog lookup failed in MCP skill output: %s", exc)
         return []
-    out: list[dict[str, Any]] = []
-    for entry in entries:
-        out.append(
-            {
-                "id": entry.get("id"),
-                "category": entry.get("category"),
-                "summary": entry.get("summary") or entry.get("description"),
-            }
-        )
-    return out
+    return [
+        {
+            "id": e.get("id"),
+            "category": e.get("category"),
+            "summary": e.get("summary") or e.get("description"),
+        }
+        for e in entries
+    ]
 
 
 def build_actuator_skill() -> dict[str, Any]:
@@ -449,7 +445,10 @@ def _render_skill_text(topic: str) -> str:
     data = build_actuator_skill()
     if topic == "cli":
         structured = {"reference": data["reference"]}
-        return f"{data['markdown'].rstrip()}\n\n## Structured Reference (JSON)\n\n```json\n{json.dumps(_finite(structured), indent=2, allow_nan=False)}\n```\n"
+        return (
+            f"{data['markdown'].rstrip()}\n\n## Structured Reference (JSON)\n\n```json\n"
+            f"{json.dumps(_finite(structured), indent=2, allow_nan=False)}\n```\n"
+        )
     if topic == "api":
         return json.dumps(_finite({"endpoints": data["endpoints"]}), indent=2, allow_nan=False)
     if topic == "recipes":
@@ -555,7 +554,10 @@ def _encode_query_pairs(
                 for item in value:
                     if item is not None:
                         pairs.append(
-                            (str(key), "true" if item is True else "false" if item is False else str(item))
+                            (
+                                str(key),
+                                "true" if item is True else "false" if item is False else str(item),
+                            )
                         )
             else:
                 pairs.append((str(key), str(value)))
@@ -641,7 +643,10 @@ async def _run_call_actuator_api(
             body=body_bytes,
             server=(server_host, server_port),
         )
-    except Exception as exc:  # noqa: BLE001 - isolate internal route exceptions cleanly
+    except Exception as exc:
+        logger.warning(
+            "Internal MCP API dispatch failed for %s %s: %s", method, normalized_path, exc
+        )
         return _tool_result(
             {"error": f"Internal API dispatch failed ({type(exc).__name__}: {exc})."},
             is_error=True,
@@ -686,6 +691,230 @@ def _rpc_result(req_id: Any, result: Any) -> dict[str, Any]:
     }
 
 
+def _security_headers(response: Response) -> Response:
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _json_response(
+    payload: Any, *, status_code: int = 200, headers: dict[str, str] | None = None
+) -> Response:
+    resp = Response(
+        content=_json_bytes(payload),
+        status_code=status_code,
+        media_type="application/json",
+        headers=headers,
+    )
+    return _security_headers(resp)
+
+
+def _err_response(
+    code: str, reason: str, *, status_code: int, headers: dict[str, str] | None = None
+) -> Response:
+    return _json_response(
+        {"error": {"code": code, "reason": reason}}, status_code=status_code, headers=headers
+    )
+
+
+def _check_host_and_origin(
+    request: Request, *, remote_allowed: bool, trust_testclient: bool
+) -> Response | None:
+    if not remote_allowed:
+        host_header = request.headers.get("host", "").strip()
+        host_valid = False
+        if host_header:
+            try:
+                parsed_req_host = urlsplit(f"//{host_header}")
+                _ = parsed_req_host.port
+                host_valid = bool(
+                    parsed_req_host.hostname
+                    and is_loopback_client(
+                        parsed_req_host.hostname, trust_testclient=trust_testclient
+                    )
+                )
+            except ValueError:
+                host_valid = False
+        if not host_valid:
+            return _err_response(
+                "forbidden",
+                f"Host {host_header!r} is missing, malformed, or not a loopback address for /mcp.",
+                status_code=403,
+            )
+
+    origin = request.headers.get("origin")
+    if origin is None:
+        return None
+    if not remote_allowed:
+        if not _is_loopback_origin(origin, trust_testclient=trust_testclient):
+            return _err_response(
+                "forbidden",
+                f"Cross-origin request from {origin!r} is refused on loopback /mcp.",
+                status_code=403,
+            )
+        return None
+    try:
+        parsed_origin = urlsplit(origin)
+        _ = parsed_origin.port
+        origin_ok = parsed_origin.scheme.lower() in ("http", "https") and bool(
+            parsed_origin.hostname
+        )
+    except ValueError:
+        origin_ok = False
+    if not origin_ok:
+        return _err_response(
+            "forbidden", f"Invalid Origin {origin!r} is refused on /mcp.", status_code=403
+        )
+    return None
+
+
+def _enforce_mcp_security(
+    request: Request,
+    *,
+    is_enabled: Callable[[], bool] | bool,
+    allow_remote: bool | Callable[[], bool],
+    get_bearer_token: Callable[[], str | None] | str | None,
+    trust_testclient: bool,
+) -> tuple[Response | None, str]:
+    if not _resolve_bool(is_enabled):
+        return _err_response("mcp_disabled", MCP_DISABLED_REASON, status_code=404), ""
+    remote_allowed = _resolve_bool(allow_remote)
+    client_host = request.client.host if request.client is not None else None
+    if not remote_allowed and not is_loopback_client(
+        client_host, trust_testclient=trust_testclient
+    ):
+        return (
+            _err_response(
+                "forbidden",
+                (
+                    f"Embedded /mcp refuses non-loopback client {client_host!r} when remote "
+                    "access is disabled."
+                ),
+                status_code=403,
+            ),
+            "",
+        )
+    denied = _check_host_and_origin(
+        request, remote_allowed=remote_allowed, trust_testclient=trust_testclient
+    )
+    if (denied) is not None:
+        return denied, ""
+    expected_token = _resolve_token(get_bearer_token)
+    if expected_token is None:
+        return (
+            _err_response(
+                "mcp_unconfigured",
+                "Embedded /mcp requires a non-empty server bearer token.",
+                status_code=503,
+            ),
+            "",
+        )
+    if not verify_bearer_token(request.headers, expected_token):
+        return (
+            _err_response(
+                "unauthorized",
+                "Valid Authorization: Bearer <token> header is required for /mcp.",
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            ),
+            "",
+        )
+    return None, expected_token
+
+
+def _loopback_dispatch_host(request: Request) -> str:
+    host_header = request.headers.get("host", "").strip()
+    if host_header:
+        try:
+            parsed = urlsplit(f"//{host_header}")
+            _ = parsed.port
+            if is_loopback_client(parsed.hostname, trust_testclient=False):
+                return host_header
+        except ValueError:
+            return "127.0.0.1"
+    return "127.0.0.1"
+
+
+async def _handle_tools_call(
+    req_id: Any, params: Any, app_provider: Any, *, bearer_token: str, loopback_host: str
+) -> dict[str, Any]:
+    if not isinstance(params, Mapping):
+        return _rpc_error(req_id, -32602, "Invalid params: expected a JSON object.")
+    tool_name = params.get("name")
+    raw_args = params.get("arguments")
+    if raw_args is None:
+        arguments: Mapping[str, Any] = {}
+    elif isinstance(raw_args, Mapping):
+        arguments = raw_args
+    else:
+        return _rpc_error(req_id, -32602, "Invalid params: arguments must be a JSON object.")
+
+    if tool_name == "actuator_skill":
+        topic = arguments.get("topic", "all")
+        if not isinstance(topic, str) or topic not in ("all", "cli", "api", "recipes", "compat"):
+            return _rpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "error": (
+                            f"Unknown topic {topic!r}; expected one of 'all', 'cli', 'api', "
+                            "'recipes', 'compat'."
+                        )
+                    },
+                    is_error=True,
+                ),
+            )
+        return _rpc_result(req_id, _tool_result(_render_skill_text(topic), is_error=False))
+
+    if tool_name == "call_actuator_api":
+        app = app_provider() if callable(app_provider) else app_provider
+        if app is None:
+            return _rpc_result(
+                req_id,
+                _tool_result({"error": "Actuator FastAPI app is unavailable."}, is_error=True),
+            )
+        res = await _run_call_actuator_api(
+            app, arguments, bearer_token=bearer_token, loopback_host=loopback_host
+        )
+        return _rpc_result(req_id, res)
+
+    return _rpc_error(req_id, -32602, f"Unknown tool: {tool_name!r}")
+
+
+async def _handle_rpc_message(
+    message: Any, app_provider: Any, *, bearer_token: str, loopback_host: str
+) -> dict[str, Any] | None:
+    if not isinstance(message, Mapping):
+        return _rpc_error(None, -32600, "Invalid Request: expected a JSON object.")
+    req_id = message.get("id")
+    has_id = "id" in message
+    if message.get("jsonrpc") != "2.0":
+        return _rpc_error(req_id, -32600, "Invalid Request: jsonrpc must be '2.0'.")
+    method = message.get("method")
+    if not isinstance(method, str) or not method.strip():
+        return _rpc_error(req_id, -32600, "Invalid Request: method must be a non-empty string.")
+    if (
+        method == "notifications/initialized"
+        or (method.startswith("notifications/") and not has_id)
+        or method == "ping"
+    ):
+        return _rpc_result(req_id, {}) if has_id else None
+    if method == "initialize":
+        return _rpc_result(req_id, initialize_result())
+    if method == "tools/list":
+        return _rpc_result(req_id, {"tools": tool_definitions()})
+    if method == "tools/call":
+        return await _handle_tools_call(
+            req_id,
+            message.get("params"),
+            app_provider,
+            bearer_token=bearer_token,
+            loopback_host=loopback_host,
+        )
+    return _rpc_error(req_id, -32601, f"Method not found: {method!r}") if has_id else None
+
+
 def create_mcp_router(
     app_provider: Any,
     *,
@@ -694,377 +923,77 @@ def create_mcp_router(
     allow_remote: bool | Callable[[], bool] = False,
     trust_testclient: bool = False,
 ) -> Any:
-    """Create a FastAPI :class:`APIRouter` serving the fail-closed ``/mcp`` endpoint.
-
-    Parameters
-    ----------
-    app_provider:
-        The FastAPI/ASGI app instance (or zero-arg callable returning it) used by
-        ``call_actuator_api`` for in-process ``/v0/*`` dispatch.
-    get_bearer_token:
-        Callable returning the server's active bearer token (or a token string).
-        An empty/``None`` token fails closed with HTTP ``503``.
-    is_enabled:
-        Callable returning whether ``/mcp`` is currently enabled (CLI ``--mcp``
-        or Studio Settings toggle). Disabled requests receive HTTP ``404``.
-    allow_remote:
-        Whether non-loopback clients and origins are permitted. Defaults to
-        ``False`` (strictly loopback).
-    trust_testclient:
-        Defaults to ``False`` so Starlette's synthetic ``"testclient"`` peer
-        address is never trusted in production.
-    """
+    """Create a FastAPI :class:`APIRouter` serving the fail-closed ``/mcp`` endpoint."""
     from fastapi import APIRouter
 
     router = APIRouter(tags=["MCP"])
 
-    def _security_headers(response: Response) -> Response:
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Cache-Control", "no-store")
-        return response
-
-    def _json_response(
-        payload: Any,
-        *,
-        status_code: int = 200,
-        headers: dict[str, str] | None = None,
-    ) -> Response:
-        resp = Response(
-            content=_json_bytes(payload),
-            status_code=status_code,
-            media_type="application/json",
-            headers=headers,
+    def _guard(request: Request) -> tuple[Response | None, str]:
+        return _enforce_mcp_security(
+            request,
+            is_enabled=is_enabled,
+            allow_remote=allow_remote,
+            get_bearer_token=get_bearer_token,
+            trust_testclient=trust_testclient,
         )
-        return _security_headers(resp)
-
-    def _enforce_security(request: Request) -> tuple[Response | None, str]:
-        if not _resolve_bool(is_enabled):
-            return (
-                _json_response(
-                    {
-                        "error": {
-                            "code": "mcp_disabled",
-                            "reason": MCP_DISABLED_REASON,
-                        }
-                    },
-                    status_code=404,
-                ),
-                "",
-            )
-
-        remote_allowed = _resolve_bool(allow_remote)
-
-        # Peer IP check (never trusts X-Forwarded-For).
-        client_host = request.client.host if request.client is not None else None
-        if not remote_allowed and not is_loopback_client(
-            client_host, trust_testclient=trust_testclient
-        ):
-            return (
-                _json_response(
-                    {
-                        "error": {
-                            "code": "forbidden",
-                            "reason": (
-                                f"Embedded /mcp refuses non-loopback client {client_host!r} "
-                                "when remote access is disabled."
-                            ),
-                        }
-                    },
-                    status_code=403,
-                ),
-                "",
-            )
-
-        # Host header DNS-rebinding defense on loopback (fail closed on missing or malformed Host).
-        host_header = request.headers.get("host", "").strip()
-        if not remote_allowed:
-            hostname: str | None = None
-            host_valid = False
-            if host_header:
-                try:
-                    parsed_req_host = urlsplit(f"//{host_header}")
-                    hostname = parsed_req_host.hostname
-                    _ = parsed_req_host.port
-                    host_valid = bool(
-                        hostname
-                        and is_loopback_client(hostname, trust_testclient=trust_testclient)
-                    )
-                except ValueError:
-                    host_valid = False
-            if not host_valid:
-                return (
-                    _json_response(
-                        {
-                            "error": {
-                                "code": "forbidden",
-                                "reason": (
-                                    f"Host {host_header!r} is missing, malformed, or not a "
-                                    "loopback address for /mcp."
-                                ),
-                            }
-                        },
-                        status_code=403,
-                    ),
-                    "",
-                )
-
-        # Origin header DNS-rebinding / cross-origin browser attack defense.
-        origin = request.headers.get("origin")
-        if origin is not None:
-            if not remote_allowed:
-                if not _is_loopback_origin(origin, trust_testclient=trust_testclient):
-                    return (
-                        _json_response(
-                            {
-                                "error": {
-                                    "code": "forbidden",
-                                    "reason": (
-                                        f"Cross-origin request from {origin!r} is refused on "
-                                        "loopback /mcp."
-                                    ),
-                                }
-                            },
-                            status_code=403,
-                        ),
-                        "",
-                    )
-            else:
-                origin_ok = False
-                try:
-                    parsed_origin = urlsplit(origin)
-                    _ = parsed_origin.port
-                    origin_ok = (
-                        parsed_origin.scheme.lower() in ("http", "https")
-                        and bool(parsed_origin.hostname)
-                    )
-                except ValueError:
-                    origin_ok = False
-                if not origin_ok:
-                    return (
-                        _json_response(
-                            {
-                                "error": {
-                                    "code": "forbidden",
-                                    "reason": f"Invalid Origin {origin!r} is refused on /mcp.",
-                                }
-                            },
-                            status_code=403,
-                        ),
-                        "",
-                    )
-
-        # Fail-closed bearer token verification (always required, even on loopback).
-        expected_token = _resolve_token(get_bearer_token)
-        if expected_token is None:
-            return (
-                _json_response(
-                    {
-                        "error": {
-                            "code": "mcp_unconfigured",
-                            "reason": "Embedded /mcp requires a non-empty server bearer token.",
-                        }
-                    },
-                    status_code=503,
-                ),
-                "",
-            )
-
-        auth_header = request.headers.get("authorization", "")
-        scheme, sep, given = auth_header.partition(" ")
-        candidate = given.strip() if sep and scheme.lower() == "bearer" else ""
-        if not candidate or not hmac.compare_digest(
-            candidate.encode("utf-8"), expected_token.encode("utf-8")
-        ):
-            return (
-                _json_response(
-                    {
-                        "error": {
-                            "code": "unauthorized",
-                            "reason": "Valid Authorization: Bearer <token> header is required for /mcp.",
-                        }
-                    },
-                    status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"},
-                ),
-                "",
-            )
-
-        return None, expected_token
-
-    def _resolve_app() -> Any:
-        return app_provider() if callable(app_provider) else app_provider
-
-    def _loopback_dispatch_host(request: Request) -> str:
-        host_header = request.headers.get("host", "").strip()
-        if host_header:
-            try:
-                parsed = urlsplit(f"//{host_header}")
-                hostname = parsed.hostname
-                _ = parsed.port
-                if is_loopback_client(hostname, trust_testclient=False):
-                    return host_header
-            except ValueError:
-                return "127.0.0.1"
-        return "127.0.0.1"
-
-    async def _handle_rpc_message(
-        message: Any,
-        *,
-        bearer_token: str,
-        loopback_host: str,
-    ) -> dict[str, Any] | None:
-        if not isinstance(message, Mapping):
-            return _rpc_error(None, -32600, "Invalid Request: expected a JSON object.")
-
-        req_id = message.get("id")
-        has_id = "id" in message
-        if message.get("jsonrpc") != "2.0":
-            return _rpc_error(req_id, -32600, "Invalid Request: jsonrpc must be '2.0'.")
-
-        method = message.get("method")
-        if not isinstance(method, str) or not method.strip():
-            return _rpc_error(req_id, -32600, "Invalid Request: method must be a non-empty string.")
-
-        # Standard MCP notifications (no id -> HTTP 202 empty body).
-        if method == "notifications/initialized" or (
-            method.startswith("notifications/") and not has_id
-        ):
-            return _rpc_result(req_id, {}) if has_id else None
-
-        if method == "ping":
-            return _rpc_result(req_id, {}) if has_id else None
-
-        if method == "initialize":
-            return _rpc_result(req_id, initialize_result())
-
-        if method == "tools/list":
-            return _rpc_result(req_id, {"tools": tool_definitions()})
-
-        if method == "tools/call":
-            params = message.get("params")
-            if not isinstance(params, Mapping):
-                return _rpc_error(req_id, -32602, "Invalid params: expected a JSON object.")
-            tool_name = params.get("name")
-            raw_args = params.get("arguments")
-            if raw_args is None:
-                arguments: Mapping[str, Any] = {}
-            elif isinstance(raw_args, Mapping):
-                arguments = raw_args
-            else:
-                return _rpc_error(req_id, -32602, "Invalid params: arguments must be a JSON object.")
-
-            app = _resolve_app()
-            if tool_name == "actuator_skill":
-                topic = arguments.get("topic", "all")
-                if not isinstance(topic, str) or topic not in ("all", "cli", "api", "recipes", "compat"):
-                    return _rpc_result(
-                        req_id,
-                        _tool_result(
-                            {
-                                "error": (
-                                    f"Unknown topic {topic!r}; expected one of "
-                                    "'all', 'cli', 'api', 'recipes', 'compat'."
-                                )
-                            },
-                            is_error=True,
-                        ),
-                    )
-                return _rpc_result(req_id, _tool_result(_render_skill_text(topic), is_error=False))
-
-            if tool_name == "call_actuator_api":
-                if app is None:
-                    return _rpc_result(
-                        req_id,
-                        _tool_result({"error": "Actuator FastAPI app is unavailable."}, is_error=True),
-                    )
-                result = await _run_call_actuator_api(
-                    app,
-                    arguments,
-                    bearer_token=bearer_token,
-                    loopback_host=loopback_host,
-                )
-                return _rpc_result(req_id, result)
-
-            return _rpc_error(req_id, -32602, f"Unknown tool: {tool_name!r}")
-
-        if not has_id:
-            return None
-        return _rpc_error(req_id, -32601, f"Method not found: {method!r}")
 
     @router.post("/mcp", response_model=None)
     async def post_mcp(request: Request) -> Response:
-        """The Model Context Protocol endpoint AI coding assistants on this computer use
-        (JSON-RPC 2.0 over Streamable HTTP; ``actuator mcp`` bridges an assistant that speaks it
-        over standard input and output). Answers only while Settings ``allow_mcp`` is on or the
-        server was started with ``--mcp`` (else 404, code ``mcp_disabled``), only from this
-        computer with this server's key, and never to a request from a web page. Two tools:
-        ``actuator_skill`` (how to use Actuator) and ``call_actuator_api``, which calls the
-        routes an assistant may call (reading, checking, previewing, starting, stopping and
-        cancelling runs, reading their results, re-scoring them, installing the Training
-        Engine); changing settings, the Hugging Face sign-in, and deleting runs, files or models
-        are refused."""
-        denied, bearer_token = _enforce_security(request)
+        """Fail-closed Model Context Protocol JSON-RPC 2.0 Streamable HTTP endpoint."""
+        denied, bearer_token = _guard(request)
         if denied is not None:
             return denied
-
         raw_body = await request.body()
         if not raw_body:
             return _json_response(
-                _rpc_error(None, -32700, "Parse error: empty request body."),
-                status_code=400,
+                _rpc_error(None, -32700, "Parse error: empty request body."), status_code=400
             )
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
-            return _json_response(
-                _rpc_error(None, -32700, f"Parse error: {exc}"),
-                status_code=400,
-            )
+            return _json_response(_rpc_error(None, -32700, f"Parse error: {exc}"), status_code=400)
 
         loopback_host = _loopback_dispatch_host(request)
-
         if isinstance(payload, list):
             if not payload:
                 return _json_response(
                     _rpc_error(None, -32600, "Invalid Request: empty JSON-RPC batch."),
                     status_code=400,
                 )
-            responses: list[dict[str, Any]] = []
-            for item in payload:
-                reply = await _handle_rpc_message(
-                    item,
-                    bearer_token=bearer_token,
-                    loopback_host=loopback_host,
+            replies = [
+                r
+                for item in payload
+                if (
+                    r := await _handle_rpc_message(
+                        item, app_provider, bearer_token=bearer_token, loopback_host=loopback_host
+                    )
                 )
-                if reply is not None:
-                    responses.append(reply)
-            if not responses:
-                return _security_headers(Response(status_code=202))
-            return _json_response(responses, status_code=200)
+                is not None
+            ]
+            return (
+                _json_response(replies, status_code=200)
+                if replies
+                else _security_headers(Response(status_code=202))
+            )
 
         reply = await _handle_rpc_message(
-            payload,
-            bearer_token=bearer_token,
-            loopback_host=loopback_host,
+            payload, app_provider, bearer_token=bearer_token, loopback_host=loopback_host
         )
-        if reply is None:
-            return _security_headers(Response(status_code=202))
-        return _json_response(reply, status_code=200)
+        return (
+            _security_headers(Response(status_code=202))
+            if reply is None
+            else _json_response(reply, status_code=200)
+        )
 
     @router.get("/mcp", include_in_schema=False, response_model=None)
     @router.delete("/mcp", include_in_schema=False, response_model=None)
     async def mcp_unsupported_method(request: Request) -> Response:
-        denied, _bearer_token = _enforce_security(request)
+        denied, _bearer_token = _guard(request)
         if denied is not None:
             return denied
-        return _json_response(
-            {
-                "error": {
-                    "code": "method_not_allowed",
-                    "reason": "Actuator's embedded /mcp endpoint accepts JSON-RPC 2.0 requests via POST /mcp.",
-                }
-            },
+        return _err_response(
+            "method_not_allowed",
+            "Actuator's embedded /mcp endpoint accepts JSON-RPC 2.0 requests via POST /mcp.",
             status_code=405,
             headers={"Allow": "POST"},
         )

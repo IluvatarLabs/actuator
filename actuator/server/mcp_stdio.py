@@ -30,7 +30,9 @@ import urllib.request
 from typing import Any
 
 COMMAND = "mcp"
-HELP = "connect an AI coding assistant on this computer (Claude Code, Codex) to the running Actuator"
+HELP = (
+    "connect an AI coding assistant on this computer (Claude Code, Codex) to the running Actuator"
+)
 
 _TIMEOUT_SECONDS = 600.0
 """How long one call may take: checking an environment or re-scoring with a judge model can take
@@ -160,13 +162,19 @@ def handle(bridge: Bridge, line: bytes) -> bytes | None:
     try:
         message = json.loads(line)
     except ValueError as exc:
-        reply: Any = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+        reply: Any = {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+        }
         return json.dumps(reply).encode("utf-8")
     try:
         body = bridge.forward(json.dumps(message).encode("utf-8"))
     except _Refused as refused:
         if isinstance(message, list):
-            answers = [a for a in (_offline_answer(m, refused.reason) for m in message) if a is not None]
+            answers = [
+                a for a in (_offline_answer(m, refused.reason) for m in message) if a is not None
+            ]
             reply = answers or None
         else:
             reply = _offline_answer(message, refused.reason)
@@ -180,7 +188,10 @@ def handle(bridge: Bridge, line: bytes) -> bytes | None:
         reply = {
             "jsonrpc": "2.0",
             "id": message.get("id") if isinstance(message, dict) else None,
-            "error": {"code": -32603, "message": "Actuator answered with something that is not JSON."},
+            "error": {
+                "code": -32603,
+                "message": "Actuator answered with something that is not JSON.",
+            },
         }
         return json.dumps(reply).encode("utf-8")
 

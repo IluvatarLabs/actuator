@@ -34,9 +34,25 @@ from actuator.recipes.schema import (
 )
 
 __all__ = [
-    "DEFAULT", "EPOCHS", "KEYS", "LENGTHS", "PASSTHROUGHS", "STEPS", "about", "add_flags",
-    "as_yaml", "available", "compose", "describe", "flag", "listing", "modes",
-    "override_argv", "read", "summary", "typed",
+    "DEFAULT",
+    "EPOCHS",
+    "KEYS",
+    "LENGTHS",
+    "PASSTHROUGHS",
+    "STEPS",
+    "about",
+    "add_flags",
+    "as_yaml",
+    "available",
+    "compose",
+    "describe",
+    "flag",
+    "listing",
+    "modes",
+    "override_argv",
+    "read",
+    "summary",
+    "typed",
 ]
 
 DEFAULT = "balanced"
@@ -53,36 +69,44 @@ _FIELDS = {  # key -> (the model that owns the field, the field)
     "gguf_file": (ApplianceRecipe, ApplianceRecipe.model_fields["gguf_file"]),
     "quantization": (ApplianceRecipe, ApplianceRecipe.model_fields["quantization"]),
     **{f"lora.{name}": (LoRASettings, field) for name, field in LoRASettings.model_fields.items()},
-    **{f"training.{name}": (TrainingSettings, field)
-       for name, field in TrainingSettings.model_fields.items()},
+    **{
+        f"training.{name}": (TrainingSettings, field)
+        for name, field in TrainingSettings.model_fields.items()
+    },
     # `evaluation:` is the stdlib RuntimeProfile; its batch_size alone is a profile (the run's
     # own measurement at that batch, eval/runtime.py), so it is a key like the others.
-    "evaluation.batch_size": (ApplianceRecipe, FieldInfo.from_annotated_attribute(
-        int | None,
-        Field(
-            default=None,
-            gt=0,
-            description=(
-                "How many examples the measurements before and after training score or answer "
-                "at a time; undeclared, 8 (transformers' own evaluation default), or 1 for a "
-                "model partly in this computer's memory. Lower it when a measurement runs out "
-                "of memory."
+    "evaluation.batch_size": (
+        ApplianceRecipe,
+        FieldInfo.from_annotated_attribute(
+            int | None,
+            Field(
+                default=None,
+                gt=0,
+                description=(
+                    "How many examples the measurements before and after training score or answer "
+                    "at a time; undeclared, 8 (transformers' own evaluation default), or 1 for a "
+                    "model partly in this computer's memory. Lower it when a measurement runs out "
+                    "of memory."
+                ),
             ),
         ),
-    )),
+    ),
     # `samples` is admitted on RuntimeProfile beside batch_size the same way (eval/runtime.py).
-    "evaluation.samples": (ApplianceRecipe, FieldInfo.from_annotated_attribute(
-        int | None,
-        Field(
-            default=None,
-            gt=0,
-            description=(
-                "How many answers the held-out reward check samples per unseen row, with "
-                "GRPO's own sampling; above 1 each row scores its mean reward, and pass@k is "
-                "reported where every reward is 0 or 1. Undeclared, 1."
+    "evaluation.samples": (
+        ApplianceRecipe,
+        FieldInfo.from_annotated_attribute(
+            int | None,
+            Field(
+                default=None,
+                gt=0,
+                description=(
+                    "How many answers the held-out reward check samples per unseen row, with "
+                    "GRPO's own sampling; above 1 each row scores its mean reward, and pass@k is "
+                    "reported where every reward is 0 or 1. Undeclared, 1."
+                ),
             ),
         ),
-    )),
+    ),
     "transform.system_prompt": (TransformSection, TransformSection.model_fields["system_prompt"]),
     **{name: (ApplianceRecipe, ApplianceRecipe.model_fields[name]) for name in PASSTHROUGHS},
 }
@@ -199,12 +223,17 @@ def add_flags(parser: argparse.ArgumentParser) -> None:
     )
     for key, adapter in KEYS.items():
         schema = adapter.json_schema()
-        common = {"dest": key, "default": argparse.SUPPRESS, "help": describe(key).replace("%", "%%")}
+        common = {
+            "dest": key,
+            "default": argparse.SUPPRESS,
+            "help": describe(key).replace("%", "%%"),
+        }
         if _boolean(schema):
             group.add_argument(flag(key), action=argparse.BooleanOptionalAction, **common)
         else:
-            group.add_argument(flag(key), type=functools.partial(_value, key), metavar="VALUE",
-                               **common)
+            group.add_argument(
+                flag(key), type=functools.partial(_value, key), metavar="VALUE", **common
+            )
 
 
 def override_argv(overrides: Mapping[str, Any]) -> list[str]:
@@ -235,10 +264,14 @@ def listing() -> dict[str, Any]:
     draws its choices and its fields."""
     return {
         "default": DEFAULT,
-        "recipes": [{"name": n, "about": about(n), "sets": read(n), "length": n in modes()}
-                    for n in available()],
-        "keys": [{"key": key, "schema": {**adapter.json_schema(), "description": describe(key)}}
-                 for key, adapter in KEYS.items()],
+        "recipes": [
+            {"name": n, "about": about(n), "sets": read(n), "length": n in modes()}
+            for n in available()
+        ],
+        "keys": [
+            {"key": key, "schema": {**adapter.json_schema(), "description": describe(key)}}
+            for key, adapter in KEYS.items()
+        ],
     }
 
 

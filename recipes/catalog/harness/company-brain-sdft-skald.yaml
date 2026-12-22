@@ -57,7 +57,6 @@ steps:
         skald_enabled: true
         skald_skill_cards_dir: "$company_brain_skills"
         skald_max_chars: 2000
-        trsd_trust_region: false
       budget:
         steps: 40
       training:

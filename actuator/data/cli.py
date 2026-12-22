@@ -1,18 +1,15 @@
-"""``actuator data {validate|split|generate|filter|traces|pull|synth-tasks|push|search}``, in the CLI's registration shape.
-
-``COMMAND``/``HELP``/``add_arguments``/``run`` are what ``actuator/cli/_main.py``
-registers. A refusal raises :class:`~actuator.data.rows.DataRefusal` (exit 2 through the
-CLI's handler); ``split`` also exits 2 when the training rows overlap an evaluation pack,
-after writing the record that says so.
-"""
+"""``actuator data {validate|split|generate|filter|traces|pull|synth-tasks|push|search}`` CLI."""
 
 from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from itertools import groupby
 from pathlib import Path
+from typing import Any
 
+from actuator.data._synth import write_jsonl_safe
 from actuator.data.rows import (
     SHAPES,
     TARGETS,
@@ -29,1001 +26,1216 @@ from actuator.errors import install_command
 __all__ = ["COMMAND", "HELP", "SPLIT_DEFAULTS", "add_arguments", "run"]
 
 COMMAND = "data"
-HELP = "validate, split, generate, filter, import traces, synthesize Harbor tasks, search or push datasets"
-
+HELP = (
+    "validate, split, generate, filter, import traces, synthesize Harbor tasks, search or "
+    "push datasets"
+)
 SPLIT_DEFAULTS = {"seed": 0, "dev": 0.1, "unseen": 0.1}
-"""``split``'s defaults, the one home ``actuator train`` reads them from (it holds out the
-development part only for ``training.select_best``, the one reader of those rows)."""
 _KINDS = sorted({kind for kinds in SHAPES.values() for kind in kinds})
 _FILTER_SAMPLES = 8
-"""``data filter``'s answers per prompt: TRL's ``GRPOConfig.num_generations`` default,
-the group GRPO samples, so a kept prompt is one whose group falls inside the calibrated
-pass-rate band (neither all right nor all wrong by default)."""
 _FILTER_TOKENS = 512
-"""``data filter``'s default completion token cap per sampled answer."""
 
 
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    sub = parser.add_subparsers(dest="data_command", required=True)
+def _add_opts(
+    parser: argparse.ArgumentParser, specs: tuple[tuple[tuple[str, ...], dict[str, Any]], ...]
+) -> None:
+    for flags, kwargs in specs:
+        parser.add_argument(*flags, **kwargs)
+
+
+def _add_validate_and_split(sub: Any) -> None:
     check = sub.add_parser(
         "validate", help="map a file's rows to one TRL format and say which methods train on it"
     )
-    check.add_argument("file")
-    check.add_argument(
-        "--method", choices=_KINDS, help="refuse unless this method trains on the rows"
-    )
-    check.add_argument(
-        "--model",
-        default=None,
-        metavar="MODEL",
-        help=(
-            "also show the first row's tokens as MODEL's tokenizer lays them out for training "
-            "on the actuator, trl and unsloth engines, each stretch marked trained or not trained "
-            "(owner/name[@revision] or a model folder)"
-        ),
-    )
-    check.add_argument(
-        "--scrub-pii",
-        action="store_true",
-        default=False,
-        help="mask detected PII and secrets in the validated rows (write with --out FILE)",
-    )
-    check.add_argument(
-        "--strip-reasoning-blobs",
-        action="store_true",
-        default=False,
-        help="strip opaque encrypted reasoning blocks/signatures (write with --out FILE)",
-    )
-    check.add_argument(
-        "--group-by",
-        default=None,
-        metavar="COL",
-        help="audit group counts and missing group values for a patient/study/repo/scaffold column",
-    )
-    check.add_argument(
-        "--dedupe",
-        action="store_true",
-        default=False,
-        help="remove near-duplicate rows using 5-gram Jaccard/MinHash (write with --out FILE)",
-    )
-    check.add_argument(
-        "--threshold",
-        type=float,
-        default=0.85,
-        metavar="THRESHOLD",
-        help="similarity threshold for --dedupe (default 0.85)",
-    )
-    check.add_argument(
-        "--out",
-        default=None,
-        metavar="FILE",
-        help="optional output JSONL path to write cleaned rows when using --scrub-pii or --dedupe",
-    )
-    check.add_argument(
-        "--quality-json",
-        action="store_true",
-        default=False,
-        help="emit the full dataset validation and quality report as JSON",
-    )
-    check.add_argument(
-        "--preview",
-        type=int,
-        default=0,
-        metavar="N",
-        help=(
-            "preview up to N validated rows with zero model weights loaded, showing estimated "
-            "tokens, trained assistant share, and truncated context vs train spans"
-        ),
-    )
-    cut = sub.add_parser(
-        "split", help="write train/dev/unseen files and split.json; check them against --eval packs"
-    )
-    cut.add_argument("file")
-    cut.add_argument("--out", required=True, help="the directory for the split files")
-    cut.add_argument(
-        "--method", choices=_KINDS, help="refuse unless this method trains on the rows"
-    )
-    cut.add_argument(
-        "--columns",
-        default=None,
-        metavar="SRC=DST[,SRC=DST]",
-        help=(
-            f"name the columns to read, each as one of {', '.join(TARGETS)} or as itself; the "
-            f"columns not named are not read. E.g. question=prompt,answer=completion"
-        ),
-    )
-    cut.add_argument("--seed", type=int, default=SPLIT_DEFAULTS["seed"])
-    cut.add_argument(
-        "--dev",
-        type=float,
-        default=SPLIT_DEFAULTS["dev"],
-        help=(
-            "fraction of distinct rows held out for development, read only by "
-            "training.select_best (0.1: a starting point, not a published rule; 0 holds none)"
-        ),
-    )
-    cut.add_argument(
-        "--unseen",
-        type=float,
-        default=SPLIT_DEFAULTS["unseen"],
-        help="fraction of distinct rows held out unseen (0.1, likewise)",
-    )
-    cut.add_argument(
-        "--eval",
-        action="append",
-        default=[],
-        metavar="EVAL",
-        help=(
-            "an evaluation (a probe pack or lm-eval:<task>) whose test items the training rows "
-            "must not contain (Tulu 3's check: an item more than half covered by 8-grams of one "
-            "training prompt; a pack's item is its prompt, an lm-eval task's the text it "
-            "declares for decontamination, else its prompt; repeatable; heldout has none to "
-            "check)"
-        ),
-    )
-    cut.add_argument(
-        "--near-duplicates",
-        type=float,
-        nargs="?",
-        const=0.9,
-        default=None,
-        metavar="THRESHOLD",
-        help=(
-            "leave out every row that is a near copy of an earlier one before splitting: its "
-            "words' estimated similarity at least THRESHOLD (0.9, datasketch's MinHash LSH "
-            "default); off unless given"
-        ),
-    )
-    cut.add_argument(
-        "--group-by",
-        default=None,
-        metavar="COL",
-        help=(
-            "group-stratified split column (e.g. patient_id, study_id, repo, scaffold): "
-            "all rows sharing a group stay strictly in one split with zero cross-split leakage"
-        ),
-    )
-    make = sub.add_parser(
-        "generate",
-        help="write rows with a local model, local CLI subscription, or API teacher",
-    )
-    make.add_argument(
-        "spec",
-        nargs="?",
-        default=None,
-        help="optional YAML generation spec (omit when passing --prompts and --teacher)",
-    )
-    make.add_argument(
-        "--out",
-        required=True,
-        help="output directory for generated.jsonl or sft.jsonl/dpo.jsonl/paired_all.jsonl and generation.json",
-    )
-    make.add_argument(
-        "--prompts",
-        default=None,
-        metavar="FILE",
-        help="prompt list file (JSONL, JSON, CSV, or plain text) for teacher data generation",
-    )
-    make.add_argument(
-        "--system-prompt",
-        default=None,
-        metavar="TEXT_OR_FILE",
-        help="system prompt (inline text or @FILE) sent to the teacher",
-    )
-    make.add_argument(
-        "--teacher",
-        default=None,
-        metavar="SPEC",
-        help=(
-            "teacher backend (vllm://http://localhost:8000/model, ollama/<model>, "
-            "cli:claude, cli:codex, cli:agy, or API model)"
-        ),
-    )
-    make.add_argument(
-        "--with-student",
-        default=None,
-        metavar="MODEL",
-        help="capture student base model replies beside teacher replies and emit dpo.jsonl",
-    )
-    make.add_argument(
-        "--judge",
-        default=None,
-        metavar="SPEC",
-        help="optional judge to filter accepted rows and verify teacher-over-student preference",
-    )
-    make.add_argument(
-        "--rubric",
-        default=None,
-        metavar="TEXT_OR_FILE",
-        help="optional rubric text or @FILE for judge filtering",
-    )
-    make.add_argument(
-        "--eval-pack",
-        action="append",
-        default=[],
-        metavar="PACK",
-        dest="eval_packs",
-        help="evaluation pack checked via 8-gram decontamination (repeatable; contaminated rows are dropped)",
-    )
-    make.add_argument(
-        "--mask-pii",
-        action="store_true",
-        default=False,
-        help="redact detected secrets and PII before sending prompts to a remote API or local CLI",
-    )
-    make.add_argument(
-        "--documents",
-        default=None,
-        metavar="PATH",
-        help=(
-            "a document (PDF, Word, PowerPoint, Excel, HTML, Markdown, text), a folder of them, "
-            "or a public URL (with --allow-urls) whose text Q&A rows are generated from "
-            f"(optional rich parsers: {install_command('documents')})"
-        ),
-    )
-    make.add_argument(
-        "--use-ocr",
-        action="store_true",
-        default=False,
-        help="with --documents: use optional docling OCR and table extraction for scanned PDFs",
-    )
-    make.add_argument(
-        "--allow-urls",
-        action="store_true",
-        default=False,
-        help="with --documents: allow fetching public HTTP(S) URLs (SSRF-checked)",
-    )
-    make.add_argument(
-        "--no-verify-grounding",
-        action="store_true",
-        default=False,
-        help="with --documents: skip source-passage grounding verification on generated Q&A pairs",
-    )
-    make.add_argument(
-        "--count",
-        type=int,
-        default=None,
-        metavar="N",
-        help=(
-            "with --documents: the questions to write from each document, shared among its "
-            "pieces (default 25, synthetic-data-kit's num_pairs)"
-        ),
-    )
-    make.add_argument(
-        "--best-of",
-        type=int,
-        default=1,
-        metavar="N",
-        help="answer each prompt N times and keep the answer --reward scores best (default 1)",
-    )
-    make.add_argument(
-        "--reward",
-        default=None,
-        metavar="SPEC",
-        help="what scores the answers for --best-of, in transform.reward's grammar",
-    )
-    make.add_argument(
-        "--pairs",
-        action="store_true",
-        help="write the best and the worst answer as a preference pair (chosen, rejected)",
-    )
-    keep = sub.add_parser(
-        "filter",
-        help=(
-            "keep the prompts a model solves sometimes but not always, the ones GRPO learns from "
-            "(or, with --min-pass/--max-pass, those it solves at a rate in that band)"
-        ),
-    )
-    keep.add_argument("data", help="the prompt rows to filter")
-    keep.add_argument(
-        "--model",
-        default=None,
-        help="the model that answers them (optional when resuming --stage grade from --work-dir)",
-    )
-    keep.add_argument(
-        "--reward",
-        default=None,
-        metavar="SPEC",
-        help="what scores each answer (transform.reward; optional when --env or --stage generate is given)",
-    )
-    keep.add_argument(
-        "--env",
-        default=None,
-        metavar="SPEC",
-        help=(
-            "optional RL environment (env:, vf:, openenv:, or harbor:) used to score each answer "
-            "when --reward is omitted or paired with it"
-        ),
-    )
-    keep.add_argument(
-        "--samples",
-        type=int,
-        default=_FILTER_SAMPLES,
-        metavar="K",
-        help=f"answers per prompt (default {_FILTER_SAMPLES}, GRPO's own group size)",
-    )
-    keep.add_argument(
-        "--min-pass",
-        type=float,
-        default=None,
-        metavar="FRACTION",
-        help=(
-            "keep prompts solved at least this share of the time, 0.0 to 1.0 (e.g. 0.125 for 1 "
-            "of 8), an answer counting as solved at a reward of 0.5 or more; without --min-pass "
-            "and --max-pass a prompt is kept when its answers' rewards are not all the same"
-        ),
-    )
-    keep.add_argument(
-        "--max-pass",
-        type=float,
-        default=None,
-        metavar="FRACTION",
-        help=(
-            "keep prompts solved at most this share of the time, 0.0 to 1.0 (e.g. 0.875 for 7 "
-            "of 8); with --min-pass alone, prompts solved every time are left out"
-        ),
-    )
-    keep.add_argument(
-        "--enable-thinking",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "set enable_thinking explicitly on the model's chat template "
-            "(--enable-thinking or --no-enable-thinking; unset uses the model default)"
-        ),
-    )
-    keep.add_argument(
-        "--reasoning-effort",
-        default=None,
-        metavar="LEVEL",
-        help="optional reasoning_effort level passed to rollout generation (e.g. low, medium, high)",
-    )
-    keep.add_argument(
-        "--max-new-tokens",
-        "--max-length",
-        dest="max_new_tokens",
-        type=int,
-        default=_FILTER_TOKENS,
-        metavar="TOKENS",
-        help=f"maximum tokens generated per answer (default {_FILTER_TOKENS})",
-    )
-    keep.add_argument(
-        "--use-vllm",
-        action="store_true",
-        default=False,
-        help=(
-            "generate rollouts through an OpenAI-compatible vLLM server "
-            "(defaults to http://127.0.0.1:8000 unless --vllm-url is given)"
-        ),
-    )
-    keep.add_argument(
-        "--vllm-url",
-        default=None,
-        metavar="URL",
-        help=(
-            "OpenAI-compatible vLLM server base URL for fast batched rollout generation "
-            "(e.g. http://127.0.0.1:8000)"
-        ),
-    )
-    keep.add_argument(
-        "--batch-size",
-        type=int,
-        default=None,
-        metavar="N",
-        help=(
-            "prompts generated per inference batch (or concurrent requests with vLLM; "
-            "halves automatically if GPU memory runs short)"
-        ),
-    )
-    keep.add_argument(
-        "--work-dir",
-        default=None,
-        metavar="DIR",
-        help=(
-            "staging directory for resumable 2-phase filtering (caches raw_rollouts.jsonl and "
-            "graded_prompts.jsonl across restarts and sequential policy/judge runs)"
-        ),
-    )
-    keep.add_argument(
-        "--stage",
-        default="all",
-        choices=("all", "generate", "grade"),
-        help=(
-            "two-stage execution mode: generate (rollout caching only), grade (score from "
-            "--work-dir cache), or all (default combined run)"
-        ),
-    )
-    keep.add_argument(
-        "--answer-judge",
-        default=None,
-        metavar="SPEC",
-        help=(
-            "optional non-same-family answer-equivalence judge spec or OpenAI-compatible URL "
-            "for free-form verifier:long_context_rlvr grading"
-        ),
-    )
-    keep.add_argument(
-        "--judge-reasoning-effort",
-        default=None,
-        metavar="LEVEL",
-        help="optional reasoning_effort forwarded to --answer-judge (e.g. low)",
-    )
-    keep.add_argument(
-        "--out",
-        default=None,
-        metavar="FILE",
-        help=(
-            "the file the kept rows go to (required for --stage all and --stage grade); "
-            "the counts are recorded beside it, in FILE.filter.json"
+    _add_opts(
+        check,
+        (
+            (("file",), {}),
+            (
+                ("--method",),
+                {"choices": _KINDS, "help": "refuse unless this method trains on the rows"},
+            ),
+            (
+                ("--model",),
+                {
+                    "default": None,
+                    "metavar": "MODEL",
+                    "help": "show row 1's tokens as MODEL's tokenizer lays them out for training",
+                },
+            ),
+            (
+                ("--scrub-pii",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "mask detected PII and secrets in the validated rows (write with "
+                        "--out FILE)"
+                    ),
+                },
+            ),
+            (
+                ("--strip-reasoning-blobs",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "strip opaque encrypted reasoning blocks/signatures (write with --out FILE)"
+                    ),
+                },
+            ),
+            (
+                ("--group-by",),
+                {
+                    "default": None,
+                    "metavar": "COL",
+                    "help": (
+                        "audit group counts and missing group values for a "
+                        "patient/study/repo/scaffold column"
+                    ),
+                },
+            ),
+            (
+                ("--dedupe",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "remove near-duplicate rows using 5-gram Jaccard/MinHash (write with "
+                        "--out FILE)"
+                    ),
+                },
+            ),
+            (
+                ("--threshold",),
+                {
+                    "type": float,
+                    "default": 0.85,
+                    "metavar": "THRESHOLD",
+                    "help": "similarity threshold for --dedupe (default 0.85)",
+                },
+            ),
+            (
+                ("--out",),
+                {
+                    "default": None,
+                    "metavar": "FILE",
+                    "help": (
+                        "optional output JSONL path to write cleaned rows when using "
+                        "--scrub-pii or --dedupe"
+                    ),
+                },
+            ),
+            (
+                ("--quality-json",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "emit the full dataset validation and quality report as JSON",
+                },
+            ),
+            (
+                ("--preview",),
+                {
+                    "type": int,
+                    "default": 0,
+                    "metavar": "N",
+                    "help": "preview up to N validated rows with zero model weights loaded",
+                },
+            ),
         ),
     )
 
+    cut = sub.add_parser(
+        "split", help="write train/dev/unseen files and split.json; check them against --eval packs"
+    )
+    _add_opts(
+        cut,
+        (
+            (("file",), {}),
+            (("--out",), {"required": True, "help": "the directory for the split files"}),
+            (
+                ("--method",),
+                {"choices": _KINDS, "help": "refuse unless this method trains on the rows"},
+            ),
+            (
+                ("--columns",),
+                {
+                    "default": None,
+                    "metavar": "SRC=DST[,SRC=DST]",
+                    "help": (
+                        f"name the columns to read, each as one of {', '.join(TARGETS)} or as "
+                        "itself"
+                    ),
+                },
+            ),
+            (("--seed",), {"type": int, "default": SPLIT_DEFAULTS["seed"]}),
+            (
+                ("--dev",),
+                {
+                    "type": float,
+                    "default": SPLIT_DEFAULTS["dev"],
+                    "help": (
+                        "fraction of distinct rows held out for development (0.1 default; 0 "
+                        "holds none)"
+                    ),
+                },
+            ),
+            (
+                ("--unseen",),
+                {
+                    "type": float,
+                    "default": SPLIT_DEFAULTS["unseen"],
+                    "help": "fraction of distinct rows held out unseen (0.1 default)",
+                },
+            ),
+            (
+                ("--eval",),
+                {
+                    "action": "append",
+                    "default": [],
+                    "metavar": "EVAL",
+                    "help": (
+                        "evaluation pack or lm-eval:<task> checked via Tulu 3 8-gram "
+                        "decontamination (repeatable)"
+                    ),
+                },
+            ),
+            (
+                ("--near-duplicates",),
+                {
+                    "type": float,
+                    "nargs": "?",
+                    "const": 0.9,
+                    "default": None,
+                    "metavar": "THRESHOLD",
+                    "help": (
+                        "drop near-duplicate rows before splitting at similarity >= "
+                        "THRESHOLD (default 0.9)"
+                    ),
+                },
+            ),
+            (
+                ("--group-by",),
+                {
+                    "default": None,
+                    "metavar": "COL",
+                    "help": "group-stratified split column (zero cross-split group leakage)",
+                },
+            ),
+        ),
+    )
+
+
+def _add_generate_and_filter(sub: Any) -> None:
+    make = sub.add_parser(
+        "generate", help="write rows with a local model, local CLI subscription, or API teacher"
+    )
+    _add_opts(
+        make,
+        (
+            (
+                ("spec",),
+                {
+                    "nargs": "?",
+                    "default": None,
+                    "help": (
+                        "optional YAML generation spec (omit when passing --prompts and --teacher)"
+                    ),
+                },
+            ),
+            (
+                ("--out",),
+                {
+                    "required": True,
+                    "help": (
+                        "output directory for generated.jsonl or "
+                        "sft.jsonl/dpo.jsonl/paired_all.jsonl and generation.json"
+                    ),
+                },
+            ),
+            (
+                ("--prompts",),
+                {
+                    "default": None,
+                    "metavar": "FILE",
+                    "help": (
+                        "prompt list file (JSONL, JSON, CSV, or plain text) for teacher data "
+                        "generation"
+                    ),
+                },
+            ),
+            (
+                ("--system-prompt",),
+                {
+                    "default": None,
+                    "metavar": "TEXT_OR_FILE",
+                    "help": "system prompt (inline text or @FILE) sent to the teacher",
+                },
+            ),
+            (
+                ("--teacher",),
+                dict(
+                    default=None,
+                    metavar="SPEC",
+                    help="teacher backend (vllm://..., ollama/<model>, cli:claude, or API model)",
+                ),
+            ),
+            (
+                ("--with-student",),
+                {
+                    "default": None,
+                    "metavar": "MODEL",
+                    "help": (
+                        "capture student base model replies beside teacher replies and emit "
+                        "dpo.jsonl"
+                    ),
+                },
+            ),
+            (
+                ("--judge",),
+                dict(
+                    default=None,
+                    metavar="SPEC",
+                    help=(
+                        "optional judge to filter accepted rows and verify "
+                        "teacher-over-student preference"
+                    ),
+                ),
+            ),
+            (
+                ("--rubric",),
+                {
+                    "default": None,
+                    "metavar": "TEXT_OR_FILE",
+                    "help": "optional rubric text or @FILE for judge filtering",
+                },
+            ),
+            (
+                ("--eval-pack",),
+                {
+                    "action": "append",
+                    "default": [],
+                    "metavar": "PACK",
+                    "dest": "eval_packs",
+                    "help": "evaluation pack checked via 8-gram decontamination (repeatable)",
+                },
+            ),
+            (
+                ("--mask-pii",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "redact detected secrets and PII before sending prompts to a remote "
+                        "API or local CLI"
+                    ),
+                },
+            ),
+            (
+                ("--documents",),
+                {
+                    "default": None,
+                    "metavar": "PATH",
+                    "help": (
+                        "document, folder, or public URL (with --allow-urls) to generate Q&A "
+                        f"from ({install_command('documents')})"
+                    ),
+                },
+            ),
+            (
+                ("--use-ocr",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "with --documents: use optional docling OCR and table extraction for "
+                        "scanned PDFs"
+                    ),
+                },
+            ),
+            (
+                ("--allow-urls",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "with --documents: allow fetching public HTTP(S) URLs (SSRF-checked)",
+                },
+            ),
+            (
+                ("--no-verify-grounding",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "with --documents: skip source-passage grounding verification on "
+                        "generated Q&A pairs"
+                    ),
+                },
+            ),
+            (
+                ("--count",),
+                {
+                    "type": int,
+                    "default": None,
+                    "metavar": "N",
+                    "help": "with --documents: questions to write per document (default 25)",
+                },
+            ),
+            (
+                ("--best-of",),
+                {
+                    "type": int,
+                    "default": 1,
+                    "metavar": "N",
+                    "help": (
+                        "answer each prompt N times and keep the answer --reward scores best "
+                        "(default 1)"
+                    ),
+                },
+            ),
+            (
+                ("--reward",),
+                dict(
+                    default=None, metavar="SPEC", help="reward spec scoring answers for --best-of"
+                ),
+            ),
+            (
+                ("--pairs",),
+                {
+                    "action": "store_true",
+                    "help": (
+                        "write the best and the worst answer as a preference pair (chosen, "
+                        "rejected)"
+                    ),
+                },
+            ),
+        ),
+    )
+
+    keep = sub.add_parser(
+        "filter",
+        help="keep the prompts a model solves sometimes but not always, the ones GRPO learns from",
+    )
+    _add_opts(
+        keep,
+        (
+            (("data",), {"help": "the prompt rows to filter"}),
+            (
+                ("--model",),
+                {
+                    "default": None,
+                    "help": (
+                        "the model that answers them (optional when resuming --stage grade "
+                        "from --work-dir)"
+                    ),
+                },
+            ),
+            (
+                ("--reward",),
+                dict(
+                    default=None,
+                    metavar="SPEC",
+                    help=(
+                        "what scores each answer (optional when --env or --stage generate is given)"
+                    ),
+                ),
+            ),
+            (
+                ("--env",),
+                dict(
+                    default=None,
+                    metavar="SPEC",
+                    help=(
+                        "optional RL environment (env:, vf:, openenv:, or harbor:) used to "
+                        "score each answer"
+                    ),
+                ),
+            ),
+            (
+                ("--samples",),
+                {
+                    "type": int,
+                    "default": _FILTER_SAMPLES,
+                    "metavar": "K",
+                    "help": f"answers per prompt (default {_FILTER_SAMPLES})",
+                },
+            ),
+            (
+                ("--min-pass",),
+                {
+                    "type": float,
+                    "default": None,
+                    "metavar": "FRACTION",
+                    "help": "minimum pass rate in [0.0, 1.0] (reward >= 0.5 counts as solved)",
+                },
+            ),
+            (
+                ("--max-pass",),
+                {
+                    "type": float,
+                    "default": None,
+                    "metavar": "FRACTION",
+                    "help": "maximum pass rate in [0.0, 1.0]",
+                },
+            ),
+            (
+                ("--enable-thinking",),
+                {
+                    "action": argparse.BooleanOptionalAction,
+                    "default": None,
+                    "help": "set enable_thinking explicitly on the model's chat template",
+                },
+            ),
+            (
+                ("--reasoning-effort",),
+                {
+                    "default": None,
+                    "metavar": "LEVEL",
+                    "help": "optional reasoning_effort level passed to rollout generation",
+                },
+            ),
+            (
+                ("--max-new-tokens", "--max-length"),
+                {
+                    "dest": "max_new_tokens",
+                    "type": int,
+                    "default": _FILTER_TOKENS,
+                    "metavar": "TOKENS",
+                    "help": f"maximum tokens generated per answer (default {_FILTER_TOKENS})",
+                },
+            ),
+            (
+                ("--use-vllm",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "generate rollouts through an OpenAI-compatible vLLM server",
+                },
+            ),
+            (
+                ("--vllm-url",),
+                {
+                    "default": None,
+                    "metavar": "URL",
+                    "help": "OpenAI-compatible vLLM server base URL",
+                },
+            ),
+            (
+                ("--batch-size",),
+                {
+                    "type": int,
+                    "default": None,
+                    "metavar": "N",
+                    "help": "prompts generated per inference batch (halves automatically on OOM)",
+                },
+            ),
+            (
+                ("--work-dir",),
+                {
+                    "default": None,
+                    "metavar": "DIR",
+                    "help": "staging directory for resumable 2-phase filtering",
+                },
+            ),
+            (
+                ("--stage",),
+                {
+                    "default": "all",
+                    "choices": ("all", "generate", "grade"),
+                    "help": "two-stage execution mode: generate, grade, or all (default)",
+                },
+            ),
+            (
+                ("--answer-judge",),
+                dict(
+                    default=None,
+                    metavar="SPEC",
+                    help="optional non-same-family answer-equivalence judge spec",
+                ),
+            ),
+            (
+                ("--judge-reasoning-effort",),
+                {
+                    "default": None,
+                    "metavar": "LEVEL",
+                    "help": "optional reasoning_effort forwarded to --answer-judge",
+                },
+            ),
+            (
+                ("--out",),
+                {
+                    "default": None,
+                    "metavar": "FILE",
+                    "help": (
+                        "output file for kept rows (required for --stage all and --stage grade)"
+                    ),
+                },
+            ),
+        ),
+    )
+
+
+def _add_trace_and_hub_parsers(sub: Any) -> None:
     tr = sub.add_parser(
         "traces",
         help="import passing agent execution traces (OpenAI, Anthropic, Harbor) into JSONL rows",
     )
-    tr.add_argument("input", help="agent trace JSON/JSONL file or directory")
-    tr.add_argument(
-        "--out",
-        required=True,
-        metavar="FILE",
-        help="output JSONL file for passing conversational training rows",
-    )
-    tr.add_argument(
-        "--min-reward",
-        type=float,
-        default=1.0,
-        metavar="SCORE",
-        help="minimum reward required to keep reward-scored traces (default 1.0)",
-    )
-    tr.add_argument(
-        "--drop-leaked",
-        action="store_true",
-        default=False,
-        help="drop traces containing secrets or PII instead of redacting them",
-    )
-    tr.add_argument(
-        "--strip-reasoning-blobs",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="strip opaque encrypted reasoning blocks/signatures by default (use --no-strip-reasoning-blobs to keep)",
-    )
-    tr.add_argument(
-        "--json",
-        action="store_true",
-        default=False,
-        dest="as_json",
-        help="emit the import summary as JSON",
+    _add_opts(
+        tr,
+        (
+            (("input",), {"help": "agent trace JSON/JSONL file or directory"}),
+            (
+                ("--out",),
+                {
+                    "required": True,
+                    "metavar": "FILE",
+                    "help": "output JSONL file for passing conversational training rows",
+                },
+            ),
+            (
+                ("--min-reward",),
+                {
+                    "type": float,
+                    "default": 1.0,
+                    "metavar": "SCORE",
+                    "help": "minimum reward required to keep reward-scored traces (default 1.0)",
+                },
+            ),
+            (
+                ("--drop-leaked",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "drop traces containing secrets or PII instead of redacting them",
+                },
+            ),
+            (
+                ("--strip-reasoning-blobs",),
+                {
+                    "action": argparse.BooleanOptionalAction,
+                    "default": True,
+                    "help": "strip opaque encrypted reasoning blocks/signatures by default",
+                },
+            ),
+            (
+                ("--json",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "dest": "as_json",
+                    "help": "emit the import summary as JSON",
+                },
+            ),
+        ),
     )
 
     st = sub.add_parser(
         "synth-tasks",
         help="synthesize 4-control verified Harbor tasks from operational agent traces",
     )
-    st.add_argument(
-        "traces",
-        help="operational agent trace file or directory (Claude Code, Codex, pi, OpenCode, or ATIF JSON/JSONL)",
-    )
-    st.add_argument(
-        "--out",
-        required=True,
-        metavar="DIR",
-        help="output directory for verified Harbor task bundles (<out>/tasks/) and synth_manifest.json",
-    )
-    st.add_argument(
-        "--family",
-        default="all",
-        choices=("all", "repair", "build", "extend"),
-        help="task family to synthesize: repair, build, extend, or all (default all)",
-    )
-    st.add_argument(
-        "--verify-mode",
-        default="static",
-        choices=("static", "local-python", "docker"),
-        help=(
-            "task verification mode: "
-            "static (default; static + AST anti-cheat checks with zero host code execution), "
-            "docker (Linux + Docker >= 28.0 isolated 4-control + mutant verification), or "
-            "local-python (unsandboxed local host Python execution — trusted traces only)"
+    _add_opts(
+        st,
+        (
+            (("traces",), {"help": "operational agent trace file or directory"}),
+            (
+                ("--out",),
+                {
+                    "required": True,
+                    "metavar": "DIR",
+                    "help": (
+                        "output directory for verified Harbor task bundles and synth_manifest.json"
+                    ),
+                },
+            ),
+            (
+                ("--family",),
+                {
+                    "default": "all",
+                    "choices": ("all", "repair", "build", "extend"),
+                    "help": "task family to synthesize (default all)",
+                },
+            ),
+            (
+                ("--verify-mode",),
+                {
+                    "default": "static",
+                    "choices": ("static", "local-python", "docker"),
+                    "help": "task verification mode: static (default), docker, or local-python",
+                },
+            ),
+            (
+                ("--min-mutant-kill-rate",),
+                {
+                    "type": float,
+                    "default": 0.5,
+                    "metavar": "RATE",
+                    "help": (
+                        "minimum fraction of injected mutants a synthesized verifier must "
+                        "kill (default 0.5)"
+                    ),
+                },
+            ),
+            (
+                ("--base-image",),
+                {
+                    "default": "python:3.12-slim",
+                    "metavar": "IMAGE",
+                    "help": "base container image for synthesized task Dockerfiles",
+                },
+            ),
+            (
+                ("--max-tasks",),
+                {
+                    "type": int,
+                    "default": None,
+                    "metavar": "N",
+                    "help": "maximum number of synthesized tasks to build",
+                },
+            ),
+            (
+                ("--require-atif-scan",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "fail loudly if atif-scan is not installed",
+                },
+            ),
+            (
+                ("--no-atif-scan",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "skip optional atif-scan trace scanning during synthesis",
+                },
+            ),
+            (
+                ("--json",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "dest": "as_json",
+                    "help": "emit the synthesis report as JSON",
+                },
+            ),
         ),
-    )
-    st.add_argument(
-        "--min-mutant-kill-rate",
-        type=float,
-        default=0.5,
-        metavar="RATE",
-        help="minimum fraction of injected mutants a synthesized verifier must kill (0.0 to 1.0, default 0.5)",
-    )
-    st.add_argument(
-        "--base-image",
-        default="python:3.12-slim",
-        metavar="IMAGE",
-        help="base container image for synthesized task Dockerfiles (default python:3.12-slim)",
-    )
-    st.add_argument(
-        "--max-tasks",
-        type=int,
-        default=None,
-        metavar="N",
-        help="maximum number of synthesized tasks to build (default unlimited)",
-    )
-    st.add_argument(
-        "--require-atif-scan",
-        action="store_true",
-        default=False,
-        help="fail loudly if atif-scan is not installed instead of skipping optional trace security scanning",
-    )
-    st.add_argument(
-        "--no-atif-scan",
-        action="store_true",
-        default=False,
-        help="skip optional atif-scan trace scanning during synthesis",
-    )
-    st.add_argument(
-        "--json",
-        action="store_true",
-        default=False,
-        dest="as_json",
-        help="emit the synthesis report as JSON",
     )
 
     dp = sub.add_parser(
-        "push",
-        help="validate a dataset, render its dataset card, and push it to Hugging Face Hub",
+        "push", help="validate a dataset, render its dataset card, and push it to Hugging Face Hub"
     )
-    dp.add_argument("dataset", help="local dataset file or split directory to push")
-    dp.add_argument("repo_id", help="destination Hugging Face dataset repository (owner/name)")
-    dp.add_argument(
-        "--public",
-        action="store_true",
-        default=False,
-        help="create or push to a public Hub dataset repository (default is private)",
-    )
-    dp.add_argument(
-        "--license",
-        default="apache-2.0",
-        metavar="LICENSE",
-        help="SPDX license identifier written to the dataset card (default apache-2.0)",
-    )
-    dp.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=False,
-        help="validate locally and render the dataset card without contacting the Hub",
-    )
-    dp.add_argument(
-        "--allow-pii",
-        action="store_true",
-        default=False,
-        help="explicitly allow pushing even if PII/secrets or encrypted reasoning blocks are detected",
-    )
-    dp.add_argument(
-        "--json",
-        action="store_true",
-        default=False,
-        dest="as_json",
-        help="emit the push result or dry-run preview as JSON",
+    _add_opts(
+        dp,
+        (
+            (("dataset",), {"help": "local dataset file or split directory to push"}),
+            (("repo_id",), {"help": "destination Hugging Face dataset repository (owner/name)"}),
+            (
+                ("--public",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "create or push to a public Hub dataset repository (default private)",
+                },
+            ),
+            (
+                ("--license",),
+                {
+                    "default": "apache-2.0",
+                    "metavar": "LICENSE",
+                    "help": (
+                        "SPDX license identifier written to the dataset card (default apache-2.0)"
+                    ),
+                },
+            ),
+            (
+                ("--dry-run",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "validate locally and render the dataset card without contacting the Hub"
+                    ),
+                },
+            ),
+            (
+                ("--allow-pii",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": (
+                        "explicitly allow pushing even if PII/secrets or encrypted reasoning "
+                        "blocks are detected"
+                    ),
+                },
+            ),
+            (
+                ("--json",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "dest": "as_json",
+                    "help": "emit the push result or dry-run preview as JSON",
+                },
+            ),
+        ),
     )
 
     sr = sub.add_parser(
-        "search",
-        help="search Hugging Face Hub datasets with license, size, gating, and recipe fit",
+        "search", help="search Hugging Face Hub datasets with license, size, gating, and recipe fit"
     )
-    sr.add_argument("query", help="search keywords (e.g. 'medical qa', 'dpo preference')")
-    sr.add_argument(
-        "--limit",
-        type=int,
-        default=15,
-        metavar="N",
-        help="maximum number of datasets to return (default 15)",
+    _add_opts(
+        sr,
+        (
+            (("query",), {"help": "search keywords (e.g. 'medical qa', 'dpo preference')"}),
+            (
+                ("--limit",),
+                {
+                    "type": int,
+                    "default": 15,
+                    "metavar": "N",
+                    "help": "maximum number of datasets to return (default 15)",
+                },
+            ),
+            (
+                ("--task",),
+                {
+                    "default": None,
+                    "metavar": "HINT",
+                    "help": "optional task hint to guide recipe fit recommendations",
+                },
+            ),
+            (
+                ("--json",),
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "dest": "as_json",
+                    "help": "emit search results as JSON",
+                },
+            ),
+        ),
     )
-    sr.add_argument(
-        "--task",
-        default=None,
-        metavar="HINT",
-        help="optional task hint to guide recipe fit recommendations",
-    )
-    sr.add_argument(
-        "--json",
-        action="store_true",
-        default=False,
-        dest="as_json",
-        help="emit search results as JSON",
-    )
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="data_command", required=True)
+    _add_validate_and_split(sub)
+    _add_generate_and_filter(sub)
+    _add_trace_and_hub_parsers(sub)
 
     from actuator.cli.corpus_cli import add_pull_arguments
-
-    pull_p = sub.add_parser(
-        "pull",
-        help="pull traces from SITREP, Langfuse, LangSmith, Braintrust, PostHog, or local files into a corpus",
-    )
-    add_pull_arguments(pull_p)
-
     from actuator.data.concept import register_concept_and_distill_commands
 
+    add_pull_arguments(
+        sub.add_parser(
+            "pull",
+            help=(
+                "pull traces from SITREP, Langfuse, LangSmith, Braintrust, PostHog, or local "
+                "files into a corpus"
+            ),
+        )
+    )
     register_concept_and_distill_commands(sub)
 
 
-def run(args: argparse.Namespace) -> int:
-    from actuator.data.concept import run_concept_or_distill_command
+def _run_pull(args: argparse.Namespace) -> int:
+    from actuator.cli.corpus_cli import build_pull_filters
+    from actuator.data.corpus import pull_trace_corpus
 
-    handled = run_concept_or_distill_command(args)
-    if handled is not None:
-        return handled
-    if args.data_command == "pull":
-        from actuator.cli.corpus_cli import build_pull_filters
-        from actuator.data.corpus import pull_trace_corpus
-
-        manifest = pull_trace_corpus(
-            args.source,
-            out_dir=args.out,
-            shape=args.shape,
-            host=args.host,
-            project=args.project,
-            filters=build_pull_filters(args),
-            redact_pii=not bool(args.no_redact_pii),
-            strip_reasoning_blobs=not bool(args.keep_reasoning_blobs),
-            allow_insecure_http=bool(args.allow_insecure_http),
-            allow_private_lan=bool(getattr(args, "allow_private_lan", False)),
-            allow_env_credentials_on_custom_host=bool(getattr(args, "allow_env_credentials", False)),
-            limit=args.limit,
-        )
-        if args.as_json:
-            print(json.dumps(manifest, indent=2, ensure_ascii=False))
-            return 0
-        red = manifest["redaction"]
-        print(
-            f"pulled {manifest['row_count']} {manifest['shape']} row(s) from {manifest['source']} "
-            f"to {manifest['rows_path']}"
-        )
-        print(
-            f"  fetched: {manifest['total_fetched']}, filtered out: {manifest['filtered_out']}, "
-            f"skipped unusable: {manifest['skipped_unusable']}, "
-            f"redacted rows: {red['redacted_rows']} (findings: {red['total_findings']})"
-        )
-        print(f"  manifest: {manifest['manifest_path']}")
+    manifest = pull_trace_corpus(
+        args.source,
+        out_dir=args.out,
+        shape=args.shape,
+        host=args.host,
+        project=args.project,
+        filters=build_pull_filters(args),
+        limit=args.limit,
+        redact_pii=not bool(args.no_redact_pii),
+        strip_reasoning_blobs=not bool(args.keep_reasoning_blobs),
+        allow_insecure_http=bool(args.allow_insecure_http),
+        allow_private_lan=bool(getattr(args, "allow_private_lan", False)),
+        allow_env_credentials_on_custom_host=bool(getattr(args, "allow_env_credentials", False)),
+    )
+    if args.as_json:
+        print(json.dumps(manifest, indent=2, ensure_ascii=False))
         return 0
-    if args.data_command == "traces":
-        from actuator.data.traces import import_traces
-
-        summary = import_traces(
-            args.input,
-            args.out,
-            min_reward=args.min_reward,
-            redact_secrets=not args.drop_leaked,
-            drop_leaked=bool(args.drop_leaked),
-            strip_reasoning_blobs=bool(getattr(args, "strip_reasoning_blobs", True)),
+    red = manifest["redaction"]
+    print(
+        (
+            f"pulled {manifest['row_count']} {manifest['shape']} row(s) from "
+            f"{manifest['source']} to {manifest['rows_path']}"
         )
-        if args.as_json:
-            print(json.dumps(summary, indent=2, ensure_ascii=False))
-            return 0
-        print(
+    )
+    print(
+        (
+            f"  fetched: {manifest['total_fetched']}, filtered out: {manifest['filtered_out']}"
+            f", skipped unusable: {manifest['skipped_unusable']}, redacted rows: "
+            f"{red['redacted_rows']} (findings: {red['total_findings']})"
+        )
+    )
+    print(f"  manifest: {manifest['manifest_path']}")
+    return 0
+
+
+def _run_traces(args: argparse.Namespace) -> int:
+    from actuator.data.traces import import_traces
+
+    summary = import_traces(
+        args.input,
+        args.out,
+        min_reward=args.min_reward,
+        redact_secrets=not args.drop_leaked,
+        drop_leaked=bool(args.drop_leaked),
+        strip_reasoning_blobs=bool(getattr(args, "strip_reasoning_blobs", True)),
+    )
+    if args.as_json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+    print(
+        (
             f"imported {summary['kept']} passing trace(s) of {summary['total_traces']} to "
             f"{summary['out']}"
         )
-        print(
-            f"  rejected failed: {summary['rejected_failed']}, "
-            f"invalid: {summary['rejected_invalid']}, "
-            f"dropped leaked: {summary['rejected_leaked']}, "
-            f"redacted rows: {summary['redacted_rows']} "
-            f"(findings: {summary['total_pii_findings']})"
-            + (
-                f", stripped encrypted reasoning blocks: "
-                f"{summary['encrypted_reasoning_blocks_stripped']}"
-                if summary.get("encrypted_reasoning_blocks_stripped")
-                else ""
-            )
+    )
+    enc_note = (
+        f", stripped encrypted reasoning blocks: {summary['encrypted_reasoning_blocks_stripped']}"
+        if summary.get("encrypted_reasoning_blocks_stripped")
+        else ""
+    )
+    print(
+        f"  rejected failed: {summary['rejected_failed']}, invalid: {summary['rejected_invalid']}, "
+        f"dropped leaked: {summary['rejected_leaked']}, redacted rows: {summary['redacted_rows']} "
+        f"(findings: {summary['total_pii_findings']}){enc_note}"
+    )
+    return 0
+
+
+def _run_synth_tasks(args: argparse.Namespace) -> int:
+    if args.require_atif_scan and args.no_atif_scan:
+        raise DataRefusal("Pass at most one of --require-atif-scan and --no-atif-scan.")
+    if not (0.0 <= float(args.min_mutant_kill_rate) <= 1.0):
+        raise DataRefusal(
+            f"--min-mutant-kill-rate must be between 0.0 and 1.0, got {args.min_mutant_kill_rate!r}"
         )
+    if args.max_tasks is not None and args.max_tasks < 1:
+        raise DataRefusal(f"--max-tasks must be at least 1, got {args.max_tasks!r}")
+    traces_path = Path(args.traces).expanduser()
+    if not traces_path.exists():
+        raise DataRefusal(f"Traces path does not exist: {traces_path}")
+
+    from actuator.harness.task_synth import synthesize_tasks
+
+    report = synthesize_tasks(
+        traces_path,
+        args.out,
+        families=("repair", "build", "extend") if args.family == "all" else (args.family,),
+        verify_mode=str(args.verify_mode).replace("-", "_"),
+        min_mutant_kill_rate=float(args.min_mutant_kill_rate),
+        base_image=str(args.base_image),
+        max_tasks=args.max_tasks,
+        require_atif_scan=bool(args.require_atif_scan),
+        enable_atif_scan=not bool(args.no_atif_scan),
+    )
+    if args.as_json:
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
         return 0
-    if args.data_command == "synth-tasks":
-        if args.require_atif_scan and args.no_atif_scan:
-            raise DataRefusal("Pass at most one of --require-atif-scan and --no-atif-scan.")
-        if not (0.0 <= float(args.min_mutant_kill_rate) <= 1.0):
-            raise DataRefusal(
-                f"--min-mutant-kill-rate must be between 0.0 and 1.0, got {args.min_mutant_kill_rate!r}"
-            )
-        if args.max_tasks is not None and args.max_tasks < 1:
-            raise DataRefusal(f"--max-tasks must be at least 1, got {args.max_tasks!r}")
-        traces_path = Path(args.traces).expanduser()
-        if not traces_path.exists():
-            raise DataRefusal(f"Traces path does not exist: {traces_path}")
-
-        from actuator.harness.task_synth import synthesize_tasks
-
-        families = ("repair", "build", "extend") if args.family == "all" else (args.family,)
-        verify_mode = str(args.verify_mode).replace("-", "_")
-        report = synthesize_tasks(
-            traces_path,
-            args.out,
-            families=families,
-            verify_mode=verify_mode,
-            min_mutant_kill_rate=float(args.min_mutant_kill_rate),
-            base_image=str(args.base_image),
-            max_tasks=args.max_tasks,
-            require_atif_scan=bool(args.require_atif_scan),
-            enable_atif_scan=not bool(args.no_atif_scan),
-        )
-        if args.as_json:
-            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
-            return 0
-        print(
+    print(
+        (
             f"synthesized {len(report.passed_task_ids)} verified Harbor task(s) of "
-            f"{report.candidates_built} candidate(s) from {report.traces_read} trace(s) "
-            f"({report.verify_mode}): {report.tasks_dir}"
+            f"{report.candidates_built} candidate(s) from {report.traces_read} trace(s) ("
+            f"{report.verify_mode}): {report.tasks_dir}"
         )
+    )
+    print(
+        (
+            f"  quarantined tasks: {len(report.quarantined_tasks)}, quarantined traces: "
+            f"{report.traces_quarantined}, manifest: {report.manifest_path}"
+        )
+    )
+    return 0
+
+
+def _run_push(args: argparse.Namespace) -> int:
+    from actuator.actuators.hub import push_dataset_to_hub
+
+    result = push_dataset_to_hub(
+        args.dataset,
+        args.repo_id,
+        private=not args.public,
+        license_id=args.license,
+        dry_run=bool(args.dry_run),
+        allow_pii=bool(getattr(args, "allow_pii", False)),
+    )
+    if args.as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    vis = "private" if result["private"] else "public"
+    prefix = "[dry-run] would push" if result["dry_run"] else "pushed"
+    print(
+        (
+            f"{prefix} {result['rows']} {result['shape']} row(s) to {result['repo_id']} ({vis}"
+            f", license={result['license']}): {result['url']}"
+        )
+    )
+    return 0
+
+
+def _run_search(args: argparse.Namespace) -> int:
+    from actuator.actuators.hub import search_hub_datasets
+
+    results = search_hub_datasets(args.query, limit=args.limit, task_hint=args.task)
+    if args.as_json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return 0
+    if not results:
+        print(f"no Hub datasets found for {args.query!r}")
+        return 0
+    for item in results:
+        comm = "commercial-ok" if item["commercial_ok"] else "check-license"
+        gate = " gated" if item["gated"] else ""
         print(
-            f"  quarantined tasks: {len(report.quarantined_tasks)}, "
-            f"quarantined traces: {report.traces_quarantined}, "
-            f"manifest: {report.manifest_path}"
+            (
+                f"{item['id']} | license={item['license']} ({comm}) | size="
+                f"{item['size_category']} | downloads={item['downloads']}{gate} | fit="
+                f"{item['recipe_fit']}"
+            )
         )
-        return 0
-    if args.data_command == "push":
-        from actuator.actuators.hub import push_dataset_to_hub
+    return 0
 
-        result = push_dataset_to_hub(
-            args.dataset,
-            args.repo_id,
-            private=not args.public,
-            license_id=args.license,
-            dry_run=bool(args.dry_run),
-            allow_pii=bool(getattr(args, "allow_pii", False)),
+
+def _run_generate(args: argparse.Namespace) -> int:
+    from actuator.data.generate import TEACHER_GENERATION_SCHEMA, generate
+    from actuator.recipes.data import load_generate_spec
+
+    loaded_spec = load_generate_spec(args.spec) if args.spec is not None else None
+    if loaded_spec is None and args.prompts is None and args.documents is None:
+        raise DataRefusal(
+            "Pass a YAML generation spec, --prompts FILE with --teacher SPEC, or --documents PATH."
         )
-        if args.as_json:
-            print(json.dumps(result, indent=2, ensure_ascii=False))
-            return 0
-        visibility = "private" if result["private"] else "public"
-        prefix = "[dry-run] would push" if result["dry_run"] else "pushed"
+    record = generate(
+        loaded_spec,
+        args.out,
+        source=str(args.spec or args.prompts or args.documents),
+        documents=args.documents,
+        best_of=args.best_of,
+        reward=args.reward,
+        pairs=args.pairs,
+        count=args.count,
+        prompts_file=args.prompts,
+        system_prompt=args.system_prompt,
+        teacher=args.teacher,
+        with_student=args.with_student,
+        judge=args.judge,
+        rubric=args.rubric,
+        eval_packs=tuple(args.eval_packs or ()),
+        mask_pii=bool(args.mask_pii),
+        verify_grounding=not bool(getattr(args, "no_verify_grounding", False)),
+        use_ocr=bool(getattr(args, "use_ocr", False)),
+        allow_urls=bool(getattr(args, "allow_urls", False)),
+    )
+    if record.get("schema") == TEACHER_GENERATION_SCHEMA:
+        dpo_note = f" and {record['dpo_rows']} DPO pair(s)" if record.get("student") else ""
         print(
-            f"{prefix} {result['rows']} {result['shape']} row(s) to {result['repo_id']} "
-            f"({visibility}, license={result['license']}): {result['url']}"
+            (
+                f"generated {record['sft_rows']} SFT row(s){dpo_note} from "
+                f"{record['total_prompts']} prompt(s) (rejected: {record['rejected']}, "
+                f"contaminated: {record['contaminated']}): {Path(args.out)}"
+            )
         )
         return 0
-    if args.data_command == "search":
-        from actuator.actuators.hub import search_hub_datasets
-
-        results = search_hub_datasets(args.query, limit=args.limit, task_hint=args.task)
-        if args.as_json:
-            print(json.dumps(results, indent=2, ensure_ascii=False))
-            return 0
-        if not results:
-            print(f"no Hub datasets found for {args.query!r}")
-            return 0
-        for item in results:
-            comm = "commercial-ok" if item["commercial_ok"] else "check-license"
-            gate = " gated" if item["gated"] else ""
-            print(
-                f"{item['id']} | license={item['license']} ({comm}) | size={item['size_category']} "
-                f"| downloads={item['downloads']}{gate} | fit={item['recipe_fit']}"
-            )
-        return 0
-    if args.data_command == "generate":
-        from actuator.data.generate import TEACHER_GENERATION_SCHEMA, generate
-        from actuator.recipes.data import load_generate_spec
-
-        loaded_spec = load_generate_spec(args.spec) if args.spec is not None else None
-        if loaded_spec is None and args.prompts is None and args.documents is None:
-            raise DataRefusal(
-                "Pass a YAML generation spec, --prompts FILE with --teacher SPEC, or --documents PATH."
-            )
-        record = generate(
-            loaded_spec,
-            args.out,
-            source=str(args.spec or args.prompts or args.documents),
-            documents=args.documents,
-            best_of=args.best_of,
-            reward=args.reward,
-            pairs=args.pairs,
-            count=args.count,
-            prompts_file=args.prompts,
-            system_prompt=args.system_prompt,
-            teacher=args.teacher,
-            with_student=args.with_student,
-            judge=args.judge,
-            rubric=args.rubric,
-            eval_packs=tuple(args.eval_packs or ()),
-            mask_pii=bool(args.mask_pii),
-            verify_grounding=not bool(getattr(args, "no_verify_grounding", False)),
-            use_ocr=bool(getattr(args, "use_ocr", False)),
-            allow_urls=bool(getattr(args, "allow_urls", False)),
+    print(
+        (
+            f"generated {record['rows']} rows with {record['spec']['model']}: "
+            f"{Path(args.out) / 'generated.jsonl'}"
         )
-        if record.get("schema") == TEACHER_GENERATION_SCHEMA:
-            print(
-                f"generated {record['sft_rows']} SFT row(s)"
-                + (
-                    f" and {record['dpo_rows']} DPO pair(s)"
-                    if record.get("student")
-                    else ""
-                )
-                + f" from {record['total_prompts']} prompt(s) "
-                + f"(rejected: {record['rejected']}, contaminated: {record['contaminated']}): "
-                + f"{Path(args.out)}"
-            )
-            return 0
+    )
+    if "coverage" in record:
+        cov = record["coverage"]
         print(
-            f"generated {record['rows']} rows with {record['spec']['model']}: {Path(args.out) / 'generated.jsonl'}"
+            (
+                f"  grounding: kept {record.get('grounded_kept', 0)}, dropped "
+                f"{record.get('ungrounded_dropped', 0)}, near-duplicates dropped "
+                f"{record.get('near_duplicates_dropped', 0)}; coverage {cov['covered_chunks']}"
+                f"/{cov['total_chunks']} chunks ({cov['coverage_ratio']:.0%})"
+            )
         )
-        if "coverage" in record:
-            cov = record["coverage"]
-            print(
-                f"  grounding: kept {record.get('grounded_kept', 0)}, "
-                f"dropped {record.get('ungrounded_dropped', 0)}, "
-                f"near-duplicates dropped {record.get('near_duplicates_dropped', 0)}; "
-                f"coverage {cov['covered_chunks']}/{cov['total_chunks']} chunks "
-                f"({cov['coverage_ratio']:.0%})"
+    if record.get("unread"):
+        print(
+            (
+                f"  {record['unread']} of {record['of']} answers could not be read as the "
+                "JSON list of questions and answers the prompt asks for, and gave no rows"
             )
-        if record.get("unread"):
-            print(
-                f"  {record['unread']} of {record['of']} answers could not be read as the JSON "
-                f"list of questions and answers the prompt asks for, and gave no rows"
-            )
-        return 0
-    if args.data_command == "filter":
-        from actuator.data.generate import filter_prompts, filter_record
+        )
+    return 0
 
-        record = filter_prompts(
-            args.data,
-            model=args.model,
-            reward=args.reward,
-            env=args.env,
-            samples=args.samples,
-            out=args.out,
-            min_pass=args.min_pass,
-            max_pass=args.max_pass,
-            enable_thinking=args.enable_thinking,
-            reasoning_effort=getattr(args, "reasoning_effort", None),
-            max_new_tokens=args.max_new_tokens,
-            use_vllm=args.use_vllm,
-            vllm_url=args.vllm_url,
-            batch_size=args.batch_size,
-            work_dir=getattr(args, "work_dir", None),
-            stage=getattr(args, "stage", "all"),
-            answer_judge=getattr(args, "answer_judge", None),
-            judge_reasoning_effort=getattr(args, "judge_reasoning_effort", None),
-        )
-        if record.get("stage") == "generate":
-            print(
-                f"cached rollouts for {record['total_rows']} prompts "
-                f"(generated {record['generated_rows']}, resumed {record['cached_rows']}, "
+
+def _run_filter(args: argparse.Namespace) -> int:
+    from actuator.data.generate import filter_prompts, filter_record
+
+    record = filter_prompts(
+        args.data,
+        model=args.model,
+        reward=args.reward,
+        env=args.env,
+        samples=args.samples,
+        out=args.out,
+        work_dir=getattr(args, "work_dir", None),
+        stage=getattr(args, "stage", "all"),
+        min_pass=args.min_pass,
+        max_pass=args.max_pass,
+        enable_thinking=args.enable_thinking,
+        reasoning_effort=getattr(args, "reasoning_effort", None),
+        max_new_tokens=args.max_new_tokens,
+        use_vllm=args.use_vllm,
+        vllm_url=args.vllm_url,
+        batch_size=args.batch_size,
+        answer_judge=getattr(args, "answer_judge", None),
+        judge_reasoning_effort=getattr(args, "judge_reasoning_effort", None),
+    )
+    if record.get("stage") == "generate":
+        print(
+            (
+                f"cached rollouts for {record['total_rows']} prompts (generated "
+                f"{record['generated_rows']}, resumed {record['cached_rows']}, "
                 f"{record['samples']} samples each): {record['raw_rollouts_path']}"
             )
-            samples_flag = (
-                f" --samples {record['samples']}"
-                if int(record["samples"]) != _FILTER_SAMPLES
-                else ""
+        )
+        s_flag = (
+            f" --samples {record['samples']}" if int(record["samples"]) != _FILTER_SAMPLES else ""
+        )
+        print(
+            (
+                f"  next: run `actuator data filter {args.data} --stage grade --work-dir "
+                f"{record['work_dir']}{s_flag} --reward SPEC --out KEPT.jsonl`"
             )
-            print(
-                f"  next: run `actuator data filter {args.data} --stage grade "
-                f"--work-dir {record['work_dir']}{samples_flag} --reward SPEC --out KEPT.jsonl`"
-            )
-            return 0
-        display_model = record.get("model") or args.model or "model"
-        if record["rule"] == "band":
-            low = f"at least {args.min_pass:g}" if args.min_pass is not None else "above 0"
-            high = f"at most {args.max_pass:g}" if args.max_pass is not None else "below 1"
-            kept_what = f"the ones {display_model} solves at a rate {low} and {high}"
-            details = [
-                f"{record['dropped_all_pass']} always solved",
-                f"{record['dropped_all_fail']} never solved",
-            ]
-            if record.get("dropped_out_of_band"):
-                details.append(f"{record['dropped_out_of_band']} solved at a rate outside the band")
-        else:
-            kept_what = f"the ones whose answers from {display_model} scored differently"
-            other = record["all_alike"] - record["always_solved"] - record["never_solved"]
-            details = [
-                f"{record['all_alike']} whose answers all scored the same ("
-                f"{record['always_solved']} scored 1 every time, {record['never_solved']} scored 0 every time"
-                + (f", {other} the same other score every time" if other else "")
-                + ")"
-            ]
-        print(f"kept {record['kept_rows']} of {record['total_rows']} prompts, {kept_what}: {args.out}")
-        if record.get("dropped_unscored"):
-            details.append(f"{record['dropped_unscored']} whose answers could not be scored")
-        print(f"  left out {', '.join(details)}; recorded in {filter_record(args.out)}")
+        )
         return 0
-    text = getattr(args, "columns", None)  # `validate` has no --columns
+    display_model = record.get("model") or args.model or "model"
+    if record["rule"] == "band":
+        low = f"at least {args.min_pass:g}" if args.min_pass is not None else "above 0"
+        high = f"at most {args.max_pass:g}" if args.max_pass is not None else "below 1"
+        kept_what = f"the ones {display_model} solves at a rate {low} and {high}"
+        details = [
+            f"{record['dropped_all_pass']} always solved",
+            f"{record['dropped_all_fail']} never solved",
+        ]
+        if record.get("dropped_out_of_band"):
+            details.append(f"{record['dropped_out_of_band']} solved at a rate outside the band")
+    else:
+        kept_what = f"the ones whose answers from {display_model} scored differently"
+        other = record["all_alike"] - record["always_solved"] - record["never_solved"]
+        details = [
+            f"{record['all_alike']} whose answers all scored the same ({record['always_solved']} scored 1 every time, "
+            f"{record['never_solved']} scored 0 every time"
+            + (f", {other} the same other score every time" if other else "")
+            + ")"
+        ]
+    print(f"kept {record['kept_rows']} of {record['total_rows']} prompts, {kept_what}: {args.out}")
+    if record.get("dropped_unscored"):
+        details.append(f"{record['dropped_unscored']} whose answers could not be scored")
+    print(f"  left out {', '.join(details)}; recorded in {filter_record(args.out)}")
+    return 0
+
+
+def _resolve_columns(args: argparse.Namespace) -> dict[str, str] | None:
+    text = getattr(args, "columns", None)
     columns = parse_columns(text) if text else None
     group_by = getattr(args, "group_by", None)
-    if columns is not None and group_by and group_by not in columns and group_by not in columns.values():
+    if (
+        columns is not None
+        and group_by
+        and group_by not in columns
+        and group_by not in columns.values()
+    ):
         columns = {**columns, group_by: group_by}
-    if args.data_command == "validate":
-        from actuator.data.quality import curate_dataset
+    return columns
 
-        rows = validate(args.file, args.method, columns=columns, check_quality=False)
-        scrub_pii = bool(getattr(args, "scrub_pii", False))
-        strip_reasoning = bool(getattr(args, "strip_reasoning_blobs", False))
-        dedupe = bool(getattr(args, "dedupe", False))
-        threshold = float(getattr(args, "threshold", 0.85))
-        if not (0.0 < threshold <= 1.0):
-            raise DataRefusal(
-                f"--threshold must be in (0, 1], got {threshold!r}"
-            )
-        preview_n = int(getattr(args, "preview", 0) or 0)
-        if preview_n < 0:
-            raise DataRefusal(f"--preview must be >= 0, got {preview_n!r}")
-        curated_rows, q_report = curate_dataset(
-            rows.rows,
-            dedupe=dedupe,
-            scrub_pii=scrub_pii,
-            strip_reasoning_blobs=strip_reasoning,
-            group_by=group_by,
-            near_dup_threshold=threshold,
-        )
-        row_previews = None
-        if preview_n > 0:
-            from actuator.data.corpus import format_row_previews, preview_rows
 
-            row_previews = preview_rows(curated_rows, limit=preview_n)
-        out_path = getattr(args, "out", None)
-        if out_path:
-            target = Path(out_path).expanduser()
-            staged = target.with_name(target.name + ".partial")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_text(
-                "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in curated_rows),
-                encoding="utf-8",
-            )
-            staged.replace(target)
-        if getattr(args, "quality_json", False):
-            payload = {
-                "path": str(rows.path),
-                "shape": rows.shape,
-                "methods": list(rows.methods),
-                "rows": len(curated_rows),
-                "original_rows": len(rows.rows),
-                "read": dict(rows.read),
-                "auto_mapped": dict(rows.auto_mapped),
-                "unused_columns": list(rows.unused_columns),
-                **({"out": str(out_path)} if out_path else {}),
-                **({"preview": row_previews} if row_previews is not None else {}),
-                "quality": q_report,
-            }
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
-            return 0
-        print(f"{rows.path}: {len(curated_rows)} rows, {rows.shape}; trains {', '.join(rows.methods)}")
-        if rows.auto_mapped:
-            mapped_str = ", ".join(f"{src}={dst}" for src, dst in rows.auto_mapped.items())
-            print(f"  auto-mapped columns: {mapped_str}")
-        struct = q_report["structure"]
-        pii = q_report["pii"]
-        enc = q_report["encrypted_reasoning"]
-        near = q_report["near_duplicates"]
+def _run_validate(args: argparse.Namespace) -> int:
+    from actuator.data.quality import curate_dataset
+
+    group_by = getattr(args, "group_by", None)
+    rows = validate(args.file, args.method, columns=_resolve_columns(args), check_quality=False)
+    threshold = float(getattr(args, "threshold", 0.85))
+    if not (0.0 < threshold <= 1.0):
+        raise DataRefusal(f"--threshold must be in (0, 1], got {threshold!r}")
+    preview_n = int(getattr(args, "preview", 0) or 0)
+    if preview_n < 0:
+        raise DataRefusal(f"--preview must be >= 0, got {preview_n!r}")
+
+    curated_rows, q_report = curate_dataset(
+        rows.rows,
+        dedupe=bool(getattr(args, "dedupe", False)),
+        scrub_pii=bool(getattr(args, "scrub_pii", False)),
+        strip_reasoning_blobs=bool(getattr(args, "strip_reasoning_blobs", False)),
+        group_by=group_by,
+        near_dup_threshold=threshold,
+    )
+    row_previews = None
+    if preview_n > 0:
+        from actuator.data.corpus import format_row_previews, preview_rows
+
+        row_previews = preview_rows(curated_rows, limit=preview_n)
+    out_path = getattr(args, "out", None)
+    if out_path:
+        write_jsonl_safe(Path(out_path).expanduser(), curated_rows)
+    if getattr(args, "quality_json", False):
         print(
-            f"  quality: structural issues {struct['issue_rows']}, "
-            f"PII/secrets {pii['total_findings']} in {pii['affected_rows']} row(s)"
-            + (" (scrubbed)" if pii.get("scrubbed") else "")
-            + f", encrypted reasoning {enc['total_blocks']} in {enc['affected_rows']} row(s)"
-            + (" (stripped)" if enc.get("stripped") else "")
-            + f", near-duplicates {near['duplicate_count']}"
-            + (" (removed)" if near.get("applied") else "")
-        )
-        if q_report.get("group_distribution"):
-            gd = q_report["group_distribution"]
-            print(
-                f"  groups ({gd['column']}): {gd['unique_groups']} unique "
-                f"(min={gd['min_rows_per_group']}, median={gd['median_rows_per_group']}, "
-                f"max={gd['max_rows_per_group']}, missing={gd['missing_rows']})"
+            json.dumps(
+                {
+                    "path": str(rows.path),
+                    "shape": rows.shape,
+                    "methods": list(rows.methods),
+                    "rows": len(curated_rows),
+                    "original_rows": len(rows.rows),
+                    "read": dict(rows.read),
+                    "auto_mapped": dict(rows.auto_mapped),
+                    "unused_columns": list(rows.unused_columns),
+                    **({"out": str(out_path)} if out_path else {}),
+                    **({"preview": row_previews} if row_previews is not None else {}),
+                    "quality": q_report,
+                },
+                indent=2,
+                ensure_ascii=False,
             )
-        if out_path:
-            print(f"  wrote {len(curated_rows)} curated row(s) to {out_path}")
-        if row_previews:
-            for line in format_row_previews(row_previews):
-                print(line)
-        if args.model:
-            _show_tokens(rows, args.model, args.method)
+        )
         return 0
-    rows = validate(args.file, args.method, columns=columns)
-    print(f"{rows.path}: {len(rows.rows)} rows, {rows.shape}; trains {', '.join(rows.methods)}")
-    return _split(rows, args, columns)
+
+    print(f"{rows.path}: {len(curated_rows)} rows, {rows.shape}; trains {', '.join(rows.methods)}")
+    if rows.auto_mapped:
+        print(
+            f"  auto-mapped columns: {', '.join(f'{s}={d}' for s, d in rows.auto_mapped.items())}"
+        )
+    struct = q_report["structure"]
+    pii = q_report["pii"]
+    enc = q_report["encrypted_reasoning"]
+    near = q_report["near_duplicates"]
+    print(
+        f"  quality: structural issues {struct['issue_rows']}, "
+        f"PII/secrets {pii['total_findings']} in {pii['affected_rows']} row(s){' (scrubbed)' if pii.get('scrubbed') else ''}, "
+        f"encrypted reasoning {enc['total_blocks']} in {enc['affected_rows']} row(s){' (stripped)' if enc.get('stripped') else ''}, "
+        f"near-duplicates {near['duplicate_count']}{' (removed)' if near.get('applied') else ''}"
+    )
+    gd = q_report.get("group_distribution")
+    if gd:
+        print(
+            (
+                f"  groups ({gd['column']}): {gd['unique_groups']} unique (min="
+                f"{gd['min_rows_per_group']}, median={gd['median_rows_per_group']}, max="
+                f"{gd['max_rows_per_group']}, missing={gd['missing_rows']})"
+            )
+        )
+    if out_path:
+        print(f"  wrote {len(curated_rows)} curated row(s) to {out_path}")
+    if row_previews:
+        for line in format_row_previews(row_previews):
+            print(line)
+    if args.model:
+        _show_tokens(rows, args.model, args.method)
+    return 0
 
 
 def _show_tokens(rows: Validated, model: str, method: str | None) -> None:
-    """The first row's tokens as ``model``'s tokenizer lays them out for training
-    (``actuator.adapters.trl.preview.masked_tokens``, imported here as ``generate`` imports its
-    model code), in stretches marked trained or not trained, with the counts: Axolotl's
-    ``preprocess --debug`` (``utils/tokenization.py:25-53``: each token marked by whether it
-    trains, the input length and the trained count; one row by default, ``cli/args.py:13``),
-    printed as quoted text, so a stretch's spaces and line breaks show."""
     try:
         from actuator.adapters.trl.preview import load_tokenizer, masked_tokens
     except ModuleNotFoundError as exc:
@@ -1038,17 +1250,26 @@ def _show_tokens(rows: Validated, model: str, method: str | None) -> None:
         tokens = shown[key]
         named = f"row 1's {what}" if rows.shape == "preference" else "row 1"
         print(
-            f"  {named} as {model}'s tokenizer lays it out for training: {len(tokens)} tokens, "
-            f"{sum(token['trained'] for token in tokens)} trained"
+            (
+                f"  {named} as {model}'s tokenizer lays it out for training: {len(tokens)} "
+                f"tokens, {sum(t['trained'] for t in tokens)} trained"
+            )
         )
-        for trained, stretch in groupby(tokens, key=lambda token: token["trained"]):
-            text = json.dumps("".join(token["text"] for token in stretch), ensure_ascii=False)
-            print(f"    {'trained' if trained else 'not trained'}: {text}")
+        for trained, stretch in groupby(tokens, key=lambda t: t["trained"]):
+            print(
+                (
+                    f"    {'trained' if trained else 'not trained'}: "
+                    f"{json.dumps(''.join(t['text'] for t in stretch), ensure_ascii=False)}"
+                )
+            )
     if "note" in shown:
         print(f"  {shown['note']}")
 
 
-def _split(rows, args: argparse.Namespace, columns: dict[str, str] | None = None) -> int:
+def _run_split(args: argparse.Namespace) -> int:
+    columns = _resolve_columns(args)
+    rows = validate(args.file, args.method, columns=columns)
+    print(f"{rows.path}: {len(rows.rows)} rows, {rows.shape}; trains {', '.join(rows.methods)}")
     near = None
     kept = list(range(len(rows.rows)))
     group_by = getattr(args, "group_by", None)
@@ -1079,21 +1300,40 @@ def _split(rows, args: argparse.Namespace, columns: dict[str, str] | None = None
         near_duplicates=near,
         group_by=group_by,
     )
-    contamination = record["contamination"]
     print(
         "  "
-        + ", ".join(f"{name} {len(indices)}" for name, indices in parts.items())
+        + ", ".join(f"{n} {len(idx)}" for n, idx in parts.items())
         + f" rows: {out}"
         + (f" (grouped by {group_by})" if group_by else "")
     )
-    overlap = {name: c for name, c in contamination.items() if c["status"] != "clean"}
+    overlap = {n: c for n, c in record["contamination"].items() if c["status"] != "clean"}
     for name, check in overlap.items():
         print(
-            f"  {name}: {check['status']}; {check['overlapping_items']} of its test items are more "
-            f"than half covered by 8-grams of one prompt in source rows "
-            f"{[parts['train'][i] for i in check['overlapping_rows']]} (largest share "
-            f"{check['max_score']:.0%})"
+            f"  {name}: {check['status']}; {check['overlapping_items']} of its test items are more than half covered "
+            f"by 8-grams of one prompt in source rows {[parts['train'][i] for i in check['overlapping_rows']]} (largest share {check['max_score']:.0%})"
             if check["status"] == "overlap"
             else f"  {name}: {check['status']}: {check['reason']}"
         )
     return 2 if overlap else 0
+
+
+_HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "pull": _run_pull,
+    "traces": _run_traces,
+    "synth-tasks": _run_synth_tasks,
+    "push": _run_push,
+    "search": _run_search,
+    "generate": _run_generate,
+    "filter": _run_filter,
+    "validate": _run_validate,
+    "split": _run_split,
+}
+
+
+def run(args: argparse.Namespace) -> int:
+    from actuator.data.concept import run_concept_or_distill_command
+
+    handled = run_concept_or_distill_command(args)
+    if handled is not None:
+        return handled
+    return _HANDLERS[args.data_command](args)

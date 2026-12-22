@@ -118,12 +118,8 @@ _MOE_PARENT_MARKERS: tuple[str, ...] = (
     "feed_forward",
     "ffn",
 )
-_FUSED_QKV_LEAVES: frozenset[str] = frozenset(
-    {"qkv_proj", "c_attn", "query_key_value", "wqkv"}
-)
-_MLA_KV_LEAVES: frozenset[str] = frozenset(
-    {"kv_a_proj_with_mqa", "kv_a_proj", "kv_b_proj"}
-)
+_FUSED_QKV_LEAVES: frozenset[str] = frozenset({"qkv_proj", "c_attn", "query_key_value", "wqkv"})
+_MLA_KV_LEAVES: frozenset[str] = frozenset({"kv_a_proj_with_mqa", "kv_a_proj", "kv_b_proj"})
 _LAYER_INDEX_RE = re.compile(r"(?<=\.)\d+(?=\.)")
 
 
@@ -295,11 +291,7 @@ def select_spinquant_block_size(
             raise ValueError(
                 f"--block-size {requested_block_size} does not divide hidden_size {hidden_size}"
             )
-        if (
-            require_head_divisible
-            and head_dim is not None
-            and head_dim % requested_block_size != 0
-        ):
+        if require_head_divisible and head_dim is not None and head_dim % requested_block_size != 0:
             raise ValueError(
                 f"--block-size {requested_block_size} does not divide head_dim {head_dim}"
             )
@@ -533,6 +525,8 @@ def build_quantize_recipe(
     elif pre_transform == "awq":
         from llmcompressor.modifiers.transform.awq import AWQModifier
 
+        # llm-compressor 0.15 AWQModifier forbids extra fields (no `ignore`); ignored/MoE router
+        # layers are protected by the paired quantizer's `ignore=ignore_list` below.
         modifiers.append(AWQModifier())
     elif pre_transform == "quip":
         from llmcompressor.modifiers.transform.quip import QuIPModifier
@@ -618,9 +612,7 @@ def _parse_rotations(raw: str) -> tuple[str, ...]:
     items = tuple(part.strip().upper() for part in raw.split(",") if part.strip())
     allowed = {"r1".upper(), "r2".upper()}
     if not items or not set(items) <= allowed:
-        raise ValueError(
-            f"--rotations must be a comma-separated subset of r1,r2; got {raw!r}."
-        )
+        raise ValueError(f"--rotations must be a comma-separated subset of r1,r2; got {raw!r}.")
     # Preserve deterministic order without duplicates.
     deduped: list[str] = []
     for item in items:
@@ -782,9 +774,7 @@ def _run_quantize(args: argparse.Namespace) -> int:
         if kv_refusal is not None:
             return _refuse(kv_refusal)
 
-    ignore = build_ignore_list(
-        model, model_config, extra=_parse_ignore_extra(args.ignore_extra)
-    )
+    ignore = build_ignore_list(model, model_config, extra=_parse_ignore_extra(args.ignore_extra))
     try:
         recipe = build_quantize_recipe(
             args.scheme,
@@ -844,7 +834,8 @@ def _run_rotate(args: argparse.Namespace) -> int:
 
     model_path = Path(args.model)
     disk_config = _read_model_config_json(model_path)
-    r1_tag, r2_tag = "r1".upper(), "r2".upper()
+    r1_tag = "r1".upper()
+    r2_tag = "r2".upper()
     if _is_mla_config(disk_config) and r2_tag in rotations:
         print(
             "MLA model detected (kv_lora_rank is set): restricting offline SpinQuant rotation "

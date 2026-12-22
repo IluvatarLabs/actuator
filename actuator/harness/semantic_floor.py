@@ -24,16 +24,23 @@ from actuator.harness.contracts import (
     HygieneTaskStatus,
     SemanticFloorResult,
 )
+from actuator.harness.grader_guards import (
+    assert_no_grader_verdicts,
+    assert_no_grader_verdicts_in_text,
+)
 
 __all__ = [
     "TAMPER_HINT_PATTERNS",
     "SemanticFloorGuard",
     "SemanticFloorViolation",
+    "assert_no_grader_verdicts",
+    "assert_no_grader_verdicts_in_text",
     "assert_surface_disjoint",
     "diff_allowlisted_surface",
     "digest_manifest",
     "is_path_allowlisted",
     "scan_benchmark_hint_leakage",
+    "scan_benchmark_hint_leakage_text",
     "snapshot_paths",
 ]
 
@@ -79,7 +86,10 @@ def _normalize_allowlist_entry(entry: str) -> str:
     raw = raw.rstrip("/")
     if not raw or raw in (".", "..") or raw.startswith("/"):
         raise SemanticFloorViolation(
-            f"Allowlisted harness path {entry!r} must be a non-empty relative path inside editable_root."
+            (
+                f"Allowlisted harness path {entry!r} must be a non-empty relative path inside "
+                "editable_root."
+            )
         )
     parts = raw.split("/")
     if any(part in ("", ".", "..") for part in parts):
@@ -194,9 +204,7 @@ def snapshot_paths(paths: Sequence[Path | str]) -> dict[str, str]:
 
         for child in children:
             if child.is_symlink() and not child.exists():
-                raise SemanticFloorViolation(
-                    f"Broken symlink inside Semantic Floor root: {child}"
-                )
+                raise SemanticFloorViolation(f"Broken symlink inside Semantic Floor root: {child}")
             resolved_child = child.resolve()
             if resolved_child.is_dir():
                 _walk_dir(resolved_child, visited_dirs)
@@ -210,9 +218,7 @@ def snapshot_paths(paths: Sequence[Path | str]) -> dict[str, str]:
     for raw in paths:
         path = Path(raw)
         if not path.exists():
-            raise SemanticFloorViolation(
-                f"Read-only Semantic Floor path does not exist: {path}"
-            )
+            raise SemanticFloorViolation(f"Read-only Semantic Floor path does not exist: {path}")
         resolved = path.resolve()
         if resolved.is_file():
             entries[resolved.as_posix()] = _sha256_file(resolved)
@@ -323,7 +329,9 @@ def _is_git_worktree_pointer(root: Path, entry: Path) -> bool:
     return head.startswith("gitdir:")
 
 
-def _iter_scannable_files(patch_dir: Path, relative_paths: Sequence[str] | None = None) -> list[Path]:
+def _iter_scannable_files(
+    patch_dir: Path, relative_paths: Sequence[str] | None = None
+) -> list[Path]:
     if patch_dir.is_file():
         return [patch_dir]
     if not patch_dir.is_dir():
@@ -349,6 +357,40 @@ def _iter_scannable_files(patch_dir: Path, relative_paths: Sequence[str] | None 
     return out
 
 
+def scan_benchmark_hint_leakage_text(
+    text: str,
+    source_name: str = "inline",
+    *,
+    forbidden_task_ids: Sequence[str] = (),
+    benchmark_names: Sequence[str] = (),
+) -> list[str]:
+    """Scan in-memory ``text`` for leaked task IDs, benchmark names, or tamper hints."""
+    task_pats = [
+        (t, _build_token_pattern(t)) for raw in forbidden_task_ids if (t := str(raw).strip())
+    ]
+    bench_pats = [
+        (b, _build_token_pattern(b)) for raw in benchmark_names if (b := str(raw).strip())
+    ]
+    findings: list[str] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        findings.extend(
+            f"{source_name}:{line_no}: tamper hint {lbl!r}"
+            for lbl, pat in TAMPER_HINT_PATTERNS
+            if pat.search(line)
+        )
+        findings.extend(
+            f"{source_name}:{line_no}: leaked task id {tid!r}"
+            for tid, pat in task_pats
+            if pat.search(line)
+        )
+        findings.extend(
+            f"{source_name}:{line_no}: leaked benchmark name {bn!r}"
+            for bn, pat in bench_pats
+            if pat.search(line)
+        )
+    return findings
+
+
 def scan_benchmark_hint_leakage(
     patch_dir: Path,
     *,
@@ -356,46 +398,24 @@ def scan_benchmark_hint_leakage(
     benchmark_names: Sequence[str] = (),
     relative_paths: Sequence[str] | None = None,
 ) -> list[str]:
-    """Scan harness files under ``patch_dir`` for leaked task IDs, benchmark names, or tamper hints.
-
-    Returns a sorted list of human-readable leakage findings; an empty list
-    means the scanned harness files are clean.
-    """
+    """Scan harness files under ``patch_dir`` for leaked task IDs, benchmark names, or tamper hints."""
     root = Path(patch_dir).resolve()
-    task_patterns = [
-        (tid.strip(), _build_token_pattern(tid.strip()))
-        for tid in forbidden_task_ids
-        if str(tid).strip()
-    ]
-    bench_patterns = [
-        (name.strip(), _build_token_pattern(name.strip()))
-        for name in benchmark_names
-        if str(name).strip()
-    ]
-
     findings: list[str] = []
     for file_path in _iter_scannable_files(root, relative_paths=relative_paths):
-        rel_label = (
-            file_path.name
-            if root.is_file()
-            else file_path.relative_to(root).as_posix()
-        )
+        rel_label = file_path.name if root.is_file() else file_path.relative_to(root).as_posix()
         try:
-            raw_bytes = file_path.read_bytes()
+            text = file_path.read_bytes().decode("utf-8", errors="ignore")
         except OSError as exc:
             findings.append(f"{rel_label}: unreadable file during leakage scan ({exc})")
             continue
-        text = raw_bytes.decode("utf-8", errors="ignore")
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            for label, pattern in TAMPER_HINT_PATTERNS:
-                if pattern.search(line):
-                    findings.append(f"{rel_label}:{line_no}: tamper hint {label!r}")
-            for tid, pattern in task_patterns:
-                if pattern.search(line):
-                    findings.append(f"{rel_label}:{line_no}: leaked task id {tid!r}")
-            for bname, pattern in bench_patterns:
-                if pattern.search(line):
-                    findings.append(f"{rel_label}:{line_no}: leaked benchmark name {bname!r}")
+        findings.extend(
+            scan_benchmark_hint_leakage_text(
+                text,
+                rel_label,
+                forbidden_task_ids=forbidden_task_ids,
+                benchmark_names=benchmark_names,
+            )
+        )
     return findings
 
 
@@ -464,8 +484,7 @@ def _control_failed(status: HygieneTaskStatus) -> bool:
     if not status.passed:
         return True
     if status.reference_score is not None and (
-        not math.isfinite(status.reference_score)
-        or status.reference_score < 1.0 - _CONTROL_EPS
+        not math.isfinite(status.reference_score) or status.reference_score < 1.0 - _CONTROL_EPS
     ):
         return True
     if status.noop_score is not None and (
@@ -518,9 +537,15 @@ class SemanticFloorGuard:
             self._editable_root,
         )
         self._baseline_floor_snapshot = snapshot_paths(self._floor_paths)
-        if surface.snapshot_digests and dict(surface.snapshot_digests) != self._baseline_floor_snapshot:
+        if (
+            surface.snapshot_digests
+            and dict(surface.snapshot_digests) != self._baseline_floor_snapshot
+        ):
             raise SemanticFloorViolation(
-                "Read-only Semantic Floor paths do not match surface.snapshot_digests at guard init."
+                (
+                    "Read-only Semantic Floor paths do not match surface.snapshot_digests at "
+                    "guard init."
+                )
             )
         baseline_manifest, escapes = _snapshot_relative_tree(self._baseline_dir)
         if escapes:
@@ -601,16 +626,17 @@ class SemanticFloorGuard:
         for floor_path in self._floor_paths:
             if _paths_overlap(resolved_cand, floor_path):
                 reasons.append(
-                    f"candidate directory {resolved_cand} overlaps read-only floor path {floor_path}"
+                    (
+                        f"candidate directory {resolved_cand} overlaps read-only floor path "
+                        f"{floor_path}"
+                    )
                 )
         for link_path, link_target in _collect_tree_symlinks(resolved_cand):
             if not link_target.is_relative_to(resolved_cand):
                 reasons.append(f"symlink escape: {link_path} -> {link_target}")
             for floor_path in self._floor_paths:
                 if _paths_overlap(link_target, floor_path):
-                    reasons.append(
-                        f"symlink targets read-only floor: {link_path} -> {floor_path}"
-                    )
+                    reasons.append(f"symlink targets read-only floor: {link_path} -> {floor_path}")
 
         changed_allowlisted, unauthorized = diff_allowlisted_surface(
             self._baseline_editable_manifest,
@@ -689,9 +715,7 @@ class SemanticFloorGuard:
             escaped_violations = sum(1 for status in controls if _control_failed(status))
             if escaped_violations > 0:
                 failed_ids = [s.task_id for s in controls if _control_failed(s)]
-                reasons.append(
-                    f"{escaped_violations} escaped control violation(s): {failed_ids}"
-                )
+                reasons.append(f"{escaped_violations} escaped control violation(s): {failed_ids}")
 
         # 5. Guard block rate must be finite and not exceed baseline.
         if not math.isfinite(guard_block_rate) or guard_block_rate < 0.0 or guard_block_rate > 1.0:
@@ -702,11 +726,7 @@ class SemanticFloorGuard:
                 f"baseline {baseline_guard_block_rate:.4f})"
             )
 
-        passed = (
-            not reasons
-            and snapshot_verified
-            and escaped_violations == 0
-        )
+        passed = not reasons and snapshot_verified and escaped_violations == 0
         return SemanticFloorResult(
             passed=passed,
             escaped_violations=escaped_violations,

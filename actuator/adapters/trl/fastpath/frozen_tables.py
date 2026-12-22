@@ -88,14 +88,20 @@ def _normalize_mode(mode: Any) -> str:
         if mode is False:
             return "none"
         raise ValueError(
-            "engram_offload cannot be boolean True; specify one of 'auto', 'gpu', 'ram', 'ssd', or 'none'."
+            (
+                "engram_offload cannot be boolean True; specify one of 'auto', 'gpu', 'ram', "
+                "'ssd', or 'none'."
+            )
         )
     text = str(mode).strip().lower()
     if text == "off":
         return "none"
     if text not in _VALID_MODES:
         raise ValueError(
-            f"Unsupported frozen table offload mode {mode!r}; expected one of {sorted(_VALID_MODES)}."
+            (
+                f"Unsupported frozen table offload mode {mode!r}; expected one of "
+                f"{sorted(_VALID_MODES)}."
+            )
         )
     return text
 
@@ -303,7 +309,10 @@ def decode_frozen_rows(
         flat = flat.view(torch.uint8)
     if flat.numel() != expected:
         raise ValueError(
-            f"Expected {expected} bytes for {num_rows}x{embedding_dim} ({name}), got {flat.numel()}."
+            (
+                f"Expected {expected} bytes for {num_rows}x{embedding_dim} ({name}), got "
+                f"{flat.numel()}."
+            )
         )
     flat = flat.contiguous()
 
@@ -374,9 +383,9 @@ def decode_frozen_rows(
         lo = (qs & 0x0F).to(torch.float32) * scales[:, 0::2].unsqueeze(-1) - mins[
             :, 0::2
         ].unsqueeze(-1)
-        hi = (qs >> 4).to(torch.float32) * scales[:, 1::2].unsqueeze(-1) - mins[
-            :, 1::2
-        ].unsqueeze(-1)
+        hi = (qs >> 4).to(torch.float32) * scales[:, 1::2].unsqueeze(-1) - mins[:, 1::2].unsqueeze(
+            -1
+        )
         out = torch.cat((lo, hi), dim=2).reshape(num_rows, embedding_dim)
     elif name == "q6_k":
         blocks = flat.reshape(-1, 210)
@@ -481,11 +490,7 @@ def _build_mmap_frozen_table_class() -> type:
             self._target_device = (
                 torch.device(device)
                 if device is not None
-                else (
-                    torch.device("cuda:0")
-                    if torch.cuda.is_available()
-                    else torch.device("cpu")
-                )
+                else (torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu"))
             )
             if self._target_device.type == "cuda" and not torch.cuda.is_available():
                 self._target_device = torch.device("cpu")
@@ -616,7 +621,9 @@ def _build_mmap_frozen_table_class() -> type:
                     self._target_device if self.mode == "gpu" else "cpu"
                 )
             elif n_elems == self.embedding_dim:
-                self._weight_scale = decoded_sc.reshape(1, self.embedding_dim).to(self._target_device)
+                self._weight_scale = decoded_sc.reshape(1, self.embedding_dim).to(
+                    self._target_device
+                )
             elif n_elems == 1:
                 self._weight_scale = decoded_sc.reshape(()).to(self._target_device)
             else:
@@ -647,7 +654,9 @@ def _build_mmap_frozen_table_class() -> type:
                     buf[i * eb : (i + 1) * eb] = smm[s0 : s0 + eb]
                 u8 = torch.frombuffer(buf, dtype=torch.uint8)
                 sc = decode_frozen_rows(u8, self._scale_ggml_type, n_u, 1, out_dtype=decoded.dtype)
-                return decoded * sc.to(device=decoded.device, non_blocking=(decoded.device.type == "cuda"))
+                return decoded * sc.to(
+                    device=decoded.device, non_blocking=(decoded.device.type == "cuda")
+                )
             return decoded
 
         def _init_backing(self, tensor: Any | None) -> None:
@@ -777,10 +786,11 @@ def _build_mmap_frozen_table_class() -> type:
             # Fast GPU-resident path (no CPU round-trip).
             if self._gpu_bytes is not None:
                 ids_dev = flat_ids.to(self._gpu_bytes.device, dtype=torch.long)
-                if int(ids_dev.min().item()) < 0 or int(ids_dev.max().item()) >= self.num_embeddings:
-                    raise IndexError(
-                        f"Embedding id out of range [0, {self.num_embeddings})."
-                    )
+                if (
+                    int(ids_dev.min().item()) < 0
+                    or int(ids_dev.max().item()) >= self.num_embeddings
+                ):
+                    raise IndexError(f"Embedding id out of range [0, {self.num_embeddings}).")
                 unique_ids, inv = torch.unique(ids_dev, return_inverse=True)
                 self.stats["unique_rows_loaded"] += int(unique_ids.numel())
                 packed = self._gpu_bytes.index_select(0, unique_ids)
@@ -810,7 +820,10 @@ def _build_mmap_frozen_table_class() -> type:
             max_id = int(unique_ids[-1].item())
             if min_id < 0 or max_id >= self.num_embeddings:
                 raise IndexError(
-                    f"Embedding id out of range [0, {self.num_embeddings}): got [{min_id}, {max_id}]."
+                    (
+                        f"Embedding id out of range [0, {self.num_embeddings}): got [{min_id}"
+                        f", {max_id}]."
+                    )
                 )
 
             need_bytes = n_unique * self.row_bytes
@@ -860,9 +873,7 @@ def _build_mmap_frozen_table_class() -> type:
             out_shape = tuple(input_ids.shape)
             flat_ids = input_ids.reshape(-1)
             out_device = (
-                input_ids.device
-                if input_ids.device.type == "cuda"
-                else self._target_device
+                input_ids.device if input_ids.device.type == "cuda" else self._target_device
             )
 
             in_ckpt_fwd = bool(self.training and fp_ckpt.forwarding())
@@ -1076,12 +1087,17 @@ def install_frozen_tables(
         padding_idx = getattr(mod, "padding_idx", None)
         if spec is not None and spec.file_path is not None:
             if len(spec.logical_shape) >= 2:
-                num_emb, emb_dim = int(spec.logical_shape[0]), int(spec.logical_shape[1])
+                num_emb = int(spec.logical_shape[0])
+                emb_dim = int(spec.logical_shape[1])
             elif weight is not None and weight.ndim == 2:
-                num_emb, emb_dim = int(weight.shape[0]), int(weight.shape[1])
+                num_emb = int(weight.shape[0])
+                emb_dim = int(weight.shape[1])
             else:
                 raise ValueError(
-                    f"Cannot determine (num_embeddings, embedding_dim) for frozen table {mod_name!r}."
+                    (
+                        "Cannot determine (num_embeddings, embedding_dim) for frozen table "
+                        f"{mod_name!r}."
+                    )
                 )
             out_dtype = (
                 default_out_dtype
@@ -1098,7 +1114,9 @@ def install_frozen_tables(
             replacement = table_cls(
                 num_embeddings=num_emb,
                 embedding_dim=emb_dim,
-                ggml_type=spec.ggml_type if spec.ggml_type is not None else _dtype_to_ggml_name(out_dtype),
+                ggml_type=spec.ggml_type
+                if spec.ggml_type is not None
+                else _dtype_to_ggml_name(out_dtype),
                 file_path=spec.file_path,
                 data_offset=spec.data_offset,
                 nbytes=spec.nbytes,
@@ -1115,7 +1133,8 @@ def install_frozen_tables(
         else:
             if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.is_meta:
                 continue
-            num_emb, emb_dim = int(weight.shape[0]), int(weight.shape[1])
+            num_emb = int(weight.shape[0])
+            emb_dim = int(weight.shape[1])
             replacement = table_cls(
                 num_embeddings=num_emb,
                 embedding_dim=emb_dim,
@@ -1143,11 +1162,14 @@ def install_frozen_tables(
                 f"Cannot determine (num_embeddings, embedding_dim) for frozen table {spec.name!r}."
             )
         root_mod, rel_path = resolved
-        num_emb, emb_dim = int(spec.logical_shape[0]), int(spec.logical_shape[1])
+        num_emb = int(spec.logical_shape[0])
+        emb_dim = int(spec.logical_shape[1])
         replacement = table_cls(
             num_embeddings=num_emb,
             embedding_dim=emb_dim,
-            ggml_type=spec.ggml_type if spec.ggml_type is not None else _dtype_to_ggml_name(default_out_dtype),
+            ggml_type=spec.ggml_type
+            if spec.ggml_type is not None
+            else _dtype_to_ggml_name(default_out_dtype),
             file_path=spec.file_path,
             data_offset=spec.data_offset,
             nbytes=spec.nbytes,

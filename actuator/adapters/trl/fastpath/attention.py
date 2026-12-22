@@ -238,7 +238,10 @@ def config_problem(config: Any) -> str | None:
             f"this model uses non-full attention layers ({', '.join(non_full)}), which Actuator's "
             f"attention route leaves to transformers' own attention"
         )
-    if getattr(text, "kv_lora_rank", None) is not None or getattr(text, "qk_nope_head_dim", None) is not None:
+    if (
+        getattr(text, "kv_lora_rank", None) is not None
+        or getattr(text, "qk_nope_head_dim", None) is not None
+    ):
         return (
             "this model uses Multi-Head Latent Attention (MLA), which Actuator's "
             "attention route leaves to the model's own attention"
@@ -401,7 +404,8 @@ def _kernel_problem(stack: Any) -> str | None:
 
     attention = stack.layers[0].self_attn
     size = attention.head_dim
-    heads, shared = stack.config.num_attention_heads, stack.config.num_key_value_heads
+    heads = stack.config.num_attention_heads
+    shared = stack.config.num_key_value_heads
     if size % 8 or size > 256:
         problem = (
             f"the model's attention heads are {size} wide, and torch's variable-length kernel "
@@ -488,7 +492,8 @@ def _plan(stack: Any, args: tuple, kwargs: dict[str, Any], *, attend: Any) -> An
         tokens = kwargs.get("inputs_embeds")
     if tokens is None or tokens.dim() < 2:
         return None
-    rows, length = tokens.shape[0], tokens.shape[1]
+    rows = tokens.shape[0]
+    length = tokens.shape[1]
     mask = kwargs.get("attention_mask")
     positions = kwargs.get("position_ids")
     packed = None
@@ -825,9 +830,7 @@ def _sink_block_mask(window: int | None, length: int, device: Any) -> Any:
     return cached
 
 
-def _probe_sink(
-    stack: Any, dtype: Any, flex: Any, kernel_options: dict[str, Any]
-) -> str | None:
+def _probe_sink(stack: Any, dtype: Any, flex: Any, kernel_options: dict[str, Any]) -> str | None:
     """Verify compiled ``flex_attention`` with sink scaling against ``eager_attention_forward``
     (forward output and query, key, value and sink gradients) for full causal and sliding window
     layers, at both long and sub-128 lengths, once per ``(device, dtype, heads, head_dim, window)``."""
@@ -888,9 +891,7 @@ def _probe_sink(
                 if win:
                     allowed = allowed & ((pos[:, None] - pos[None, :]) < win)
                 dense = torch.where(allowed, 0.0, float("-inf")).to(dtype)[None, None]
-                mod = SimpleNamespace(
-                    num_key_value_groups=heads // shared, sinks=s2, training=True
-                )
+                mod = SimpleNamespace(num_key_value_groups=heads // shared, sinks=s2, training=True)
                 out2, _ = eager_attention_forward(
                     mod, q2, k2, v2, dense, scaling=scale, dropout=0.0
                 )
@@ -942,7 +943,8 @@ def _plan_sink(stack: Any, args: tuple, kwargs: dict[str, Any], *, window: int |
         tokens = kwargs.get("inputs_embeds")
     if tokens is None or tokens.dim() < 2 or tokens.device.type != "cuda":
         return None
-    rows, length = tokens.shape[0], tokens.shape[1]
+    rows = tokens.shape[0]
+    length = tokens.shape[1]
     mask = kwargs.get("attention_mask")
     if mask is None:
         if kwargs.get("position_ids") is not None:
@@ -1059,9 +1061,7 @@ def _install_sink(language_model: Any, args: Any) -> dict[str, Any]:
         )
     stack = language_model.base_model
     if type(stack).__name__ != "GptOssModel" or not getattr(stack, "layers", None):
-        return _inactive(
-            f"the model's decoder stack is {type(stack).__name__}, not GptOssModel"
-        )
+        return _inactive(f"the model's decoder stack is {type(stack).__name__}, not GptOssModel")
     first = stack.layers[0].self_attn
     if getattr(first, "sinks", None) is None:
         return _inactive("the model's attention layers carry no learned sinks")

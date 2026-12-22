@@ -668,10 +668,6 @@ main() {
   FAILED="the list of versions to install could not be written into $DIR; check that its disk has room, then try again"
   if [ -n "$CONSTRAINTS" ]; then
     run cp "$CONSTRAINTS" "$DIR/constraints.txt"
-  elif [ "$WITH_UNSLOTH" -eq 1 ]; then
-    run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-workspace \
-      --all-extras --no-extra vllm-export --no-extra safeagents --no-extra harness \
-      --quiet -o "$DIR/constraints.txt"
   else
     run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-workspace \
       --all-extras --no-extra vllm-export --no-extra unsloth --quiet -o "$DIR/constraints.txt"

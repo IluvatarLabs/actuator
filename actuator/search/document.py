@@ -129,7 +129,10 @@ def render_search(document: Mapping[str, Any]) -> list[str]:
         score = _score(trial["dev_score"])
         if "secondary" in trial:
             value = trial["secondary"]
-            score += f"  {document['pareto']['secondary']['kind']} {'-' if value is None else f'{value:g}'}"
+            score += (
+                f"  {document['pareto']['secondary']['kind']} "
+                f"{'-' if value is None else f'{value:g}'}"
+            )
         lines.append(f"    #{trial['number']:<3} {trial['status']:<13} dev {score}  {params}{note}")
     if document["finalists"]:
         lines.append("  finalists")
@@ -170,7 +173,8 @@ def render_search(document: Mapping[str, Any]) -> list[str]:
                 f"                paired vs base on unseen: {paired['gains']} gained, "
                 f"{paired['losses']} lost, delta 95% CI [{low:+.3f}, {high:+.3f}]"
             )
-        path, digest = artifact.get("path", "none"), artifact.get("sha256", "-")
+        path = artifact.get("path", "none")
+        digest = artifact.get("sha256", "-")
         lines.append(f"                artifact {path} ({digest})")
     curve = document.get("budget_curve") or []
     if curve:

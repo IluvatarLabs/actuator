@@ -1,11 +1,10 @@
-"""Document revocation, artifact invalidation, and clean rebuild scheduling.
+"""Document revocation, artifact invalidation, row purging, and rebuild scheduling.
 
-Pure Apache-2.0 stdlib module implementing ``revoke_document(store_dir, doc_sha)``:
-marks the document revoked in SQLite, bumps ``corpus_epoch`` (invalidating all cached
-KV prefix keys and excluding the document from future retrieval and consolidation),
-atomically invalidates every ``consolidation_manifest.json`` and ``receipt.json`` that
-cites ``doc_sha`` (while refusing symlinks escaping the scan root), and writes
-``0600`` revocation and rebuild schedule records under ``<store_dir>/revocations/``.
+Pure Apache-2.0 stdlib module implementing ``revoke_document(store_dir, doc_sha)``: marks
+the document revoked in SQLite (with tombstones), bumps ``corpus_epoch``, purges revoked rows
+from ``consolidation_rows.jsonl`` and ACL-filtered JSONL files atomically, deletes revoked
+skill cards, marks manifests/receipts ``"revoked_pending_rebuild"`` so downstream SKALD
+refuses stale cards, and writes ``0600`` revocation and rebuild schedule records.
 """
 
 from __future__ import annotations
@@ -21,7 +20,6 @@ from typing import Any
 from actuator.company_brain.acl import (
     COMPANY_BRAIN_SCHEMA,
     DEFAULT_TARGET_ACL_SCOPE,
-    _atomic_write_json,
     _ensure_secure_dir,
     _is_within_root,
     _normalize_acl_scope_alias,
@@ -30,12 +28,11 @@ from actuator.company_brain.acl import (
     validate_acl_scope,
     validate_mode,
 )
-from actuator.company_brain.store import CompanyBrainStore
+from actuator.company_brain.store import BrainDocument, CompanyBrainStore
 from actuator.errors import ActuatorRefusal
+from actuator.io.atomic import atomic_write_json, atomic_write_text, iter_jsonl_lines
 
-__all__ = [
-    "revoke_document",
-]
+__all__ = ["revoke_document"]
 
 _SHA_INPUT_RE = re.compile(r"^[0-9a-f]{12,64}$")
 _ARTIFACT_NAMES = frozenset(
@@ -44,488 +41,448 @@ _ARTIFACT_NAMES = frozenset(
 
 
 def _extract_source_shas(payload: Mapping[str, Any]) -> set[str]:
-    found: set[str] = set()
-    containers: list[Mapping[str, Any]] = [payload]
-    for nested_key in ("company_brain", "provenance", "consolidation"):
-        nested = payload.get(nested_key)
-        if isinstance(nested, Mapping):
-            containers.append(nested)
-    pipeline_steps = payload.get("pipeline_steps")
-    if isinstance(pipeline_steps, list):
-        for step in pipeline_steps:
-            if isinstance(step, Mapping):
-                containers.append(step)
-                metrics = step.get("metrics")
-                if isinstance(metrics, Mapping):
-                    containers.append(metrics)
-    for container in containers:
-        raw = container.get("source_doc_shas")
-        if isinstance(raw, list):
-            for entry in raw:
-                if isinstance(entry, str) and entry.strip():
-                    found.add(entry.strip().lower())
-    return found
+    boxes: list[Mapping[str, Any]] = [payload]
+    boxes.extend(
+        v
+        for k in ("company_brain", "provenance", "consolidation")
+        if isinstance((v := payload.get(k)), Mapping)
+    )
+    for step in (
+        payload.get("pipeline_steps") if isinstance(payload.get("pipeline_steps"), list) else ()
+    ):
+        if isinstance(step, Mapping):
+            boxes.append(step)
+            m = step.get("metrics")
+            if isinstance(m, Mapping):
+                boxes.append(m)
+    return {
+        e.strip().lower()
+        for b in boxes
+        if isinstance((r := b.get("source_doc_shas")), list)
+        for e in r
+        if isinstance(e, str) and e.strip()
+    }
 
 
 def _extract_rebuild_params(
-    artifact_path: Path,
-    payload: Mapping[str, Any],
+    artifact_path: Path, payload: Mapping[str, Any]
 ) -> tuple[str, str, str]:
-    cb_raw = payload.get("company_brain")
-    cb: Mapping[str, Any] = cb_raw if isinstance(cb_raw, Mapping) else {}
-
-    step_metrics: Mapping[str, Any] = {}
-    pipeline_steps = payload.get("pipeline_steps")
-    if isinstance(pipeline_steps, list):
-        for step in pipeline_steps:
-            if isinstance(step, Mapping) and step.get("kind") in ("company_brain", "acl_filter"):
-                metrics = step.get("metrics")
-                if isinstance(metrics, Mapping):
-                    step_metrics = metrics
-                    break
-
-    raw_mode = cb.get("mode") or step_metrics.get("mode") or payload.get("mode") or "brightendata"
+    cb = payload.get("company_brain") if isinstance(payload.get("company_brain"), Mapping) else {}
+    step_m: Mapping[str, Any] = next(
+        (
+            s["metrics"]
+            for s in (payload.get("pipeline_steps") or ())
+            if isinstance(s, Mapping)
+            and s.get("kind") in ("company_brain", "acl_filter")
+            and isinstance(s.get("metrics"), Mapping)
+        ),
+        {},
+    )
     try:
-        clean_mode = validate_mode(str(raw_mode))
+        mode = validate_mode(
+            str(cb.get("mode") or step_m.get("mode") or payload.get("mode") or "brightendata")
+        )
     except ActuatorRefusal:
-        clean_mode = "brightendata"
-
+        mode = "brightendata"
     raw_scope = (
         cb.get("target_acl_scope")
         or cb.get("acl_scope")
-        or step_metrics.get("target_acl_scope")
-        or step_metrics.get("acl_scope")
+        or step_m.get("target_acl_scope")
+        or step_m.get("acl_scope")
         or payload.get("target_acl_scope")
         or payload.get("acl_scope")
         or DEFAULT_TARGET_ACL_SCOPE
     )
-    normalized_scope = _normalize_acl_scope_alias(str(raw_scope))
     try:
-        clean_scope = validate_acl_scope(normalized_scope)
+        scope = validate_acl_scope(_normalize_acl_scope_alias(str(raw_scope)))
     except ActuatorRefusal:
-        clean_scope = DEFAULT_TARGET_ACL_SCOPE
-
-    raw_out = (
-        cb.get("out_dir")
-        or step_metrics.get("out_dir")
-        or payload.get("out_dir")
-        or str(artifact_path.parent)
-    )
-    out_dir = str(raw_out).strip() or str(artifact_path.parent)
-    return clean_mode, clean_scope, out_dir
+        scope = DEFAULT_TARGET_ACL_SCOPE
+    out_dir = str(
+        cb.get("out_dir") or step_m.get("out_dir") or payload.get("out_dir") or artifact_path.parent
+    ).strip()
+    return mode, scope, out_dir or str(artifact_path.parent)
 
 
-def _build_rebuild_command(
-    store_root: Path,
-    artifact_path: Path,
-    payload: Mapping[str, Any],
-) -> str:
-    mode, scope, out_dir = _extract_rebuild_params(artifact_path, payload)
+def _rebuild_cmd(store_root: Path, mode: str, scope: str, out_dir: str) -> str:
     return (
-        "actuator company-brain consolidate "
-        f"--store {shlex.quote(str(store_root))} "
-        f"--out {shlex.quote(out_dir)} "
-        f"--mode {shlex.quote(mode)} "
-        f"--acl-scope {shlex.quote(scope)}"
+        f"actuator company-brain consolidate --store {shlex.quote(str(store_root))} --out "
+        f"{shlex.quote(out_dir)} --mode {shlex.quote(mode)} --acl-scope {shlex.quote(scope)}"
     )
 
 
-def _resolve_manifest_card_candidate(
-    raw_ref: str,
-    manifest_dir: Path,
-    skill_cards_dir: Path,
-) -> Path:
+def _resolve_card_ref(raw_ref: str, manifest_dir: Path, cards_dir: Path) -> Path:
     ref = Path(raw_ref)
     if ref.is_absolute():
         return ref
-    normalized = raw_ref.replace("\\", "/")
-    if normalized.startswith("skill_cards/"):
-        return manifest_dir / ref
-    return skill_cards_dir / ref
+    return (
+        (manifest_dir / ref)
+        if raw_ref.replace("\\", "/").startswith("skill_cards/")
+        else (cards_dir / ref)
+    )
 
 
 def _has_symlink_within_root(candidate: Path, resolved_root: Path) -> bool:
-    """Return True if ``candidate`` or any component beneath ``resolved_root`` is a symlink."""
     if candidate.is_symlink():
         return True
     try:
-        rel_lexical = candidate.relative_to(resolved_root)
+        rel = candidate.relative_to(resolved_root)
     except ValueError:
-        rel_lexical = None
-    if rel_lexical is not None:
-        walk = resolved_root
-        for part in rel_lexical.parts:
-            if part in ("", "."):
-                continue
-            if part == "..":
-                return True
-            walk = walk / part
-            if walk.is_symlink():
-                return True
+        return False
+    walk = resolved_root
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        walk = walk / part
+        if walk.is_symlink():
+            return True
     return False
 
 
 def _remove_revoked_skill_cards(
-    manifest_path: Path,
-    payload: dict[str, Any],
-    revoked_shas: set[str],
-    skipped_symlinks: list[str],
+    manifest_path: Path, payload: dict[str, Any], revoked_shas: set[str], skipped: list[str]
 ) -> list[str]:
-    """Delete revoked skill card ``.md`` files strictly within ``<manifest_dir>/skill_cards/``."""
     manifest_dir = manifest_path.parent
-    skill_cards_dir = manifest_dir / "skill_cards"
-    if not skill_cards_dir.exists() and not skill_cards_dir.is_symlink():
+    cards_dir = manifest_path.parent / "skill_cards"
+    if cards_dir.is_symlink():
+        if not _is_within_root(cards_dir, manifest_dir):
+            skipped.append(str(cards_dir))
         return []
-    if skill_cards_dir.is_symlink():
-        if not _is_within_root(skill_cards_dir, manifest_dir):
-            skipped_symlinks.append(str(skill_cards_dir))
-        return []
-    if not skill_cards_dir.is_dir() or not _is_within_root(skill_cards_dir, manifest_dir):
+    if not cards_dir.is_dir() or not _is_within_root(cards_dir, manifest_dir):
         return []
 
-    resolved_cards_dir = skill_cards_dir.resolve(strict=True)
-    short_suffixes = tuple(f"-{sha[:8]}.md" for sha in revoked_shas)
-    candidates: list[Path] = []
-
-    raw_card_paths = payload.get("skill_card_paths")
-    if isinstance(raw_card_paths, Mapping):
+    resolved_cards = cards_dir.resolve(strict=True)
+    suffixes = tuple(f"-{sha[:8]}.md" for sha in revoked_shas)
+    candidates = [p for p in sorted(cards_dir.iterdir()) if p.name.endswith(suffixes)]
+    raw_cp = payload.get("skill_card_paths")
+    if isinstance(raw_cp, Mapping):
         for rsha in revoked_shas:
-            entry = raw_card_paths.get(rsha)
-            if isinstance(entry, str) and entry.strip():
-                candidates.append(
-                    _resolve_manifest_card_candidate(entry.strip(), manifest_dir, skill_cards_dir)
-                )
-            elif isinstance(entry, list):
-                for item in entry:
-                    if isinstance(item, str) and item.strip():
-                        candidates.append(
-                            _resolve_manifest_card_candidate(
-                                item.strip(), manifest_dir, skill_cards_dir
-                            )
-                        )
-    elif isinstance(raw_card_paths, list):
-        for item in raw_card_paths:
-            if isinstance(item, str) and item.strip():
-                item_name = Path(item.strip()).name
-                if any(item_name.endswith(sfx) for sfx in short_suffixes):
-                    candidates.append(
-                        _resolve_manifest_card_candidate(
-                            item.strip(), manifest_dir, skill_cards_dir
-                        )
-                    )
+            val = raw_cp.get(rsha)
+            refs = [val] if isinstance(val, str) else (val if isinstance(val, list) else [])
+            candidates.extend(
+                _resolve_card_ref(r.strip(), manifest_dir, cards_dir)
+                for r in refs
+                if isinstance(r, str) and r.strip()
+            )
+    for key in ("skill_card_paths", "skill_cards"):
+        lst = payload.get(key)
+        if isinstance(lst, list):
+            candidates.extend(
+                _resolve_card_ref(it.strip(), manifest_dir, cards_dir)
+                for it in lst
+                if isinstance(it, str) and it.strip() and Path(it.strip()).name.endswith(suffixes)
+            )
 
-    raw_cards_list = payload.get("skill_cards")
-    if isinstance(raw_cards_list, list):
-        for item in raw_cards_list:
-            if isinstance(item, str) and item.strip():
-                item_name = Path(item.strip()).name
-                if any(item_name.endswith(sfx) for sfx in short_suffixes):
-                    candidates.append(
-                        _resolve_manifest_card_candidate(
-                            item.strip(), manifest_dir, skill_cards_dir
-                        )
-                    )
-
-    for existing in sorted(skill_cards_dir.iterdir()):
-        if any(existing.name.endswith(sfx) for sfx in short_suffixes):
-            candidates.append(existing)
-
-    removed: list[str] = []
-    seen_resolved: set[Path] = set()
+    removed = []
+    seen = set()
     for cand in candidates:
-        if _has_symlink_within_root(cand, resolved_cards_dir):
-            if not _is_within_root(cand, resolved_cards_dir):
-                skipped_symlinks.append(str(cand))
+        if _has_symlink_within_root(cand, resolved_cards):
+            if not _is_within_root(cand, resolved_cards):
+                skipped.append(str(cand))
             continue
-        if not cand.exists() or not cand.is_file() or cand.suffix.lower() != ".md":
+        if not cand.is_file() or cand.suffix.lower() != ".md":
             continue
         try:
-            resolved_cand = cand.resolve(strict=True)
+            res = cand.resolve(strict=True)
+            if res != resolved_cards and resolved_cards in res.parents and res not in seen:
+                seen.add(res)
+                res.unlink()
+                removed.append(str(res))
         except OSError:
             continue
-        if resolved_cand == resolved_cards_dir or resolved_cards_dir not in resolved_cand.parents:
-            continue
-        if _has_symlink_within_root(resolved_cand, resolved_cards_dir):
-            continue
-        if resolved_cand in seen_resolved:
-            continue
-        seen_resolved.add(resolved_cand)
-        try:
-            resolved_cand.unlink()
-        except OSError:
-            continue
-        removed.append(str(resolved_cand))
 
     if removed:
-        removed_set = set(removed)
-        if isinstance(raw_cards_list, list):
-            payload["skill_cards"] = [
-                item
-                for item in raw_cards_list
-                if not (
-                    isinstance(item, str)
-                    and str(
-                        _resolve_manifest_card_candidate(
-                            item, manifest_dir, skill_cards_dir
-                        ).resolve()
+        rem_set = set(removed)
+        for key in ("skill_cards", "skill_card_paths"):
+            lst = payload.get(key)
+            if isinstance(lst, list):
+                payload[key] = [
+                    it
+                    for it in lst
+                    if not (
+                        isinstance(it, str)
+                        and str(_resolve_card_ref(it, manifest_dir, cards_dir).resolve()) in rem_set
                     )
-                    in removed_set
-                )
-            ]
-        if isinstance(raw_card_paths, Mapping):
+                ]
+        if isinstance(raw_cp, Mapping):
             payload["skill_card_paths"] = {
-                str(k): v
-                for k, v in raw_card_paths.items()
-                if str(k).strip().lower() not in revoked_shas
+                str(k): v for k, v in raw_cp.items() if str(k).strip().lower() not in revoked_shas
             }
-        elif isinstance(raw_card_paths, list):
-            payload["skill_card_paths"] = [
-                item
-                for item in raw_card_paths
-                if not (
-                    isinstance(item, str)
-                    and str(
-                        _resolve_manifest_card_candidate(
-                            item, manifest_dir, skill_cards_dir
-                        ).resolve()
-                    )
-                    in removed_set
-                )
-            ]
-        existing_removed = payload.get("removed_skill_cards")
-        merged_removed: list[str] = (
-            [str(p) for p in existing_removed if isinstance(p, str)]
-            if isinstance(existing_removed, list)
+        prev = (
+            [str(p) for p in payload.get("removed_skill_cards", ()) if isinstance(p, str)]
+            if isinstance(payload.get("removed_skill_cards"), list)
             else []
         )
-        for rem in removed:
-            if rem not in merged_removed:
-                merged_removed.append(rem)
-        payload["removed_skill_cards"] = merged_removed
-
+        payload["removed_skill_cards"] = prev + [r for r in removed if r not in prev]
     return removed
 
 
-def revoke_document(
-    store_dir: str | Path,
-    doc_sha: str,
-    *,
-    runs_dir: str | Path | None = None,
-    reason: str = "",
+def _purge_revoked_jsonl_rows(
+    artifact_file: Path,
+    payload: dict[str, Any],
+    revoked_shas: set[str],
+    revoked_ids: set[str],
+    skipped: list[str],
+) -> tuple[int, list[str]]:
+    parent = artifact_file.parent
+    res_parent = parent.resolve(strict=True)
+    candidates: list[Path] = []
+    if artifact_file.name == "consolidation_manifest.json":
+        candidates.append(parent / "consolidation_rows.jsonl")
+        rp = payload.get("rows_path")
+        if isinstance(rp, str) and rp.strip():
+            candidates.append(Path(rp.strip()))
+    else:
+        if artifact_file.name == "acl_filter_report.json":
+            op = payload.get("out_path")
+            if (isinstance(op, str)) and (op.strip()):
+                candidates.append(Path(op.strip()))
+
+    purged_total = 0
+    purged_files = []
+    seen = set()
+    for cand in candidates:
+        if not cand.exists() and not cand.is_symlink():
+            continue
+        if _has_symlink_within_root(cand, res_parent) or not _is_within_root(cand, res_parent):
+            if cand.is_symlink() or not _is_within_root(cand, res_parent):
+                skipped.append(str(cand))
+            continue
+        if not cand.is_file() or cand.suffix.lower() != ".jsonl":
+            continue
+        try:
+            res_jsonl = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if res_jsonl in seen or not _is_within_root(res_jsonl, res_parent):
+            continue
+        seen.add(res_jsonl)
+        kept = []
+        removed_here = 0
+        try:
+            for line in iter_jsonl_lines(res_jsonl):
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    removed_here += 1
+                    continue
+                if not isinstance(row, Mapping):
+                    removed_here += 1
+                elif (str(row.get("doc_sha") or "").strip().lower() in revoked_shas) or (
+                    str(row.get("doc_id") or "").strip() in revoked_ids
+                ):
+                    removed_here += 1
+                else:
+                    kept.append(line)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if removed_here > 0:
+            atomic_write_text(
+                res_jsonl, ("\n".join(kept) + "\n") if kept else "", mode=0o600, dir_mode=0o700
+            )
+            purged_total += removed_here
+            purged_files.append(str(res_jsonl))
+
+    if purged_total > 0:
+        payload["purged_rows_count"] = int(payload.get("purged_rows_count") or 0) + purged_total
+        prev = (
+            [str(p) for p in payload.get("purged_rows_files", ()) if isinstance(p, str)]
+            if isinstance(payload.get("purged_rows_files"), list)
+            else []
+        )
+        payload["purged_rows_files"] = prev + [pf for pf in purged_files if pf not in prev]
+    return purged_total, purged_files
+
+
+def _resolve_target_doc(store: CompanyBrainStore, clean_sha: str) -> BrainDocument:
+    if len(clean_sha) == 64:
+        target = store.get_document(clean_sha)
+        if target is None:
+            raise ActuatorRefusal(
+                f"Document {clean_sha!r} not found in company brain store.", code="doc_not_found"
+            )
+        return target
+    matches = store.find_by_sha_prefix(clean_sha)
+    if not matches:
+        raise ActuatorRefusal(
+            f"No document matching SHA prefix {clean_sha!r} found.", code="doc_not_found"
+        )
+    if len(matches) > 1:
+        raise ActuatorRefusal(
+            f"Ambiguous SHA prefix {clean_sha!r} matched {len(matches)} documents.",
+            code="doc_not_found",
+        )
+    return matches[0]
+
+
+def _scan_and_invalidate(
+    scan_roots: list[Path],
+    store_root: Path,
+    related_shas: set[str],
+    revoked_ids: set[str],
+    remaining_active: list[BrainDocument],
+    revoked_at: str,
+    reason: str,
 ) -> dict[str, Any]:
-    """Revoke a document by full SHA-256 or unambiguous >=12-char hex prefix.
-
-    Marks the document ``revoked = 1`` in SQLite, increments ``corpus_epoch``, scans
-    ``runs_dir`` (and ``<store_dir>/runs`` if present) for ``consolidation_manifest.json``
-    and ``receipt.json`` files citing ``doc_sha`` (skipping symlinks escaping the scan
-    root), marks each affected file ``status = "revoked_pending_rebuild"`` atomically with
-    ``0600`` permissions, and emits ``<store_dir>/revocations/<doc_sha>.json`` plus
-    ``<store_dir>/revocations/rebuild_plan.json``.
-    """
-    if not isinstance(doc_sha, str):
-        raise ActuatorRefusal(
-            f"Invalid doc_sha {doc_sha!r}; expected a 64-character hex SHA-256 or >=12-character hex prefix.",
-            code="doc_not_found",
-            facts={"doc_sha": doc_sha},
-        )
-    clean_sha = doc_sha.strip().lower()
-    if not _SHA_INPUT_RE.fullmatch(clean_sha):
-        raise ActuatorRefusal(
-            f"Invalid doc_sha {doc_sha!r}; expected 12 to 64 lowercase hexadecimal characters.",
-            code="doc_not_found",
-            facts={"doc_sha": doc_sha},
-        )
-
-    store_root = Path(store_dir).expanduser().resolve()
-    db_file = store_root / "brain.sqlite3"
-    if not db_file.is_file():
-        raise ActuatorRefusal(
-            f"Company brain store not found at {store_root}.",
-            code="doc_not_found",
-            facts={"store_dir": str(store_root), "doc_sha": doc_sha},
-        )
-
-    revoked_at = _utc_now_iso()
-    with CompanyBrainStore(store_root) as store:
-        if len(clean_sha) == 64:
-            target = store.get_document(clean_sha)
-            if target is None:
-                raise ActuatorRefusal(
-                    f"Document {clean_sha!r} not found in company brain store.",
-                    code="doc_not_found",
-                    facts={"doc_sha": clean_sha},
-                )
-        else:
-            matches = store.find_by_sha_prefix(clean_sha)
-            if not matches:
-                raise ActuatorRefusal(
-                    f"No document matching SHA prefix {clean_sha!r} found in company brain store.",
-                    code="doc_not_found",
-                    facts={"doc_sha": clean_sha},
-                )
-            if len(matches) > 1:
-                raise ActuatorRefusal(
-                    f"Ambiguous SHA prefix {clean_sha!r} matched {len(matches)} documents; "
-                    "provide a longer prefix or full 64-character SHA-256.",
-                    code="doc_not_found",
-                    facts={
-                        "doc_sha": clean_sha,
-                        "ambiguous_matches": [doc.doc_sha for doc in matches],
-                    },
-                )
-            target = matches[0]
-
-        full_sha = target.doc_sha
-        related_shas = set(store.find_related_doc_shas(full_sha)) | {full_sha}
-        new_epoch = store.mark_revoked(full_sha, revoked_at=revoked_at)
-        remaining_active_docs = store.list_documents(include_revoked=False)
-
-    # Determine unique scan roots
-    scan_roots: list[Path] = []
-    if runs_dir is not None:
-        resolved_runs = Path(runs_dir).expanduser().resolve()
-        if resolved_runs.is_dir():
-            scan_roots.append(resolved_runs)
-    default_runs = store_root / "runs"
-    if default_runs.is_dir():
-        resolved_default = default_runs.resolve()
-        if resolved_default not in scan_roots:
-            scan_roots.append(resolved_default)
-
-    invalidated_manifests: list[str] = []
-    invalidated_receipts: list[str] = []
-    removed_skill_cards: list[str] = []
-    skipped_symlinks: list[str] = []
-    rebuild_entries: list[dict[str, Any]] = []
-    visited_files: set[Path] = set()
-
+    state: dict[str, Any] = {
+        "invalidated_manifests": [],
+        "invalidated_receipts": [],
+        "removed_skill_cards": [],
+        "purged_rows_files": [],
+        "purged_rows_count": 0,
+        "skipped_symlinks": [],
+        "rebuild_entries": [],
+    }
+    visited: set[Path] = set()
     for root in scan_roots:
         for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
-            current_dir = Path(dirpath)
-            safe_dirs: list[str] = []
+            cur = Path(dirpath)
+            safe_dirs = []
             for dname in sorted(dirnames):
-                sub = current_dir / dname
+                sub = cur / dname
                 if sub.is_symlink():
                     if not _is_within_root(sub, root):
-                        skipped_symlinks.append(str(sub))
-                    continue
-                safe_dirs.append(dname)
+                        state["skipped_symlinks"].append(str(sub))
+                else:
+                    safe_dirs.append(dname)
             dirnames[:] = safe_dirs
-
             for fname in sorted(filenames):
                 if fname not in _ARTIFACT_NAMES:
                     continue
-                candidate = current_dir / fname
-                if candidate.is_symlink():
-                    if not _is_within_root(candidate, root):
-                        skipped_symlinks.append(str(candidate))
-                        continue
-                elif not _is_within_root(candidate, root):
-                    skipped_symlinks.append(str(candidate))
+                cand = cur / fname
+                if not _is_within_root(cand, root):
+                    state["skipped_symlinks"].append(str(cand))
                     continue
-
-                resolved_file = candidate.resolve()
-                if resolved_file in visited_files:
+                res = cand.resolve()
+                if res in visited:
                     continue
-                visited_files.add(resolved_file)
-
+                visited.add(res)
                 try:
-                    raw_text = resolved_file.read_text(encoding="utf-8")
-                    payload = json.loads(raw_text)
+                    payload = json.loads(res.read_text(encoding="utf-8"))
                 except (OSError, ValueError, UnicodeDecodeError):
                     continue
                 if not isinstance(payload, dict):
                     continue
-
-                cited_shas = _extract_source_shas(payload)
-                matched_shas = cited_shas & related_shas
-                if not matched_shas:
+                matched = _extract_source_shas(payload) & related_shas
+                if not (matched):
                     continue
 
-                existing_revoked = payload.get("revoked_doc_shas")
-                revoked_list: list[str] = (
-                    [str(s) for s in existing_revoked if isinstance(s, str)]
-                    if isinstance(existing_revoked, list)
+                prev_rev = (
+                    [str(s) for s in payload.get("revoked_doc_shas", ()) if isinstance(s, str)]
+                    if isinstance(payload.get("revoked_doc_shas"), list)
                     else []
                 )
-                for msha in sorted(matched_shas):
-                    if msha not in revoked_list:
-                        revoked_list.append(msha)
-
+                payload["revoked_doc_shas"] = prev_rev + [
+                    s for s in sorted(matched) if s not in prev_rev
+                ]
                 if fname == "consolidation_manifest.json":
-                    card_removals = _remove_revoked_skill_cards(
-                        resolved_file, payload, matched_shas, skipped_symlinks
+                    state["removed_skill_cards"].extend(
+                        r
+                        for r in _remove_revoked_skill_cards(
+                            res, payload, matched, state["skipped_symlinks"]
+                        )
+                        if r not in state["removed_skill_cards"]
                     )
-                    for removed_card in card_removals:
-                        if removed_card not in removed_skill_cards:
-                            removed_skill_cards.append(removed_card)
-
-                payload["status"] = "revoked_pending_rebuild"
-                payload["revoked_doc_shas"] = revoked_list
-                payload["revoked_at"] = revoked_at
+                cnt, pfiles = _purge_revoked_jsonl_rows(
+                    res, payload, matched, revoked_ids, state["skipped_symlinks"]
+                )
+                state["purged_rows_count"] += cnt
+                state["purged_rows_files"].extend(
+                    pf for pf in pfiles if pf not in state["purged_rows_files"]
+                )
+                payload.update({"status": "revoked_pending_rebuild", "revoked_at": revoked_at})
                 if reason:
                     payload["revocation_reason"] = reason
-
-                _atomic_write_json(resolved_file, payload, mode=0o600)
+                atomic_write_json(
+                    res, payload, indent=2, sort_keys=True, mode=0o600, dir_mode=0o700
+                )
 
                 if fname == "consolidation_manifest.json":
-                    invalidated_manifests.append(str(resolved_file))
-                    artifact_kind = "consolidation_manifest"
-                elif fname == "acl_filter_report.json":
-                    invalidated_receipts.append(str(resolved_file))
-                    artifact_kind = "acl_filter_report"
+                    state["invalidated_manifests"].append(str(res))
+                    kind = "consolidation_manifest"
                 else:
-                    invalidated_receipts.append(str(resolved_file))
-                    artifact_kind = "receipt"
-
-                mode_for_entry, scope_for_entry, _ = _extract_rebuild_params(
-                    resolved_file, payload
+                    state["invalidated_receipts"].append(str(res))
+                    kind = "acl_filter_report" if fname == "acl_filter_report.json" else "receipt"
+                mode_e, scope_e, out_e = _extract_rebuild_params(res, payload)
+                elig = sum(
+                    1
+                    for d in remaining_active
+                    if check_weight_eligibility(
+                        classification=d.classification,
+                        acl_scope=d.acl_scope,
+                        weight_eligible=d.weight_eligible,
+                        mode=mode_e,
+                        target_acl_scope=scope_e,
+                    )[0]
                 )
-                eligible_remaining = 0
-                for doc in remaining_active_docs:
-                    try:
-                        ok, _ = check_weight_eligibility(
-                            classification=doc.classification,
-                            acl_scope=doc.acl_scope,
-                            weight_eligible=doc.weight_eligible,
-                            mode=mode_for_entry,
-                            target_acl_scope=scope_for_entry,
-                        )
-                    except ActuatorRefusal:
-                        ok = False
-                    if ok:
-                        eligible_remaining += 1
-
-                rebuild_entries.append(
+                state["rebuild_entries"].append(
                     {
-                        "artifact_path": str(resolved_file),
-                        "artifact_kind": artifact_kind,
-                        "mode": mode_for_entry,
-                        "target_acl_scope": scope_for_entry,
-                        "remaining_eligible_docs": eligible_remaining,
-                        "rebuild_command": _build_rebuild_command(
-                            store_root, resolved_file, payload
-                        ),
+                        "artifact_path": str(res),
+                        "artifact_kind": kind,
+                        "mode": mode_e,
+                        "target_acl_scope": scope_e,
+                        "remaining_eligible_docs": elig,
+                        "rebuild_command": _rebuild_cmd(store_root, mode_e, scope_e, out_e),
                     }
                 )
+    return state
 
-    remaining_eligible_default = sum(
+
+def revoke_document(
+    store_dir: str | Path, doc_sha: str, *, runs_dir: str | Path | None = None, reason: str = ""
+) -> dict[str, Any]:
+    """Revoke a document by SHA-256 (or unique >=12-char hex prefix) and invalidate derivatives."""
+    if not isinstance(doc_sha, str) or not _SHA_INPUT_RE.fullmatch(doc_sha.strip().lower()):
+        raise ActuatorRefusal(
+            f"Invalid doc_sha {doc_sha!r}; expected 12 to 64 lowercase hex characters.",
+            code="doc_not_found",
+        )
+    store_root = Path(store_dir).expanduser().resolve()
+    if not (store_root / "brain.sqlite3").is_file():
+        raise ActuatorRefusal(
+            f"Company brain store not found at {store_root}.", code="doc_not_found"
+        )
+
+    revoked_at = _utc_now_iso()
+    with CompanyBrainStore(store_root) as store:
+        target = _resolve_target_doc(store, doc_sha.strip().lower())
+        full_sha = target.doc_sha
+        related_shas = set(store.find_related_doc_shas(full_sha)) | {full_sha}
+        new_epoch = store.mark_revoked(full_sha, revoked_at=revoked_at)
+        remaining_active = store.list_documents(include_revoked=False)
+
+    scan_roots: list[Path] = []
+    for cand_dir in (runs_dir, store_root / "runs"):
+        if cand_dir is not None:
+            res = Path(cand_dir).expanduser().resolve()
+            if (res.is_dir()) and (res not in scan_roots):
+                scan_roots.append(res)
+    stats = _scan_and_invalidate(
+        scan_roots,
+        store_root,
+        related_shas,
+        {target.doc_id} if target.doc_id else set(),
+        remaining_active,
+        revoked_at,
+        reason,
+    )
+    rem_elig = sum(
         1
-        for doc in remaining_active_docs
+        for d in remaining_active
         if check_weight_eligibility(
-            classification=doc.classification,
-            acl_scope=doc.acl_scope,
-            weight_eligible=doc.weight_eligible,
+            classification=d.classification,
+            acl_scope=d.acl_scope,
+            weight_eligible=d.weight_eligible,
             mode="brightendata",
             target_acl_scope=DEFAULT_TARGET_ACL_SCOPE,
         )[0]
     )
 
-    revocations_dir = _ensure_secure_dir(store_root / "revocations")
-    revocation_record_path = revocations_dir / f"{full_sha}.json"
-    rebuild_plan_path = revocations_dir / "rebuild_plan.json"
-
-    revocation_record = {
+    rev_dir = _ensure_secure_dir(store_root / "revocations")
+    rev_path = rev_dir / f"{full_sha}.json"
+    plan_path = rev_dir / "rebuild_plan.json"
+    record = {
         "schema_version": COMPANY_BRAIN_SCHEMA,
         "doc_sha": full_sha,
         "doc_id": target.doc_id,
@@ -534,65 +491,56 @@ def revoke_document(
         "reason": reason,
         "revoked_at": revoked_at,
         "corpus_epoch": new_epoch,
-        "invalidated_manifests": invalidated_manifests,
-        "invalidated_receipts": invalidated_receipts,
-        "removed_skill_cards": removed_skill_cards,
-        "skipped_symlinks": skipped_symlinks,
+        "invalidated_manifests": stats["invalidated_manifests"],
+        "invalidated_receipts": stats["invalidated_receipts"],
+        "removed_skill_cards": stats["removed_skill_cards"],
+        "purged_rows_count": stats["purged_rows_count"],
+        "purged_rows_files": stats["purged_rows_files"],
+        "skipped_symlinks": stats["skipped_symlinks"],
     }
-    _atomic_write_json(revocation_record_path, revocation_record, mode=0o600)
+    atomic_write_json(rev_path, record, indent=2, sort_keys=True, mode=0o600, dir_mode=0o700)
 
-    # Merge any prior pending rebuild entries with newly invalidated ones
-    merged_entries: dict[str, dict[str, Any]] = {}
-    if rebuild_plan_path.is_file():
+    merged: dict[str, dict[str, Any]] = {}
+    if plan_path.is_file():
         try:
-            prior = json.loads(rebuild_plan_path.read_text(encoding="utf-8"))
+            prior = json.loads(plan_path.read_text(encoding="utf-8"))
             if isinstance(prior, Mapping) and isinstance(prior.get("invalidated_artifacts"), list):
-                for entry in prior["invalidated_artifacts"]:
-                    if isinstance(entry, Mapping) and isinstance(entry.get("artifact_path"), str):
-                        merged_entries[entry["artifact_path"]] = dict(entry)
+                merged = {
+                    e["artifact_path"]: dict(e)
+                    for e in prior["invalidated_artifacts"]
+                    if isinstance(e, Mapping) and isinstance(e.get("artifact_path"), str)
+                }
         except (OSError, ValueError, UnicodeDecodeError):
             pass
-    for entry in rebuild_entries:
-        merged_entries[entry["artifact_path"]] = entry
-
-    default_rebuild_cmd = (
-        "actuator company-brain consolidate "
-        f"--store {shlex.quote(str(store_root))} "
-        f"--out {shlex.quote(str(store_root / 'rebuild'))} "
-        "--mode brightendata "
-        f"--acl-scope {DEFAULT_TARGET_ACL_SCOPE}"
+    for entry in stats["rebuild_entries"]:
+        merged[entry["artifact_path"]] = entry
+    default_cmd = _rebuild_cmd(
+        store_root, "brightendata", DEFAULT_TARGET_ACL_SCOPE, str(store_root / "rebuild")
     )
-
-    rebuild_plan = {
-        "schema_version": COMPANY_BRAIN_SCHEMA,
-        "updated_at": revoked_at,
-        "store_dir": str(store_root),
-        "latest_revoked_doc_sha": full_sha,
-        "corpus_epoch": new_epoch,
-        "remaining_active_docs": len(remaining_active_docs),
-        "remaining_eligible_docs": remaining_eligible_default,
-        "invalidated_artifacts": list(merged_entries.values()),
-        "rebuild_command": (
-            rebuild_entries[0]["rebuild_command"] if rebuild_entries else default_rebuild_cmd
-        ),
-    }
-    _atomic_write_json(rebuild_plan_path, rebuild_plan, mode=0o600)
-
+    atomic_write_json(
+        plan_path,
+        {
+            "schema_version": COMPANY_BRAIN_SCHEMA,
+            "updated_at": revoked_at,
+            "store_dir": str(store_root),
+            "latest_revoked_doc_sha": full_sha,
+            "corpus_epoch": new_epoch,
+            "remaining_active_docs": len(remaining_active),
+            "remaining_eligible_docs": rem_elig,
+            "invalidated_artifacts": list(merged.values()),
+            "rebuild_command": stats["rebuild_entries"][0]["rebuild_command"]
+            if stats["rebuild_entries"]
+            else default_cmd,
+        },
+        indent=2,
+        sort_keys=True,
+        mode=0o600,
+        dir_mode=0o700,
+    )
     return {
-        "schema_version": COMPANY_BRAIN_SCHEMA,
-        "doc_sha": full_sha,
-        "doc_id": target.doc_id,
-        "acl_scope": target.acl_scope,
-        "classification": target.classification,
-        "reason": reason,
-        "revoked_at": revoked_at,
-        "corpus_epoch": new_epoch,
-        "invalidated_manifests": invalidated_manifests,
-        "invalidated_receipts": invalidated_receipts,
-        "removed_skill_cards": removed_skill_cards,
-        "skipped_symlinks": skipped_symlinks,
-        "remaining_active_docs": len(remaining_active_docs),
-        "remaining_eligible_docs": remaining_eligible_default,
-        "revocation_record_path": str(revocation_record_path),
-        "rebuild_plan_path": str(rebuild_plan_path),
+        **record,
+        "remaining_active_docs": len(remaining_active),
+        "remaining_eligible_docs": rem_elig,
+        "revocation_record_path": str(rev_path),
+        "rebuild_plan_path": str(plan_path),
     }

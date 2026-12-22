@@ -9,15 +9,16 @@ import json
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
 from actuator.data.connectors.filters import TraceFilters
+from actuator.data.connectors.http_pinned import PinnedHTTPClient
 from actuator.data.quality import PII_CATEGORIES, strip_encrypted_reasoning_blocks
 from actuator.data.rows import DataRefusal
-from actuator.eval.providers import mask_pii_and_secrets
+from actuator.net.redact import mask_pii_and_secrets
 
 __all__ = [
     "CANONICAL_SHAPES",
@@ -27,13 +28,16 @@ __all__ = [
     "coerce_messages",
     "coerce_scores",
     "maybe_json",
+    "nonneg_float",
     "redact_and_strip_record",
     "score_number",
     "shape_records",
 ]
 
 CANONICAL_SHAPES = ("sft", "decision", "router", "tasks")
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
 
 _ROLE_MAP = {
     "system": "system",
@@ -66,14 +70,26 @@ def maybe_json(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     stripped = value.strip()
-    if not stripped:
-        return value
-    if stripped[0] in ("{", "[", '"'):
+    if stripped and stripped[0] in ("{", "[", '"'):
         try:
             return json.loads(stripped)
         except ValueError:
             return value
     return value
+
+
+def nonneg_float(*values: Any) -> float | None:
+    """Return the first finite non-negative float from ``values``, or ``None``."""
+    for val in values:
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(num) and num >= 0:
+            return num
+    return None
 
 
 def score_number(value: Any) -> float | None:
@@ -105,8 +121,13 @@ def coerce_scores(raw: Any) -> dict[str, float]:
     if isinstance(raw, Mapping):
         for k, v in raw.items():
             if isinstance(v, Mapping):
-                # LangSmith feedback_stats: {"key": {"avg": 0.9, "n": 1}}
-                val = score_number(v.get("avg") if "avg" in v else v.get("value") if "value" in v else v.get("score"))
+                val = score_number(
+                    v.get("avg")
+                    if "avg" in v
+                    else v.get("value")
+                    if "value" in v
+                    else v.get("score")
+                )
             else:
                 val = score_number(v)
             if val is not None:
@@ -163,7 +184,11 @@ def _normalize_content_blocks(role: str, blocks: Sequence[Any]) -> list[dict[str
                 text_parts.append(t)
         elif btype == "tool_use":
             args = block.get("input", {})
-            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, sort_keys=True)
+            args_str = (
+                args
+                if isinstance(args, str)
+                else json.dumps(args, ensure_ascii=False, sort_keys=True)
+            )
             call: dict[str, Any] = {
                 "type": "function",
                 "function": {"name": str(block.get("name") or ""), "arguments": args_str},
@@ -175,7 +200,8 @@ def _normalize_content_blocks(role: str, blocks: Sequence[Any]) -> list[dict[str
             content = block.get("content")
             if isinstance(content, list):
                 content = "\n".join(
-                    str(it.get("text", it)) if isinstance(it, Mapping) else str(it) for it in content
+                    str(it.get("text", it)) if isinstance(it, Mapping) else str(it)
+                    for it in content
                 )
             elif not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False)
@@ -205,12 +231,8 @@ def _coerce_one_message(item: Any, *, default_role: str) -> list[dict[str, Any]]
     if not isinstance(item, Mapping):
         text = str(item).strip()
         return [{"role": default_role, "content": text}] if text else []
-
-    # OpenAI choice wrapper: {"message": {"role": "assistant", "content": "..."}}
     if isinstance(item.get("message"), Mapping):
         return _coerce_one_message(item["message"], default_role=default_role)
-
-    # LangChain serialized message: {"type": "human"|"ai"|"system", "data": {"content": "..."}}
     if isinstance(item.get("data"), Mapping) and isinstance(item.get("type"), str):
         role = _ROLE_MAP.get(item["type"].strip().lower(), default_role)
         inner = dict(item["data"])
@@ -222,7 +244,11 @@ def _coerce_one_message(item: Any, *, default_role: str) -> list[dict[str, Any]]
         candidate_type = item["type"].strip().lower()
         if candidate_type in _ROLE_MAP:
             raw_role = candidate_type
-    role = _ROLE_MAP.get(raw_role.strip().lower(), default_role) if isinstance(raw_role, str) else default_role
+    role = (
+        _ROLE_MAP.get(raw_role.strip().lower(), default_role)
+        if isinstance(raw_role, str)
+        else default_role
+    )
 
     content = item.get("content")
     if content is None:
@@ -233,7 +259,7 @@ def _coerce_one_message(item: Any, *, default_role: str) -> list[dict[str, Any]]
 
     if isinstance(content, list):
         turns = _normalize_content_blocks(role, content)
-        if role == "assistant" and item.get("tool_calls"):
+        if (role == "assistant") and (item.get("tool_calls")):
             calls = _normalize_tool_calls(item["tool_calls"])
             if calls:
                 if turns and turns[-1].get("role") == "assistant":
@@ -242,15 +268,13 @@ def _coerce_one_message(item: Any, *, default_role: str) -> list[dict[str, Any]]
                     turns.append({"role": "assistant", "content": "", "tool_calls": calls})
         return turns
 
-    if content is None:
-        text_content = ""
-    elif isinstance(content, str):
-        text_content = content
-    else:
-        text_content = json.dumps(content, ensure_ascii=False)
-
+    text_content = (
+        ""
+        if content is None
+        else (content if isinstance(content, str) else json.dumps(content, ensure_ascii=False))
+    )
     msg: dict[str, Any] = {"role": role, "content": text_content}
-    if role == "assistant" and item.get("tool_calls"):
+    if (role == "assistant") and (item.get("tool_calls")):
         calls = _normalize_tool_calls(item["tool_calls"])
         if calls:
             msg["tool_calls"] = calls
@@ -259,15 +283,13 @@ def _coerce_one_message(item: Any, *, default_role: str) -> list[dict[str, Any]]
             msg["tool_call_id"] = str(item["tool_call_id"])
         if item.get("name"):
             msg["name"] = str(item["name"])
-    if not msg["content"].strip() and not msg.get("tool_calls"):
-        return []
-    return [msg]
+    return [msg] if (msg["content"].strip() or msg.get("tool_calls")) else []
 
 
 def coerce_messages(raw: Any, *, default_role: str = "user") -> list[dict[str, Any]]:
     """Coerce provider input/output structures into a clean list of ``{role, content, ...}`` dicts."""
     raw = maybe_json(raw)
-    if raw is None or raw == "" or raw == [] or raw == {}:
+    if raw is None or raw in ("", [], {}):
         return []
     if isinstance(raw, str):
         return [{"role": default_role, "content": raw}] if raw.strip() else []
@@ -278,17 +300,15 @@ def coerce_messages(raw: Any, *, default_role: str = "user") -> list[dict[str, A
             return coerce_messages(raw["choices"], default_role="assistant")
         if any(k in raw for k in ("role", "content", "message", "text", "data")):
             return _coerce_one_message(raw, default_role=default_role)
-        # Single-field wrapper e.g. {"question": "..."} or {"prompt": "..."}
         if len(raw) == 1:
             val = next(iter(raw.values()))
             if isinstance(val, (str, list)):
                 return coerce_messages(val, default_role=default_role)
         return [{"role": default_role, "content": json.dumps(dict(raw), ensure_ascii=False)}]
     if isinstance(raw, Sequence):
-        out: list[dict[str, Any]] = []
-        for entry in raw:
-            out.extend(_coerce_one_message(entry, default_role=default_role))
-        return out
+        return [
+            msg for entry in raw for msg in _coerce_one_message(entry, default_role=default_role)
+        ]
     return [{"role": default_role, "content": str(raw)}]
 
 
@@ -300,13 +320,10 @@ def _redact_obj(value: Any, counts: dict[str, int]) -> Any:
             counts[canonical] = counts.get(canonical, 0) + n
         return masked
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if k in _STRUCTURAL_SKIP_KEYS:
-                out[k] = v
-            else:
-                out[k] = _redact_obj(v, counts)
-        return out
+        return {
+            k: (v if k in _STRUCTURAL_SKIP_KEYS else _redact_obj(v, counts))
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_redact_obj(item, counts) for item in value]
     return value
@@ -318,16 +335,12 @@ def redact_and_strip_record(
     redact_pii: bool = True,
     strip_reasoning_blobs: bool = True,
 ) -> tuple[dict[str, Any], dict[str, int], int]:
-    """Strip encrypted reasoning blocks and optionally redact PII/secrets on one record.
-
-    Returns ``(cleaned_record, pii_counts, stripped_reasoning_count)``.
-    """
+    """Strip encrypted reasoning blocks and optionally redact PII/secrets on one record."""
     stripped = 0
-    working: Any = dict(record)
+    working = dict(record)
     if strip_reasoning_blobs:
-        working, stripped = strip_encrypted_reasoning_blocks(working)
-        if not isinstance(working, dict):
-            working = dict(record)
+        cleaned, stripped = strip_encrypted_reasoning_blocks(working)
+        working = cleaned if isinstance(cleaned, dict) else dict(record)
     pii_counts: dict[str, int] = {}
     if redact_pii:
         working = _redact_obj(working, pii_counts)
@@ -337,107 +350,111 @@ def redact_and_strip_record(
 def _clean_metrics(raw_metrics: Any) -> dict[str, Any]:
     if not isinstance(raw_metrics, Mapping):
         return {"cost_usd": None, "input_tokens": None, "output_tokens": None}
-    cost = raw_metrics.get("cost_usd")
-    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(float(cost)):
-        cost_val: float | None = None
-    else:
-        cost_val = float(cost)
-    in_tok = raw_metrics.get("input_tokens")
-    in_val = int(in_tok) if isinstance(in_tok, (int, float)) and not isinstance(in_tok, bool) and math.isfinite(float(in_tok)) else None
-    out_tok = raw_metrics.get("output_tokens")
-    out_val = int(out_tok) if isinstance(out_tok, (int, float)) and not isinstance(out_tok, bool) and math.isfinite(float(out_tok)) else None
+    cost = nonneg_float(raw_metrics.get("cost_usd"))
+    in_tok = nonneg_float(raw_metrics.get("input_tokens"))
+    out_tok = nonneg_float(raw_metrics.get("output_tokens"))
     metrics: dict[str, Any] = {
-        "cost_usd": cost_val,
-        "input_tokens": in_val,
-        "output_tokens": out_val,
+        "cost_usd": cost,
+        "input_tokens": int(in_tok) if in_tok is not None else None,
+        "output_tokens": int(out_tok) if out_tok is not None else None,
     }
-    for extra_key in ("trace_cost_usd", "trace_input_tokens", "trace_output_tokens", "total_tokens", "latency_s"):
+    for extra_key in (
+        "trace_cost_usd",
+        "trace_input_tokens",
+        "trace_output_tokens",
+        "total_tokens",
+        "latency_s",
+    ):
         ev = raw_metrics.get(extra_key)
         if isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(float(ev)):
             metrics[extra_key] = ev
     return metrics
 
 
-def _shape_one_row(record: Mapping[str, Any], shape: str, provider_default: str) -> dict[str, Any] | None:
+def _shape_decision_row(
+    record: Mapping[str, Any],
+    messages: list[dict[str, Any]],
+    scores: dict[str, float],
+    base_meta: dict[str, Any],
+    meta_in: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    state = record.get("state") if record.get("state") is not None else (messages or None)
+    if state is None:
+        return None
+    raw_expected = record.get("expected_output")
+    expected_output: dict[str, Any] = {}
+    if isinstance(raw_expected, Mapping):
+        for k, v in raw_expected.items():
+            if (
+                v is not None
+                and isinstance(v, (bool, str, int, float))
+                and not (isinstance(v, float) and not math.isfinite(v))
+            ):
+                expected_output[str(k)] = v
+    elif isinstance(raw_expected, (bool, str, int, float)) and not (
+        isinstance(raw_expected, float) and not math.isfinite(raw_expected)
+    ):
+        expected_output["answer"] = raw_expected
+    if not expected_output and scores:
+        expected_output = dict(scores)
+    if not expected_output:
+        return None
+    row: dict[str, Any] = {"state": state, "expected_output": expected_output}
+    if isinstance(record.get("questions"), Mapping) and record["questions"]:
+        row["questions"] = dict(record["questions"])
+    if base_meta["session_id"]:
+        row["session_id"] = base_meta["session_id"]
+    row["metadata"] = {
+        **{
+            k: v
+            for k, v in meta_in.items()
+            if k not in ("session_id", "model", "provider", "project")
+        },
+        **base_meta,
+    }
+    return row
+
+
+def _shape_one_row(
+    record: Mapping[str, Any], shape: str, provider_default: str
+) -> dict[str, Any] | None:
     """Convert one cleaned intermediate trace record to Actuator's canonical row schema."""
     meta_in = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
     session_id = str(
-        record.get("session_id")
-        or meta_in.get("session_id")
-        or record.get("id")
-        or ""
+        record.get("session_id") or meta_in.get("session_id") or record.get("id") or ""
     )
     model_raw = meta_in.get("model") or record.get("model")
     model = str(model_raw).strip() if isinstance(model_raw, str) and model_raw.strip() else None
     provider = str(meta_in.get("provider") or record.get("provider") or provider_default)
     project_raw = meta_in.get("project") or record.get("project")
-    project = str(project_raw).strip() if isinstance(project_raw, str) and project_raw.strip() else None
+    project = (
+        str(project_raw).strip() if isinstance(project_raw, str) and project_raw.strip() else None
+    )
+    base_meta = {"session_id": session_id, "model": model, "provider": provider, "project": project}
 
     scores = coerce_scores(record.get("scores"))
     metrics = _clean_metrics(record.get("metrics"))
     messages = record.get("messages") if isinstance(record.get("messages"), list) else []
 
     if shape == "decision":
-        # Preserve already-shaped decision rows (e.g. from SITREP format=actuator-decision)
-        state = record.get("state")
-        if state is None:
-            if not messages:
-                return None
-            state = messages
-
-        raw_expected = record.get("expected_output")
-        expected_output: dict[str, Any] = {}
-        if isinstance(raw_expected, Mapping):
-            for k, v in raw_expected.items():
-                if v is not None and isinstance(v, (bool, str, int, float)):
-                    if isinstance(v, float) and not math.isfinite(v):
-                        continue
-                    expected_output[str(k)] = v
-        elif isinstance(raw_expected, (bool, str, int, float)) and not (
-            isinstance(raw_expected, float) and not math.isfinite(raw_expected)
-        ):
-            expected_output["answer"] = raw_expected
-
-        # Populate from numeric scores if no explicit expected_output dict was given
-        if not expected_output and scores:
-            expected_output = dict(scores)
-
-        if not expected_output:
-            return None
-
-        row: dict[str, Any] = {
-            "state": state,
-            "expected_output": expected_output,
-        }
-        if isinstance(record.get("questions"), Mapping) and record["questions"]:
-            row["questions"] = dict(record["questions"])
-        if session_id:
-            row["session_id"] = session_id
-        out_meta = {
-            **{k: v for k, v in meta_in.items() if k not in ("session_id", "model", "provider", "project")},
-            "session_id": session_id,
-            "model": model,
-            "provider": provider,
-            "project": project,
-        }
-        row["metadata"] = out_meta
-        return row
-
+        return _shape_decision_row(record, messages, scores, base_meta, meta_in)
     if not messages:
         return None
+
     has_user = any(isinstance(m, Mapping) and m.get("role") == "user" for m in messages)
     has_assistant = any(isinstance(m, Mapping) and m.get("role") == "assistant" for m in messages)
 
     if shape == "router":
-        if not model:
+        last_user = max(
+            (
+                i
+                for i, m in enumerate(messages)
+                if isinstance(m, Mapping) and m.get("role") == "user"
+            ),
+            default=-1,
+        )
+        if not model or last_user < 0:
             return None
-        last_user_idx = -1
-        for idx, msg in enumerate(messages):
-            if isinstance(msg, Mapping) and msg.get("role") == "user":
-                last_user_idx = idx
-        if last_user_idx < 0:
-            return None
-        prompt_messages = list(messages[: last_user_idx + 1])
         router_meta: dict[str, Any] = {
             "model": model,
             "session_id": session_id,
@@ -449,7 +466,7 @@ def _shape_one_row(record: Mapping[str, Any], shape: str, provider_default: str)
         if group_id:
             router_meta["group_id"] = str(group_id)
         return {
-            "messages": prompt_messages,
+            "messages": list(messages[: last_user + 1]),
             "metadata": router_meta,
             "scores": scores,
             "metrics": {"cost_usd": metrics["cost_usd"]},
@@ -457,46 +474,37 @@ def _shape_one_row(record: Mapping[str, Any], shape: str, provider_default: str)
 
     if shape == "tasks":
         first_user = next(
-            (str(m.get("content") or "") for m in messages if isinstance(m, Mapping) and m.get("role") == "user" and str(m.get("content") or "").strip()),
+            (
+                str(m.get("content") or "")
+                for m in messages
+                if isinstance(m, Mapping)
+                and m.get("role") == "user"
+                and str(m.get("content") or "").strip()
+            ),
             "",
         )
         if not first_user:
             return None
-        task_row: dict[str, Any] = {
+        row: dict[str, Any] = {
             "prompt": first_user,
             "messages": messages,
-            "metadata": {
-                "session_id": session_id,
-                "model": model,
-                "provider": provider,
-                "project": project,
-            },
+            "metadata": base_meta,
             "scores": scores,
             "metrics": metrics,
         }
         if record.get("expected_output") is not None:
-            task_row["expected_output"] = record["expected_output"]
-        return task_row
+            row["expected_output"] = record["expected_output"]
+        return row
 
-    # Default: sft
     if not (has_user and has_assistant):
         return None
-    sft_meta: dict[str, Any] = {
-        "session_id": session_id,
-        "model": model,
-        "provider": provider,
-        "project": project,
-    }
+    sft_meta: dict[str, Any] = dict(base_meta)
     for extra in ("tags", "environment", "version", "release", "name", "user_id", "end_reason"):
-        if extra in meta_in and meta_in[extra] is not None:
+        if meta_in.get(extra) is not None:
             sft_meta[extra] = meta_in[extra]
     if scores:
         sft_meta["scores"] = scores
-    sft_row: dict[str, Any] = {
-        "messages": messages,
-        "metadata": sft_meta,
-        "metrics": metrics,
-    }
+    sft_row: dict[str, Any] = {"messages": messages, "metadata": sft_meta, "metrics": metrics}
     if record.get("expected_output") is not None:
         sft_row["expected_output"] = record["expected_output"]
     return sft_row
@@ -516,16 +524,12 @@ def shape_records(
             f"Unsupported corpus shape {shape!r}; expected one of {', '.join(CANONICAL_SHAPES)}."
         )
     out_rows: list[dict[str, Any]] = []
-    skipped_unusable = 0
-    redacted_rows = 0
-    encrypted_stripped_total = 0
+    skipped_unusable = redacted_rows = encrypted_stripped_total = 0
     pii_totals = {cat: 0 for cat in PII_CATEGORIES}
 
     for rec in records:
         cleaned, pii_counts, stripped = redact_and_strip_record(
-            rec,
-            redact_pii=redact_pii,
-            strip_reasoning_blobs=strip_reasoning_blobs,
+            rec, redact_pii=redact_pii, strip_reasoning_blobs=strip_reasoning_blobs
         )
         shaped = _shape_one_row(cleaned, shape, provider_default)
         if shaped is None:
@@ -584,12 +588,48 @@ class TraceConnector(ABC):
         timeout: float = 30.0,
     ) -> None:
         self.credentials = dict(credentials or {})
-        self.host = (host or self.credentials.get("host") or self.default_host or "").strip() or None
+        self.host = (
+            host or self.credentials.get("host") or self.default_host or ""
+        ).strip() or None
         self.project = (project or self.credentials.get("project") or "").strip() or None
         self.allow_loopback = bool(allow_loopback)
         self.allow_private_lan = bool(allow_private_lan)
         self.allow_insecure_http = bool(allow_insecure_http)
         self.timeout = float(timeout)
+
+    def _make_client(
+        self,
+        *,
+        headers: Mapping[str, str] | None = None,
+        base_url: str | None = None,
+        has_credentials: bool = True,
+    ) -> PinnedHTTPClient:
+        return PinnedHTTPClient(
+            base_url or self.host or self.default_host or "",
+            headers=headers,
+            timeout=self.timeout,
+            allow_loopback=self.allow_loopback,
+            allow_private_lan=self.allow_private_lan,
+            allow_insecure_http=self.allow_insecure_http,
+            has_credentials=has_credentials,
+        )
+
+    @staticmethod
+    def _filter_records(
+        records: Iterable[dict[str, Any]],
+        filters: TraceFilters,
+        limit: int | None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        kept: list[dict[str, Any]] = []
+        filtered_out = 0
+        for rec in records:
+            if not filters.matches_all(rec):
+                filtered_out += 1
+                continue
+            kept.append(rec)
+            if limit is not None and len(kept) >= limit:
+                break
+        return kept, filtered_out
 
     @abstractmethod
     def pull(
@@ -610,4 +650,6 @@ class TraceConnector(ABC):
         limit: int | None = None,
     ) -> ConnectorResult:
         """Optional local file loader for connector export files."""
-        raise DataRefusal(f"{self.name} connector does not support direct local file loading for {path}")
+        raise DataRefusal(
+            f"{self.name} connector does not support direct local file loading for {path}"
+        )

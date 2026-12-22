@@ -410,8 +410,7 @@ def run_search(
         from actuator import engine
 
         raise ActuatorRefusal(
-            "`actuator search` drives Optuna, which is not installed: "
-            f"{install_command('search')}",
+            f"`actuator search` drives Optuna, which is not installed: {install_command('search')}",
             code="engine_missing",
             facts={"engine": None, "for": engine.for_words(), "part": True},
             remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
@@ -623,7 +622,8 @@ def run_search(
             return value(original)
         doc = with_values(base_document, params)
         directory = out / "trials" / str(trial.number)
-        run_doc, stop = doc, _never
+        run_doc = doc
+        stop = _never
         if spec.pruning is not None:  # scored on dev items at the cadence, while it runs
             scores = {"cadence": spec.pruning.cadence, "items": {probe: dev_items}}
             run_doc = {**doc, "probe_scores": scores}

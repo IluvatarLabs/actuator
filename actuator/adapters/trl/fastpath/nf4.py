@@ -354,10 +354,16 @@ def _arguments(module: Any) -> tuple:
     state = weight.quant_state
     if state.nested:
         inner = state.state2
-        absmax2, code2, offset, blocksize2 = inner.absmax, inner.code, state.offset, inner.blocksize
+        absmax2 = inner.absmax
+        code2 = inner.code
+        offset = state.offset
+        blocksize2 = inner.blocksize
     else:
         # Not read by the kernel without double quantization; any pointer will do.
-        absmax2, code2, offset, blocksize2 = state.absmax, state.absmax, state.absmax, 1
+        absmax2 = state.absmax
+        code2 = state.absmax
+        offset = state.absmax
+        blocksize2 = 1
     return (
         (weight.data, state.absmax, absmax2, code2, offset, state.code),
         state.shape.numel(),
@@ -404,8 +410,18 @@ def _operation() -> Any:
             blocks = max(1, _ELEMENTS // blocksize)
             n_blocks = (numel + blocksize - 1) // blocksize
             wrap_triton(kernel)[((n_blocks + blocks - 1) // blocks,)](
-                packed, absmax, absmax2, code2, offset, code, out, numel,
-                BLOCKSIZE=blocksize, BLOCKSIZE2=blocksize2, NESTED=nested, BLOCKS=blocks,
+                packed,
+                absmax,
+                absmax2,
+                code2,
+                offset,
+                code,
+                out,
+                numel,
+                BLOCKSIZE=blocksize,
+                BLOCKSIZE2=blocksize2,
+                NESTED=nested,
+                BLOCKS=blocks,
                 num_warps=4,
             )
             return out
@@ -520,9 +536,9 @@ def _forward(self: Any, x: Any) -> Any:
     if torch.is_grad_enabled() and x.requires_grad:
         return _Linear4bitFunction.apply(x.to(compute), bias, self).to(x.dtype)
     if not torch.is_grad_enabled() and checkpoint.forwarding():
-        return torch.nn.functional.linear(
-            x.to(compute), dequantize(self).to(compute), bias
-        ).to(x.dtype)
+        return torch.nn.functional.linear(x.to(compute), dequantize(self).to(compute), bias).to(
+            x.dtype
+        )
     _count_call(torch.compiler.is_compiling(), "bitsandbytes_forward")
     return type(self).forward(self, x)
 

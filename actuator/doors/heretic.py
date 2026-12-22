@@ -101,7 +101,8 @@ def abliterate(model: str, out: Path) -> Path:
                 {"command": installer_command("--with-heretic")},
             ),
         )
-    work, saved = out / "heretic", out / "model"
+    work = out / "heretic"
+    saved = out / "model"
     work.mkdir(parents=True)
     config = work / "config.toml"
     # One `key = value` line each: a JSON string or integer is a TOML basic string or integer.

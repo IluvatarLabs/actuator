@@ -1,0 +1,76 @@
+# ACL-Governed Decision Specialist Pipeline (acl_filter -> decision -> bundle)
+# Multi-step modular `steps:` starter that filters incoming records to `org:public`,
+# trains a calibrated multi-question frozen-backbone `decision` specialist head
+# (choice + boolean + ordinal score with temperature calibration and Ship-Gate verdict),
+# and packages the verified `decision_bundle` into a SHA-256 sealed delivery bundle.
+#
+# Replace `acl_filter.config.dataset` with your own labeled ticket/decision JSONL, then run:
+#   actuator run recipes/catalog/specialist/decision-triage-pipeline.yaml --dry-run
+#   actuator run recipes/catalog/specialist/decision-triage-pipeline.yaml
+
+run:
+  id: decision-triage-pipeline
+  seed: 42
+
+model: Qwen/Qwen3-0.6B
+acl_scope: org
+
+steps:
+  - id: filter_records
+    kind: acl_filter
+    config:
+      dataset: example:specialist-triage
+      target_acl_scope: org:public
+      mode: brightendata
+
+  - id: train_decision
+    kind: decision
+    inputs:
+      dataset:
+        from_step: filter_records
+        artifact: acl_filtered_dataset
+    config:
+      dataset: "$acl_filter"
+      max_seq_len: 4096
+      read_twice_max_tokens: 3000
+      hidden_dim: 256
+      dropout: 0.15
+      select_fraction: 0.15
+      report_fraction: 0.15
+      batch_size: 64
+      lrs:
+        - 0.0003
+        - 0.001
+      inits:
+        - residual
+        - cold
+      thresholds:
+        escalate: 0.65
+      questions:
+        category:
+          type: choice
+          instructions: "Route the support ticket to the primary owning queue."
+          options:
+            - billing
+            - technical
+            - account_access
+            - general
+        escalate:
+          type: noul
+          instructions: "Determine whether the ticket requires immediate Tier-2 escalation."
+        urgency:
+          type: score
+          instructions: "Rate ticket urgency on a 1 (low) to 5 (critical) ordinal scale."
+          levels: [1, 2, 3, 4, 5]
+
+  - id: package_bundle
+    kind: bundle
+    inputs:
+      decision_bundle:
+        from_step: train_decision
+        artifact: decision_bundle
+    config:
+      include_verifiers_manifest: true
+
+deliver: package_bundle
+report: runs/decision-triage-pipeline/

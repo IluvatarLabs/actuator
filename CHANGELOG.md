@@ -4,6 +4,17 @@ Notable user-facing changes to Actuator (`actuator-train` and `actuator-studio`)
 
 ---
 
+## v0.4.0
+
+- **Unified `steps:` pipelines & modular architecture:** Consolidated onto a single `steps:` pipeline runtime with 46 lazily registered blocks (`qat`, `circuit_breaker`, `rotate`, `prune_moe`, `quantize`, `eval_safety`, `eval_quantized`, `merge_base`, `decision-triage`, `router-pareto`, and read-only loading for older `stages:` run directories), unified pre-load compatibility checks, unified proxy/provider/quantized-eval packages, and an Apache-2.0 Core pipeline planner driving Actuator Studio (`97` validated catalog recipes across `12` categories).
+- **Studio pipeline builder parity:** Exposed all executable pipeline blocks dynamically in Actuator Studio with full-document YAML round-tripping (preserving `budget.max_cost_usd` across visual edits), typed editors for `decision` and `router` specialist parameters, and `cartridge`, `reward_head`, `kernel_opt`, `soft_prompt_compose`, and sequential vLLM mode.
+- **Security, multi-GPU, & compression hardening:** Added `/v1/responses` guard inspection, unified PII and 7-class secret redaction, atomic `company-brain` revocation purging of consolidation rows, single-pass Zip64 streaming downloads, `install.sh --with-unsloth` and Modal `/workspace` fixes, multi-GPU source-binding handoff and `ActGRA` DDP parity fixes, honest unpruned reference evaluation after `REAP` pruning, and faster GPU-streaming `EoRA` recovery on 24 GB GPUs.
+- **Apple Silicon MLX polish:** Defaulted 16-bit MLX LoRA exports to standard PEFT `export-adapter/` with base-header verification and sealed evaluation digests (preserving fused `export-native/` on 4-bit MLX bases). Added dynamic macOS memory sizing via `vm_stat`, prompt-mask parity, and multi-turn `mac-dpo` / `mac-orpo`.
+- **Colab notebooks, Desktop & Ship-Gate:** Updated all 16 Colab notebooks to `uv pip install --system --torch-backend auto` for CUDA 12 and CUDA 13 compatibility, bumped the Desktop minimum server version to `0.4.0`, locked Desktop dependencies, and added an opt-in append-only Ship-Gate acceptance log (`ACTUATOR_ACCEPTANCE_LOG`).
+- **Removed experimental/superseded paths:** Retired unverified or superseded experimental surfaces (`actuator swarm`, `actuator forge`, `actuator triaxis`, `actuator trainer-api`, `--goal es`, `compress draft-head`, `compress search`, and the custom C11 `.atok` tokenizer in favor of stock Hugging Face `tokenizers`).
+
+---
+
 ## v0.3.9
 
 - **Local multi-agent swarm training (`actuator swarm`, `--eval swarm`):** Added leaderless local multi-agent rollouts (OpenAI-compatible and batched local backends), own-turn loss-masked trace import, paired `Team@k` / `Solo` / silence / anchoring evaluation, non-Docker pipeline blocks (`swarm_rollout`, `swarm_filter`, `eval_swarm`), and a local swarm self-distillation recipe.

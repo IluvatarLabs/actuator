@@ -56,7 +56,9 @@ def act(reply: str, app: Path) -> tuple[str, bool]:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(match.group("body"), encoding="utf-8")
-        notes.append(f"Wrote {match.group('path').strip()} ({len(match.group('body'))} characters).")
+        notes.append(
+            f"Wrote {match.group('path').strip()} ({len(match.group('body'))} characters)."
+        )
     for match in _READ_LINE.finditer(reply):
         target = _inside_app(match.group("path"), app)
         if target is None or not target.is_file():

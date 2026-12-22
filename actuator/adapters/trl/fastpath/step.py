@@ -100,7 +100,8 @@ class _Walks:
         """``model``'s modules and parameters as flat tuples, in ``modules()``' and
         ``parameters()``' order, rebuilt for another model or after a registration."""
         if model is not self.model or self.seen != _REGISTERED[0]:
-            self.model, self.seen = model, _REGISTERED[0]
+            self.model = model
+            self.seen = _REGISTERED[0]
             self.modules = tuple(model.modules())
             self.parameters = tuple(model.parameters())
         return self
@@ -124,7 +125,8 @@ class _Walks:
             except ImportError:
                 types = ()
             modules = self.of(model).modules if model is self.model else model.modules()
-            self.adapter_model, self.adapter_seen = model, _REGISTERED[0]
+            self.adapter_model = model
+            self.adapter_seen = _REGISTERED[0]
             self.adapter_layers = tuple(
                 m for m in modules if isinstance(m, types) and hasattr(m, "_disable_adapters")
             )
@@ -157,7 +159,9 @@ class _Walks:
             if not isinstance(name, str) or name not in peft_cfg:
                 return False
             cfg = peft_cfg[name]
-            if getattr(cfg, "is_prompt_learning", False) or getattr(cfg, "is_adaption_prompt", False):
+            if getattr(cfg, "is_prompt_learning", False) or getattr(
+                cfg, "is_adaption_prompt", False
+            ):
                 return False
             if getattr(cfg, "bias", "none") != "none":
                 return False
@@ -202,14 +206,17 @@ class _Walks:
         if model is self.attached:
             return
         self.detach()
-        walks, owner = self, type(model)
+        walks = self
+        owner = type(model)
 
         def train(mode: bool = True) -> Any:
             # torch's Module.train, without the walk when it would change no module's flag.
             if mode is True or mode is False:
                 modules = walks.of(model).modules
-                if all(m.training for m in modules) if mode else not any(
-                    m.training for m in modules
+                if (
+                    all(m.training for m in modules)
+                    if mode
+                    else not any(m.training for m in modules)
                 ):
                     return model
             return owner.train(model, mode)
@@ -223,8 +230,10 @@ class _Walks:
                 if parameter.grad is not None:
                     parameter.grad = None
 
-        model.train, model.zero_grad = train, zero_grad
-        self.attached, self.methods = model, (train, zero_grad)
+        model.train = train
+        model.zero_grad = zero_grad
+        self.attached = model
+        self.methods = (train, zero_grad)
 
     def freeze(self) -> None:
         """At the first training step: collect, then freeze what is alive; once per ``train()``.
@@ -245,8 +254,10 @@ class _Walks:
 
     def detach(self) -> None:
         """Remove what :meth:`attach` set, and only that."""
-        model, methods = self.attached, self.methods
-        self.attached, self.methods = None, ()
+        model = self.attached
+        methods = self.methods
+        self.attached = None
+        self.methods = ()
         if model is None:
             return
         for name, method in zip(("train", "zero_grad"), methods):
@@ -345,7 +356,8 @@ class _LeanStep:
         appended to ``_metrics["train"]`` in order, the token counts added to
         ``_total_train_tokens``."""
         walks = self._actuator_lean_step
-        pending, walks.pending = walks.pending, []
+        pending = walks.pending
+        walks.pending = []
         if not pending:
             return
         metrics = self._metrics["train"]
@@ -493,9 +505,11 @@ class _LeanSFT(_LeanStep):
                     from trl.trainer.utils import entropy_from_logits
 
                     if "shift_labels" in inputs:
-                        logits, target = outputs.logits, inputs["shift_labels"]
+                        logits = outputs.logits
+                        target = inputs["shift_labels"]
                     else:
-                        logits, target = outputs.logits[..., :-1, :], inputs["labels"][..., 1:]
+                        logits = outputs.logits[..., :-1, :]
+                        target = inputs["labels"][..., 1:]
                     scored = target != -100
                     entropy = (entropy_from_logits(logits) * scored).sum()
                     right = ((logits.argmax(dim=-1) == target) & scored).sum()
@@ -503,7 +517,10 @@ class _LeanSFT(_LeanStep):
                     found.append(("entropy", _ratio(gather(entropy).sum(), total)))
                     found.append(("mean_token_accuracy", _ratio(gather(right).sum(), total)))
                 found.append(("num_tokens", self._actuator_token_count(inputs)))
-            if getattr(self, "aux_loss_enabled", False) and getattr(outputs, "aux_loss", None) is not None:
+            if (
+                getattr(self, "aux_loss_enabled", False)
+                and getattr(outputs, "aux_loss", None) is not None
+            ):
                 found.append(("aux_loss", gather(outputs.aux_loss.detach()).mean()))
         return found
 
@@ -622,9 +639,7 @@ def _checkpoint_bypasses_no_grad(trainer: Any) -> bool:
 class _LeanDPO(_LeanStep):
     """``DPOTrainer`` without per-micro-batch metric syncs or redundant module-tree walks."""
 
-    def _compute_loss(
-        self, model: Any, inputs: Any, return_outputs: bool = False
-    ) -> Any:
+    def _compute_loss(self, model: Any, inputs: Any, return_outputs: bool = False) -> Any:
         if (
             not self.model.training
             or return_outputs
@@ -717,7 +732,9 @@ class _LeanDPO(_LeanStep):
                 chosen_mask, rejected_mask = completion_mask.chunk(2, dim=0)
                 chosen_avg_score = chosen_scores / chosen_mask.sum(dim=1).clamp(min=1.0)
                 rejected_avg_score = rejected_scores / rejected_mask.sum(dim=1).clamp(min=1.0)
-                per_sequence_loss = (chosen_avg_score - rejected_avg_score - 1 / (2 * self.beta)) ** 2
+                per_sequence_loss = (
+                    chosen_avg_score - rejected_avg_score - 1 / (2 * self.beta)
+                ) ** 2
             elif loss_type == "exo_pair":
                 epsilon = torch.tensor(self.label_smoothing, device=device)
                 qw = torch.sigmoid(self.beta * delta_score)
@@ -746,9 +763,9 @@ class _LeanDPO(_LeanStep):
                     rejected_logratios + 0.5 / self.beta
                 ) ** 2
             elif loss_type == "apo_zero":
-                per_sequence_loss = (1 - torch.sigmoid(self.beta * chosen_logratios)) + torch.sigmoid(
-                    self.beta * rejected_logratios
-                )
+                per_sequence_loss = (
+                    1 - torch.sigmoid(self.beta * chosen_logratios)
+                ) + torch.sigmoid(self.beta * rejected_logratios)
             elif loss_type == "apo_down":
                 per_sequence_loss = torch.sigmoid(self.beta * chosen_logratios) + (
                     1 - torch.sigmoid(self.beta * (chosen_logratios - rejected_logratios))
@@ -762,7 +779,9 @@ class _LeanDPO(_LeanStep):
                 chosen_mask, rejected_mask = completion_mask.chunk(2, dim=0)
                 chosen_avg_score = chosen_scores / chosen_mask.sum(dim=1).clamp(min=1.0)
                 rejected_avg_score = rejected_scores / rejected_mask.sum(dim=1).clamp(min=1.0)
-                per_sequence_loss = -F.logsigmoid(self.beta * (chosen_avg_score - rejected_avg_score))
+                per_sequence_loss = -F.logsigmoid(
+                    self.beta * (chosen_avg_score - rejected_avg_score)
+                )
             loss = loss + per_sequence_loss.mean() * loss_weight
 
         if getattr(self, "aux_loss_enabled", False):
@@ -841,7 +860,11 @@ def _subclass(cls: type, overrides: type) -> type:
         made = type(
             cls.__name__,
             (overrides, cls),
-            {"__module__": cls.__module__, "__qualname__": cls.__qualname__, "__doc__": cls.__doc__},
+            {
+                "__module__": cls.__module__,
+                "__qualname__": cls.__qualname__,
+                "__doc__": cls.__doc__,
+            },
         )
         _SUBCLASSES[(cls, overrides)] = made
     return made

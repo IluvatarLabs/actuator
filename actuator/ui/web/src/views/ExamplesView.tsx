@@ -75,37 +75,36 @@ export function ExamplesView({ project }: { project: string }) {
     [manualUploadId, file?.path, uploads],
   );
 
-  useEffect(() => setColumns({}), [file?.path]);
+  const filePath = file?.path ?? null;
+  useEffect(() => setColumns({}), [filePath]);
 
   useEffect(() => {
-    if (!file) return;
+    if (!filePath) return;
     let live = true;
     setRows(null);
     setRowsError(null);
     const cols = Object.keys(columns).length ? columns : undefined;
-    client.dataPreview({ source: file.path, columns: cols }).then(
+    client.dataPreview({ source: filePath, columns: cols }).then(
       (r) => live && setRows(r),
       (err) => live && setRowsError(err),
     );
     return () => {
       live = false;
     };
-    // `usable`: rows refused for want of an add-on are read again once it can be used.
-  }, [client, file?.path, project, columns, usable]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [client, filePath, project, columns, usable]);
 
-  // The split, from the plan of a run on these examples. It does not depend on the model, so the
-  // recommended one is named, and the plan waits while the server works it out (`awaitsModel`).
   const recommended = catalog?.default?.id ?? null;
   const waiting = awaitsModel({}, options, catalog);
+  const hasModelOpt = useMemo(() => optionMap(options).has("model"), [options]);
   useEffect(() => {
     setSplit(null);
-    if (!file || waiting) return;
+    if (!filePath || waiting) return;
     let live = true;
     const cols = Object.keys(columns).length ? columns : undefined;
     const body: Record<string, unknown> = { kind: "train", project, ...(cols ? { columns: cols } : {}) };
-    if (isLocal(file.path)) body.source_path = file.path;
-    else body.source_hub = file.path;
-    if (recommended && optionMap(options).has("model")) body.model = recommended;
+    if (isLocal(filePath)) body.source_path = filePath;
+    else body.source_hub = filePath;
+    if (recommended && hasModelOpt) body.model = recommended;
     client.trainPreview(body).then(
       (p) => live && setSplit(p.split),
       () => live && setSplit(null),
@@ -113,7 +112,7 @@ export function ExamplesView({ project }: { project: string }) {
     return () => {
       live = false;
     };
-  }, [client, file?.path, project, columns, usable, recommended, waiting]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [client, filePath, project, columns, usable, recommended, waiting, hasModelOpt]);
 
   const trainOnThese = () => {
     if (!file) return;

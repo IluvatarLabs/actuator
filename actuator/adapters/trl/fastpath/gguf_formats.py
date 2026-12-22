@@ -143,11 +143,17 @@ def packed_byte_shape(logical_shape: tuple[int, ...], ggml_type: int | str) -> t
     last = int(logical_shape[-1])
     if last % spec.block_size != 0:
         raise ActuatorRefusal(
-            f"Logical inner dim {last} is not divisible by {spec.name} block size {spec.block_size}.",
+            (
+                f"Logical inner dim {last} is not divisible by {spec.name} block size "
+                f"{spec.block_size}."
+            ),
             code="incompatible_block",
             facts={"inner_dim": last, "ggml_type": spec.name, "block_size": spec.block_size},
         )
-    return (*tuple(int(d) for d in logical_shape[:-1]), (last // spec.block_size) * spec.block_bytes)
+    return (
+        *tuple(int(d) for d in logical_shape[:-1]),
+        (last // spec.block_size) * spec.block_bytes,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -155,12 +161,42 @@ def packed_byte_shape(logical_shape: tuple[int, ...], ggml_type: int | str) -> t
 # ---------------------------------------------------------------------------
 
 _IQ4_NL_KVALUES: tuple[int, ...] = (
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    -127,
+    -104,
+    -83,
+    -65,
+    -49,
+    -35,
+    -22,
+    -10,
+    1,
+    13,
+    25,
+    38,
+    53,
+    69,
+    89,
+    113,
 )
 
 # Doubled OCP E2M1 table used by ggml MXFP4 and NVFP4.
 _MXFP4_KVALUES: tuple[int, ...] = (
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+    0,
+    1,
+    2,
+    3,
+    4,
+    6,
+    8,
+    12,
+    0,
+    -1,
+    -2,
+    -3,
+    -4,
+    -6,
+    -8,
+    -12,
 )
 
 _KSIGNS_IQ2XS: bytes = (
@@ -492,7 +528,9 @@ _GRID_SPECS: dict[str, tuple[bytes, tuple[int, int], tuple[int, ...]]] = {
 _LUT_CACHE: dict[tuple[str, str], torch.Tensor] = {}
 
 
-def _decode_grid_hex(hex_bytes: bytes, shape: tuple[int, int], value_map: tuple[int, ...]) -> torch.Tensor:
+def _decode_grid_hex(
+    hex_bytes: bytes, shape: tuple[int, int], value_map: tuple[int, ...]
+) -> torch.Tensor:
     bits_per_elem = math.ceil(math.log2(len(value_map)))
     elems_per_byte = 8 // bits_per_elem
     stride_bits = 8 // elems_per_byte
@@ -512,7 +550,7 @@ def _build_e4m3_lut() -> torch.Tensor:
     man = (mag & 0x07).to(torch.float32)
     vals = torch.where(
         exp == 0,
-        man * (2.0 ** -9),
+        man * (2.0**-9),
         (1.0 + man / 8.0) * torch.pow(2.0, exp.to(torch.float32) - 7.0),
     )
     vals = sign * vals
@@ -526,7 +564,7 @@ def _build_ue4m3_half_lut() -> torch.Tensor:
     man = (bits & 0x07).to(torch.float32)
     raw = torch.where(
         exp == 0,
-        man * (2.0 ** -9),
+        man * (2.0**-9),
         (1.0 + man / 8.0) * torch.pow(2.0, exp.to(torch.float32) - 7.0),
     )
     vals = torch.where((bits == 0) | (bits == 0x7F), torch.zeros_like(raw), raw * 0.5)
@@ -571,6 +609,7 @@ def get_iq_lut(name: str, device: torch.device | str = "cpu") -> torch.Tensor:
 # ---------------------------------------------------------------------------
 # Pure-PyTorch exact block decoders (CPU, MPS, CUDA)
 # ---------------------------------------------------------------------------
+
 
 def _u8_to_f16_f32(raw_2b: torch.Tensor) -> torch.Tensor:
     return raw_2b.contiguous().view(torch.float16).to(torch.float32)
@@ -1075,7 +1114,11 @@ def quantize_blocks_torch(
         # Round half away from zero to match ggml-quants.c
         a = scaled.abs()
         fl = torch.floor(a)
-        q = (torch.sign(scaled) * (fl + torch.floor(2.0 * (a - fl)))).clamp(-127, 127).to(torch.int8)
+        q = (
+            (torch.sign(scaled) * (fl + torch.floor(2.0 * (a - fl))))
+            .clamp(-127, 127)
+            .to(torch.int8)
+        )
         d_b = d.to(torch.float16).contiguous().view(torch.uint8)
         packed = torch.cat([d_b, q.contiguous().view(torch.uint8)], dim=-1)
     elif tid == 20:  # IQ4_NL
@@ -1091,11 +1134,15 @@ def quantize_blocks_torch(
         packed = torch.cat([d_f16.contiguous().view(torch.uint8), packed_qs], dim=-1)
     elif tid == 39:  # MXFP4
         d_max = blocks.abs().max(dim=-1, keepdim=True).values
-        e = torch.where(
-            d_max > 0,
-            torch.floor(torch.log2(d_max.clamp_min(1e-38))) - 2.0 + 127.0,
-            torch.zeros_like(d_max),
-        ).clamp(0, 254).to(torch.uint8)
+        e = (
+            torch.where(
+                d_max > 0,
+                torch.floor(torch.log2(d_max.clamp_min(1e-38))) - 2.0 + 127.0,
+                torch.zeros_like(d_max),
+            )
+            .clamp(0, 254)
+            .to(torch.uint8)
+        )
         d = _e8m0_to_fp32_half(e)
         lut = get_iq_lut("mxfp4_kvalues", dev)
         errs = (d.unsqueeze(-1) * lut.reshape(1, 1, 16) - blocks.unsqueeze(-1)).abs()
@@ -1105,18 +1152,27 @@ def quantize_blocks_torch(
     elif tid == GGML_TYPE_F8_E4M3_B32:  # F8_E4M3_B32
         amax = blocks.abs().max(dim=-1, keepdim=True).values
         # Choose e8m0 scale >= amax / 448.0
-        exp_f = torch.where(
-            amax > 0,
-            torch.ceil(torch.log2((amax / 448.0).clamp_min(2.0 ** -126))) + 127.0,
-            torch.zeros_like(amax),
-        ).clamp(0, 254).to(torch.uint8)
+        exp_f = (
+            torch.where(
+                amax > 0,
+                torch.ceil(torch.log2((amax / 448.0).clamp_min(2.0**-126))) + 127.0,
+                torch.zeros_like(amax),
+            )
+            .clamp(0, 254)
+            .to(torch.uint8)
+        )
         scale = _e8m0_to_fp32(exp_f)
         inv_s = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
         scaled = (blocks * inv_s).clamp(-448.0, 448.0)
         lut = get_iq_lut("e4m3_lut", dev)
         valid_mask = torch.isfinite(lut)
         lut_safe = torch.where(valid_mask, lut, torch.tensor(1e9, device=dev))
-        best = (scaled.unsqueeze(-1) - lut_safe.reshape(1, 1, 256)).abs().argmin(dim=-1).to(torch.uint8)
+        best = (
+            (scaled.unsqueeze(-1) - lut_safe.reshape(1, 1, 256))
+            .abs()
+            .argmin(dim=-1)
+            .to(torch.uint8)
+        )
         packed = torch.cat([exp_f, best], dim=-1)
     elif tid == 41:  # Q1_0
         d = blocks.abs().mean(dim=-1, keepdim=True)

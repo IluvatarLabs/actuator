@@ -1,12 +1,4 @@
-"""PostHog trace connector (HogQL POST /api/projects/{project}/query/).
-
-Reads ``$ai_generation`` rows from ``posthog.ai_events`` (falling back cleanly to the
-standard ``events`` table on older/self-hosted instances) plus content-bearing ``events`` rows,
-deduplicates per ``$ai_trace_id`` keeping the latest usable generation, and merges
-``survey sent`` feedback events (normalizing thumbs ``1 -> 1.0``, ``2 -> 0.0``).
-
-Pure Python standard library; zero PyTorch imports.
-"""
+"""PostHog trace connector (HogQL POST /api/projects/{project}/query/)."""
 
 from __future__ import annotations
 
@@ -24,17 +16,16 @@ from actuator.data.connectors.base import (
     score_number,
 )
 from actuator.data.connectors.filters import TraceFilters, iso_or_none, parse_time
-from actuator.data.connectors.http_pinned import PinnedHTTPClient
+from actuator.data.connectors.http_pinned import PinnedHTTPClient, raise_http_refusal
 from actuator.data.rows import DataRefusal
 
 __all__ = ["PostHogConnector"]
 
 _EVENTS_COLUMNS = "uuid, event, timestamp, created_at, distinct_id, properties"
 _AI_EVENTS_COLUMNS = (
-    "uuid, event, timestamp, distinct_id, properties, "
-    "trace_id, session_id, span_name, model, provider, "
-    "input_tokens, output_tokens, total_tokens, total_cost_usd, latency, "
-    "is_error, error, input, output, output_choices, input_state, output_state, tools"
+    "uuid, event, timestamp, distinct_id, properties, trace_id, session_id, span_name, model, provider, "
+    "input_tokens, output_tokens, total_tokens, total_cost_usd, latency, is_error, error, "
+    "input, output, output_choices, input_state, output_state, tools"
 )
 _AI_EVENTS_RAW_KEYS = frozenset(
     {
@@ -65,9 +56,8 @@ _AI_EVENTS_RAW_KEYS = frozenset(
     }
 )
 _EVENTS_HAS_CONTENT = (
-    "(properties.$ai_input IS NOT NULL"
-    " OR properties.$ai_output_choices IS NOT NULL"
-    " OR properties.$ai_output IS NOT NULL)"
+    "(properties.$ai_input IS NOT NULL OR properties.$ai_output_choices IS NOT NULL OR "
+    "properties.$ai_output IS NOT NULL)"
 )
 _THUMBS = {1: 1.0, 2: 0.0}
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -85,6 +75,13 @@ _AI_EVENTS_FILTER_COLS = {
     "name": "coalesce(nullIf(span_name, ''), properties.$ai_span_name)",
     "session_id": "coalesce(nullIf(session_id, ''), properties.$ai_session_id)",
 }
+_METRIC_SOURCES = (
+    ("input_tokens", "input_tokens", "$ai_input_tokens"),
+    ("output_tokens", "output_tokens", "$ai_output_tokens"),
+    ("total_tokens", "total_tokens", "$ai_total_tokens"),
+    ("cost_usd", "total_cost_usd", "$ai_total_cost_usd"),
+    ("latency_s", "latency", "$ai_latency"),
+)
 
 
 def _hogql_quote(value: str) -> str:
@@ -93,28 +90,30 @@ def _hogql_quote(value: str) -> str:
 
 def _hogql_dt(value: Any) -> str:
     when = parse_time(value)
-    if when is None:
-        return "1970-01-01 00:00:00.000000"
-    return when.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+    return (
+        "1970-01-01 00:00:00.000000"
+        if when is None
+        else when.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+    )
 
 
 def _extract_props(raw: Mapping[str, Any]) -> dict[str, Any]:
     props = maybe_json(raw.get("properties"))
-    if isinstance(props, Mapping):
-        return dict(props)
-    return {k: v for k, v in raw.items() if k not in _AI_EVENTS_RAW_KEYS}
+    return (
+        dict(props)
+        if isinstance(props, Mapping)
+        else {k: v for k, v in raw.items() if k not in _AI_EVENTS_RAW_KEYS}
+    )
 
 
 def _first_messages(candidates: tuple[Any, ...], default_role: str) -> list[dict[str, Any]]:
     for cand in candidates:
-        if cand is None or cand == "":
-            continue
-        parsed = maybe_json(cand)
-        if not parsed:
-            continue
-        msgs = coerce_messages(parsed, default_role=default_role)
-        if msgs:
-            return msgs
+        if cand not in (None, ""):
+            parsed = maybe_json(cand)
+            if parsed:
+                msgs = coerce_messages(parsed, default_role=default_role)
+                if msgs:
+                    return msgs
     return []
 
 
@@ -130,7 +129,12 @@ def _parse_num(val: Any) -> float | None:
 
 def _thumbs_question_id(props: Mapping[str, Any], responses: dict[str, float]) -> str | None:
     questions = maybe_json(props.get("$survey_questions"))
-    if isinstance(questions, list) and questions and isinstance(questions[0], Mapping) and questions[0].get("id"):
+    if (
+        isinstance(questions, list)
+        and questions
+        and isinstance(questions[0], Mapping)
+        and questions[0].get("id")
+    ):
         first = str(questions[0]["id"])
         if first in responses:
             responses.pop("", None)
@@ -147,39 +151,44 @@ class PostHogConnector(TraceConnector):
     default_host = "https://us.posthog.com"
 
     def _client(self) -> PinnedHTTPClient:
-        token = self.credentials.get("personal_api_key") or self.credentials.get("api_key") or self.credentials.get("token") or ""
+        token = (
+            self.credentials.get("personal_api_key")
+            or self.credentials.get("api_key")
+            or self.credentials.get("token")
+            or ""
+        )
         if not token:
             raise DataRefusal(
-                "PostHog requires POSTHOG_PERSONAL_API_KEY (or personal_api_key in ACTUATOR_CREDENTIAL_FILE).",
+                (
+                    "PostHog requires POSTHOG_PERSONAL_API_KEY (or personal_api_key in "
+                    "ACTUATOR_CREDENTIAL_FILE)."
+                ),
                 code="refused",
             )
-        return PinnedHTTPClient(
-            self.host or self.default_host or "https://us.posthog.com",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=self.timeout,
-            allow_loopback=self.allow_loopback,
-            allow_private_lan=self.allow_private_lan,
-            allow_insecure_http=self.allow_insecure_http,
-            has_credentials=True,
-        )
+        return self._make_client(headers={"Authorization": f"Bearer {token}"})
 
     def _require_project(self) -> str:
         if not self.project or not self.project.isdigit():
             raise DataRefusal(
-                f"PostHog requires a numeric project ID (--project / POSTHOG_PROJECT_ID), got {self.project!r}."
+                (
+                    "PostHog requires a numeric project ID (--project / POSTHOG_PROJECT_ID), "
+                    f"got {self.project!r}."
+                )
             )
         return self.project
 
     def _where_clauses(self, filters: TraceFilters, table: str) -> list[str]:
         cols = _AI_EVENTS_FILTER_COLS if table == "posthog.ai_events" else _EVENTS_FILTER_COLS
-        where: list[str] = []
-        for key, col in cols.items():
-            vals = filters.get(key)
-            if vals:
-                where.append(f"{col} IN ({', '.join(_hogql_quote(v) for v in vals)})")
-        for k, v in filters.metadata.items():
-            if _IDENTIFIER_RE.match(k):
-                where.append(f"properties.{k} = {_hogql_quote(v)}")
+        where = [
+            f"{col} IN ({', '.join(_hogql_quote(v) for v in vals)})"
+            for key, col in cols.items()
+            if (vals := filters.get(key))
+        ]
+        where.extend(
+            f"properties.{k} = {_hogql_quote(v)}"
+            for k, v in filters.metadata.items()
+            if _IDENTIFIER_RE.match(k)
+        )
         return where
 
     def _run_hogql(
@@ -194,29 +203,31 @@ class PostHogConnector(TraceConnector):
         payload: dict[str, Any] = {"query": {"kind": "HogQLQuery", "query": sql}}
         if use_force_blocking:
             payload["refresh"] = "force_blocking"
-        resp = client.post(f"/api/projects/{project}/query/", json_body=payload, raise_for_status=False)
+        resp = client.post(
+            f"/api/projects/{project}/query/", json_body=payload, raise_for_status=False
+        )
         if resp.status == 400 and use_force_blocking and "refresh" in resp.text().lower():
             payload.pop("refresh", None)
             use_force_blocking = False
-            resp = client.post(f"/api/projects/{project}/query/", json_body=payload, raise_for_status=False)
+            resp = client.post(
+                f"/api/projects/{project}/query/", json_body=payload, raise_for_status=False
+            )
         if resp.status == 400 and not raise_on_400:
             return None, use_force_blocking
         if not (200 <= resp.status < 300):
-            from actuator.eval.providers import mask_pii_and_secrets
-
-            snippet = resp.text()[:240].strip()
-            if snippet:
-                snippet, _ = mask_pii_and_secrets(snippet)
-            snippet_note = f" ({snippet})" if snippet else ""
-            raise DataRefusal(f"{resp.safe_url}: HTTP {resp.status} {resp.reason}{snippet_note}".strip())
+            raise_http_refusal(resp)
         body = resp.json()
         if not isinstance(body, Mapping) or not isinstance(body.get("results"), list):
             raise DataRefusal("PostHog HogQL query response is missing 'results' list.")
         cols = body.get("columns")
         if not isinstance(cols, list) or not cols:
             raise DataRefusal("PostHog HogQL query response is missing 'columns' list.")
-        rows = [dict(zip([str(c) for c in cols], row, strict=False)) for row in body["results"] if isinstance(row, list)]
-        return rows, use_force_blocking
+        col_names = [str(c) for c in cols]
+        return [
+            dict(zip(col_names, row, strict=False))
+            for row in body["results"]
+            if isinstance(row, list)
+        ], use_force_blocking
 
     def _query_table_paginated(
         self,
@@ -235,23 +246,23 @@ class PostHogConnector(TraceConnector):
         all_rows: list[dict[str, Any]] = []
         cursor: tuple[str, str] | None = None
         use_force_blocking = True
-
         for _ in range(100):
             where = list(where_parts)
             if cursor is not None:
-                c_time, c_uuid = cursor
-                t_lit = _hogql_dt(c_time)
+                t_lit = _hogql_dt(cursor[0])
                 where.append(
-                    f"({time_field} > '{t_lit}' OR ({time_field} = '{t_lit}' AND toString(uuid) > {_hogql_quote(c_uuid)}))"
+                    (
+                        f"({time_field} > '{t_lit}' OR ({time_field} = '{t_lit}' AND "
+                        f"toString(uuid) > {_hogql_quote(cursor[1])}))"
+                    )
                 )
             elif filters.start is not None:
                 where.append(f"{time_field} >= '{_hogql_dt(filters.start)}'")
             if filters.end is not None:
                 where.append(f"{time_field} < '{_hogql_dt(filters.end)}'")
-
             sql = (
-                f"SELECT {select_columns} FROM {table} WHERE {' AND '.join(where)} "
-                f"ORDER BY {time_field} ASC, toString(uuid) ASC LIMIT {page_size}"
+                f"SELECT {select_columns} FROM {table} WHERE {' AND '.join(where)} ORDER BY "
+                f"{time_field} ASC, toString(uuid) ASC LIMIT {page_size}"
             )
             page, use_force_blocking = self._run_hogql(
                 client,
@@ -263,13 +274,10 @@ class PostHogConnector(TraceConnector):
             if page is None:
                 return None
             all_rows.extend(page)
-            if len(page) < page_size:
+            if len(page) < page_size or (max_rows is not None and len(all_rows) >= max_rows):
                 break
-            if max_rows is not None and len(all_rows) >= max_rows:
-                break
-            last = page[-1]
-            last_t = last.get(time_field)
-            last_u = last.get("uuid")
+            last_t = page[-1].get(time_field)
+            last_u = page[-1].get("uuid")
             if not (last_t and last_u):
                 break
             cursor = (str(last_t), str(last_u))
@@ -279,36 +287,38 @@ class PostHogConnector(TraceConnector):
         props = _extract_props(raw)
         messages = _first_messages((props.get("$ai_input"), raw.get("input")), "user")
         messages += _first_messages(
-            (props.get("$ai_output_choices"), raw.get("output_choices"), props.get("$ai_output"), raw.get("output")),
+            (
+                props.get("$ai_output_choices"),
+                raw.get("output_choices"),
+                props.get("$ai_output"),
+                raw.get("output"),
+            ),
             "assistant",
         )
-        trace_id = str(raw.get("trace_id") or props.get("$ai_trace_id") or raw.get("uuid") or raw.get("id") or "")
+        trace_id = str(
+            raw.get("trace_id")
+            or props.get("$ai_trace_id")
+            or raw.get("uuid")
+            or raw.get("id")
+            or ""
+        )
         session_id = str(raw.get("session_id") or props.get("$ai_session_id") or trace_id)
         model = raw.get("model") or props.get("$ai_model")
-
-        own = {k: v for k, v in props.items() if not str(k).startswith("$")}
-        provider_name = raw.get("provider") or props.get("$ai_provider") or "posthog"
         meta: dict[str, Any] = {
-            **own,
+            **{k: v for k, v in props.items() if not str(k).startswith("$")},
             "session_id": session_id,
             "model": str(model).strip() if isinstance(model, str) and model.strip() else None,
-            "provider": str(provider_name),
+            "provider": str(raw.get("provider") or props.get("$ai_provider") or "posthog"),
             "project": project,
         }
         if raw.get("distinct_id"):
             meta["user_id"] = str(raw["distinct_id"])
-        if raw.get("span_name") or props.get("$ai_span_name"):
-            meta["name"] = str(raw.get("span_name") or props.get("$ai_span_name"))
+        sname = raw.get("span_name") or props.get("$ai_span_name")
+        if sname:
+            meta["name"] = str(sname)
 
-        metric_sources = (
-            ("input_tokens", "input_tokens", "$ai_input_tokens"),
-            ("output_tokens", "output_tokens", "$ai_output_tokens"),
-            ("total_tokens", "total_tokens", "$ai_total_tokens"),
-            ("cost_usd", "total_cost_usd", "$ai_total_cost_usd"),
-            ("latency_s", "latency", "$ai_latency"),
-        )
         metrics: dict[str, Any] = {}
-        for key, col, prop in metric_sources:
+        for key, col, prop in _METRIC_SOURCES:
             col_val = _parse_num(raw.get(col))
             prop_val = _parse_num(props.get(prop))
             if col_val is not None and col_val > 0:
@@ -338,22 +348,22 @@ class PostHogConnector(TraceConnector):
         tid = props.get("$ai_trace_id")
         if not tid:
             return None
-        responses: dict[str, float] = {}
-        for k, v in props.items():
-            ks = str(k)
-            if ks.startswith("$survey_response"):
-                num = _parse_num(v)
-                if num is not None:
-                    responses[ks.removeprefix("$survey_response").lstrip("_")] = num
+        responses = {
+            str(k).removeprefix("$survey_response").lstrip("_"): num
+            for k, v in props.items()
+            if str(k).startswith("$survey_response") and (num := _parse_num(v)) is not None
+        }
         if not responses:
             return None
         thumbs_q = _thumbs_question_id(props, responses)
-        scores: dict[str, float] = {}
-        for qid, num in responses.items():
-            if qid == thumbs_q and num in _THUMBS:
-                scores["thumbs"] = _THUMBS[int(num)]
-            else:
-                scores[qid or str(props.get("$survey_id") or "survey")] = num
+        scores = {
+            (
+                "thumbs"
+                if qid == thumbs_q and num in _THUMBS
+                else (qid or str(props.get("$survey_id") or "survey"))
+            ): (_THUMBS[int(num)] if qid == thumbs_q and num in _THUMBS else num)
+            for qid, num in responses.items()
+        }
         return str(tid), scores
 
     def pull(
@@ -374,47 +384,63 @@ class PostHogConnector(TraceConnector):
             project,
             table="posthog.ai_events",
             select_columns=_AI_EVENTS_COLUMNS,
-            where_parts=["event = '$ai_generation'", *self._where_clauses(filters, "posthog.ai_events")],
+            where_parts=[
+                "event = '$ai_generation'",
+                *self._where_clauses(filters, "posthog.ai_events"),
+            ],
             time_field="timestamp",
             filters=filters,
             page_size=page_size,
             max_rows=max_rows,
             allow_400_missing=True,
         )
-
         combined: list[dict[str, Any]] = []
         if ai_rows is None:
-            notes.append("PostHog host does not expose posthog.ai_events; reading $ai_generation rows from events.")
-            fallback_rows = self._query_table_paginated(
-                client,
-                project,
-                table="events",
-                select_columns=_EVENTS_COLUMNS,
-                where_parts=["event = '$ai_generation'", *self._where_clauses(filters, "events")],
-                time_field="timestamp",
-                filters=filters,
-                page_size=page_size,
-                max_rows=max_rows,
+            notes.append(
+                (
+                    "PostHog host does not expose posthog.ai_events; reading $ai_generation "
+                    "rows from events."
+                )
             )
-            combined.extend(fallback_rows or [])
+            combined.extend(
+                self._query_table_paginated(
+                    client,
+                    project,
+                    table="events",
+                    select_columns=_EVENTS_COLUMNS,
+                    where_parts=[
+                        "event = '$ai_generation'",
+                        *self._where_clauses(filters, "events"),
+                    ],
+                    time_field="timestamp",
+                    filters=filters,
+                    page_size=page_size,
+                    max_rows=max_rows,
+                )
+                or []
+            )
         else:
             combined.extend(ai_rows)
-            events_extra = self._query_table_paginated(
-                client,
-                project,
-                table="events",
-                select_columns=_EVENTS_COLUMNS,
-                where_parts=["event = '$ai_generation'", _EVENTS_HAS_CONTENT, *self._where_clauses(filters, "events")],
-                time_field="timestamp",
-                filters=filters,
-                page_size=page_size,
-                max_rows=max_rows,
-                allow_400_missing=True,
+            combined.extend(
+                self._query_table_paginated(
+                    client,
+                    project,
+                    table="events",
+                    select_columns=_EVENTS_COLUMNS,
+                    where_parts=[
+                        "event = '$ai_generation'",
+                        _EVENTS_HAS_CONTENT,
+                        *self._where_clauses(filters, "events"),
+                    ],
+                    time_field="timestamp",
+                    filters=filters,
+                    page_size=page_size,
+                    max_rows=max_rows,
+                    allow_400_missing=True,
+                )
+                or []
             )
-            if events_extra:
-                combined.extend(events_extra)
 
-        # Deduplicate per trace_id keeping latest generation with usable messages
         best_by_trace: dict[str, tuple[str, int, dict[str, Any]]] = {}
         trace_order: list[str] = []
         for idx, raw in enumerate(combined):
@@ -427,14 +453,9 @@ class PostHogConnector(TraceConnector):
             ts = rec.get("timestamp") or ""
             has_msgs = 1 if rec.get("messages") else 0
             existing = best_by_trace.get(tid)
-            if existing is None:
+            if existing is None or (has_msgs, ts, idx) > (existing[1], existing[0], -1):
                 best_by_trace[tid] = (ts, has_msgs, rec)
-            else:
-                prev_ts, prev_has, _ = existing
-                if (has_msgs, ts, idx) > (prev_has, prev_ts, -1):
-                    best_by_trace[tid] = (ts, has_msgs, rec)
 
-        # Fetch survey sent feedback events
         surveys = self._query_table_paginated(
             client,
             project,
@@ -450,23 +471,17 @@ class PostHogConnector(TraceConnector):
         scores_by_trace: dict[str, dict[str, float]] = {}
         for sraw in surveys or ():
             parsed = self._survey_to_scores(sraw)
-            if parsed is not None:
-                tid, sc = parsed
-                scores_by_trace.setdefault(tid, {}).update(sc)
+            if parsed:
+                scores_by_trace.setdefault(parsed[0], {}).update(parsed[1])
 
-        records: list[dict[str, Any]] = []
-        filtered_out = 0
+        merged: list[dict[str, Any]] = []
         for tid in trace_order:
-            _, _, rec = best_by_trace[tid]
+            rec = best_by_trace[tid][2]
             if tid in scores_by_trace:
                 rec["scores"].update(scores_by_trace[tid])
-            if not filters.matches_all(rec):
-                filtered_out += 1
-                continue
-            records.append(rec)
-            if limit is not None and len(records) >= limit:
-                break
+            merged.append(rec)
 
+        records, filtered_out = self._filter_records(merged, filters, limit)
         return ConnectorResult(
             source=f"posthog:{client.safe_base_url}",
             records=records,

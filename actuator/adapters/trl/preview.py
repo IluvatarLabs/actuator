@@ -112,7 +112,7 @@ def masked_tokens(
 
         start = beginning_of_text(tokenizer)
         if start and row["prompt"].startswith(start):
-            framed = {**row, "prompt": row["prompt"][len(start):]}
+            framed = {**row, "prompt": row["prompt"][len(start) :]}
     if (
         isinstance(template, str)
         and method in (None, "sft", "distill", "dpo", "kto", "orpo", "reward")
@@ -141,7 +141,8 @@ def masked_tokens(
             options["enable_thinking"] = False
 
     def answered(answer: str, *, entire: bool = False) -> list[dict[str, Any]]:
-        prompt, reply = framed["prompt"], framed[answer]
+        prompt = framed["prompt"]
+        reply = framed[answer]
         marks = None
         if isinstance(prompt, list):  # turns
             head = chat(prompt, add_generation_prompt=True)["input_ids"]

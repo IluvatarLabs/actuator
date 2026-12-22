@@ -716,7 +716,8 @@ def _candidates() -> list[Path]:
     """Where the tools may be, in the order they are looked for: beside this environment's
     Python (``<sys.prefix>/llama.cpp``, where ``scripts/install.sh`` puts them), then the cache
     an export fetches them into when that is not writable (``~/.cache/actuator/llama.cpp``)."""
-    primary, cached = Path(sys.prefix) / "llama.cpp", _cache_dir()
+    primary = Path(sys.prefix) / "llama.cpp"
+    cached = _cache_dir()
     return [primary, cached] if cached != primary else [primary]
 
 
@@ -907,31 +908,40 @@ def _validate_member(member: tarfile.TarInfo, dest_resolved: Path) -> None:
         link_path = Path(member.linkname)
         if link_path.is_absolute():
             raise OSError(
-                f"Refusing to extract absolute symlink from archive: {member.name!r} -> {member.linkname!r}"
+                (
+                    f"Refusing to extract absolute symlink from archive: {member.name!r} -> "
+                    f"{member.linkname!r}"
+                )
             )
         link_target = (target.parent / link_path).resolve()
         if not link_target.is_relative_to(dest_resolved):
             raise OSError(
-                f"Refusing to extract escaping symlink from archive: {member.name!r} -> {member.linkname!r}"
+                (
+                    f"Refusing to extract escaping symlink from archive: {member.name!r} -> "
+                    f"{member.linkname!r}"
+                )
             )
     elif member.islnk():
         link_path = Path(member.linkname)
         if link_path.is_absolute() or ".." in link_path.parts:
             raise OSError(
-                f"Refusing to extract unsafe hardlink from archive: {member.name!r} -> {member.linkname!r}"
+                (
+                    f"Refusing to extract unsafe hardlink from archive: {member.name!r} -> "
+                    f"{member.linkname!r}"
+                )
             )
         link_target = (dest_resolved / link_path).resolve()
         if not link_target.is_relative_to(dest_resolved):
             raise OSError(
-                f"Refusing to extract escaping hardlink from archive: {member.name!r} -> {member.linkname!r}"
+                (
+                    f"Refusing to extract escaping hardlink from archive: {member.name!r} -> "
+                    f"{member.linkname!r}"
+                )
             )
 
 
 def _extract_zip(archive: Path, dest: Path) -> None:
-    """Extract a pinned ``.zip`` archive into ``dest`` with strict zip-slip checks.
-
-    Strips a single shared top-level folder when every entry sits inside one; flat archives
-    (such as llama.cpp's Windows CPU builds) unpack directly into ``dest``."""
+    """Extract a pinned ``.zip`` archive into ``dest`` with strict zip-slip checks."""
     dest.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest.resolve()
     try:
@@ -941,24 +951,25 @@ def _extract_zip(archive: Path, dest: Path) -> None:
                 raw = info.filename.replace("\\", "/")
                 if not raw:
                     continue
-                if raw.startswith("/") or PureWindowsPath(raw).drive:
+                if (
+                    raw.startswith("/")
+                    or PureWindowsPath(raw).drive
+                    or ".." in PurePosixPath(raw).parts
+                ):
                     raise OSError(f"Refusing to extract unsafe archive path: {info.filename!r}")
-                posix_parts = PurePosixPath(raw).parts
-                if ".." in posix_parts:
-                    raise OSError(f"Refusing to extract unsafe archive path: {info.filename!r}")
-                mode = (info.external_attr >> 16) & 0o170000
-                if mode == 0o120000:
-                    raise OSError(f"Refusing to extract symlink from zip archive: {info.filename!r}")
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise OSError(
+                        f"Refusing to extract symlink from zip archive: {info.filename!r}"
+                    )
                 if info.is_dir():
                     continue
-                parts = tuple(p for p in posix_parts if p not in ("", "."))
-                if not parts:
-                    continue
-                entries.append((info, parts))
+                parts = tuple(p for p in PurePosixPath(raw).parts if p not in ("", "."))
+                if parts:
+                    entries.append((info, parts))
             strip_top = (
                 bool(entries)
-                and all(len(parts) > 1 for _, parts in entries)
-                and len({parts[0] for _, parts in entries}) == 1
+                and all(len(p) > 1 for _, p in entries)
+                and len({p[0] for _, p in entries}) == 1
             )
             for info, parts in entries:
                 out_parts = parts[1:] if strip_top else parts
@@ -1068,23 +1079,12 @@ def ensure_tools(
     say: Callable[[str], None] | None = None,
     asked: bool = False,
 ) -> Path | None:
-    """Make sure the pinned llama.cpp converter (and its programs when requested) are here, each
-    part checked against :func:`_pinned` now, right before they are used.
-
-    Returns the directory holding a checked copy of every part asked for. A part that is missing,
-    or present and failing the check (left by an older Actuator or another installer, or changed
-    since), is downloaded afresh at the pinned release, checked before it is put in place, and a
-    failing copy is replaced, said in one sentence first (on standard error, so it shows however
-    ``say`` reports progress). Returns ``None`` when nothing can be downloaded and no copy failed:
-    offline (:func:`offline`, ``asked`` as there), or for the programs a platform Actuator
-    pins no build for; the caller then finds the tools missing. Raises ``OSError`` when a
-    download or its check fails, or when a copy fails the check and cannot be replaced now, so
-    that nothing of it is run."""
+    """Verify pinned llama.cpp tools or download and verify missing/corrupted parts."""
     asks = {"converter": need_converter, "quantize": need_quantize, "imatrix": need_imatrix}
     parts = [
-        part
-        for part, needed in (("bin", need_quantize or need_imatrix), ("convert", need_converter))
-        if needed
+        p
+        for p, need in (("bin", need_quantize or need_imatrix), ("convert", need_converter))
+        if need
     ]
     asset_info = _asset()
     if offline(asked=asked):
@@ -1098,27 +1098,25 @@ def ensure_tools(
     else:
         cannot = None
 
-    # A ready copy in a read-only candidate cannot be concurrently replaced by Actuator.
     for cand in _candidates():
         if cand.exists() and not os.access(cand, os.W_OK) and _ready(cand, **asks):
             return cand
-
     target = _select_lock_target()
-    # When nothing can be downloaded and the writable target does not exist yet, avoid creating
-    # directories just for a lock file: verify any existing read-only copy and refuse or return.
     if cannot is not None and not target.exists():
         failed = [
-            (root, why)
-            for root in _candidates()
-            for part in parts
-            if (root / part).exists() and (why := _mismatch(root, part)) is not None
+            (r, w)
+            for r in _candidates()
+            for p in parts
+            if (r / p).exists() and (w := _mismatch(r, p)) is not None
         ]
         if failed:
-            root, why = failed[0]
-            said = f"llama.cpp's export tools in {root} do not match the copy Actuator pins ({why})"
-            raise OSError(f"{said}, and {cannot}, so they were not run")
+            raise OSError(
+                (
+                    f"llama.cpp's export tools in {failed[0][0]} do not match the copy "
+                    f"Actuator pins ({failed[0][1]}), and {cannot}, so they were not run"
+                )
+            )
         return None
-
     try:
         target.mkdir(parents=True, exist_ok=True)
     except PermissionError:
@@ -1131,22 +1129,21 @@ def ensure_tools(
     emit = say or (lambda msg: print(msg, file=sys.stderr, flush=True))
     with _install_lock(target):
         current = locate_tools(
-            need_converter=need_converter,
-            need_quantize=need_quantize,
-            need_imatrix=need_imatrix,
+            need_converter=need_converter, need_quantize=need_quantize, need_imatrix=need_imatrix
         )
         if _ready(current, **asks):
             return _without_bytecode(current) if need_converter else current
-
         failed = [
-            (root, why)
-            for root in _candidates()
-            for part in parts
-            if (root / part).exists() and (why := _mismatch(root, part)) is not None
+            (r, w)
+            for r in _candidates()
+            for p in parts
+            if (r / p).exists() and (w := _mismatch(r, p)) is not None
         ]
         if failed:
-            root, why = failed[0]
-            said = f"llama.cpp's export tools in {root} do not match the copy Actuator pins ({why})"
+            said = (
+                f"llama.cpp's export tools in {failed[0][0]} do not match the copy Actuator "
+                f"pins ({failed[0][1]})"
+            )
             if cannot is not None:
                 raise OSError(f"{said}, and {cannot}, so they were not run")
             print(
@@ -1169,8 +1166,10 @@ def ensure_tools(
                 asset_name, expected_sha256 = asset_info
                 bin_tar = scratch / asset_name
                 emit(
-                    f"  installing llama.cpp {LLAMA_CPP} binaries into {target} "
-                    f"(SHA-256 verified) ..."
+                    (
+                        f"  installing llama.cpp {LLAMA_CPP} binaries into {target} (SHA-256 "
+                        "verified) ..."
+                    )
                 )
                 _download(f"{_RELEASE}/{asset_name}", bin_tar)
                 actual = hashlib.sha256(bin_tar.read_bytes()).hexdigest()
@@ -1182,11 +1181,12 @@ def ensure_tools(
                 unpacked = _mismatch(scratch, "bin")
                 if unpacked is not None:
                     raise OSError(
-                        f"{asset_name} unpacked to other files than the ones Actuator pins "
-                        f"({unpacked})"
+                        (
+                            f"{asset_name} unpacked to other files than the ones Actuator "
+                            f"pins ({unpacked})"
+                        )
                     )
                 _swap_dir(scratch / "bin", target / "bin")
-
             if need_converter and not _has_converter(target):
                 emit(f"  installing llama.cpp {LLAMA_CPP} GGUF converter into {target} ...")
                 staged_conv = scratch / "convert"
@@ -1196,11 +1196,12 @@ def ensure_tools(
                     _download(f"{_RAW}/{path}", part)
                     if _digest("convert", part.read_bytes()) != sha:
                         raise OSError(
-                            f"llama.cpp's {path} does not match its git hash at the pinned "
-                            f"commit: the download is damaged or was altered"
+                            (
+                                f"llama.cpp's {path} does not match its git hash at the "
+                                "pinned commit: the download is damaged or was altered"
+                            )
                         )
                 _swap_dir(staged_conv, target / "convert")
-
         return _without_bytecode(target) if need_converter else target
 
 

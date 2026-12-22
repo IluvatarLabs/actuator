@@ -293,13 +293,15 @@ def subset_imatrix_gguf(
             and "_exps." in suffix
             and suffix.endswith((".in_sum2", ".in_sum", ".counts"))
         )
-        is_dense_down_stat = (
-            layer_idx is not None
-            and suffix in ("ffn_down.weight.in_sum2", "ffn_down.weight.in_sum")
+        is_dense_down_stat = layer_idx is not None and suffix in (
+            "ffn_down.weight.in_sum2",
+            "ffn_down.weight.in_sum",
         )
 
-        if is_exps_stat and layer_idx is not None and (
-            layer_idx in exp_map or (layer_idx in neu_map and "ffn_down_exps." in suffix)
+        if (
+            is_exps_stat
+            and layer_idx is not None
+            and (layer_idx in exp_map or (layer_idx in neu_map and "ffn_down_exps." in suffix))
         ):
             _require_unquantized(info, "imatrix subsetting")
             raw = _read_tensor_bytes(header, info)
@@ -407,13 +409,9 @@ def prune_moe_experts(
     first_down = next(iter(moe_layers.values()))
     _require_unquantized(first_down, "MoE expert pruning")
     orig_expert_count = int(
-        kv_get(header, f"{arch}.expert_count", first_down.dims[2])
-        if arch
-        else first_down.dims[2]
+        kv_get(header, f"{arch}.expert_count", first_down.dims[2]) if arch else first_down.dims[2]
     )
-    expert_used_count = int(
-        kv_get(header, f"{arch}.expert_used_count", 1) if arch else 1
-    )
+    expert_used_count = int(kv_get(header, f"{arch}.expert_used_count", 1) if arch else 1)
 
     kept_by_layer: dict[int, tuple[int, ...]] = {}
     if isinstance(keep_experts, int) and not isinstance(keep_experts, bool):
@@ -497,9 +495,7 @@ def prune_moe_experts(
                     info.name,
                     info.dims,
                     info.ggml_type,
-                    TensorSliceSource(
-                        header.path, header.tensor_abs_offset(info), info.nbytes
-                    ),
+                    TensorSliceSource(header.path, header.tensor_abs_offset(info), info.nbytes),
                 )
             )
             continue
@@ -563,9 +559,7 @@ def prune_moe_experts(
         if len(unique_counts) == 1:
             kv_updates[f"{arch}.expert_count"] = next(iter(unique_counts))
         else:
-            block_count = int(
-                kv_get(header, f"{arch}.block_count", max(kept_by_layer) + 1)
-            )
+            block_count = int(kv_get(header, f"{arch}.block_count", max(kept_by_layer) + 1))
             kv_updates[f"{arch}.expert_count"] = [
                 len(kept_by_layer.get(layer_i, ())) for layer_i in range(block_count)
             ]
@@ -581,9 +575,7 @@ def prune_moe_experts(
 
     out_im_path: Path | None = None
     if imatrix_src is not None and imatrix_dst is not None:
-        out_im_path = subset_imatrix_gguf(
-            imatrix_src, imatrix_dst, kept_experts=kept_by_layer
-        )
+        out_im_path = subset_imatrix_gguf(imatrix_src, imatrix_dst, kept_experts=kept_by_layer)
 
     return MoEPruneResult(
         src_gguf=header.path,
@@ -745,9 +737,7 @@ def slice_mlp_widths(
                 facts={"layer": layer_idx},
             )
 
-    need_rank = any(
-        isinstance(val, int) and not isinstance(val, bool) for val in widths.values()
-    )
+    need_rank = any(isinstance(val, int) and not isinstance(val, bool) for val in widths.values())
     rankings = rank_mlp_neurons_wanda(src_gguf, imatrix_src) if need_rank else {}
 
     kept_neurons: dict[int, tuple[int, ...]] = {}
@@ -767,7 +757,10 @@ def slice_mlp_widths(
             ids = [int(i) for i in spec]
             if not ids or len(set(ids)) != len(ids) or any(i < 0 or i >= orig_ff for i in ids):
                 raise ActuatorRefusal(
-                    f"Invalid kept neuron indices for layer {layer_idx} (original width {orig_ff}).",
+                    (
+                        f"Invalid kept neuron indices for layer {layer_idx} (original width "
+                        f"{orig_ff})."
+                    ),
                     code="incompatible_block",
                     facts={"layer": layer_idx, "original_width": orig_ff},
                 )
@@ -787,9 +780,7 @@ def slice_mlp_widths(
                     info.name,
                     info.dims,
                     info.ggml_type,
-                    TensorSliceSource(
-                        header.path, header.tensor_abs_offset(info), info.nbytes
-                    ),
+                    TensorSliceSource(header.path, header.tensor_abs_offset(info), info.nbytes),
                 )
             )
             continue
@@ -810,9 +801,7 @@ def slice_mlp_widths(
             raw = _read_tensor_bytes(header, info)
             mat = np.frombuffer(raw, dtype=_raw_elem_dtype(info.ggml_type)).reshape(n_embd, n_ff)
             sliced = np.ascontiguousarray(mat[:, sel])
-            out_tensors.append(
-                (info.name, (len(sel), n_embd), info.ggml_type, sliced.tobytes())
-            )
+            out_tensors.append((info.name, (len(sel), n_embd), info.ggml_type, sliced.tobytes()))
             sliced_names.append(info.name)
         else:
             out_tensors.append(
@@ -858,9 +847,7 @@ def slice_mlp_widths(
 
     out_im_path: Path | None = None
     if imatrix_src is not None and imatrix_dst is not None:
-        out_im_path = subset_imatrix_gguf(
-            imatrix_src, imatrix_dst, kept_neurons=kept_neurons
-        )
+        out_im_path = subset_imatrix_gguf(imatrix_src, imatrix_dst, kept_neurons=kept_neurons)
 
     return MLPSliceResult(
         src_gguf=header.path,

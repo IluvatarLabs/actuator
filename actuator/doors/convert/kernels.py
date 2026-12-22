@@ -1,34 +1,4 @@
-"""Which kernels a Qwen3.5 Gated DeltaNet layer really runs, made right before any is built.
-
-transformers picks each linear-attention kernel once, when ``models/qwen3_5/modeling_qwen3_5.py``
-is first imported: ``use_kernel_func_from_hub_with_fallback`` imports the package (``fla``,
-``causal_conv1d``) and walks attributes to the function (transformers 5.15.1
-``integrations/hub_kernels.py:764-797``, paths at ``:65-73``). ``fla/__init__.py`` (0.4.2) does
-not import ``fla.ops``, so unless ``fla.ops.gated_delta_rule`` was imported first the walk finds
-nothing and the pure-PyTorch rule runs, several times slower; and fla names its one-token rule
-``fused_recurrent_gated_delta_rule`` where transformers asks for ``recurrent_gated_delta_rule``.
-
-:func:`bind` makes both findable the way ``actuator train`` does (``adapters/loading.py``,
-``_original_kernels``: it imports ``fla.ops.gated_delta_rule`` and aliases the recurrent rule),
-then reads back what the module holds (:func:`report`). With transformers 5.15.1 and fla 0.4.2 the
-binding is what puts fla's kernels in place (without it a forward pass runs the PyTorch rules);
-transformers 5.17.0 with fla 0.6.1 (the versions ``uv.lock`` pins) finds both on its own, and the
-binding changes nothing (both measured on an RTX 3090, by the kernels a forward pass and a
-generation launched).
-
-``causal_conv1d`` is found by transformers where its package imports before this module does
-(:func:`_import_convolution`); without it the causal convolution runs the PyTorch rule, at a
-measured cost of :data:`CONVOLUTION_COST`.
-
-On CUDA with either package installed, reading the module is not taken on trust: a two-layer
-Qwen3.5 model of the module's own classes generates three tokens (its prompt through the chunked
-rule and the convolution, each new token through the one-token rule and the one-token
-convolution) while the profiler hook records whether the package's functions were entered
-(:func:`_called`). A module still holding a PyTorch rule where the package is installed and
-imports, or a call that never reaches a kernel the module names, stops the run loudly: a
-conversion on it would run at a fraction of the speed while saying otherwise. Where neither
-package is installed the module is only reported, and :func:`sentence` says what is missing.
-"""
+"""Bind and verify Qwen3.5 Gated DeltaNet kernels (``fla``, ``causal_conv1d``) before model load."""
 
 from __future__ import annotations
 
@@ -53,13 +23,16 @@ _NAMES = {
 }
 _FAST_PACKAGES = ("fla", "causal_conv1d")
 
+CONVOLUTION_COST = (
+    "measured on one RTX 3090: a conversion trained 12% faster with the kernel installed, 4,969 "
+    "against 4,437 tokens a second"
+)
+
 
 def _reachable(fn: Any) -> list[Any]:
-    """Every plain function reachable from a module global without leaving its call chain: the
-    ``kernels`` library's ``Func`` module (``forward``), transformers' wrapper (its closure holds
-    the implementation; ``__wrapped__`` is the PyTorch function it replaced and is not followed),
-    and the training fast path's stand-in (``actuator_replaced``)."""
-    out, stack, seen = [], [fn], set()
+    out = []
+    stack = [fn]
+    seen = set()
     while stack:
         f = stack.pop()
         if id(f) in seen or f is None:
@@ -85,8 +58,6 @@ def _reachable(fn: Any) -> list[Any]:
 
 
 def _implementation(fn: Any) -> str:
-    """``<module>.<name>`` of the fast kernel a global ends in, or ``torch`` for transformers'
-    own PyTorch function."""
     for f in _reachable(fn):
         module = getattr(f, "__module__", "") or ""
         if module.split(".")[0] in _FAST_PACKAGES:
@@ -95,14 +66,12 @@ def _implementation(fn: Any) -> str:
 
 
 def report() -> dict[str, str]:
-    """What the imported Qwen3.5 module holds for each kernel (importing it if needed)."""
+    """Report which implementation the imported Qwen3.5 module holds for each kernel."""
     module = importlib.import_module(MODULE)
     return {key: _implementation(getattr(module, name, None)) for key, name in _NAMES.items()}
 
 
 def _kernel_code(fn: Any) -> Any:
-    """The code object of the fast-package function a module global ends in (``fla`` or
-    ``causal_conv1d``), or ``None``."""
     for f in _reachable(fn):
         if (getattr(f, "__module__", "") or "").split(".")[0] in _FAST_PACKAGES:
             return f.__code__
@@ -110,27 +79,19 @@ def _kernel_code(fn: Any) -> Any:
 
 
 def _import_convolution() -> str | None:
-    """Import ``causal_conv1d`` before transformers' Qwen3.5 module is, so that module finds its
-    convolution. ``None`` where the package is not installed; where it is, an empty string when it
-    imported, else why it did not."""
     if importlib.util.find_spec("causal_conv1d") is None:
         return None
     try:
         importlib.import_module("causal_conv1d")
-    except Exception as why:  # noqa: BLE001 - any failure of an optional package: the torch rule runs
+    except Exception as why:
         return f"{type(why).__name__}: {why}"[:300]
     return ""
 
 
 def _called(device: torch.device, dtype: torch.dtype) -> dict[str, bool]:
-    """Whether a real generation on CUDA enters the fast kernels the module holds: a two-layer
-    Qwen3.5 model (one Gated DeltaNet layer at the head size of Qwen3's, one full-attention layer)
-    of the module's own classes, on ``device`` in ``dtype``, generates three tokens from a
-    64-token prompt, once to compile the kernels and once with a profiler hook
-    (``sys.setprofile``) watching for the kernels' code objects: the prompt runs the chunked rule
-    and the convolution, each new token the one-token rule and the one-token convolution. Only the
-    kernels the module names are reported."""
+    """Run a 2-layer Qwen3.5 generation on CUDA under ``sys.setprofile`` to prove kernel dispatch."""
     import torch
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
     module = importlib.import_module(MODULE)
     codes = {
@@ -138,8 +99,6 @@ def _called(device: torch.device, dtype: torch.dtype) -> dict[str, bool]:
         for key in _NAMES
         if (code := _kernel_code(getattr(module, _NAMES[key], None))) is not None
     }
-    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-
     config = Qwen3_5TextConfig(
         vocab_size=256,
         hidden_size=256,
@@ -197,32 +156,19 @@ def _called(device: torch.device, dtype: torch.dtype) -> dict[str, bool]:
     return {key: key in entered for key in codes.values()}
 
 
-CONVOLUTION_COST = (
-    "measured on one RTX 3090: a conversion trained 12% faster with the kernel installed, 4,969 "
-    "against 4,437 tokens a second"
-)
-"""What the PyTorch convolution costs against ``causal_conv1d``'s kernel, both measured on the same
-card (``experiments/convert_verify/measure_conv_share.py``, and the real stage 2 of Qwen3-0.6B
-twice, 20 steps each, with and without the package): the PyTorch rule takes 11% to 17% of a prefill
-and 14% of a training step, where the kernel takes 2% to 4%; a decoded token is 8% either way,
-its cost being the call's overhead. The figures are one card's."""
-
-
 def sentence(report: dict[str, Any]) -> str:
-    """The run's kernels in plain words, for its Kernels line: which rule each step runs, whether a
-    test generation was seen entering it, and, where a fast kernel is missing, what runs instead,
-    what that costs and what removes it."""
-    held, called = report.get("kernels") or {}, report.get("called") or {}
+    """Summarize the bound kernels in plain words for the run banner."""
+    held = report.get("kernels") or {}
+    called = report.get("called") or {}
 
     def one(key: str, what: str) -> str:
         found = held.get(key, "torch")
         if found != "torch":
-            if called.get(key):
-                seen = "; seen running in a test generation"
-            elif called:
-                seen = "; NOT seen running in a test generation"
-            else:
-                seen = ""
+            seen = (
+                "; seen running in a test generation"
+                if called.get(key)
+                else ("; NOT seen running in a test generation" if called else "")
+            )
             return f"{what}: {found.split('.')[0]} ({found}){seen}"
         if key in ("conv", "conv_update"):
             if report.get("causal_conv1d_error"):
@@ -233,12 +179,12 @@ def sentence(report: dict[str, Any]) -> str:
             if report.get("causal_conv1d_installed"):
                 return (
                     f"{what}: transformers' own PyTorch rule, though causal-conv1d is installed "
-                    f"(this Python loaded the model's code before it could bind the convolution)"
+                    "(this Python loaded the model's code before it could bind the convolution)"
                 )
             return (
                 f"{what}: transformers' own PyTorch rule, as causal-conv1d is not installed "
                 f"({CONVOLUTION_COST}; installing it for this PyTorch, pip install causal-conv1d, "
-                f"which builds it, does that here)"
+                "which builds it, does that here)"
             )
         return f"{what}: transformers' own PyTorch rule (several times slower than fla's)"
 
@@ -251,15 +197,7 @@ def sentence(report: dict[str, Any]) -> str:
 
 
 def bind(device: str | torch.device, *, dtype: torch.dtype | None = None) -> dict[str, Any]:
-    """Make the fast kernels findable before the Qwen3.5 module is imported, then report which ones
-    it holds and, on CUDA, prove by a real call (:func:`_called`) that a generation runs them: the
-    ``causal_conv1d`` package where it is installed (without it the causal convolution runs
-    transformers' own PyTorch rule, which trains a conversion about a tenth slower,
-    :data:`CONVOLUTION_COST`), and ``fla`` where it is installed. A module holding a PyTorch rule
-    where the package is installed and imports, or a call that does not reach a kernel the module
-    names, is a defect (the binding failed); a test call that fails is refused, with the remedy.
-    Where neither package is installed, the module is only reported: :func:`sentence` says what is
-    missing."""
+    """Bind fast linear-attention/conv kernels before Qwen3.5 import and verify dispatch on CUDA."""
     already = MODULE in sys.modules
     conv_problem = _import_convolution()
     from actuator.adapters.loading import _original_kernels
@@ -292,7 +230,7 @@ def bind(device: str | torch.device, *, dtype: torch.dtype | None = None) -> dic
         if dtype is not None
         else (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
     )
-    unbound = [key for key in ("chunk", "recurrent") if fla_installed and held[key] == "torch"]
+    unbound = [k for k in ("chunk", "recurrent") if fla_installed and held[k] == "torch"]
     if unbound:
         raise ActuatorDefect(
             "flash-linear-attention is installed but transformers' Qwen3.5 module holds its own "
@@ -301,28 +239,31 @@ def bind(device: str | torch.device, *, dtype: torch.dtype | None = None) -> dic
             + "; a conversion on it would run several times slower. Nothing was trained."
         )
     unbound = [
-        key
-        for key in ("conv", "conv_update")
-        if conv_installed and not conv_problem and held[key] == "torch"
+        k
+        for k in ("conv", "conv_update")
+        if conv_installed and not conv_problem and held[k] == "torch"
     ]
     if unbound:
         raise ActuatorDefect(
             "causal-conv1d is installed and imports, but transformers' Qwen3.5 module holds its "
             f"own PyTorch rule for {' and '.join(unbound)}"
             + (" (the module was imported before it)" if already else "")
-            + "; a conversion on it would train without the faster convolution. Nothing was trained."
+            + (
+                "; a conversion on it would train without the faster convolution. Nothing "
+                "was trained."
+            )
         )
     try:
         called = _called(dev, probe_dtype)
-    except Exception as why:  # noqa: BLE001 - any failure of the kernels on this GPU
+    except Exception as why:
         raise ActuatorRefusal(
-            f"convert: a test generation with the installed kernels (flash-linear-attention, "
+            "convert: a test generation with the installed kernels (flash-linear-attention, "
             f"causal-conv1d) failed on this GPU ({type(why).__name__}: {why}). Update them and "
-            f"Triton, or uninstall the one that fails to convert on transformers' own (several "
-            f"times slower) rule. Nothing was trained."
+            "Triton, or uninstall the one that fails to convert on transformers' own (several "
+            "times slower) rule. Nothing was trained."
         ) from why
     out["called"] = called
-    missed = [key for key, hit in called.items() if not hit]
+    missed = [k for k, hit in called.items() if not hit]
     if missed:
         raise ActuatorDefect(
             "transformers' Qwen3.5 module names fast kernels, but a test generation never entered "

@@ -61,12 +61,12 @@ def program(environment: Path, name: str) -> Path:
         return environment / "Scripts" / f"{name}.exe"
     return environment / "bin" / name
 
+
 _DISTRIBUTIONS = ("actuator-train",)
 _EXTRA = re.compile(r"^(?:(?P<marker>.+?)\s+and\s+)?extra\s*==\s*[\"'](?P<extra>[^\"']+)[\"']$")
 """A requirement's marker as the build writes it for an extra: ``extra == 'trl'``, or
 ``(platform_system == 'Linux') and extra == 'cuda'`` (hatchling; setuptools leaves out the
 parentheses)."""
-
 
 
 def machine() -> str:

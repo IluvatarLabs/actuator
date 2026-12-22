@@ -36,11 +36,12 @@ use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The oldest server this app's screens can drive. The page is built into the app and asks its
-/// server for what a server of the app's version answers: 0.2.3's page needs `/v0/settings`,
-/// `/v0/train/options`, `/v0/jobs/options` and `/v0/jobs/{id}/export/options`, which the servers
-/// of 0.2.0, 0.2.1 and 0.2.2 do not have. Raise it to the app's version whenever the page starts
-/// to ask for something an older server does not answer.
-pub const OLDEST_SERVER: &str = "0.2.3";
+/// server for what a server of the app's version answers: 0.4.0's screens depend on the 0.4.0
+/// server contract (including `/v0/pipeline/blocks` with the expanded pipeline block catalog,
+/// `/v0/corpus/*`, and `vllm_mode: sequential`), which older servers do not answer. Raise it to
+/// the app's version whenever the page starts to ask for something an older server does not
+/// answer.
+pub const OLDEST_SERVER: &str = "0.4.0";
 const PYTHON_VERSION: &str = "3.12";
 const UV_VERSION: &str = "0.13.5";
 /// The oldest uv found on the machine that is used instead of the pinned one: every flag passed
@@ -1077,9 +1078,12 @@ mod tests {
     fn only_a_server_the_screens_can_drive_is_run() {
         assert!(drivable(Some(APP_VERSION)));
         assert!(drivable_by(Some(OLDEST_SERVER), "9.9.9"));
-        assert!(!drivable_by(Some("0.2.1"), "0.2.3"));
-        assert!(!drivable_by(Some("0.2.4"), "0.2.3"), "a newer server");
-        assert!(!drivable_by(Some("0.2.3rc1"), "0.2.4"));
+        assert!(drivable_by(Some("0.4.0"), "0.4.1"));
+        assert!(!drivable_by(Some("0.3.7"), "0.4.0"));
+        assert!(!drivable_by(Some("0.2.1"), "0.4.0"));
+        assert!(!drivable_by(Some("0.4.1"), "0.4.0"), "a newer server");
+        assert!(!drivable_by(Some("0.4.0rc1"), "0.4.1"));
+        assert!(drivable_by(Some("0.4.0rc1"), "0.4.0rc1"));
         assert!(!drivable(None));
     }
 }

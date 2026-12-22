@@ -319,9 +319,7 @@ def _environment_fingerprint() -> dict[str, Any]:
             major, minor = torch.cuda.get_device_capability(dev)
             fp["gpu_sm"] = f"sm_{major}{minor}"
             if getattr(torch.version, "hip", None):
-                fp["gpu_arch"] = getattr(
-                    torch.cuda.get_device_properties(dev), "gcnArchName", None
-                )
+                fp["gpu_arch"] = getattr(torch.cuda.get_device_properties(dev), "gcnArchName", None)
         elif hasattr(torch, "xpu") and torch.xpu.is_available():
             fp["xpu_name"] = torch.xpu.get_device_name(torch.xpu.current_device())
     except Exception:  # noqa: BLE001

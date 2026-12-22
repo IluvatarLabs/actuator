@@ -108,12 +108,17 @@ class MultiplicativeDualController:
 
     def update(self, metric: float, *, step: int | None = None) -> AdaptiveStep:
         current_step = self.steps if step is None else int(step)
-        prev, val = self.value, float(metric)
+        prev = self.value
+        val = float(metric)
         if not math.isfinite(val):
             self.holds += 1
             return AdaptiveStep(
-                current_step, val, float("nan") if self.ema is None else self.ema,
-                prev, prev, "skip_non_finite",
+                current_step,
+                val,
+                float("nan") if self.ema is None else self.ema,
+                prev,
+                prev,
+                "skip_non_finite",
             )
 
         self.steps += 1
@@ -121,7 +126,8 @@ class MultiplicativeDualController:
         smoothed = val if (self.ema is None or a >= 1.0) else (1.0 - a) * self.ema + a * val
         self.ema = smoothed
 
-        upper, lower = self.config.upper_bound, self.config.lower_bound
+        upper = self.config.upper_bound
+        lower = self.config.lower_bound
         need_inc = smoothed > upper if self.direct_acting else smoothed < lower
         need_dec = smoothed < lower if self.direct_acting else smoothed > upper
 
@@ -149,8 +155,12 @@ class MultiplicativeDualController:
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "value": self.value, "ema": self.ema, "steps": self.steps,
-            "increases": self.increases, "decreases": self.decreases, "holds": self.holds,
+            "value": self.value,
+            "ema": self.ema,
+            "steps": self.steps,
+            "increases": self.increases,
+            "decreases": self.decreases,
+            "holds": self.holds,
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:

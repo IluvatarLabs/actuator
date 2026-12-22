@@ -1,20 +1,7 @@
 """Clean-room Hugging Face-compatible DeepSeek-V4.1 (``DeepseekV41ForCausalLM``).
 
-Pure-PyTorch implementation derived from DeepSeek's MIT-licensed reference architecture
-(``deepseek-ai/DeepSeek-V4.1-Flash-1214``):
-
-- Multi-Head Latent Attention (MLA) with low-rank Q (``wq_a``/``q_norm``/``wq_b``),
-  grouped low-rank output projection (``wo_a``/``wo_b``), learnable ``attn_sink``,
-  sliding-window + compressed KV (``Compressor``), and DeepSeek Sparse Attention
-  indexer (``Indexer``).
-- Manifold-Constrained Hyper-Connections (mHC, ``hc_mult=4``) with differentiable
-  Sinkhorn-Knopp doubly stochastic residual mixing.
-- 384-expert SwiGLU MoE with ``sqrtsoftplus`` routing + shared expert + packed-GGUF
-  3D expert parameter support (Regime C active-expert-only grouped GEMM).
-- Engram n-gram hash table layers (``engram_layer_ids=[1, 14]``) compatible with
-  both GGUF shared ``per_layer_token_embd`` and SSD-mmapped frozen tables.
-- Supports zero-inflation ``with torch.device("meta"):`` instantiation, gradient
-  checkpointing, PEFT LoRA, and KV-cache ``generate()``.
+Pure-PyTorch implementation of MLA (with Compressor + DSA Indexer), mHC Sinkhorn
+residual mixing, 384-expert SwiGLU MoE (dense + packed-GGUF), and Engram layers.
 """
 
 from __future__ import annotations
@@ -30,9 +17,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 from transformers.modeling_utils import PreTrainedModel
 
 from actuator.adapters.trl.fastpath.gguf_kernels import gguf_grouped_mm, gguf_linear
-from actuator.adapters.trl.models.deepseek_v41.configuration_deepseek_v41 import (
-    DeepseekV41Config,
-)
+from actuator.adapters.trl.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41Config
 from actuator.compress._gguf_contracts import is_packed_expert_param
 
 __all__ = [
@@ -82,7 +67,9 @@ def _precompute_freqs_cis(
             beta_slow = float(rope_scaling.get("beta_slow", 1.0))
 
             def _corr_dim(rotations: float) -> float:
-                return dim * math.log(orig_len / (rotations * 2.0 * math.pi)) / (2.0 * math.log(base))
+                return (
+                    dim * math.log(orig_len / (rotations * 2.0 * math.pi)) / (2.0 * math.log(base))
+                )
 
             low = max(math.floor(_corr_dim(beta_fast)), 0)
             high = min(math.ceil(_corr_dim(beta_slow)), dim - 1)
@@ -98,10 +85,7 @@ def _precompute_freqs_cis(
 
 
 def _apply_rotary_emb(
-    x: torch.Tensor,
-    freqs_cis: torch.Tensor,
-    *,
-    inverse: bool = False,
+    x: torch.Tensor, freqs_cis: torch.Tensor, *, inverse: bool = False
 ) -> torch.Tensor:
     """Out-of-place differentiable complex-pair rotary embedding for ``[B, S, D]`` or ``[B, S, H, D]``."""
     orig_dtype = x.dtype
@@ -139,9 +123,13 @@ def _hc_split_sinkhorn(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Differentiable Sinkhorn-Knopp hyper-connection split matching DeepSeek-V4.1."""
-    s0, s1, s2 = hc_scale[0], hc_scale[1], hc_scale[2]
+    s0 = hc_scale[0]
+    s1 = hc_scale[1]
+    s2 = hc_scale[2]
     pre = torch.sigmoid(mixes[..., :hc_mult] * s0 + hc_base[:hc_mult]) + eps
-    post = 2.0 * torch.sigmoid(mixes[..., hc_mult : 2 * hc_mult] * s1 + hc_base[hc_mult : 2 * hc_mult])
+    post = 2.0 * torch.sigmoid(
+        mixes[..., hc_mult : 2 * hc_mult] * s1 + hc_base[hc_mult : 2 * hc_mult]
+    )
     comb_raw = mixes[..., 2 * hc_mult :] * s2 + hc_base[2 * hc_mult :]
     comb = comb_raw.unflatten(-1, (hc_mult, hc_mult))
     comb = comb.softmax(dim=-1) + eps
@@ -159,20 +147,13 @@ def _sparse_attn_torch(
     topk_idxs: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Pure-PyTorch differentiable sparse MLA attention with learnable ``attn_sink`` bias.
-
-    - ``q``: ``(B, M, H, D)``
-    - ``kv``: ``(B, N, D)``
-    - ``attn_sink``: ``(H,)``
-    - ``topk_idxs``: ``(B, M, K)`` int32/int64 indices into ``kv`` (``-1`` = masked)
-    """
+    """Pure-PyTorch differentiable sparse MLA attention with learnable ``attn_sink`` bias."""
     bsz, seqlen, n_heads, head_dim = q.shape
     topk = topk_idxs.size(-1)
     if topk == 0:
         return torch.zeros_like(q)
-
-    valid = topk_idxs >= 0  # (B, M, K)
-    safe_idx = topk_idxs.clamp(min=0).long()  # (B, M, K)
+    valid = topk_idxs >= 0
+    safe_idx = topk_idxs.clamp(min=0).long()
     flat_idx = safe_idx.reshape(bsz, seqlen * topk)
     kv_f = kv.float()
     gathered = torch.gather(
@@ -180,15 +161,14 @@ def _sparse_attn_torch(
         1,
         flat_idx.unsqueeze(-1).expand(bsz, seqlen * topk, head_dim),
     ).view(bsz, seqlen, topk, head_dim)
-
     scores = torch.einsum("bmhd,bmkd->bmhk", q.float(), gathered) * float(softmax_scale)
     scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
-
-    # Numerically stable softmax with virtual sink logit (value vector = 0)
     sink = attn_sink.float().view(1, 1, n_heads, 1)
     row_max = scores.amax(dim=-1, keepdim=True)
     max_all = torch.maximum(row_max.clamp_min(-1e30), sink)
-    exp_scores = torch.where(valid.unsqueeze(2), torch.exp(scores - max_all), torch.zeros_like(scores))
+    exp_scores = torch.where(
+        valid.unsqueeze(2), torch.exp(scores - max_all), torch.zeros_like(scores)
+    )
     denom = exp_scores.sum(dim=-1, keepdim=True) + torch.exp(sink - max_all)
     probs = exp_scores / denom.clamp_min(1e-30)
     out = torch.einsum("bmhk,bmkd->bmhd", probs, gathered)
@@ -221,7 +201,7 @@ class DeepseekV41Compressor(nn.Module):
         cutoff = n_groups * ratio
         x_cut = x[:, :cutoff, :]
         kv = self.wkv(x_cut).float().view(bsz, n_groups, ratio, self.head_dim)
-        gate = self.wgate(x_cut).float().view(bsz, n_groups, ratio, self.head_dim)  # type: ignore[misc]
+        gate = self.wgate(x_cut).float().view(bsz, n_groups, ratio, self.head_dim)
         pooled = (kv * gate.softmax(dim=2)).sum(dim=2)
         return self.norm(pooled.to(x.dtype))
 
@@ -321,9 +301,7 @@ class DeepseekV41Attention(nn.Module):
         self.o_groups = config.o_groups
         self.window_size = config.sliding_window
         self.compress_ratio = (
-            int(config.compress_ratios[layer_id])
-            if layer_id < len(config.compress_ratios)
-            else 0
+            int(config.compress_ratios[layer_id]) if layer_id < len(config.compress_ratios) else 0
         )
         self.rope_theta = config.compress_rope_theta if self.compress_ratio else config.rope_theta
         self.rope_scaling = config.rope_scaling if self.compress_ratio else None
@@ -346,25 +324,17 @@ class DeepseekV41Attention(nn.Module):
         self.indexer = DeepseekV41Indexer(config, layer_id) if self.is_index_source else None
 
     def _project_wo_a(self, o: torch.Tensor) -> torch.Tensor:
-        """Apply grouped low-rank output projection ``wo_a`` supporting dense, packed-GGUF, and LoRA.
-
-        For packed GGUF and PEFT LoRA wrappers, decodes and multiplies strictly each group's
-        ``o_lora_rank`` row slice (1x total decode instead of ``o_groups``x redundant full decode).
-        """
+        """Apply grouped low-rank output projection ``wo_a`` (dense, packed-GGUF, and LoRA)."""
         bsz, seqlen, _, _ = o.shape
         o_grouped = o.reshape(bsz, seqlen, self.o_groups, -1)
         r = self.o_lora_rank
         mod = self.wo_a
-
-        # Plain dense nn.Linear
         if isinstance(mod, nn.Linear) and mod.weight.is_floating_point():
             w = mod.weight.to(o_grouped.dtype).view(self.o_groups, r, -1)
             out = torch.einsum("bsgd,grd->bsgr", o_grouped, w)
             if mod.bias is not None:
                 out = out + mod.bias.to(out.dtype).view(1, 1, self.o_groups, r)
             return out.reshape(bsz, seqlen, -1)
-
-        # Standalone packed ActuatorGGUFLinear OR PEFT LoraLayer wrapping nn.Linear / ActuatorGGUFLinear
         base = mod.get_base_layer() if hasattr(mod, "get_base_layer") else mod
         is_peft_lora = (
             base is not mod
@@ -374,7 +344,6 @@ class DeepseekV41Attention(nn.Module):
         )
         base_is_gguf = bool(getattr(base, "is_gguf_linear", False))
         base_is_dense = isinstance(base, nn.Linear) and base.weight.is_floating_point()
-
         if base_is_gguf or base_is_dense:
             if base_is_dense:
                 w = base.weight.to(o_grouped.dtype).view(self.o_groups, r, -1)
@@ -405,8 +374,11 @@ class DeepseekV41Attention(nn.Module):
                             weight_scale=w_scale,
                         )
                     )
-
-            if is_peft_lora and not getattr(mod, "disable_adapters", False) and not getattr(mod, "merged", False):
+            if (
+                is_peft_lora
+                and not getattr(mod, "disable_adapters", False)
+                and not getattr(mod, "merged", False)
+            ):
                 for active_adapter in mod.active_adapters:
                     if active_adapter not in mod.lora_A:
                         continue
@@ -421,17 +393,18 @@ class DeepseekV41Attention(nn.Module):
                             device=lora_a.weight.device, dtype=lora_a.weight.dtype
                         )
                         h_g = lora_a(dropout(x_g))
-                        delta_g = F.linear(
-                            h_g,
-                            b_w[g * r : (g + 1) * r],
-                            b_b[g * r : (g + 1) * r] if b_b is not None else None,
-                        ) * scaling
+                        delta_g = (
+                            F.linear(
+                                h_g,
+                                b_w[g * r : (g + 1) * r],
+                                b_b[g * r : (g + 1) * r] if b_b is not None else None,
+                            )
+                            * scaling
+                        )
                         chunks[g] = chunks[g] + delta_g.to(
                             device=chunks[g].device, dtype=chunks[g].dtype
                         )
             return torch.cat(chunks, dim=-1)
-
-        # Generic fallback for custom modules
         chunks = []
         for g in range(self.o_groups):
             out_g = mod(o_grouped[:, :, g, :])
@@ -619,7 +592,9 @@ class DeepseekV41Experts(nn.Module):
             )
         else:
             out_dim = weight.shape[2] if self.is_transposed else weight.shape[1]
-            out = torch.empty((x_sorted.shape[0], out_dim), dtype=x_sorted.dtype, device=x_sorted.device)
+            out = torch.empty(
+                (x_sorted.shape[0], out_dim), dtype=x_sorted.dtype, device=x_sorted.device
+            )
             w_cast = weight.to(x_sorted.dtype)
             pos = 0
             for e_idx, cnt in enumerate(counts_list):
@@ -824,7 +799,12 @@ class DeepseekV41DecoderLayer(nn.Module):
         rsqrt = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + self.norm_eps)
         mixes = F.linear(flat, hc_fn.float()) * rsqrt
         return _hc_split_sinkhorn(
-            mixes, hc_scale.float(), hc_base.float(), self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps
+            mixes,
+            hc_scale.float(),
+            hc_base.float(),
+            self.hc_mult,
+            self.hc_sinkhorn_iters,
+            self.hc_eps,
         )
 
     @staticmethod
@@ -931,7 +911,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         return self.embed_tokens
 
     def set_input_embeddings(self, value: nn.Module) -> None:
-        self.embed_tokens = value  # type: ignore[assignment]
+        self.embed_tokens = value
 
     def _compute_engram_hashes(self, input_ids: torch.Tensor) -> torch.Tensor | None:
         """Compute per-layer n-gram hash IDs from GGUF engram KV metadata when available."""
@@ -988,7 +968,9 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         for g in range(1, n_gram):
             rolling = np.bitwise_xor(rolling, products[..., g])
             hashes_u64.append(np.remainder(rolling[..., None], primes_u64[None, None, :, g - 1, :]))
-        out_i64 = np.concatenate(hashes_u64, axis=-1).astype(np.int64) + offsets_i64[None, None, :, :]
+        out_i64 = (
+            np.concatenate(hashes_u64, axis=-1).astype(np.int64) + offsets_i64[None, None, :, :]
+        )
         return torch.from_numpy(np.ascontiguousarray(out_i64, dtype=np.int64)).to(
             device=input_ids.device
         )
@@ -1043,7 +1025,13 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 else None
             )
             is_stream_managed = bool(getattr(layer, "_actuator_stream_managed", False))
-            if self.gradient_checkpointing and self.training and not use_cache and not is_stream_managed:
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and not use_cache
+                and not is_stream_managed
+            ):
+
                 def _run_layer(
                     hs: torch.Tensor,
                     pm: torch.Tensor,
@@ -1096,13 +1084,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             if next_cache is not None and new_layer_cache is not None:
                 next_cache.append(new_layer_cache)
             if all_hidden_states is not None:
-                all_hidden_states = (*all_hidden_states, DeepseekV41DecoderLayer.hc_pre(h_stream, pre_mix))
+                all_hidden_states = (
+                    *all_hidden_states,
+                    DeepseekV41DecoderLayer.hc_pre(h_stream, pre_mix),
+                )
 
         final_h = DeepseekV41DecoderLayer.hc_pre(h_stream, pre_mix)
         final_h = self.norm(final_h)
         return BaseModelOutputWithPast(
             last_hidden_state=final_h,
-            past_key_values=next_cache,  # type: ignore[arg-type]
+            past_key_values=next_cache,
             hidden_states=all_hidden_states,
         )
 
@@ -1122,13 +1113,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         return self.model.embed_tokens
 
     def set_input_embeddings(self, value: nn.Module) -> None:
-        self.model.embed_tokens = value  # type: ignore[assignment]
+        self.model.embed_tokens = value
 
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
 
     def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
-        self.lm_head = new_embeddings  # type: ignore[assignment]
+        self.lm_head = new_embeddings
 
     def forward(
         self,
@@ -1184,7 +1175,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
                     use_labels = labels[..., 1:].contiguous()
                 if num_items_in_batch is not None:
                     div = (
-                        num_items_in_batch.to(device=use_logits.device, dtype=torch.float32).clamp_min(1.0)
+                        num_items_in_batch.to(
+                            device=use_logits.device, dtype=torch.float32
+                        ).clamp_min(1.0)
                         if isinstance(num_items_in_batch, torch.Tensor)
                         else float(max(num_items_in_batch, 1))
                     )

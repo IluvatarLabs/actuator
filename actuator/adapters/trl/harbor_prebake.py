@@ -120,6 +120,7 @@ def bake_hosts(harness: str) -> tuple[str, ...]:
         return found
     return tuple(dict.fromkeys((*_DISTRO_HOSTS, *_GITHUB_HOSTS, *_NODE_HOSTS, *_PYTHON_HOSTS)))
 
+
 _CLASS_CACHE: dict[str, type] = {}
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -291,7 +292,10 @@ def _make_bake_class(harness: str, version: str, attr: str) -> type:
 
 
 def __getattr__(name: str) -> type:
-    for prefix, factory in ((_ROLLOUT_PREFIX, _make_rollout_class), (_BAKE_PREFIX, _make_bake_class)):
+    for prefix, factory in (
+        (_ROLLOUT_PREFIX, _make_rollout_class),
+        (_BAKE_PREFIX, _make_bake_class),
+    ):
         if not name.startswith(prefix):
             continue
         harness, sep, version = name[len(prefix) :].rpartition("__")
@@ -321,9 +325,7 @@ def _docker() -> str:
 
 
 def _run(args: Sequence[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(args), capture_output=True, text=True, timeout=timeout, check=False
-    )
+    return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _image_id(ref: str) -> str | None:
@@ -442,7 +444,11 @@ def _task_image(task_dir: Path) -> _TaskImage:
 
 
 def _image_key(
-    task_image: _TaskImage, harness: str, version: str, agent_ref: str, container_env: Mapping[str, str]
+    task_image: _TaskImage,
+    harness: str,
+    version: str,
+    agent_ref: str,
+    container_env: Mapping[str, str],
 ) -> str:
     payload = {
         "schema": _KEY_SCHEMA,
@@ -552,7 +558,9 @@ def _bake(
     work = stage_trials_dir(bake_id)
     try:
         task_dir = _write_bake_task(work / "task", task_image, hosts)
-        overlay = work / "actuator-hardening-bake.json"  # cli.launch finds a killed bake by this name
+        overlay = (
+            work / "actuator-hardening-bake.json"
+        )  # cli.launch finds a killed bake by this name
         mem_spec = f"{_BAKE_MEMORY_MB}m"
         write_secure_json(
             overlay,
@@ -617,9 +625,14 @@ def _bake(
             )
         listed = _run(
             [
-                docker, "ps", "--all", "--quiet",
-                "--filter", f"label=actuator.run_id={bake_id}",
-                "--filter", "label=com.docker.compose.service=main",
+                docker,
+                "ps",
+                "--all",
+                "--quiet",
+                "--filter",
+                f"label=actuator.run_id={bake_id}",
+                "--filter",
+                "label=com.docker.compose.service=main",
             ],
             timeout=30,
         )
@@ -736,8 +749,17 @@ def _verify_image(tag: str, harness: str, version: str, task_image: _TaskImage) 
     if not command:
         return
     args = [
-        _docker(), "run", "--rm", "--network", "none", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges:true", "--entrypoint", "bash",
+        _docker(),
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--entrypoint",
+        "bash",
     ]
     if task_image.agent_user:
         args.extend(["--user", task_image.agent_user])

@@ -1,9 +1,8 @@
 """Native Apple Silicon MLX online harness-adapter GRPO trainer and helpers.
 
 Pure-Python configuration, Apple Silicon Docker VM memory accounting, success-gated
-efficiency reward shaping, and segment-aware advantage broadcasting live at module
-scope with zero top-level ``mlx``, ``mlx_lm``, or ``torch`` imports so validation and
-tests run on any platform. All MLX operations load ``mlx`` and ``mlx_lm`` lazily.
+efficiency reward shaping, and segment-aware advantage broadcasting live at module scope
+with zero top-level ``mlx``, ``mlx_lm``, or ``torch`` imports.
 """
 
 from __future__ import annotations
@@ -18,11 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from actuator.harness.contracts import (
-    RolloutResult,
-    reasoning_control,
-    reasoning_setting,
-)
+from actuator.harness.contracts import RolloutResult, reasoning_control, reasoning_setting
+from actuator.io.atomic import atomic_write_json
 
 __all__ = [
     "BaseReferenceContext",
@@ -49,9 +45,19 @@ _COLIMA_MEMORY_RE = re.compile(
 )
 
 
-# ---------------------------------------------------------------------------
-# 1. Pure-Python Configuration & Episode Contracts
-# ---------------------------------------------------------------------------
+def _check_int_ge(name: str, val: Any, low: int) -> None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < low:
+        raise ValueError(f"{name} must be an integer >= {low}, got {val!r}")
+
+
+def _check_finite(name: str, val: Any, *, allow_zero: bool = False) -> None:
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or (val < 0.0 if allow_zero else val <= 0.0)
+    ):
+        raise ValueError(f"{name} must be finite and {'>=' if allow_zero else '>'} 0, got {val!r}")
 
 
 @dataclass(frozen=True)
@@ -79,73 +85,59 @@ class MLXHarnessRLConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("model must be a non-empty model identifier or local directory path")
-        if isinstance(self.lora_rank, bool) or self.lora_rank < 1:
-            raise ValueError(f"lora_rank must be an integer >= 1, got {self.lora_rank!r}")
-        if not math.isfinite(self.lora_alpha) or self.lora_alpha <= 0.0:
-            raise ValueError(f"lora_alpha must be finite and > 0, got {self.lora_alpha!r}")
-        if isinstance(self.lora_layers, bool) or self.lora_layers < 1:
-            raise ValueError(f"lora_layers must be an integer >= 1, got {self.lora_layers!r}")
-        if not math.isfinite(self.learning_rate) or self.learning_rate <= 0.0:
-            raise ValueError(f"learning_rate must be finite and > 0, got {self.learning_rate!r}")
-        if isinstance(self.group_size, bool) or self.group_size < 1:
-            raise ValueError(f"group_size must be an integer >= 1, got {self.group_size!r}")
-        if not math.isfinite(self.kl_beta) or self.kl_beta < 0.0:
-            raise ValueError(f"kl_beta must be finite and >= 0, got {self.kl_beta!r}")
-        if not math.isfinite(self.clip_eps) or self.clip_eps <= 0.0:
-            raise ValueError(f"clip_eps must be finite and > 0, got {self.clip_eps!r}")
-        if isinstance(self.logprob_chunk_size, bool) or self.logprob_chunk_size < 1:
-            raise ValueError(
-                f"logprob_chunk_size must be an integer >= 1, got {self.logprob_chunk_size!r}"
-            )
+        for name, val, low in (
+            ("lora_rank", self.lora_rank, 1),
+            ("lora_layers", self.lora_layers, 1),
+            ("group_size", self.group_size, 1),
+            ("logprob_chunk_size", self.logprob_chunk_size, 1),
+            ("efficiency_budget_calls", self.efficiency_budget_calls, 1),
+            ("max_seq_len", self.max_seq_len, 2),
+        ):
+            _check_int_ge(name, val, low)
+        for name, val, az in (
+            ("lora_alpha", self.lora_alpha, False),
+            ("learning_rate", self.learning_rate, False),
+            ("kl_beta", self.kl_beta, True),
+            ("clip_eps", self.clip_eps, False),
+            ("efficiency_weight", self.efficiency_weight, True),
+            ("max_grad_norm", self.max_grad_norm, False),
+        ):
+            _check_finite(name, val, allow_zero=az)
         if self.token_weight_mode not in _VALID_TOKEN_WEIGHT_MODES:
             raise ValueError(
-                f"token_weight_mode must be one of {_VALID_TOKEN_WEIGHT_MODES}, "
-                f"got {self.token_weight_mode!r}"
+                (
+                    f"token_weight_mode must be one of {_VALID_TOKEN_WEIGHT_MODES}, got "
+                    f"{self.token_weight_mode!r}"
+                )
             )
-        if not math.isfinite(self.efficiency_weight) or self.efficiency_weight < 0.0:
-            raise ValueError(
-                f"efficiency_weight must be finite and >= 0, got {self.efficiency_weight!r}"
-            )
-        if isinstance(self.efficiency_budget_calls, bool) or self.efficiency_budget_calls < 1:
-            raise ValueError(
-                "efficiency_budget_calls must be an integer >= 1, "
-                f"got {self.efficiency_budget_calls!r}"
-            )
-        if isinstance(self.max_seq_len, bool) or self.max_seq_len < 2:
-            raise ValueError(f"max_seq_len must be an integer >= 2, got {self.max_seq_len!r}")
-        if not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0.0:
-            raise ValueError(f"max_grad_norm must be finite and > 0, got {self.max_grad_norm!r}")
-        normalized_effort = reasoning_control(self.reasoning_effort)
-        object.__setattr__(self, "reasoning_effort", normalized_effort)
+        object.__setattr__(self, "reasoning_effort", reasoning_control(self.reasoning_effort))
         if self.quantization is not None:
             if not isinstance(self.quantization, str):
                 raise ValueError(
-                    f"quantization must be None or one of {_VALID_QUANTIZATIONS}, "
-                    f"got {self.quantization!r}"
+                    (
+                        f"quantization must be None or one of {_VALID_QUANTIZATIONS}, got "
+                        f"{self.quantization!r}"
+                    )
                 )
-            q_norm = self.quantization.strip().lower()
-            if q_norm in ("", "none"):
+            qn = self.quantization.strip().lower()
+            if qn in ("", "none"):
                 object.__setattr__(self, "quantization", None)
-            elif q_norm in _VALID_QUANTIZATIONS:
-                object.__setattr__(self, "quantization", q_norm)
+            elif qn in _VALID_QUANTIZATIONS:
+                object.__setattr__(self, "quantization", qn)
             else:
                 raise ValueError(
-                    f"Unsupported MLX quantization {self.quantization!r}; expected None or one "
-                    f"of {_VALID_QUANTIZATIONS}."
+                    (
+                        f"Unsupported MLX quantization {self.quantization!r}; expected None "
+                        f"or {_VALID_QUANTIZATIONS}."
+                    )
                 )
 
     @property
     def lora_scale(self) -> float:
-        """MLX LoRA scaling factor ``lora_alpha / lora_rank``."""
         return float(self.lora_alpha) / float(self.lora_rank)
 
     def lora_parameters(self) -> dict[str, Any]:
-        """Exact ``mlx_lm.tuner.utils.linear_to_lora_layers`` config mapping."""
-        return {
-            "rank": int(self.lora_rank),
-            "scale": self.lora_scale,
-            "dropout": 0.0,
-        }
+        return {"rank": int(self.lora_rank), "scale": self.lora_scale, "dropout": 0.0}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,61 +216,34 @@ class MLXStepMetrics:
 
 
 # ---------------------------------------------------------------------------
-# 2. Apple Silicon Docker VM Memory Accounting (Read-Only)
+# Apple Silicon Docker VM Memory Accounting (Read-Only)
 # ---------------------------------------------------------------------------
 
 
 def _positive_finite_float(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        f = float(value)
-        return f if math.isfinite(f) and f > 0.0 else None
-    if isinstance(value, str):
-        try:
-            f = float(value.strip())
-        except ValueError:
-            return None
-        return f if math.isfinite(f) and f > 0.0 else None
+    try:
+        f = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
+def _extract_mib_or_gib(data: Mapping[str, Any]) -> float | None:
+    for k in ("MemoryMiB", "memoryMiB", "memory_mib", "memory_mb"):
+        v = _positive_finite_float(data.get(k))
+        if v is not None:
+            return v / 1024.0
+    for k in ("MemoryGiB", "memoryGiB", "memory_gib"):
+        v = _positive_finite_float(data.get(k))
+        if v is not None:
+            return v
     return None
 
 
-def _extract_mib_or_gib_from_json(data: Mapping[str, Any]) -> float | None:
-    for mib_key in ("MemoryMiB", "memoryMiB", "memory_mib", "memory_mb"):
-        val = _positive_finite_float(data.get(mib_key))
-        if val is not None:
-            return val / 1024.0
-    for gib_key in ("MemoryGiB", "memoryGiB", "memory_gib"):
-        val = _positive_finite_float(data.get(gib_key))
-        if val is not None:
-            return val
-    return None
-
-
-def _read_docker_desktop_ram_gib(home: Path) -> float | None:
-    base = home / "Library" / "Group Containers" / "group.com.docker"
-    for filename in ("settings-store.json", "settings.json"):
-        path = base / filename
-        if not path.is_file():
-            continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(raw, Mapping):
-            gib = _extract_mib_or_gib_from_json(raw)
-            if gib is not None:
-                return gib
-    return None
-
-
-def _read_orbstack_ram_gib(home: Path) -> float | None:
-    candidates = (
-        home / "Library" / "Group Containers" / "HUAQ24HBR6.dev.orbstack" / "config.json",
-        home / ".orbstack" / "config" / "docker.json",
-        home / ".orbstack" / "config" / "config.json",
-    )
-    for path in candidates:
+def _read_json_vm_ram(paths: Sequence[Path], *, check_machine: bool = False) -> float | None:
+    for path in paths:
         if not path.is_file():
             continue
         try:
@@ -287,23 +252,20 @@ def _read_orbstack_ram_gib(home: Path) -> float | None:
             continue
         if not isinstance(raw, Mapping):
             continue
-        gib = _extract_mib_or_gib_from_json(raw)
+        gib = _extract_mib_or_gib(raw)
         if gib is not None:
             return gib
-        machine = raw.get("machine")
-        if isinstance(machine, Mapping):
-            gib = _extract_mib_or_gib_from_json(machine)
-            if gib is not None:
-                return gib
+        if check_machine:
+            mach = raw.get("machine")
+            if isinstance(mach, Mapping):
+                gib = _extract_mib_or_gib(mach)
+                if gib is not None:
+                    return gib
     return None
 
 
 def _read_colima_ram_gib(home: Path) -> float | None:
-    candidates = (
-        home / ".colima" / "default" / "colima.yaml",
-        home / ".config" / "colima" / "default" / "colima.yaml",
-    )
-    for path in candidates:
+    for path in (home / ".colima/default/colima.yaml", home / ".config/colima/default/colima.yaml"):
         if not path.is_file():
             continue
         try:
@@ -311,58 +273,53 @@ def _read_colima_ram_gib(home: Path) -> float | None:
         except OSError:
             continue
         for line in text.splitlines():
-            if line.startswith((" ", "\t")):
-                continue
-            match = _COLIMA_MEMORY_RE.match(line)
-            if not match:
-                continue
-            amount = _positive_finite_float(match.group(1))
-            if amount is None:
-                continue
-            unit = (match.group(2) or "gib").lower()
-            if unit in ("mib", "mb", "m"):
-                return amount / 1024.0
-            return amount
+            if not line.startswith((" ", "\t")):
+                m = _COLIMA_MEMORY_RE.match(line)
+                if m:
+                    amt = _positive_finite_float(m.group(1))
+                    if amt is not None:
+                        return (
+                            amt / 1024.0
+                            if (m.group(2) or "gib").lower() in ("mib", "mb", "m")
+                            else amt
+                        )
     return None
 
 
-def _docker_desktop_socket_active(home: Path) -> bool:
-    sockets = (
-        home / ".docker" / "run" / "docker.sock",
-        home / "Library" / "Containers" / "com.docker.docker" / "Data" / "docker-cli.sock",
-    )
-    return any(sock.exists() for sock in sockets)
-
-
-def _orbstack_socket_active(home: Path) -> bool:
-    return (home / ".orbstack" / "run" / "docker.sock").exists()
-
-
-def _colima_socket_active(home: Path) -> bool:
-    sockets = (
-        home / ".colima" / "default" / "docker.sock",
-        home / ".config" / "colima" / "default" / "docker.sock",
-    )
-    return any(sock.exists() for sock in sockets)
-
-
-def detect_docker_vm_ram_gib(
-    *,
-    home: Path | None = None,
-    only_running: bool = False,
-) -> float:
-    """Inspect Docker Desktop, OrbStack, or Colima VM memory allocation in GiB (read-only).
-
-    Never starts a container VM or daemon. Prefers a runtime whose local Unix socket is
-    active; when ``only_running=False`` (default), falls back to reading configured VM
-    memory limits from Docker Desktop (``settings-store.json`` / ``settings.json``),
-    OrbStack, or Colima config files under ``home``. Returns ``0.0`` when none is present.
-    """
+def detect_docker_vm_ram_gib(*, home: Path | None = None, only_running: bool = False) -> float:
+    """Inspect Docker Desktop, OrbStack, or Colima VM memory allocation in GiB (read-only)."""
     root = Path(home).expanduser() if home is not None else Path.home()
     probes = (
-        (_docker_desktop_socket_active, _read_docker_desktop_ram_gib),
-        (_orbstack_socket_active, _read_orbstack_ram_gib),
-        (_colima_socket_active, _read_colima_ram_gib),
+        (
+            lambda r: (
+                (r / ".docker/run/docker.sock").exists()
+                or (r / "Library/Containers/com.docker.docker/Data/docker-cli.sock").exists()
+            ),
+            lambda r: _read_json_vm_ram(
+                (
+                    r / "Library/Group Containers/group.com.docker/settings-store.json",
+                    r / "Library/Group Containers/group.com.docker/settings.json",
+                )
+            ),
+        ),
+        (
+            lambda r: (r / ".orbstack/run/docker.sock").exists(),
+            lambda r: _read_json_vm_ram(
+                (
+                    r / "Library/Group Containers/HUAQ24HBR6.dev.orbstack/config.json",
+                    r / ".orbstack/config/docker.json",
+                    r / ".orbstack/config/config.json",
+                ),
+                check_machine=True,
+            ),
+        ),
+        (
+            lambda r: (
+                (r / ".colima/default/docker.sock").exists()
+                or (r / ".config/colima/default/docker.sock").exists()
+            ),
+            _read_colima_ram_gib,
+        ),
     )
     for is_active, reader in probes:
         if is_active(root):
@@ -371,7 +328,7 @@ def detect_docker_vm_ram_gib(
                 return gib
     if only_running:
         return 0.0
-    for _is_active, reader in probes:
+    for _, reader in probes:
         gib = reader(root)
         if gib is not None:
             return gib
@@ -385,160 +342,115 @@ def mac_room_with_docker(
     home: Path | None = None,
     only_running: bool = False,
 ) -> float:
-    """Available Apple Silicon MLX memory in GiB after subtracting container VM RAM.
-
-    When ``total_ram_gib`` is omitted, queries :func:`actuator.recipes.hardware.mac_room`
-    (Metal's ``recommendedMaxWorkingSetSize`` in bytes), falling back to host memory when
-    unavailable. When ``docker_vm_gib`` is omitted, detects Docker Desktop, OrbStack, or
-    Colima allocation via :func:`detect_docker_vm_ram_gib`. Clamps cleanly at ``>= 0.0``.
-    """
+    """Available Apple Silicon MLX memory in GiB after subtracting container VM RAM."""
     if total_ram_gib is not None:
-        if (
-            isinstance(total_ram_gib, bool)
-            or not math.isfinite(total_ram_gib)
-            or total_ram_gib < 0.0
-        ):
-            raise ValueError(f"total_ram_gib must be finite and >= 0, got {total_ram_gib!r}")
+        _check_finite("total_ram_gib", total_ram_gib, allow_zero=True)
         base_gib = float(total_ram_gib)
     else:
         from actuator.recipes import hardware
 
-        room_bytes = hardware.mac_room()
-        if room_bytes is not None and room_bytes > 0:
-            base_gib = room_bytes / _GIB
-        else:
-            host_bytes = hardware.host_memory()
-            base_gib = (host_bytes / _GIB) if (host_bytes is not None and host_bytes > 0) else 0.0
-
+        room = hardware.mac_room()
+        host = hardware.host_memory() if not (room and room > 0) else None
+        base_gib = (
+            (room / _GIB)
+            if (room and room > 0)
+            else ((host / _GIB) if (host and host > 0) else 0.0)
+        )
     if docker_vm_gib is not None:
-        if (
-            isinstance(docker_vm_gib, bool)
-            or not math.isfinite(docker_vm_gib)
-            or docker_vm_gib < 0.0
-        ):
-            raise ValueError(f"docker_vm_gib must be finite and >= 0, got {docker_vm_gib!r}")
+        _check_finite("docker_vm_gib", docker_vm_gib, allow_zero=True)
         vm_gib = float(docker_vm_gib)
     else:
         vm_gib = detect_docker_vm_ram_gib(home=home, only_running=only_running)
-
     return max(0.0, base_gib - vm_gib)
 
 
 # ---------------------------------------------------------------------------
-# 3. Efficiency-Shaped Group Advantages & Segment-Aware Broadcasting
+# Efficiency-Shaped Group Advantages & Segment-Aware Broadcasting
 # ---------------------------------------------------------------------------
 
 
 def _ep_field(ep: Any, key: str, default: Any = None) -> Any:
-    if isinstance(ep, Mapping):
-        return ep.get(key, default)
-    return getattr(ep, key, default)
+    return ep.get(key, default) if isinstance(ep, Mapping) else getattr(ep, key, default)
 
 
 def _ep_ok(ep: Any) -> bool:
-    ok = bool(_ep_field(ep, "ok", True))
-    infra_error = _ep_field(ep, "infra_error", None)
-    corr = _ep_field(ep, "correctness", 0.0)
     try:
-        corr_f = float(corr)
+        corr_f = float(_ep_field(ep, "correctness", 0.0))
     except (TypeError, ValueError):
         return False
-    return ok and infra_error is None and math.isfinite(corr_f)
+    return (
+        bool(_ep_field(ep, "ok", True))
+        and _ep_field(ep, "infra_error", None) is None
+        and math.isfinite(corr_f)
+    )
 
 
 def _ep_guard_blocked(ep: Any) -> bool:
-    blocks = int(_ep_field(ep, "guard_blocks", 0) or 0)
-    if blocks > 0:
-        return True
-    turns = _ep_field(ep, "turns", ()) or ()
-    return any(bool(_ep_field(t, "guard_blocked", False)) for t in turns)
+    return int(_ep_field(ep, "guard_blocks", 0) or 0) > 0 or any(
+        bool(_ep_field(t, "guard_blocked", False)) for t in (_ep_field(ep, "turns", ()) or ())
+    )
 
 
 def _ep_correctness(ep: Any) -> float:
-    if _ep_guard_blocked(ep):
-        return 0.0
-    return float(_ep_field(ep, "correctness", 0.0))
+    return 0.0 if _ep_guard_blocked(ep) else float(_ep_field(ep, "correctness", 0.0))
 
 
 def _ep_tool_calls(ep: Any) -> int:
     direct = int(_ep_field(ep, "n_tool_calls", 0) or 0)
-    turns = _ep_field(ep, "turns", ()) or ()
-    turn_calls = sum(len(_ep_field(t, "tool_calls", ()) or ()) for t in turns)
+    turn_calls = sum(
+        len(_ep_field(t, "tool_calls", ()) or ()) for t in (_ep_field(ep, "turns", ()) or ())
+    )
     return max(0, direct, turn_calls)
-
-
-def _ep_segment_idx(ep: Any, fallback: int) -> int:
-    raw = _ep_field(ep, "segment_idx", None)
-    if raw is None:
-        raw = _ep_field(ep, "segment_index", None)
-    if raw is None or isinstance(raw, bool):
-        return fallback
-    return int(raw)
 
 
 def _ep_group_id(ep: Any) -> str:
     raw = _ep_field(ep, "group_id", None)
-    if raw is None or not str(raw).strip():
-        return "default"
-    return str(raw)
+    return "default" if (raw is None or not str(raw).strip()) else str(raw)
 
 
-def _ep_episode_key(ep: Any, idx: int) -> tuple[str, Any]:
-    gid = _ep_group_id(ep)
-    raw = _ep_field(ep, "episode_id", None)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return gid, f"__row_{idx}"
-    return gid, raw
+def _terminal_index(episodes: Sequence[Any], indices: Sequence[int]) -> int:
+    def _seg(ep: Any, fb: int) -> int:
+        raw = _ep_field(ep, "segment_idx", None)
+        raw = _ep_field(ep, "segment_index", None) if raw is None else raw
+        return fb if (raw is None or isinstance(raw, bool)) else int(raw)
+
+    best_idx = indices[0]
+    best_key = (_seg(episodes[indices[0]], 0), indices[0])
+    for pos, idx in enumerate(indices[1:], start=1):
+        cand = (_seg(episodes[idx], pos), idx)
+        if cand >= best_key:
+            best_idx = idx
+            best_key = cand
+    return best_idx
 
 
-def _validate_advantage_args(
+def _compute_group_ep_advs(
+    logical_valid: list[tuple[Any, list[int], float, int]],
     *,
     efficiency_weight: float,
-    efficiency_budget_calls: float,
+    efficiency_budget_calls: int,
     token_weight_mode: str,
     spread_eps: float,
-) -> None:
-    if not math.isfinite(efficiency_weight) or efficiency_weight < 0.0:
-        raise ValueError(
-            f"efficiency_weight must be finite and >= 0.0, got {efficiency_weight!r}"
+) -> list[float]:
+    n_valid = len(logical_valid)
+    corrs = [c for _, _, c, _ in logical_valid]
+    if n_valid < 2 or (max(corrs) - min(corrs)) <= spread_eps:
+        return [0.0] * n_valid
+    budget = float(efficiency_budget_calls)
+    shaped = [
+        c
+        + (
+            efficiency_weight * max(0.0, min(1.0, 1.0 - calls / budget))
+            if (efficiency_weight > 0.0 and c >= 1.0)
+            else 0.0
         )
-    if not math.isfinite(efficiency_budget_calls) or efficiency_budget_calls <= 0.0:
-        raise ValueError(
-            f"efficiency_budget_calls must be finite and > 0, got {efficiency_budget_calls!r}"
-        )
-    if token_weight_mode not in _VALID_TOKEN_WEIGHT_MODES:
-        raise ValueError(
-            f"token_weight_mode must be one of {_VALID_TOKEN_WEIGHT_MODES}, "
-            f"got {token_weight_mode!r}"
-        )
-    if not math.isfinite(spread_eps) or spread_eps < 0.0:
-        raise ValueError(f"spread_eps must be finite and >= 0.0, got {spread_eps!r}")
-
-
-def _logical_episode_buckets(
-    episodes: Sequence[MLXRolloutEpisode | RolloutResult | Mapping[str, Any]],
-) -> dict[str, list[tuple[Any, list[int]]]]:
-    """Group episode indices by ``(group_id, episode_id)`` preserving first-seen order."""
-    by_group: dict[str, dict[Any, list[int]]] = {}
-    for idx, ep in enumerate(episodes):
-        gid, ep_key = _ep_episode_key(ep, idx)
-        by_group.setdefault(gid, {}).setdefault(ep_key, []).append(idx)
-    return {gid: list(buckets.items()) for gid, buckets in by_group.items()}
-
-
-def _terminal_index(
-    episodes: Sequence[Any],
-    indices: Sequence[int],
-) -> int:
-    """Choose the terminal segment of a logical episode (highest ``segment_idx``, tie-break last)."""
-    best_idx = indices[0]
-    best_key = (_ep_segment_idx(episodes[best_idx], 0), best_idx)
-    for pos, idx in enumerate(indices[1:], start=1):
-        cand_key = (_ep_segment_idx(episodes[idx], pos), idx)
-        if cand_key >= best_key:
-            best_idx = idx
-            best_key = cand_key
-    return best_idx
+        for _, _, c, calls in logical_valid
+    ]
+    mean_r = sum(shaped) / float(n_valid)
+    if token_weight_mode == "dr_grpo":
+        return [r - mean_r for r in shaped]
+    std_r = math.sqrt(sum((r - mean_r) ** 2 for r in shaped) / float(n_valid))
+    return [0.0] * n_valid if std_r <= 1e-12 else [(r - mean_r) / (std_r + 1e-8) for r in shaped]
 
 
 def broadcast_segment_advantages(
@@ -550,101 +462,75 @@ def broadcast_segment_advantages(
     token_weight_mode: Literal["uniform", "dr_grpo"] = "uniform",
     spread_eps: float = 1e-6,
 ) -> tuple[list[float], list[float]]:
-    """Compute or broadcast episode-level advantages and prompt-equal segment weights.
-
-    Episodes sharing an ``episode_id`` (compaction or subagent forks) inherit the terminal
-    segment's group advantage identically so unequal compaction counts never skew the group
-    baseline. Each valid prompt group's ``segment_weights`` sum to ``1.0``, split equally
-    across valid logical episodes and then equally across each episode's valid segments
-    (``1.0 / (n_valid_episodes * n_valid_segments_in_episode)``).
-    """
-    _validate_advantage_args(
-        efficiency_weight=efficiency_weight,
-        efficiency_budget_calls=float(efficiency_budget_calls),
-        token_weight_mode=token_weight_mode,
-        spread_eps=spread_eps,
-    )
+    """Compute or broadcast episode-level advantages and prompt-equal segment weights."""
+    _check_finite("efficiency_weight", efficiency_weight, allow_zero=True)
+    _check_finite("efficiency_budget_calls", float(efficiency_budget_calls), allow_zero=False)
+    _check_finite("spread_eps", spread_eps, allow_zero=True)
+    if token_weight_mode not in _VALID_TOKEN_WEIGHT_MODES:
+        raise ValueError(
+            (
+                f"token_weight_mode must be one of {_VALID_TOKEN_WEIGHT_MODES}, got "
+                f"{token_weight_mode!r}"
+            )
+        )
     n = len(episodes)
     if n == 0:
         return [], []
-
     advantages = [0.0] * n
-    segment_weights = [0.0] * n
-    grouped = _logical_episode_buckets(episodes)
+    seg_weights = [0.0] * n
+    by_group: dict[str, dict[Any, list[int]]] = {}
+    for idx, ep in enumerate(episodes):
+        gid = _ep_group_id(ep)
+        raw_id = _ep_field(ep, "episode_id", None)
+        ep_key = (
+            f"__row_{idx}"
+            if (raw_id is None or (isinstance(raw_id, str) and not raw_id.strip()))
+            else raw_id
+        )
+        by_group.setdefault(gid, {}).setdefault(ep_key, []).append(idx)
 
-    for buckets in grouped.values():
-        # Evaluate logical episode validity and terminal outcome once per episode_id.
-        logical_valid: list[tuple[Any, list[int], list[int], float, int]] = []
-        for ep_key, indices in buckets:
-            term_idx = _terminal_index(episodes, indices)
-            term_ep = episodes[term_idx]
-            has_infra = any(_ep_field(episodes[i], "infra_error", None) is not None for i in indices)
-            if has_infra or not _ep_ok(term_ep):
+    for buckets in by_group.values():
+        logical_valid: list[tuple[Any, list[int], float, int]] = []
+        for ep_key, indices in buckets.items():
+            term_ep = episodes[_terminal_index(episodes, indices)]
+            if any(
+                _ep_field(episodes[i], "infra_error", None) is not None for i in indices
+            ) or not _ep_ok(term_ep):
                 continue
-            valid_seg_indices = [i for i in indices if _ep_ok(episodes[i])]
-            if not valid_seg_indices:
+            valid_segs = [i for i in indices if _ep_ok(episodes[i])]
+            if not valid_segs:
                 continue
-            any_guard = any(_ep_guard_blocked(episodes[i]) for i in indices)
-            corr = 0.0 if any_guard else _ep_correctness(term_ep)
-            calls = _ep_tool_calls(term_ep)
-            logical_valid.append((ep_key, indices, valid_seg_indices, corr, calls))
-
-        n_valid_ep = len(logical_valid)
-        if n_valid_ep == 0:
+            corr = (
+                0.0
+                if any(_ep_guard_blocked(episodes[i]) for i in indices)
+                else _ep_correctness(term_ep)
+            )
+            logical_valid.append((ep_key, valid_segs, corr, _ep_tool_calls(term_ep)))
+        if not logical_valid:
             continue
-
-        # Assign prompt-equal denominator weights across valid logical episodes & segments.
-        for _ep_key, _indices, valid_seg_indices, _corr, _calls in logical_valid:
-            seg_w = 1.0 / (float(n_valid_ep) * float(len(valid_seg_indices)))
-            for seg_i in valid_seg_indices:
-                segment_weights[seg_i] = seg_w
-
+        for _, valid_segs, _, _ in logical_valid:
+            sw = 1.0 / (float(len(logical_valid)) * float(len(valid_segs)))
+            for si in valid_segs:
+                seg_weights[si] = sw
         if episode_advantages is not None:
-            for ep_key, _indices, valid_seg_indices, _corr, _calls in logical_valid:
+            for ep_key, valid_segs, _, _ in logical_valid:
                 if ep_key not in episode_advantages:
-                    raise KeyError(
-                        f"Unknown episode_id {ep_key!r} in episode_advantages mapping"
-                    )
-                adv_val = float(episode_advantages[ep_key])
-                if not math.isfinite(adv_val):
-                    adv_val = 0.0
-                for seg_i in valid_seg_indices:
-                    advantages[seg_i] = adv_val
+                    raise KeyError(f"Unknown episode_id {ep_key!r} in episode_advantages mapping")
+                val = float(episode_advantages[ep_key])
+                for si in valid_segs:
+                    advantages[si] = val if math.isfinite(val) else 0.0
             continue
-
-        # Zero-correctness-spread gate: disable efficiency shaping and emit 0 advantage
-        # when all valid logical episodes in the group share equal correctness.
-        valid_corrs = [corr for _k, _idx, _vs, corr, _calls in logical_valid]
-        if n_valid_ep < 2 or (max(valid_corrs) - min(valid_corrs)) <= spread_eps:
-            continue
-
-        budget = float(efficiency_budget_calls)
-        shaped_rewards: list[float] = []
-        for _ep_key, _indices, _vs, corr, calls in logical_valid:
-            if efficiency_weight > 0.0 and corr >= 1.0:
-                eff = max(0.0, min(1.0, 1.0 - (calls / budget)))
-                shaped_rewards.append(corr + efficiency_weight * eff)
-            else:
-                shaped_rewards.append(corr)
-
-        mean_r = sum(shaped_rewards) / float(n_valid_ep)
-        if token_weight_mode == "dr_grpo":
-            ep_advs = [r - mean_r for r in shaped_rewards]
-        else:
-            var_r = sum((r - mean_r) ** 2 for r in shaped_rewards) / float(n_valid_ep)
-            std_r = math.sqrt(var_r)
-            if std_r <= 1e-12:
-                ep_advs = [0.0] * n_valid_ep
-            else:
-                ep_advs = [(r - mean_r) / (std_r + 1e-8) for r in shaped_rewards]
-
-        for (_ep_key, _indices, valid_seg_indices, _corr, _calls), adv_val in zip(
-            logical_valid, ep_advs, strict=True
-        ):
-            for seg_i in valid_seg_indices:
-                advantages[seg_i] = adv_val
-
-    return advantages, segment_weights
+        ep_advs = _compute_group_ep_advs(
+            logical_valid,
+            efficiency_weight=efficiency_weight,
+            efficiency_budget_calls=efficiency_budget_calls,
+            token_weight_mode=token_weight_mode,
+            spread_eps=spread_eps,
+        )
+        for (_, valid_segs, _, _), av in zip(logical_valid, ep_advs, strict=True):
+            for si in valid_segs:
+                advantages[si] = av
+    return advantages, seg_weights
 
 
 def compute_group_advantages(
@@ -655,100 +541,67 @@ def compute_group_advantages(
     token_weight_mode: Literal["uniform", "dr_grpo"] = "uniform",
     spread_eps: float = 1e-6,
 ) -> list[float]:
-    """Compute success-gated efficiency-shaped GRPO advantages for a prompt group.
-
-    Shaping formula on valid logical episodes when ``max(c) - min(c) > spread_eps``:
-    ``r = c + efficiency_weight * 1[c >= 1.0] * clip(1 - n_calls / B, 0, 1)``.
-    When valid logical episodes share equal correctness within ``spread_eps``, shaping is
-    disabled and all advantages are ``0.0``. Multi-segment episodes sharing ``episode_id``
-    are grouped at episode granularity and inherit the terminal episode's advantage.
-    """
-    advantages, _weights = broadcast_segment_advantages(
+    return broadcast_segment_advantages(
         episodes,
         efficiency_weight=efficiency_weight,
         efficiency_budget_calls=efficiency_budget_calls,
         token_weight_mode=token_weight_mode,
         spread_eps=spread_eps,
-    )
-    return advantages
+    )[0]
 
 
 # ---------------------------------------------------------------------------
-# 4. Lazy MLX LoRA Setup, Zero-Copy Reference Context & Chunked Logprobs
+# Lazy MLX LoRA Setup, Zero-Copy Reference Context & Chunked Logprobs
 # ---------------------------------------------------------------------------
 
 
 def _assert_no_dora_modules(model: Any) -> None:
     from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
 
-    dora_names = [
-        name
-        for name, mod in model.named_modules()
-        if isinstance(mod, (DoRALinear, DoRAEmbedding))
-    ]
-    if dora_names:
-        sample = ", ".join(dora_names[:4])
+    dora = [n for n, m in model.named_modules() if isinstance(m, (DoRALinear, DoRAEmbedding))]
+    if dora:
         raise ValueError(
-            "Zero-copy adapter-toggle reference scoring forbids DoRA layers "
-            f"(found DoRALinear/DoRAEmbedding at {sample}) because learned magnitude "
-            "vectors scale outputs even when scale=0.0. Use standard LoRA (use_dora=False)."
+            (
+                "Zero-copy adapter-toggle reference scoring forbids DoRA layers (found "
+                f"{', '.join(dora[:4])}). Use standard LoRA (use_dora=False)."
+            )
         )
 
 
 def _quantize_mlx_model(model: Any, quantization: str | None) -> bool:
-    """Quantize linear/embedding layers in place for MLX QLoRA before attaching LoRA adapters.
-
-    Skips quantization if the loaded model already contains ``nn.QuantizedLinear`` layers.
-    Returns ``True`` when quantization was applied, ``False`` otherwise.
-    """
     if quantization is None:
         return False
-    q_norm = str(quantization).strip().lower()
-    if q_norm in ("", "none"):
+    qn = str(quantization).strip().lower()
+    if qn in ("", "none"):
         return False
-    if q_norm in ("affine4", "4bit"):
-        bits = 4
-    elif q_norm == "8bit":
-        bits = 8
-    else:
+    bits = 4 if qn in ("affine4", "4bit") else (8 if qn == "8bit" else None)
+    if bits is None:
         raise ValueError(
-            f"Unsupported MLX quantization {quantization!r}; expected None or one of "
-            f"{_VALID_QUANTIZATIONS}."
+            (
+                f"Unsupported MLX quantization {quantization!r}; expected None or "
+                f"{_VALID_QUANTIZATIONS}."
+            )
         )
-
     import mlx.core as mx
     from mlx import nn
 
-    if any(isinstance(mod, nn.QuantizedLinear) for _name, mod in model.named_modules()):
+    if any(isinstance(m, nn.QuantizedLinear) for _, m in model.named_modules()):
         return False
+    pred = getattr(model, "quant_predicate", None)
 
-    group_size = 64
-    model_predicate = getattr(model, "quant_predicate", None)
-
-    def _predicate(path: str, mod: Any) -> Any:
-        if not hasattr(mod, "to_quantized"):
+    def _cls_pred(path: str, mod: Any) -> Any:
+        w = getattr(mod, "weight", None)
+        sh = getattr(w, "shape", ()) if w is not None else ()
+        if not hasattr(mod, "to_quantized") or not sh or int(sh[-1]) % 64 != 0:
             return False
-        weight = getattr(mod, "weight", None)
-        shape = getattr(weight, "shape", ()) if weight is not None else ()
-        if not shape or int(shape[-1]) % group_size != 0:
-            return False
-        if callable(model_predicate):
-            return model_predicate(path, mod)
-        return True
+        return pred(path, mod) if callable(pred) else True
 
-    nn.quantize(
-        model,
-        group_size=group_size,
-        bits=bits,
-        mode="affine",
-        class_predicate=_predicate,
-    )
+    nn.quantize(model, group_size=64, bits=bits, mode="affine", class_predicate=_cls_pred)
     mx.eval(model.parameters())
     return True
 
 
 def apply_mlx_lora(model: Any, config: MLXHarnessRLConfig) -> tuple[int, dict[str, Any]]:
-    """Freeze base weights and apply standard MLX LoRA (never DoRA) to ``model``."""
     from mlx_lm.tuner.utils import linear_to_lora_layers
 
     layers = getattr(model, "layers", None)
@@ -756,7 +609,6 @@ def apply_mlx_lora(model: Any, config: MLXHarnessRLConfig) -> tuple[int, dict[st
         raise ValueError(f"Model {type(model).__name__} exposes no transformer layers for LoRA")
     num_layers = min(int(config.lora_layers), len(layers))
     lora_params = config.lora_parameters()
-
     model.freeze()
     linear_to_lora_layers(model, num_layers, lora_params, use_dora=False)
     _assert_no_dora_modules(model)
@@ -764,14 +616,7 @@ def apply_mlx_lora(model: Any, config: MLXHarnessRLConfig) -> tuple[int, dict[st
 
 
 class BaseReferenceContext:
-    """Zero-copy base-reference context that disables LoRA scales in place and restores them.
-
-    Explicitly rejects DoRA modules (``DoRALinear`` / ``DoRAEmbedding``) because their
-    learned magnitude parameter ``m`` alters forward outputs even when ``scale == 0.0``.
-    Collects every ``LoRALinear``, ``LoRAEmbedding``, and ``LoRASwitchLinear`` in the model,
-    sets ``scale = 0.0`` (and switches to ``eval()`` if any dropout module has ``p > 0``),
-    and guarantees exact restoration of scales and training mode in ``__exit__``.
-    """
+    """Zero-copy base-reference context disabling LoRA scales in place and restoring them."""
 
     def __init__(self, model: Any) -> None:
         self._model = model
@@ -783,24 +628,20 @@ class BaseReferenceContext:
         from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
 
         _assert_no_dora_modules(self._model)
-        modules = list(self._model.named_modules())
-        lora_mods = [
-            (mod, mod.scale)
-            for _name, mod in modules
-            if isinstance(mod, (LoRALinear, LoRAEmbedding, LoRASwitchLinear))
+        mods = list(self._model.named_modules())
+        self._saved_scales = [
+            (m, m.scale)
+            for _, m in mods
+            if isinstance(m, (LoRALinear, LoRAEmbedding, LoRASwitchLinear))
         ]
-        has_dropout = any(
-            isinstance(mod, nn.Dropout) and float(getattr(mod, "_p_1", 1.0)) < 1.0
-            for _name, mod in modules
+        has_drop = any(
+            isinstance(m, nn.Dropout) and float(getattr(m, "_p_1", 1.0)) < 1.0 for _, m in mods
         )
-        self._saved_scales = lora_mods
-        self._saved_training = (
-            [(mod, bool(mod.training)) for _name, mod in modules] if has_dropout else None
-        )
+        self._saved_training = [(m, bool(m.training)) for _, m in mods] if has_drop else None
         try:
-            for mod, _orig_scale in self._saved_scales:
+            for mod, _ in self._saved_scales:
                 mod.scale = 0.0
-            if has_dropout:
+            if has_drop:
                 self._model.eval()
         except Exception:
             self._restore()
@@ -808,11 +649,11 @@ class BaseReferenceContext:
         return self._model
 
     def _restore(self) -> None:
-        for mod, orig_scale in self._saved_scales:
-            mod.scale = orig_scale
+        for mod, orig in self._saved_scales:
+            mod.scale = orig
         if self._saved_training is not None:
-            for mod, was_training in self._saved_training:
-                mod.train(was_training)
+            for mod, was in self._saved_training:
+                mod.train(was)
         self._saved_scales = []
         self._saved_training = None
 
@@ -827,75 +668,91 @@ class BaseReferenceContext:
 
 
 def _resolve_backbone_and_head(model: Any) -> tuple[Any, Any, bool, float | None]:
-    """Structurally resolve ``(backbone, head_module, use_as_linear, logit_softcap)``.
-
-    Handles both direct text models (``Qwen3``, ``Llama``, ``Gemma2``, ``Mistral``) and
-    nested language-model wrappers (``Qwen3.5``, ``Gemma3``, ``Gemma4``, ``Mistral3``).
-    Raises ``RuntimeError`` rather than falling back to full ``(B, T, V)`` logit projection.
-    """
     lm = getattr(model, "language_model", model)
     backbone = getattr(lm, "model", None)
     if backbone is None or not callable(backbone):
         raise RuntimeError(
-            f"Cannot structurally resolve backbone (.model) on {type(model).__name__} "
-            f"(resolved language_model={type(lm).__name__}); refusing to materialize full "
-            "(B, T, V) logits."
+            (
+                f"Cannot structurally resolve backbone (.model) on {type(model).__name__}; "
+                "refusing full (B, T, V) logits."
+            )
         )
-
     args = getattr(lm, "args", None)
     tied = getattr(args, "tie_word_embeddings", None)
-    if tied is None:
-        tied = getattr(lm, "tie_word_embeddings", None)
-
+    tied = getattr(lm, "tie_word_embeddings", None) if tied is None else tied
     lm_head = getattr(lm, "lm_head", None)
-    embed_tokens = getattr(backbone, "embed_tokens", None)
-
+    embed = getattr(backbone, "embed_tokens", None)
     if tied is True:
-        if embed_tokens is None or not callable(getattr(embed_tokens, "as_linear", None)):
+        if embed is None or not callable(getattr(embed, "as_linear", None)):
             raise RuntimeError(
-                f"{type(lm).__name__} declares tie_word_embeddings=True but backbone "
-                f"{type(backbone).__name__} lacks embed_tokens.as_linear."
+                (
+                    f"{type(lm).__name__} declares tie_word_embeddings=True without "
+                    "embed_tokens.as_linear."
+                )
             )
-        head_mod = embed_tokens
+        head_mod = embed
         use_as_linear = True
     elif lm_head is not None and callable(lm_head):
         head_mod = lm_head
         use_as_linear = False
-    elif embed_tokens is not None and callable(getattr(embed_tokens, "as_linear", None)):
-        head_mod = embed_tokens
+    elif embed is not None and callable(getattr(embed, "as_linear", None)):
+        head_mod = embed
         use_as_linear = True
     else:
         raise RuntimeError(
-            f"Cannot structurally resolve LM head (.lm_head or .model.embed_tokens.as_linear) "
-            f"on {type(lm).__name__}; refusing to materialize full (B, T, V) logits."
+            (
+                f"Cannot structurally resolve LM head on {type(lm).__name__}; refusing full "
+                "(B, T, V) logits."
+            )
         )
-
     softcap = getattr(lm, "final_logit_softcapping", None)
-    if softcap is None:
-        softcap = getattr(args, "final_logit_softcapping", None)
-    cap_val: float | None = None
-    if softcap is not None:
-        cap_f = float(softcap)
-        if math.isfinite(cap_f) and cap_f > 0.0:
-            cap_val = cap_f
-
+    softcap = getattr(args, "final_logit_softcapping", None) if softcap is None else softcap
+    cap_val = (
+        float(softcap)
+        if (softcap is not None and math.isfinite(float(softcap)) and float(softcap) > 0.0)
+        else None
+    )
     return backbone, head_mod, use_as_linear, cap_val
 
 
 def _project_logits(
-    head_mod: Any,
-    h_chunk: Any,
-    *,
-    use_as_linear: bool,
-    softcap: float | None,
+    head_mod: Any, h_chunk: Any, *, use_as_linear: bool, softcap: float | None
 ) -> Any:
     import mlx.core as mx
 
-    logits = head_mod.as_linear(h_chunk) if use_as_linear else head_mod(h_chunk)
-    logits = logits.astype(mx.float32)
-    if softcap is not None:
-        logits = mx.tanh(logits / softcap) * softcap
-    return logits
+    logits = (head_mod.as_linear(h_chunk) if use_as_linear else head_mod(h_chunk)).astype(
+        mx.float32
+    )
+    return mx.tanh(logits / softcap) * softcap if softcap is not None else logits
+
+
+def _validate_logprob_spans(
+    tok_arr: Any, prompt_lens: Any, seq_lens: Any | None
+) -> tuple[int, int, list[int], list[int]]:
+    import mlx.core as mx
+
+    if tok_arr.ndim != 2:
+        raise ValueError(f"tokens must be 2D (B, L), got shape {tuple(tok_arr.shape)}")
+    bs = int(tok_arr.shape[0])
+    total = int(tok_arr.shape[1])
+    if bs < 1 or total < 2:
+        raise ValueError(f"tokens shape must have B >= 1 and L >= 2, got {(bs, total)}")
+    p_list = [
+        int(x) for x in (prompt_lens.tolist() if isinstance(prompt_lens, mx.array) else prompt_lens)
+    ]
+    if len(p_list) != bs:
+        raise ValueError(f"prompt_lens length ({len(p_list)}) must match batch size ({bs})")
+    s_list = (
+        [total] * bs
+        if seq_lens is None
+        else [int(x) for x in (seq_lens.tolist() if isinstance(seq_lens, mx.array) else seq_lens)]
+    )
+    if len(s_list) != bs:
+        raise ValueError(f"seq_lens length ({len(s_list)}) must match batch size ({bs})")
+    for i, (pl, sl) in enumerate(zip(p_list, s_list, strict=True)):
+        if pl < 1 or sl < pl or sl > total:
+            raise ValueError(f"Invalid span for row {i}: prompt_len={pl}, seq_len={sl}, L={total}")
+    return bs, total, p_list, s_list
 
 
 def chunked_sequence_logprobs(
@@ -908,139 +765,62 @@ def chunked_sequence_logprobs(
     use_checkpoint: bool = True,
     temperature: float = 1.0,
 ) -> tuple[Any, Any]:
-    """Compute exact per-token completion log-probabilities in sequence chunks.
-
-    For ``tokens`` of shape ``(B, L)``, inputs are ``tokens[:, :-1]`` predicting targets
-    ``tokens[:, 1:]``. Completion token at original position ``pos`` (``prompt_len <= pos <
-    seq_len``, requiring ``prompt_len >= 1``) is predicted by hidden index ``pos - 1``, so
-    only valid completion indices ``[prompt_len - 1 : seq_len - 1]`` are scored.
-
-    When ``use_checkpoint=True`` (policy gradient pass), each chunk projection + log-softmax
-    is wrapped with ``mx.checkpoint`` and never calls ``mx.eval()`` inside the autograd
-    graph. When ``use_checkpoint=False`` (reference / inference pass), each chunk's scalar
-    token log-probabilities are stopped and evaluated per chunk so intermediate
-    ``(B, chunk_size, V)`` logit buffers are freed immediately.
-
-    Returns ``(logprobs, completion_mask)``, each of shape ``(B, L - 1)``.
-    """
-    if isinstance(chunk_size, bool) or chunk_size < 1:
-        raise ValueError(f"chunk_size must be an integer >= 1, got {chunk_size!r}")
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError(f"temperature must be finite and > 0, got {temperature!r}")
-
+    """Compute exact per-token completion log-probabilities in sequence chunks."""
+    _check_int_ge("chunk_size", chunk_size, 1)
+    _check_finite("temperature", temperature, allow_zero=False)
     import mlx.core as mx
 
     tok_arr = tokens if isinstance(tokens, mx.array) else mx.array(tokens, dtype=mx.int32)
-    if tok_arr.ndim != 2:
-        raise ValueError(f"tokens must be 2D (B, L), got shape {tuple(tok_arr.shape)}")
-    batch_size, seq_total = int(tok_arr.shape[0]), int(tok_arr.shape[1])
-    if batch_size < 1 or seq_total < 2:
-        raise ValueError(f"tokens shape must have B >= 1 and L >= 2, got {(batch_size, seq_total)}")
-    target_len = seq_total - 1
-
-    p_list = (
-        [int(x) for x in prompt_lens.tolist()]
-        if isinstance(prompt_lens, mx.array)
-        else [int(x) for x in prompt_lens]
+    bs, total, p_list, s_list = _validate_logprob_spans(tok_arr, prompt_lens, seq_lens)
+    t_len = total - 1
+    pos = mx.arange(t_len, dtype=mx.int32)[None, :]
+    mask = mx.logical_and(
+        pos >= mx.array([p - 1 for p in p_list], dtype=mx.int32)[:, None],
+        pos < mx.array([s - 1 for s in s_list], dtype=mx.int32)[:, None],
     )
-    if len(p_list) != batch_size:
-        raise ValueError(
-            f"prompt_lens length ({len(p_list)}) must match batch size ({batch_size})"
-        )
-
-    if seq_lens is None:
-        s_list = [seq_total] * batch_size
-    else:
-        s_list = (
-            [int(x) for x in seq_lens.tolist()]
-            if isinstance(seq_lens, mx.array)
-            else [int(x) for x in seq_lens]
-        )
-        if len(s_list) != batch_size:
-            raise ValueError(
-                f"seq_lens length ({len(s_list)}) must match batch size ({batch_size})"
-            )
-
-    for idx, (p_len, s_len) in enumerate(zip(p_list, s_list, strict=True)):
-        if p_len < 1:
-            raise ValueError(
-                f"prompt_lens[{idx}] must be >= 1 for causal next-token shift, got {p_len}"
-            )
-        if s_len < p_len or s_len > seq_total:
-            raise ValueError(
-                f"Invalid sequence span for row {idx}: prompt_len={p_len}, seq_len={s_len}, L={seq_total}"
-            )
-
-    # Exact causal completion mask over hidden/target positions t in [0, L - 2].
-    positions = mx.arange(target_len, dtype=mx.int32)[None, :]
-    starts = mx.array([p - 1 for p in p_list], dtype=mx.int32)[:, None]
-    ends = mx.array([s - 1 for s in s_list], dtype=mx.int32)[:, None]
-    completion_mask = mx.logical_and(positions >= starts, positions < ends)
-
-    valid_spans = [(p - 1, s - 1) for p, s in zip(p_list, s_list, strict=True) if s > p]
-    if not valid_spans:
-        return mx.zeros((batch_size, target_len), dtype=mx.float32), completion_mask
-
-    min_start = min(start for start, _end in valid_spans)
-    max_end = max(end for _start, end in valid_spans)
-
+    spans = [(p - 1, s - 1) for p, s in zip(p_list, s_list, strict=True) if s > p]
+    if not spans:
+        return mx.zeros((bs, t_len), dtype=mx.float32), mask
+    min_s = min(a for a, _ in spans)
+    max_e = max(b for _, b in spans)
     backbone, head_mod, use_as_linear, softcap = _resolve_backbone_and_head(model)
-    inputs = tok_arr[:, :-1]
+    hidden = backbone(tok_arr[:, :-1])
     targets = tok_arr[:, 1:]
-
-    hidden = backbone(inputs)
     head_params = head_mod.trainable_parameters() if use_checkpoint else None
     temp = float(temperature)
-
-    chunk_outputs: list[Any] = []
-    for start in range(min_start, max_end, chunk_size):
-        end = min(start + chunk_size, max_end)
-        h_slice = hidden[:, start:end, :]
-        y_slice = targets[:, start:end]
-
+    chunks: list[Any] = []
+    for start in range(min_s, max_e, chunk_size):
+        end = min(start + chunk_size, max_e)
+        h_sl = hidden[:, start:end, :]
+        y_sl = targets[:, start:end]
         if use_checkpoint:
-            # Close over integer target indices so MLX never differentiates w.r.t. gather indices.
-            def _ckpt_chunk(h_c: Any, h_p: Any, _y: Any = y_slice) -> Any:
+
+            def _ckpt(h_c: Any, h_p: Any, _y: Any = y_sl) -> Any:
                 if h_p:
                     head_mod.update(h_p)
-                logits = _project_logits(
-                    head_mod, h_c, use_as_linear=use_as_linear, softcap=softcap
+                lg = _project_logits(head_mod, h_c, use_as_linear=use_as_linear, softcap=softcap)
+                lg = lg / temp if temp != 1.0 else lg
+                return mx.take_along_axis(lg, _y[..., None], axis=-1).squeeze(-1) - mx.logsumexp(
+                    lg, axis=-1
                 )
-                if temp != 1.0:
-                    logits = logits / temp
-                log_z = mx.logsumexp(logits, axis=-1)
-                chosen = mx.take_along_axis(logits, _y[..., None], axis=-1).squeeze(-1)
-                return chosen - log_z
 
-            chunk_lp = mx.checkpoint(_ckpt_chunk)(h_slice, head_params)
-            chunk_outputs.append(chunk_lp)
+            chunks.append(mx.checkpoint(_ckpt)(h_sl, head_params))
         else:
-            logits = _project_logits(
-                head_mod, h_slice, use_as_linear=use_as_linear, softcap=softcap
+            lg = _project_logits(head_mod, h_sl, use_as_linear=use_as_linear, softcap=softcap)
+            lg = lg / temp if temp != 1.0 else lg
+            clp = mx.stop_gradient(
+                mx.take_along_axis(lg, y_sl[..., None], axis=-1).squeeze(-1)
+                - mx.logsumexp(lg, axis=-1)
             )
-            if temp != 1.0:
-                logits = logits / temp
-            log_z = mx.logsumexp(logits, axis=-1)
-            chosen = mx.take_along_axis(logits, y_slice[..., None], axis=-1).squeeze(-1)
-            chunk_lp = mx.stop_gradient(chosen - log_z)
-            mx.eval(chunk_lp)
-            chunk_outputs.append(chunk_lp)
-
-    active_logps = mx.concatenate(chunk_outputs, axis=1)
-    segments: list[Any] = []
-    if min_start > 0:
-        segments.append(mx.zeros((batch_size, min_start), dtype=mx.float32))
-    segments.append(active_logps)
-    if max_end < target_len:
-        segments.append(mx.zeros((batch_size, target_len - max_end), dtype=mx.float32))
-    full_logps = segments[0] if len(segments) == 1 else mx.concatenate(segments, axis=1)
-    masked_logps = mx.where(completion_mask, full_logps, mx.array(0.0, dtype=mx.float32))
-    return masked_logps, completion_mask
-
-
-# ---------------------------------------------------------------------------
-# 5. Batch Collation, Adapter-Only Export, and Online GRPO Trainer
-# ---------------------------------------------------------------------------
+            mx.eval(clp)
+            chunks.append(clp)
+    segs = [
+        *(mx.zeros((bs, min_s), dtype=mx.float32) for _ in (1,) if min_s > 0),
+        mx.concatenate(chunks, axis=1),
+        *(mx.zeros((bs, t_len - max_e), dtype=mx.float32) for _ in (1,) if max_e < t_len),
+    ]
+    full_lp = segs[0] if len(segs) == 1 else mx.concatenate(segs, axis=1)
+    return mx.where(mask, full_lp, mx.array(0.0, dtype=mx.float32)), mask
 
 
 def collate_episodes_to_batch(
@@ -1049,74 +829,55 @@ def collate_episodes_to_batch(
     max_seq_len: int,
     pad_token_id: int = 0,
 ) -> tuple[Any, list[int], list[int], Any | None]:
-    """Pack variable-length tokenized episodes into right-padded MLX tensors.
-
-    Returns ``(tokens, prompt_lens, seq_lens, old_logprobs_or_none)`` where ``tokens`` has
-    shape ``(B, L)`` and ``old_logprobs`` (when provided by all episodes) has shape
-    ``(B, L - 1)`` aligned to exact causal completion positions ``[prompt_len - 1 : seq_len - 1]``.
-    """
+    """Pack variable-length tokenized episodes into right-padded MLX tensors."""
     if not episodes:
         raise ValueError("episodes must be non-empty")
-    if max_seq_len < 2:
-        raise ValueError(f"max_seq_len must be >= 2, got {max_seq_len}")
-
+    _check_int_ge("max_seq_len", max_seq_len, 2)
     import mlx.core as mx
 
-    seqs: list[list[int]] = []
-    prompt_lens: list[int] = []
-    seq_lens: list[int] = []
-    raw_old_lps: list[tuple[float, ...]] = []
-    has_any_old_lp = False
-    all_have_old_lp = True
-
-    for idx, ep in enumerate(episodes):
+    seqs = []
+    p_lens = []
+    s_lens = []
+    raw_old = []
+    any_old = False
+    all_old = True
+    for i, ep in enumerate(episodes):
         p_ids = [int(t) for t in (_ep_field(ep, "prompt_ids", ()) or ())]
         c_ids = [int(t) for t in (_ep_field(ep, "completion_ids", ()) or ())]
-        if len(p_ids) < 1:
-            raise ValueError(f"Episode {idx} must have at least 1 prompt token")
-        combined = (p_ids + c_ids)[:max_seq_len]
-        p_len = min(len(p_ids), max_seq_len)
-        s_len = len(combined)
-        eff_c = max(0, s_len - p_len)
-
+        if not p_ids:
+            raise ValueError(f"Episode {i} must have at least 1 prompt token")
+        comb = (p_ids + c_ids)[:max_seq_len]
+        pl = min(len(p_ids), max_seq_len)
+        sl = len(comb)
+        eff_c = max(0, sl - pl)
         old_lp = tuple(float(x) for x in (_ep_field(ep, "old_logprobs", ()) or ()))
         if old_lp:
-            has_any_old_lp = True
+            any_old = True
             if len(old_lp) < eff_c:
                 raise ValueError(
-                    f"Episode {idx} old_logprobs length ({len(old_lp)}) is shorter than "
-                    f"effective completion length ({eff_c})"
+                    (
+                        f"Episode {i} old_logprobs length ({len(old_lp)}) < effective "
+                        f"completion ({eff_c})"
+                    )
                 )
-        else:
-            if eff_c > 0:
-                all_have_old_lp = False
-        seqs.append(combined)
-        prompt_lens.append(p_len)
-        seq_lens.append(s_len)
-        raw_old_lps.append(old_lp)
-
-    max_len = max(2, max(seq_lens))
-    padded_tokens: list[list[int]] = []
-    for seq in seqs:
-        if len(seq) < max_len:
-            padded_tokens.append(seq + [int(pad_token_id)] * (max_len - len(seq)))
-        else:
-            padded_tokens.append(seq)
-    tokens_arr = mx.array(padded_tokens, dtype=mx.int32)
-
-    if not (has_any_old_lp and all_have_old_lp):
-        return tokens_arr, prompt_lens, seq_lens, None
-
-    target_len = max_len - 1
-    old_lp_rows: list[list[float]] = []
-    for p_len, s_len, old_lp in zip(prompt_lens, seq_lens, raw_old_lps, strict=True):
-        row = [0.0] * target_len
-        eff_c = max(0, s_len - p_len)
-        start = p_len - 1
-        for k in range(eff_c):
-            row[start + k] = old_lp[k]
-        old_lp_rows.append(row)
-    return tokens_arr, prompt_lens, seq_lens, mx.array(old_lp_rows, dtype=mx.float32)
+        elif eff_c > 0:
+            all_old = False
+        seqs.append(comb)
+        p_lens.append(pl)
+        s_lens.append(sl)
+        raw_old.append(old_lp)
+    max_len = max(2, max(s_lens))
+    tok_arr = mx.array([s + [int(pad_token_id)] * (max_len - len(s)) for s in seqs], dtype=mx.int32)
+    if not (any_old and all_old):
+        return tok_arr, p_lens, s_lens, None
+    t_len = max_len - 1
+    rows = []
+    for pl, sl, olp in zip(p_lens, s_lens, raw_old, strict=True):
+        row = [0.0] * t_len
+        for k in range(max(0, sl - pl)):
+            row[pl - 1 + k] = olp[k]
+        rows.append(row)
+    return tok_arr, p_lens, s_lens, mx.array(rows, dtype=mx.float32)
 
 
 def save_mlx_adapter(
@@ -1128,68 +889,110 @@ def save_mlx_adapter(
     metrics: Sequence[MLXStepMetrics | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Export adapter-only MLX weights (``adapters.safetensors`` + ``adapter_config.json``).
-
-    Never saves frozen base model weights. Stamps ``trained_reasoning`` via
-    :func:`actuator.harness.contracts.reasoning_setting` and writes ``metrics.jsonl``.
-    Compatible with ``mlx_lm.tuner.utils.load_adapters``.
-    """
+    """Export adapter-only MLX weights (``adapters.safetensors`` + ``adapter_config.json``)."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-
     trainable = dict(tree_flatten(model.trainable_parameters()))
     if not trainable:
         raise ValueError("Model has no trainable adapter parameters to export")
     mx.eval(trainable)
     mx.save_safetensors(str(out / "adapters.safetensors"), trainable)
-
-    resolved_layers = (
+    resolved = (
         int(num_layers)
         if num_layers is not None
         else min(int(config.lora_layers), len(getattr(model, "layers", ())))
     )
-    adapter_cfg: dict[str, Any] = {
+    cfg = {
         "fine_tune_type": "lora",
         "model": config.model,
-        "num_layers": resolved_layers,
+        "num_layers": resolved,
         "lora_parameters": config.lora_parameters(),
         "lora_rank": int(config.lora_rank),
         "lora_alpha": float(config.lora_alpha),
         "token_weight_mode": config.token_weight_mode,
         "quantization": config.quantization,
         "trained_reasoning": reasoning_setting(config.reasoning_effort),
+        **(dict(extra_metadata) if extra_metadata else {}),
     }
-    if extra_metadata:
-        adapter_cfg.update(dict(extra_metadata))
-    (out / "adapter_config.json").write_text(
-        json.dumps(adapter_cfg, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-
-    metrics_path = out / "metrics.jsonl"
-    with metrics_path.open("w", encoding="utf-8") as handle:
+    atomic_write_json(out / "adapter_config.json", cfg, sort_keys=True)
+    with (out / "metrics.jsonl").open("w", encoding="utf-8") as fh:
         for row in metrics:
-            payload = row.to_dict() if isinstance(row, MLXStepMetrics) else dict(row)
-            handle.write(json.dumps(payload, sort_keys=True) + "\n")
-
+            fh.write(
+                json.dumps(
+                    row.to_dict() if isinstance(row, MLXStepMetrics) else dict(row), sort_keys=True
+                )
+                + "\n"
+            )
     return out
 
 
-class MLXHarnessGRPOTrainer:
-    """Native Apple Silicon MLX online GRPO trainer for harness-adapter RL.
+def _grpo_step_loss(
+    model: Any,
+    *,
+    tokens: Any,
+    prompt_lens: list[int],
+    seq_lens: list[int],
+    old_logps: Any,
+    ref_logps: Any | None,
+    adv_arr: Any,
+    seg_w_arr: Any,
+    cfg: MLXHarnessRLConfig,
+    dr_grpo_denom: float,
+) -> tuple[Any, tuple[Any, Any, Any, Any]]:
+    import mlx.core as mx
 
-    Combines:
-    - Standard LoRA (``use_dora=False``) with frozen base weights,
-    - Zero-copy base-reference logprobs via :class:`BaseReferenceContext`,
-    - Exact chunked LM-head logprobs with ``mx.checkpoint`` inside ``nn.value_and_grad``,
-    - Clipped GRPO surrogate + Schulman non-negative KL penalty,
-    - Dressage segment-aware advantage broadcasting with ``uniform`` or ``dr_grpo`` weighting,
-    - Global L2 gradient clipping via ``optim.clip_grad_norm``,
-    - Adapter-only export with ``trained_reasoning`` provenance.
-    """
+    logps, mask = chunked_sequence_logprobs(
+        model,
+        tokens,
+        prompt_lens,
+        chunk_size=int(cfg.logprob_chunk_size),
+        seq_lens=seq_lens,
+        use_checkpoint=True,
+    )
+    mask_f = mask.astype(mx.float32)
+    active_toks = mask_f.sum()
+    w_tok = mask_f * seg_w_arr
+    ratio = mx.exp(mx.clip(logps - old_logps, -20.0, 20.0))
+    eps = float(cfg.clip_eps)
+    pg_per_tok = -mx.minimum(ratio * adv_arr, mx.clip(ratio, 1.0 - eps, 1.0 + eps) * adv_arr)
+    clip_frac = (
+        mx.logical_or(ratio > (1.0 + eps), ratio < (1.0 - eps)).astype(mx.float32) * mask_f
+    ).sum() / mx.maximum(active_toks, mx.array(1.0, dtype=mx.float32))
+    if ref_logps is not None and cfg.kl_beta > 0.0:
+        c = 2.5
+        kl_diff = mx.clip(ref_logps - logps, -50.0, 50.0)
+        kl_lo = mx.clip(kl_diff, -50.0, c)
+        kl_tok = mx.maximum(
+            mx.where(
+                kl_diff <= c,
+                mx.expm1(kl_lo) - kl_lo,
+                (math.expm1(c) - c) + math.expm1(c) * (kl_diff - c),
+            ),
+            0.0,
+        )
+        per_tok_loss = pg_per_tok + float(cfg.kl_beta) * kl_tok
+        mean_kl = (kl_tok * mask_f).sum() / mx.maximum(active_toks, mx.array(1.0, dtype=mx.float32))
+    else:
+        per_tok_loss = pg_per_tok
+        mean_kl = mx.array(0.0, dtype=mx.float32)
+    denom = (
+        mx.array(dr_grpo_denom, dtype=mx.float32)
+        if cfg.token_weight_mode == "dr_grpo"
+        else mx.maximum(w_tok.sum(), mx.array(1.0, dtype=mx.float32))
+    )
+    return (per_tok_loss * w_tok).sum() / denom, (
+        (pg_per_tok * w_tok).sum() / denom,
+        mean_kl,
+        active_toks,
+        clip_frac,
+    )
+
+
+class MLXHarnessGRPOTrainer:
+    """Native Apple Silicon MLX online GRPO trainer for harness-adapter RL."""
 
     def __init__(
         self,
@@ -1208,17 +1011,15 @@ class MLXHarnessGRPOTrainer:
         self.tokenizer = tokenizer
         self.pad_token_id = int(pad_token_id)
         mx.random.seed(int(config.seed))
-
         if apply_lora:
             self.num_lora_layers, self.lora_parameters = apply_mlx_lora(self.model, config)
         else:
             _assert_no_dora_modules(self.model)
             layers = getattr(self.model, "layers", ())
-            self.num_lora_layers = min(int(config.lora_layers), len(layers)) if layers else int(
-                config.lora_layers
+            self.num_lora_layers = (
+                min(int(config.lora_layers), len(layers)) if layers else int(config.lora_layers)
             )
             self.lora_parameters = config.lora_parameters()
-
         self.optimizer = optim.AdamW(learning_rate=float(config.learning_rate))
         self.step_count = 0
         self.metrics_history: list[MLXStepMetrics] = []
@@ -1231,7 +1032,6 @@ class MLXHarnessGRPOTrainer:
         local_files_only: bool = False,
         trust_remote_code: bool = False,
     ) -> MLXHarnessGRPOTrainer:
-        """Load a Hugging Face or local model into MLX and attach LoRA adapters."""
         from mlx_lm.utils import load as mlx_load
 
         model_ref = config.model
@@ -1239,7 +1039,6 @@ class MLXHarnessGRPOTrainer:
             from huggingface_hub import snapshot_download
 
             model_ref = snapshot_download(model_ref, local_files_only=True)
-
         model, tokenizer = mlx_load(
             model_ref,
             tokenizer_config={"trust_remote_code": trust_remote_code},
@@ -1247,17 +1046,36 @@ class MLXHarnessGRPOTrainer:
         )
         _quantize_mlx_model(model, config.quantization)
         pad_id = getattr(tokenizer, "pad_token_id", None)
-        if pad_id is None:
-            pad_id = getattr(tokenizer, "eos_token_id", None)
-        if pad_id is None:
-            pad_id = 0
+        pad_id = getattr(tokenizer, "eos_token_id", None) if pad_id is None else pad_id
         return cls(
             model=model,
             config=config,
             tokenizer=tokenizer,
             apply_lora=True,
-            pad_token_id=int(pad_id),
+            pad_token_id=int(pad_id or 0),
         )
+
+    def _skipped_metric(
+        self, mean_adv: float, mean_corr: float, t0: float, out_dir: str | Path | None
+    ) -> MLXStepMetrics:
+        import mlx.core as mx
+
+        metric = MLXStepMetrics(
+            step=self.step_count,
+            loss=0.0,
+            pg_loss=0.0,
+            mean_kl=0.0,
+            grad_norm=0.0,
+            mean_advantage=mean_adv,
+            mean_correctness=mean_corr,
+            active_tokens=0,
+            clip_frac=0.0,
+            skipped=True,
+            peak_memory_gib=float(mx.get_peak_memory()) / _GIB,
+            wall_s=time.perf_counter() - t0,
+        )
+        self._record_metric(metric, out_dir=out_dir)
+        return metric
 
     def train_step(
         self,
@@ -1272,8 +1090,7 @@ class MLXHarnessGRPOTrainer:
 
         t0 = time.perf_counter()
         self.step_count += 1
-
-        advantages_list, seg_weights_list = broadcast_segment_advantages(
+        advs, seg_ws = broadcast_segment_advantages(
             episodes,
             efficiency_weight=self.config.efficiency_weight,
             efficiency_budget_calls=self.config.efficiency_budget_calls,
@@ -1281,172 +1098,66 @@ class MLXHarnessGRPOTrainer:
         )
         valid_corrs = [_ep_correctness(ep) for ep in episodes if _ep_ok(ep)]
         mean_corr = sum(valid_corrs) / len(valid_corrs) if valid_corrs else 0.0
-        mean_adv = (
-            sum(advantages_list) / len(advantages_list) if advantages_list else 0.0
-        )
-
-        has_signal = any(abs(a) > 0.0 and w > 0.0 for a, w in zip(advantages_list, seg_weights_list, strict=True))
-        if not episodes or not has_signal:
-            metric = MLXStepMetrics(
-                step=self.step_count,
-                loss=0.0,
-                pg_loss=0.0,
-                mean_kl=0.0,
-                grad_norm=0.0,
-                mean_advantage=mean_adv,
-                mean_correctness=mean_corr,
-                active_tokens=0,
-                clip_frac=0.0,
-                skipped=True,
-                peak_memory_gib=float(mx.get_peak_memory()) / _GIB,
-                wall_s=time.perf_counter() - t0,
-            )
-            self._record_metric(metric, out_dir=out_dir)
-            return metric
-
-        tokens, prompt_lens, seq_lens, old_logps = collate_episodes_to_batch(
-            episodes,
-            max_seq_len=self.config.max_seq_len,
-            pad_token_id=self.pad_token_id,
-        )
-        if all(s <= p for p, s in zip(prompt_lens, seq_lens, strict=True)) or not any(
-            s > p and w > 0.0
-            for p, s, w in zip(prompt_lens, seq_lens, seg_weights_list, strict=True)
+        mean_adv = sum(advs) / len(advs) if advs else 0.0
+        if not episodes or not any(
+            abs(a) > 0.0 and w > 0.0 for a, w in zip(advs, seg_ws, strict=True)
         ):
-            metric = MLXStepMetrics(
-                step=self.step_count,
-                loss=0.0,
-                pg_loss=0.0,
-                mean_kl=0.0,
-                grad_norm=0.0,
-                mean_advantage=mean_adv,
-                mean_correctness=mean_corr,
-                active_tokens=0,
-                clip_frac=0.0,
-                skipped=True,
-                peak_memory_gib=float(mx.get_peak_memory()) / _GIB,
-                wall_s=time.perf_counter() - t0,
-            )
-            self._record_metric(metric, out_dir=out_dir)
-            return metric
-
-        # Behavior policy logprobs: use captured rollout logprobs when supplied, else current policy.
-        if old_logps is None:
-            old_logps, mask_check = chunked_sequence_logprobs(
+            return self._skipped_metric(mean_adv, mean_corr, t0, out_dir)
+        tokens, p_lens, s_lens, old_lp = collate_episodes_to_batch(
+            episodes, max_seq_len=self.config.max_seq_len, pad_token_id=self.pad_token_id
+        )
+        if not any(s > p and w > 0.0 for p, s, w in zip(p_lens, s_lens, seg_ws, strict=True)):
+            return self._skipped_metric(mean_adv, mean_corr, t0, out_dir)
+        if old_lp is None:
+            old_lp, m_chk = chunked_sequence_logprobs(
                 self.model,
                 tokens,
-                prompt_lens,
+                p_lens,
                 chunk_size=self.config.logprob_chunk_size,
-                seq_lens=seq_lens,
+                seq_lens=s_lens,
                 use_checkpoint=False,
             )
-            old_logps = mx.stop_gradient(old_logps)
-            mx.eval(old_logps, mask_check)
+            old_lp = mx.stop_gradient(old_lp)
+            mx.eval(old_lp, m_chk)
         else:
-            old_logps = mx.stop_gradient(old_logps)
-
-        # Zero-copy base-reference logprobs when kl_beta > 0.
+            old_lp = mx.stop_gradient(old_lp)
+        ref_lp = None
         if self.config.kl_beta > 0.0:
             with BaseReferenceContext(self.model):
-                ref_logps, _ref_mask = chunked_sequence_logprobs(
+                ref_lp, _ = chunked_sequence_logprobs(
                     self.model,
                     tokens,
-                    prompt_lens,
+                    p_lens,
                     chunk_size=self.config.logprob_chunk_size,
-                    seq_lens=seq_lens,
+                    seq_lens=s_lens,
                     use_checkpoint=False,
                 )
-            ref_logps = mx.stop_gradient(ref_logps)
-            mx.eval(ref_logps)
-        else:
-            ref_logps = None
-
-        adv_arr = mx.array(advantages_list, dtype=mx.float32)[:, None]
-        seg_w_arr = mx.array(seg_weights_list, dtype=mx.float32)[:, None]
-        prompt_groups = max(
-            1,
-            len(
-                {
-                    _ep_group_id(ep)
-                    for ep, w in zip(episodes, seg_weights_list, strict=True)
-                    if w > 0.0
-                }
-            ),
+            ref_lp = mx.stop_gradient(ref_lp)
+            mx.eval(ref_lp)
+        adv_arr = mx.array(advs, dtype=mx.float32)[:, None]
+        seg_w_arr = mx.array(seg_ws, dtype=mx.float32)[:, None]
+        pgroups = max(
+            1, len({_ep_group_id(ep) for ep, w in zip(episodes, seg_ws, strict=True) if w > 0.0})
         )
-        kl_beta = float(self.config.kl_beta)
-        clip_eps = float(self.config.clip_eps)
-        chunk_size = int(self.config.logprob_chunk_size)
-        weight_mode = self.config.token_weight_mode
-        dr_grpo_denom = float(self.config.max_seq_len * prompt_groups)
-
+        dr_denom = float(self.config.max_seq_len * pgroups)
         self.model.train()
-
-        def _loss_fn(model: Any) -> tuple[Any, tuple[Any, Any, Any, Any]]:
-            # Never call mx.eval() inside nn.value_and_grad.
-            logps, mask = chunked_sequence_logprobs(
-                model,
-                tokens,
-                prompt_lens,
-                chunk_size=chunk_size,
-                seq_lens=seq_lens,
-                use_checkpoint=True,
-            )
-            mask_f = mask.astype(mx.float32)
-            active_toks = mask_f.sum()
-            w_tok = mask_f * seg_w_arr
-
-            log_ratio = mx.clip(logps - old_logps, -20.0, 20.0)
-            ratio = mx.exp(log_ratio)
-            clipped_ratio = mx.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
-            surr1 = ratio * adv_arr
-            surr2 = clipped_ratio * adv_arr
-            pg_per_tok = -mx.minimum(surr1, surr2)
-
-            is_clipped = mx.logical_or(ratio > (1.0 + clip_eps), ratio < (1.0 - clip_eps))
-            clip_frac = (is_clipped.astype(mx.float32) * mask_f).sum() / mx.maximum(
-                active_toks, mx.array(1.0, dtype=mx.float32)
-            )
-
-            if ref_logps is not None and kl_beta > 0.0:
-                # Exact unbiased Schulman k3 for x <= 2.5; smooth linear continuation above 2.5
-                # (slope = expm1(2.5) ~= 11.18) so outlier tokens keep a bounded, non-zero
-                # restoring gradient without exp(20) = 4.85e8 blowups.
-                c = 2.5
-                kl_diff = mx.clip(ref_logps - logps, -50.0, 50.0)
-                kl_lo = mx.clip(kl_diff, -50.0, c)
-                k3_c = math.expm1(c) - c
-                slope_c = math.expm1(c)
-                kl_per_tok = mx.maximum(
-                    mx.where(
-                        kl_diff <= c,
-                        mx.expm1(kl_lo) - kl_lo,
-                        k3_c + slope_c * (kl_diff - c),
-                    ),
-                    0.0,
-                )
-                per_tok_loss = pg_per_tok + kl_beta * kl_per_tok
-                mean_kl = (kl_per_tok * mask_f).sum() / mx.maximum(
-                    active_toks, mx.array(1.0, dtype=mx.float32)
-                )
-            else:
-                per_tok_loss = pg_per_tok
-                mean_kl = mx.array(0.0, dtype=mx.float32)
-
-            if weight_mode == "dr_grpo":
-                denom = mx.array(dr_grpo_denom, dtype=mx.float32)
-                total_loss = (per_tok_loss * w_tok).sum() / denom
-                pg_mean = (pg_per_tok * w_tok).sum() / denom
-            else:
-                denom = mx.maximum(w_tok.sum(), mx.array(1.0, dtype=mx.float32))
-                total_loss = (per_tok_loss * w_tok).sum() / denom
-                pg_mean = (pg_per_tok * w_tok).sum() / denom
-
-            return total_loss, (pg_mean, mean_kl, active_toks, clip_frac)
-
-        (loss, aux), grads = nn.value_and_grad(self.model, _loss_fn)(self.model)
+        (loss, aux), grads = nn.value_and_grad(
+            self.model,
+            lambda m: _grpo_step_loss(
+                m,
+                tokens=tokens,
+                prompt_lens=p_lens,
+                seq_lens=s_lens,
+                old_logps=old_lp,
+                ref_logps=ref_lp,
+                adv_arr=adv_arr,
+                seg_w_arr=seg_w_arr,
+                cfg=self.config,
+                dr_grpo_denom=dr_denom,
+            ),
+        )(self.model)
         grads, grad_norm = optim.clip_grad_norm(grads, float(self.config.max_grad_norm))
         self.optimizer.update(self.model, grads)
-
         pg_mean, mean_kl, active_toks, clip_frac = aux
         mx.eval(
             self.model.state,
@@ -1458,7 +1169,6 @@ class MLXHarnessGRPOTrainer:
             active_toks,
             clip_frac,
         )
-
         metric = MLXStepMetrics(
             step=self.step_count,
             loss=float(loss.item()),
@@ -1481,19 +1191,16 @@ class MLXHarnessGRPOTrainer:
         if out_dir is not None:
             path = Path(out_dir)
             path.mkdir(parents=True, exist_ok=True)
-            with (path / "metrics.jsonl").open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(metric.to_dict(), sort_keys=True) + "\n")
+            with (path / "metrics.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(metric.to_dict(), sort_keys=True) + "\n")
 
     def save_adapter(
-        self,
-        output_dir: str | Path,
-        *,
-        extra_metadata: Mapping[str, Any] | None = None,
+        self, output_dir: str | Path, *, extra_metadata: Mapping[str, Any] | None = None
     ) -> Path:
-        """Save adapter-only weights, config (with ``trained_reasoning``), and ``metrics.jsonl``."""
-        meta = {"steps_completed": self.step_count}
-        if extra_metadata:
-            meta.update(dict(extra_metadata))
+        meta = {
+            "steps_completed": self.step_count,
+            **(dict(extra_metadata) if extra_metadata else {}),
+        }
         return save_mlx_adapter(
             self.model,
             self.config,

@@ -42,10 +42,12 @@ from typing import Any
 __all__ = [
     "Needs",
     "frozen_pipeline",
+    "normalize_steps_enabled",
     "pipeline_needs",
     "platform_item",
     "readiness",
     "request_needs",
+    "step_enabled",
 ]
 
 # The harnesses' names as Setup lists them (`HarnessSetup.tsx`'s HARNESS_CHOICES).
@@ -94,11 +96,40 @@ class Needs:
     """Whether the run's agent tasks query a live model server (False for pure hygiene/task_synth)."""
 
 
+_FALSEY_BOOL_STRINGS: frozenset[str] = frozenset({"0", "false", "f", "n", "no", "off"})
+
+
+def step_enabled(step_or_val: Any) -> bool:
+    """Normalize a raw step mapping (or raw ``enabled`` value) matching Pydantic v2 ``bool`` coercion."""
+    raw = step_or_val.get("enabled", True) if isinstance(step_or_val, Mapping) else step_or_val
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw == 0:
+        return False
+    return not (isinstance(raw, str) and raw.strip().lower() in _FALSEY_BOOL_STRINGS)
+
+
+def normalize_steps_enabled(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``doc`` with each ``steps`` entry's ``enabled`` normalized via
+    :func:`step_enabled` so downstream readiness, platform, and compatibility checks treat
+    Pydantic-coerced falsy values (``0``, ``"false"``, ``"no"``, ``"off"``) identically to
+    ``False``."""
+    raw_steps = doc.get("steps")
+    if not isinstance(raw_steps, list):
+        return dict(doc)
+    norm_steps = [
+        ({**s, "enabled": step_enabled(s)} if isinstance(s, Mapping) else s) for s in raw_steps
+    ]
+    return {**doc, "steps": norm_steps}
+
+
 def _enabled_steps(doc: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     steps = doc.get("steps")
     if not isinstance(steps, list):
         return []
-    return [s for s in steps if isinstance(s, Mapping) and s.get("enabled") is not False]
+    return [s for s in steps if isinstance(s, Mapping) and step_enabled(s)]
 
 
 def _config(step: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -140,7 +171,11 @@ def request_needs(body: Mapping[str, Any]) -> Needs | None:
         needs.optimizers.add(harness_opt or "gepa")
         needs.reflection.append(
             (
-                str(body.get("reflection_model") or os.environ.get("ACTUATOR_REFLECTION_MODEL") or "").strip(),
+                str(
+                    body.get("reflection_model")
+                    or os.environ.get("ACTUATOR_REFLECTION_MODEL")
+                    or ""
+                ).strip(),
                 str(body.get("reflection_api_base") or "").strip(),
             )
         )
@@ -245,7 +280,11 @@ def pipeline_needs(doc: Mapping[str, Any]) -> Needs | None:
     }
     needs.docker = "docker" in sandboxes
     needs.llm_url = next(
-        (str(_config(s)["llm_url"]).strip() for s in steps if str(_config(s).get("llm_url") or "").strip()),
+        (
+            str(_config(s)["llm_url"]).strip()
+            for s in steps
+            if str(_config(s).get("llm_url") or "").strip()
+        ),
         "",
     )
     pins = doc.get("harness_versions") if isinstance(doc.get("harness_versions"), Mapping) else {}
@@ -271,7 +310,10 @@ def pipeline_needs(doc: Mapping[str, Any]) -> Needs | None:
         if cfg.get("guard") is True:
             needs.guard = True
         if kind in ("harness_refine", "coopt"):
-            engine = str((cfg.get("engine") if kind == "harness_refine" else cfg.get("harness_engine")) or "gepa")
+            engine = str(
+                (cfg.get("engine") if kind == "harness_refine" else cfg.get("harness_engine"))
+                or "gepa"
+            )
             if engine in _OPTIMIZER_MODULES:
                 needs.optimizers.add(engine)
             needs.reflection.append(_reflection_spec(step, doc))
@@ -318,7 +360,14 @@ def _missing(*modules: str) -> bool:
     return any(importlib.util.find_spec(m) is None for m in modules)
 
 
-def _item(code: str, plain: str, *, detail: str | None = None, addon: str | None = None, field: str | None = None) -> dict[str, Any]:
+def _item(
+    code: str,
+    plain: str,
+    *,
+    detail: str | None = None,
+    addon: str | None = None,
+    field: str | None = None,
+) -> dict[str, Any]:
     return {"code": code, "plain": plain, "detail": detail, "addon": addon, "field": field}
 
 
@@ -349,7 +398,9 @@ def _reflection_items(model: str, base_url: str) -> list[dict[str, Any]]:
                 _item(
                     "reflection_address_invalid",
                     "The reflection model's server address is not a web address.",
-                    detail="Give an address that starts with http:// or https://, or leave it empty.",
+                    detail=(
+                        "Give an address that starts with http:// or https://, or leave it empty."
+                    ),
                     field="reflection_model",
                 )
             ]
@@ -534,7 +585,10 @@ def readiness(needs: Needs | None) -> list[dict[str, Any]] | None:
         items.append(
             _item(
                 "optimizer_missing",
-                "Improving the harness needs the Harness Optimizers add-on, which is not installed.",
+                (
+                    "Improving the harness needs the Harness Optimizers add-on, which is not "
+                    "installed."
+                ),
                 addon="optimize",
             )
         )

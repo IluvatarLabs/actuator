@@ -1,21 +1,4 @@
-"""Optional blind pairwise LLM-as-a-Judge with A/B position-swap debiasing.
-
-Supports ``--eval judge:<spec>`` / ``--judge <spec>`` over:
-- Local model servers (``ollama/<model>``, ``vllm/<model>``, ``model@http://host:port/v1``)
-- Local user-subscription CLIs (``cli:claude[/model]``, ``cli:codex[/model]``,
-  ``cli:agy[/model]``, ``cli:gemini[/model]``, ``cli:opencode[/model]``)
-- BYO HTTP API keys (OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint)
-
-All transport uses only the Python standard library (:mod:`actuator.eval.providers`).
-
-**Position-swap debiasing:** Every unseen example is judged twice — once with
-``(A = original, B = trained)`` and once with ``(A = trained, B = original)``.
-A pair counts as a win or loss **only** when both passes agree on the same
-model; any order-inconsistent pair is recorded as a tie and counted toward
-``inconsistent_pairs``. Aggregate verdicts combine exact conditional McNemar
-p-values, Wilson/Newcombe 95% confidence intervals, and length-controlled win
-rates with explicit verbosity-bias warnings.
-"""
+"""Optional blind pairwise LLM-as-a-Judge with A/B position-swap debiasing (pure stdlib)."""
 
 from __future__ import annotations
 
@@ -23,24 +6,25 @@ import contextvars
 import json
 import math
 import re
-import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from actuator.errors import ActuatorRefusal
 from actuator.eval.providers import (
     ParsedProvider,
+    ProviderAmbiguousError,
     complete_text_with_usage,
+    discover_openai_model,
     emit_egress_notice,
+    http_post_json,
     parse_provider_spec,
     require_capability,
     require_cli_isolation,
 )
+from actuator.eval.providers._http import _PostSpendScope
 from actuator.eval.spec import judge_target
 from actuator.eval.stats import (
     ALPHA,
@@ -85,6 +69,17 @@ Briefly compare Response A and Response B, then end with a final line in exactly
 VERDICT: A
 VERDICT: B
 VERDICT: TIE"""
+
+_VERDICT_LINE_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*)?VERDICT(?:\*\*)?\s*[:=-]\s*(?:\*\*)?\s*(?:\[\[)?(A|B|TIE)(?:\]\])?(?:\*\*)?\b",
+    re.IGNORECASE,
+)
+_BRACKET_RE = re.compile(r"\[\[\s*(A|B|TIE)\s*\]\]", re.IGNORECASE)
+_WINNER_PHRASE_RE = re.compile(
+    r"\b(?:winner|better(?:\s+response)?|choice)\s*(?:is|:)\s*(?:response\s+)?(A|B|TIE)\b",
+    re.IGNORECASE,
+)
+_VALID_KINDS = frozenset({"local_hf", "cli", "ollama", "vllm", "anthropic", "openai_compat"})
 
 
 def load_criteria(criteria: str | None) -> str:
@@ -146,29 +141,33 @@ class JudgeConfig:
         }
 
     def to_parsed_provider(self) -> ParsedProvider:
-        cli_placeholder = f"cli:{self.cli_id}" if self.provider_kind == "cli" and self.cli_id else ""
+        cli_placeholder = (
+            f"cli:{self.cli_id}" if self.provider_kind == "cli" and self.cli_id else ""
+        )
         explicit_model = "" if self.model == cli_placeholder else self.model
         spec = self.raw_spec or (
             f"cli:{self.cli_id}/{explicit_model}"
             if self.provider_kind == "cli" and self.cli_id and explicit_model
             else (
-                f"cli:{self.cli_id}"
-                if self.provider_kind == "cli" and self.cli_id
-                else self.model
+                f"cli:{self.cli_id}" if self.provider_kind == "cli" and self.cli_id else self.model
             )
         )
         parsed = parse_provider_spec(
             spec,
-            api_key=self.api_key if self.api_key else None,
+            api_key=self.api_key or None,
             base_url=self.base_url if self.provider_kind not in ("cli", "local_hf") else None,
+        )
+        kind = cast(
+            Literal["local_hf", "cli", "ollama", "vllm", "anthropic", "openai_compat"],
+            self.provider_kind if self.provider_kind in _VALID_KINDS else parsed.kind,
         )
         return ParsedProvider(
             raw_spec=spec,
-            kind=self.provider_kind,  # type: ignore[arg-type]
+            kind=kind,
             model=explicit_model or parsed.model,
             cli_id=self.cli_id or parsed.cli_id,
             base_url=self.base_url or parsed.base_url,
-            api_key=self.api_key if self.api_key else parsed.api_key,
+            api_key=self.api_key or parsed.api_key,
             capabilities=parsed.capabilities,
             is_remote=parsed.is_remote,
         )
@@ -184,18 +183,7 @@ def parse_judge_spec(
     mask_pii: bool = False,
     reasoning_effort: str | None = None,
 ) -> JudgeConfig:
-    """Parse ``judge:<spec>`` (or bare target) into :class:`JudgeConfig`.
-
-    Accepted forms:
-    - ``judge:cli:claude``, ``judge:cli:claude/sonnet``, ``judge:cli:codex``, ``judge:cli:agy``
-    - ``judge:ollama/llama3.1`` or ``judge:ollama:qwen3:8b``
-    - ``judge:vllm/Qwen/Qwen3-8B`` or ``judge:vllm://http://localhost:8000/model``
-    - ``judge:gpt-4o-mini``, ``judge:anthropic/claude-sonnet-4-5``, ``judge:openrouter/...``
-    - ``judge:http://localhost:8000/v1#model`` or ``judge:model@http://localhost:8000/v1``
-
-    Specialized safety-only classifiers such as ``Qwen3Guard-Gen`` are refused unless
-    ``allow_safety_only=True``.
-    """
+    """Parse ``judge:<spec>`` (or bare target) into :class:`JudgeConfig`."""
     raw = judge_target(spec)
     target = (raw if raw is not None else spec).strip()
     if not target:
@@ -203,16 +191,11 @@ def parse_judge_spec(
             "Empty judge specification. Pass --judge cli:claude, cli:codex, cli:agy, "
             "ollama/<model>, vllm/<model>, or an API model such as openai/gpt-4o-mini."
         )
-
     parsed = parse_provider_spec(target, api_key=api_key, base_url=base_url)
     if not allow_safety_only:
         require_capability(target, "pairwise", context="pairwise/general judging")
-
-    resolved_criteria = load_criteria(criteria)
-    display_model = (
-        parsed.model
-        if parsed.model
-        else (f"cli:{parsed.cli_id}" if parsed.kind == "cli" and parsed.cli_id else "")
+    display_model = parsed.model or (
+        f"cli:{parsed.cli_id}" if parsed.kind == "cli" and parsed.cli_id else ""
     )
     concurrency = 1 if parsed.kind == "local_hf" else (2 if parsed.kind == "cli" else 4)
     return JudgeConfig(
@@ -220,7 +203,7 @@ def parse_judge_spec(
         base_url=parsed.base_url,
         api_key=parsed.api_key,
         reasoning_effort=reasoning_effort,
-        criteria=resolved_criteria,
+        criteria=load_criteria(criteria),
         concurrency=concurrency,
         provider_kind=parsed.kind,
         cli_id=parsed.cli_id,
@@ -239,29 +222,15 @@ def render_judge_prompt(
     template: str = DEFAULT_PAIRWISE_TEMPLATE,
 ) -> str:
     """Render the pairwise prompt with single-pass placeholder substitution."""
-    reference_block = (
-        f"\nReference answer (for context):\n{reference}\n" if reference else ""
-    )
     fields = {
         "criteria": criteria,
         "prompt": prompt,
-        "reference_block": reference_block,
+        "reference_block": f"\nReference answer (for context):\n{reference}\n" if reference else "",
         "response_a": response_a,
         "response_b": response_b,
     }
     pattern = re.compile(r"\{(" + "|".join(map(re.escape, fields)) + r")\}")
-    return pattern.sub(lambda match: str(fields[match.group(1)]), template)
-
-
-_VERDICT_LINE_RE = re.compile(
-    r"(?:^|\n)\s*(?:\*\*)?VERDICT(?:\*\*)?\s*[:=-]\s*(?:\*\*)?\s*(?:\[\[)?(A|B|TIE)(?:\]\])?(?:\*\*)?\b",
-    re.IGNORECASE,
-)
-_BRACKET_RE = re.compile(r"\[\[\s*(A|B|TIE)\s*\]\]", re.IGNORECASE)
-_WINNER_PHRASE_RE = re.compile(
-    r"\b(?:winner|better(?:\s+response)?|choice)\s*(?:is|:)\s*(?:response\s+)?(A|B|TIE)\b",
-    re.IGNORECASE,
-)
+    return pattern.sub(lambda m: str(fields[m.group(1)]), template)
 
 
 def parse_pairwise_choice(text: str) -> str | None:
@@ -278,22 +247,20 @@ def parse_pairwise_choice(text: str) -> str | None:
             raw = str(parsed.get("verdict") or parsed.get("winner") or "").strip().upper()
             if raw in ("A", "B", "TIE"):
                 return raw
-    verdict_matches = _VERDICT_LINE_RE.findall(stripped)
-    if verdict_matches:
-        return verdict_matches[-1].upper()
-    bracket_matches = _BRACKET_RE.findall(stripped)
-    if bracket_matches:
-        return bracket_matches[-1].upper()
-    last_line = stripped.splitlines()[-1].strip().strip("*.:! ")
-    if last_line.upper() in ("A", "B", "TIE"):
-        return last_line.upper()
-    if last_line.upper() in ("RESPONSE A", "ASSISTANT A"):
+    for pat in (_VERDICT_LINE_RE, _BRACKET_RE):
+        matches = pat.findall(stripped)
+        if matches:
+            return matches[-1].upper()
+    last = stripped.splitlines()[-1].strip().strip("*.:! ").upper()
+    if last in ("A", "B", "TIE"):
+        return last
+    if last in ("RESPONSE A", "ASSISTANT A"):
         return "A"
-    if last_line.upper() in ("RESPONSE B", "ASSISTANT B"):
+    if last in ("RESPONSE B", "ASSISTANT B"):
         return "B"
-    phrase_matches = _WINNER_PHRASE_RE.findall(stripped)
-    if phrase_matches:
-        return phrase_matches[-1].upper()
+    matches = _WINNER_PHRASE_RE.findall(stripped)
+    if matches:
+        return matches[-1].upper()
     return None
 
 
@@ -348,8 +315,6 @@ class PairwiseJudgeVerdict:
     delta: float
     interval: tuple[float, float]
     verdict: str
-    """``improved`` | ``regressed`` | ``inconclusive``."""
-
     alpha: float = ALPHA
     usage: Mapping[str, int] = field(default_factory=dict, hash=False)
     items: tuple[PairwiseJudgeItem, ...] = ()
@@ -401,48 +366,29 @@ class PairwiseJudgeVerdict:
 
 
 def _discover_model(config: JudgeConfig) -> str:
-    """Query ``GET /models`` on an OpenAI-compatible server when no model name was given."""
+    """Resolve model ID for ``config`` via :func:`actuator.eval.providers.discover_openai_model`."""
     if config.provider_kind == "cli":
         return config.model or f"cli:{config.cli_id or 'cli'}"
     if config.provider_kind == "local_hf":
         return config.model
-    url = f"{config.base_url}/models"
-    headers = {"Accept": "application/json"}
-    if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=config.timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        raise ActuatorRefusal(
-            f"Could not discover a judge model from {url}: {exc}. Pass an explicit model "
-            f"name such as --eval judge:<model>@{config.base_url}."
-        ) from exc
-    data = payload.get("data") or []
-    if not data or not isinstance(data[0], Mapping) or not data[0].get("id"):
-        raise ActuatorRefusal(
-            f"Endpoint {url} returned no models. Pass an explicit model name with --eval judge:<model>."
-        )
-    return str(data[0]["id"])
+    return discover_openai_model(
+        config.base_url, api_key=config.api_key, timeout=config.timeout, allow_loopback=True
+    )
 
 
 def _http_complete(
-    config: JudgeConfig, model_name: str, messages: Sequence[Mapping[str, str]]
+    config: JudgeConfig,
+    model_name: str,
+    messages: Sequence[Mapping[str, str]],
 ) -> tuple[str, dict[str, int]]:
-    """Complete via local Hugging Face model, local CLI, Anthropic, or OpenAI-compatible HTTP."""
+    """Complete via :mod:`actuator.eval.providers` with spend-ledger accounting."""
     if config.provider_kind in ("local_hf", "cli", "anthropic"):
-        system_parts = [
-            str(m.get("content") or "") for m in messages if m.get("role") == "system"
-        ]
-        user_parts = [
-            str(m.get("content") or "") for m in messages if m.get("role") != "system"
-        ]
-        parsed = config.to_parsed_provider()
+        sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system"]
+        usr_parts = [str(m.get("content") or "") for m in messages if m.get("role") != "system"]
         return complete_text_with_usage(
-            parsed,
-            "\n\n".join(user_parts),
-            system_prompt="\n\n".join(system_parts) or None,
+            config.to_parsed_provider(),
+            "\n\n".join(usr_parts),
+            system_prompt="\n\n".join(sys_parts) or None,
             temperature=config.temperature,
             max_tokens=config.max_tokens,
             timeout=config.timeout,
@@ -454,151 +400,92 @@ def _http_complete(
 
     from actuator.audit.spend import active_spend_ledger, is_local_endpoint
 
-    ledger = active_spend_ledger()
-    reservation = None
-    is_local_call = is_local_endpoint(model_name, base_url=config.base_url or None)
-    est_input = max(
-        1,
-        sum(len(str(m.get("content") or "")) for m in messages) // 4 + 64,
+    est_in = max(1, sum(len(str(m.get("content") or "")) for m in messages) // 4 + 64)
+    spend = _PostSpendScope(
+        active_spend_ledger(),
+        model_name,
+        est_in=est_in,
+        est_out=max(1, int(config.max_tokens)),
+        is_local=is_local_endpoint(model_name, base_url=config.base_url or None),
+        base_url=config.base_url or None,
     )
-    if ledger is not None:
-        reservation = ledger.reserve(
-            model_name,
-            max_input_tokens=est_input,
-            max_output_tokens=max(1, int(config.max_tokens)),
-            is_local=is_local_call,
-            base_url=config.base_url or None,
-        )
-
-    url = f"{config.base_url}/chat/completions"
-    payload_dict: dict[str, Any] = {
+    base = config.base_url.rstrip("/")
+    url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    payload: dict[str, Any] = {
         "model": model_name,
         "messages": list(messages),
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
+        **(
+            {"reasoning_effort": str(config.reasoning_effort).strip()}
+            if config.reasoning_effort is not None and str(config.reasoning_effort).strip()
+            else {}
+        ),
     }
-    if config.reasoning_effort is not None and str(config.reasoning_effort).strip():
-        payload_dict["reasoning_effort"] = str(config.reasoning_effort).strip()
-    body = json.dumps(payload_dict).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
-
-    last_exc: Exception | None = None
+    headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
     try:
-        for attempt in range(config.max_retries + 1):
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=config.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                choices = data.get("choices") or []
-                if not choices:
-                    raise RuntimeError("judge endpoint returned empty choices")
-                message = choices[0].get("message") or {}
-                text = str(message.get("content") or "")
-                raw_usage = data.get("usage") or {}
-                usage = {
-                    "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
-                    "completion_tokens": int(raw_usage.get("completion_tokens") or 0),
-                    "total_tokens": int(raw_usage.get("total_tokens") or 0),
-                }
-                if ledger is not None and reservation is not None:
-                    in_tok = usage["prompt_tokens"]
-                    out_tok = usage["completion_tokens"]
-                    if not is_local_call and in_tok == 0 and out_tok == 0:
-                        in_tok = est_input
-                        out_tok = max(1, len(text) // 4)
-                    ledger.settle(
-                        reservation,
-                        actual_input_tokens=in_tok,
-                        actual_output_tokens=out_tok,
-                    )
-                    reservation = None
-                return text, usage
-            except urllib.error.HTTPError as exc:
-                last_exc = exc
-                if exc.code in (429, 500, 502, 503, 504) and attempt < config.max_retries:
-                    time.sleep(min(4.0, 0.5 * (2**attempt)))
-                    continue
-                detail = exc.read().decode("utf-8", errors="replace")[:300]
-                raise RuntimeError(f"HTTP {exc.code} from judge endpoint {url}: {detail}") from exc
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-                last_exc = exc
-                if attempt < config.max_retries:
-                    time.sleep(min(4.0, 0.5 * (2**attempt)))
-                    continue
-                raise RuntimeError(f"judge request to {url} failed: {exc}") from exc
-        raise RuntimeError(f"judge request failed: {last_exc}")
-    except BaseException:
-        if ledger is not None and reservation is not None:
-            ledger.release(reservation)
+        data = http_post_json(
+            url,
+            payload,
+            headers=headers,
+            timeout=config.timeout,
+            allow_loopback=True,
+            max_retries=config.max_retries,
+            _spend=spend,
+        )
+        choices = data.get("choices") or []
+        if not choices:
+            raise ProviderAmbiguousError("judge endpoint returned empty choices")
+        text = str((choices[0].get("message") or {}).get("content") or "")
+        raw_usage = data.get("usage") or {}
+        usage = {
+            "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(raw_usage.get("completion_tokens") or 0),
+            "total_tokens": int(raw_usage.get("total_tokens") or 0),
+        }
+    except BaseException as exc:
+        spend.fail(exc)
         raise
+    spend.settle(usage["prompt_tokens"], usage["completion_tokens"], len(text))
+    return text, usage
 
 
-def _map_forward(choice: str | None) -> str | None:
-    if choice == "A":
-        return "original"
-    if choice == "B":
-        return "trained"
+def _map_winner(choice: str | None, *, swapped: bool) -> str | None:
     if choice == "TIE":
         return "tie"
-    return None
-
-
-def _map_swapped(choice: str | None) -> str | None:
     if choice == "A":
-        return "trained"
+        return "trained" if swapped else "original"
     if choice == "B":
-        return "original"
-    if choice == "TIE":
-        return "tie"
+        return "original" if swapped else "trained"
     return None
 
 
 def _length_controlled_metrics(
     items: Sequence[PairwiseJudgeItem], raw_win_rate: float
 ) -> tuple[float, float, float, str | None]:
-    """Compute length-controlled win rate, mean candidate/base length ratio, and bias warning.
-
-    Uses OLS adjustment of per-item score ``y in {0.0, 0.5, 1.0}`` against
-    ``x = log((len_trained + 1) / (len_original + 1))`` evaluated at ``x = 0``
-    (equal response length). Flags verbosity bias when candidate answers are
-    materially longer and length correlates positively with wins.
-    """
     scored = [item for item in items if item.outcome in ("trained", "original", "tie")]
     if not scored:
         return 0.0, 1.0, 0.0, None
-
     total_orig = sum(item.original_chars for item in scored)
     total_tr = sum(item.trained_chars for item in scored)
-    if total_orig > 0:
-        mean_ratio = total_tr / total_orig
-    else:
-        mean_ratio = 1.0 if total_tr == 0 else float(total_tr)
-
-    xs = [
-        math.log((item.trained_chars + 1.0) / (item.original_chars + 1.0))
-        for item in scored
-    ]
+    mean_ratio = (
+        (total_tr / total_orig) if total_orig > 0 else (1.0 if total_tr == 0 else float(total_tr))
+    )
+    xs = [math.log((it.trained_chars + 1.0) / (it.original_chars + 1.0)) for it in scored]
     ys = [
-        1.0 if item.outcome == "trained" else (0.5 if item.outcome == "tie" else 0.0)
-        for item in scored
+        1.0 if it.outcome == "trained" else (0.5 if it.outcome == "tie" else 0.0) for it in scored
     ]
     n = len(scored)
-    mean_x = math.fsum(xs) / n
-    mean_y = math.fsum(ys) / n
-    sxx = math.fsum((x - mean_x) ** 2 for x in xs)
-    syy = math.fsum((y - mean_y) ** 2 for y in ys)
-    sxy = math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
-
+    mx = math.fsum(xs) / n
+    my = math.fsum(ys) / n
+    sxx = math.fsum((x - mx) ** 2 for x in xs)
+    syy = math.fsum((y - my) ** 2 for y in ys)
+    sxy = math.fsum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
     corr = (sxy / math.sqrt(sxx * syy)) if (sxx > 1e-12 and syy > 1e-12) else 0.0
-    if n >= 4 and sxx > 1e-9:
-        slope = sxy / sxx
-        lc_win_rate = max(0.0, min(1.0, mean_y - slope * mean_x))
-    else:
-        lc_win_rate = raw_win_rate
-
-    warning: str | None = None
+    lc_win_rate = (
+        max(0.0, min(1.0, my - (sxy / sxx) * mx)) if (n >= 4 and sxx > 1e-9) else raw_win_rate
+    )
+    warning = None
     if mean_ratio >= 1.25 and (corr >= 0.25 or (raw_win_rate - lc_win_rate) >= 0.08):
         warning = (
             f"Candidate responses are {mean_ratio:.2f}x longer than base responses on average "
@@ -606,6 +493,195 @@ def _length_controlled_metrics(
             f"{100.0 * raw_win_rate:.1f}% vs length-controlled {100.0 * lc_win_rate:.1f}%)."
         )
     return lc_win_rate, mean_ratio, corr, warning
+
+
+def _resolve_pairwise_config(
+    config: JudgeConfig | str, criteria: str | None, mask_pii: bool, reasoning_effort: str | None
+) -> JudgeConfig:
+    if isinstance(config, str):
+        return parse_judge_spec(
+            config,
+            criteria=load_criteria(criteria) if criteria is not None else DEFAULT_CRITERIA,
+            mask_pii=mask_pii,
+            reasoning_effort=reasoning_effort,
+        )
+    require_capability(
+        config.raw_spec or config.model, "pairwise", context="pairwise/general judging"
+    )
+    if criteria is None and not mask_pii and reasoning_effort is None:
+        return config
+    return JudgeConfig(
+        model=config.model,
+        base_url=config.base_url,
+        api_key=config.api_key,
+        timeout=config.timeout,
+        max_retries=config.max_retries,
+        temperature=config.temperature,
+        max_tokens=config.max_tokens,
+        reasoning_effort=reasoning_effort
+        if reasoning_effort is not None
+        else config.reasoning_effort,
+        criteria=load_criteria(criteria) if criteria is not None else config.criteria,
+        concurrency=config.concurrency,
+        provider_kind=config.provider_kind,
+        cli_id=config.cli_id,
+        raw_spec=config.raw_spec,
+        mask_pii=mask_pii or config.mask_pii,
+    )
+
+
+def _grade_pairwise_row(
+    idx: int,
+    row: Mapping[str, Any],
+    criteria: str,
+    call_judge: Callable[[str], tuple[str, dict[str, int]]],
+) -> tuple[PairwiseJudgeItem, dict[str, int]]:
+    prompt_text = str(row.get("prompt", ""))
+    orig_text = str(row.get("original", ""))
+    tr_text = str(row.get("trained", ""))
+    orig_len = len(orig_text)
+    tr_len = len(tr_text)
+    ref_str = None if row.get("reference") is None else str(row.get("reference"))
+    fwd_prompt = render_judge_prompt(
+        prompt=prompt_text,
+        response_a=orig_text,
+        response_b=tr_text,
+        reference=ref_str,
+        criteria=criteria,
+    )
+    swp_prompt = render_judge_prompt(
+        prompt=prompt_text,
+        response_a=tr_text,
+        response_b=orig_text,
+        reference=ref_str,
+        criteria=criteria,
+    )
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
+    try:
+        fwd_raw, u1 = call_judge(fwd_prompt)
+        swp_raw, u2 = call_judge(swp_prompt)
+        usage = {
+            "prompt_tokens": u1["prompt_tokens"] + u2["prompt_tokens"],
+            "completion_tokens": u1["completion_tokens"] + u2["completion_tokens"],
+            "total_tokens": u1["total_tokens"] + u2["total_tokens"],
+            "calls": 2,
+        }
+    except ActuatorRefusal:
+        raise
+    except Exception as exc:
+        return PairwiseJudgeItem(
+            idx,
+            None,
+            None,
+            None,
+            None,
+            "error",
+            False,
+            original_chars=orig_len,
+            trained_chars=tr_len,
+            error=str(exc),
+        ), usage
+
+    fwd_c = parse_pairwise_choice(fwd_raw)
+    swp_c = parse_pairwise_choice(swp_raw)
+    fwd_w = _map_winner(fwd_c, swapped=False)
+    swp_w = _map_winner(swp_c, swapped=True)
+    if fwd_w is None or swp_w is None:
+        return PairwiseJudgeItem(
+            idx,
+            fwd_c,
+            swp_c,
+            fwd_w,
+            swp_w,
+            "error",
+            False,
+            original_chars=orig_len,
+            trained_chars=tr_len,
+            error=f"unparseable judge verdict (forward={fwd_c!r}, swapped={swp_c!r})",
+        ), usage
+    consistent = fwd_w == swp_w
+    return PairwiseJudgeItem(
+        idx,
+        fwd_c,
+        swp_c,
+        fwd_w,
+        swp_w,
+        fwd_w if consistent else "tie",
+        consistent,
+        position_bias_flipped=not consistent,
+        original_chars=orig_len,
+        trained_chars=tr_len,
+    ), usage
+
+
+def _aggregate_pairwise_verdict(
+    model_name: str,
+    items: tuple[PairwiseJudgeItem, ...],
+    total_usage: dict[str, int],
+    alpha: float,
+    criteria: str,
+) -> PairwiseJudgeVerdict:
+    wins = sum(1 for i in items if i.outcome == "trained")
+    losses = sum(1 for i in items if i.outcome == "original")
+    ties = sum(1 for i in items if i.outcome == "tie")
+    errors = sum(1 for i in items if i.outcome == "error")
+    inconsistent = sum(1 for i in items if i.position_bias_flipped)
+    n = wins + losses + ties
+    consistency = (n - inconsistent) / n if n else (1.0 if not items else 0.0)
+    win_rate = (wins + 0.5 * ties) / n if n else 0.0
+    lc_wr, ratio, corr, warn = _length_controlled_metrics(items, win_rate)
+    if n == 0:
+        p_reg = p_imp = p_two = 1.0
+        delta = 0.0
+        interval = (0.0, 0.0)
+        win_ci = (0.0, 0.0)
+        verdict = "inconclusive"
+    else:
+        st = sign_test(wins, losses, ties, alpha=alpha)
+        p_reg, p_two = mcnemar_exact(gains=wins, losses=losses)
+        p_imp = mcnemar_exact(gains=losses, losses=wins)[0]
+        delta = float(st["delta"])
+        interval = (float(st["interval"][0]), float(st["interval"][1]))
+        win_ci = (
+            wilson_interval(wins, wins + losses, alpha=alpha) if (wins + losses) > 0 else (0.5, 0.5)
+        )
+        if not significant_regression(better=0, worse=n, alpha=alpha):
+            verdict = "inconclusive"
+        elif significant_regression(better=wins, worse=losses, alpha=alpha):
+            verdict = "regressed"
+        elif significant_improvement(better=wins, worse=losses, alpha=alpha):
+            verdict = "improved"
+        else:
+            verdict = "inconclusive"
+    return PairwiseJudgeVerdict(
+        model=model_name,
+        n=n,
+        wins=wins,
+        losses=losses,
+        ties=ties,
+        errors=errors,
+        inconsistent_pairs=inconsistent,
+        consistency_rate=consistency,
+        win_rate=win_rate,
+        p_regression=p_reg,
+        p_improvement=p_imp,
+        p_two_sided=p_two,
+        delta=delta,
+        interval=interval,
+        verdict=verdict,
+        alpha=alpha,
+        usage=total_usage,
+        items=items,
+        tie_rate=ties / n if n else 0.0,
+        loss_rate=losses / n if n else 0.0,
+        win_or_tie_rate=(wins + ties) / n if n else 0.0,
+        win_rate_ci=win_ci,
+        length_controlled_win_rate=lc_wr,
+        mean_length_ratio=ratio,
+        length_win_correlation=corr,
+        verbosity_bias_warning=warn,
+        criteria=criteria,
+    )
 
 
 def evaluate_pairwise(
@@ -620,297 +696,62 @@ def evaluate_pairwise(
     complete_fn: Callable[[Sequence[Mapping[str, str]]], str | tuple[str, Mapping[str, int]]]
     | None = None,
 ) -> PairwiseJudgeVerdict:
-    """Run blind A/B position-swapped pairwise evaluation across all held-out examples.
-
-    Each entry in ``examples`` must hold ``prompt``, ``original``, and ``trained``
-    (and optionally ``reference``). Grades the entire ``examples`` sequence by
-    default (optional ``max_items`` caps the count when requested). Refuses
-    safety-only classifiers such as ``Qwen3Guard-Gen`` before any model call.
-    """
-    if isinstance(config, str):
-        cfg = parse_judge_spec(
-            config,
-            criteria=load_criteria(criteria) if criteria is not None else DEFAULT_CRITERIA,
-            mask_pii=mask_pii,
-            reasoning_effort=reasoning_effort,
-        )
-    else:
-        require_capability(
-            config.raw_spec or config.model, "pairwise", context="pairwise/general judging"
-        )
-        eff_reasoning = (
-            reasoning_effort if reasoning_effort is not None else config.reasoning_effort
-        )
-        cfg = (
-            JudgeConfig(
-                model=config.model,
-                base_url=config.base_url,
-                api_key=config.api_key,
-                timeout=config.timeout,
-                max_retries=config.max_retries,
-                temperature=config.temperature,
-                max_tokens=config.max_tokens,
-                reasoning_effort=eff_reasoning,
-                criteria=load_criteria(criteria) if criteria is not None else config.criteria,
-                concurrency=config.concurrency,
-                provider_kind=config.provider_kind,
-                cli_id=config.cli_id,
-                raw_spec=config.raw_spec,
-                mask_pii=mask_pii or config.mask_pii,
-            )
-            if (criteria is not None or mask_pii or reasoning_effort is not None)
-            else config
-        )
-
+    """Run blind A/B position-swapped pairwise evaluation across held-out examples."""
+    cfg = _resolve_pairwise_config(config, criteria, mask_pii, reasoning_effort)
     if complete_fn is None:
         parsed_provider = cfg.to_parsed_provider()
         if parsed_provider.kind == "cli":
             require_cli_isolation(parsed_provider, context="pairwise judging")
         emit_egress_notice(parsed_provider)
 
-    model_name = cfg.model
-    if not model_name and complete_fn is None:
-        model_name = _discover_model(cfg)
-    if not model_name:
-        model_name = "custom-judge"
-
-    selected = list(examples[:max_items]) if (max_items is not None and max_items > 0) else list(examples)
-
-    def call_judge(user_prompt: str) -> tuple[str, dict[str, int]]:
-        messages = [{"role": "user", "content": user_prompt}]
-        if complete_fn is not None:
-            result = complete_fn(messages)
-            if isinstance(result, tuple):
-                text, raw_usage = result
-                return str(text), {
-                    "prompt_tokens": int(raw_usage.get("prompt_tokens", 0)),
-                    "completion_tokens": int(raw_usage.get("completion_tokens", 0)),
-                    "total_tokens": int(raw_usage.get("total_tokens", 0)),
-                }
-            return str(result), {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        return _http_complete(cfg, model_name, messages)
-
-    def grade_one(pair: tuple[int, Mapping[str, Any]]) -> tuple[PairwiseJudgeItem, dict[str, int]]:
-        idx, row = pair
-        prompt_text = str(row.get("prompt", ""))
-        original_text = str(row.get("original", ""))
-        trained_text = str(row.get("trained", ""))
-        orig_len = len(original_text)
-        tr_len = len(trained_text)
-        reference = row.get("reference")
-        ref_str = None if reference is None else str(reference)
-
-        forward_prompt = render_judge_prompt(
-            prompt=prompt_text,
-            response_a=original_text,
-            response_b=trained_text,
-            reference=ref_str,
-            criteria=cfg.criteria,
-        )
-        swapped_prompt = render_judge_prompt(
-            prompt=prompt_text,
-            response_a=trained_text,
-            response_b=original_text,
-            reference=ref_str,
-            criteria=cfg.criteria,
-        )
-        usage_acc = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
-        try:
-            fwd_raw, u1 = call_judge(forward_prompt)
-            usage_acc["calls"] += 1
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                usage_acc[key] += u1[key]
-            swp_raw, u2 = call_judge(swapped_prompt)
-            usage_acc["calls"] += 1
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                usage_acc[key] += u2[key]
-        except ActuatorRefusal:
-            raise
-        except Exception as exc:  # noqa: BLE001 - isolate per-item judge failure
-            return (
-                PairwiseJudgeItem(
-                    index=idx,
-                    forward_choice=None,
-                    swapped_choice=None,
-                    forward_winner=None,
-                    swapped_winner=None,
-                    outcome="error",
-                    consistent=False,
-                    original_chars=orig_len,
-                    trained_chars=tr_len,
-                    error=str(exc),
-                ),
-                usage_acc,
-            )
-
-        fwd_choice = parse_pairwise_choice(fwd_raw)
-        swp_choice = parse_pairwise_choice(swp_raw)
-        fwd_winner = _map_forward(fwd_choice)
-        swp_winner = _map_swapped(swp_choice)
-
-        if fwd_winner is None or swp_winner is None:
-            return (
-                PairwiseJudgeItem(
-                    index=idx,
-                    forward_choice=fwd_choice,
-                    swapped_choice=swp_choice,
-                    forward_winner=fwd_winner,
-                    swapped_winner=swp_winner,
-                    outcome="error",
-                    consistent=False,
-                    original_chars=orig_len,
-                    trained_chars=tr_len,
-                    error=f"unparseable judge verdict (forward={fwd_choice!r}, swapped={swp_choice!r})",
-                ),
-                usage_acc,
-            )
-
-        if fwd_winner == swp_winner:
-            return (
-                PairwiseJudgeItem(
-                    index=idx,
-                    forward_choice=fwd_choice,
-                    swapped_choice=swp_choice,
-                    forward_winner=fwd_winner,
-                    swapped_winner=swp_winner,
-                    outcome=fwd_winner,
-                    consistent=True,
-                    position_bias_flipped=False,
-                    original_chars=orig_len,
-                    trained_chars=tr_len,
-                ),
-                usage_acc,
-            )
-        return (
-            PairwiseJudgeItem(
-                index=idx,
-                forward_choice=fwd_choice,
-                swapped_choice=swp_choice,
-                forward_winner=fwd_winner,
-                swapped_winner=swp_winner,
-                outcome="tie",
-                consistent=False,
-                position_bias_flipped=True,
-                original_chars=orig_len,
-                trained_chars=tr_len,
-            ),
-            usage_acc,
-        )
-
+    model_name = cfg.model or (_discover_model(cfg) if complete_fn is None else "custom-judge")
+    selected = (
+        list(examples[:max_items]) if (max_items is not None and max_items > 0) else list(examples)
+    )
     indexed = list(enumerate(selected))
     if not indexed:
-        return PairwiseJudgeVerdict(
-            model=model_name,
-            n=0,
-            wins=0,
-            losses=0,
-            ties=0,
-            errors=0,
-            inconsistent_pairs=0,
-            consistency_rate=1.0,
-            win_rate=0.0,
-            p_regression=1.0,
-            p_improvement=1.0,
-            p_two_sided=1.0,
-            delta=0.0,
-            interval=(0.0, 0.0),
-            verdict="inconclusive",
-            alpha=alpha,
-            usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0},
-            items=(),
-            tie_rate=0.0,
-            loss_rate=0.0,
-            win_or_tie_rate=0.0,
-            win_rate_ci=(0.0, 0.0),
-            length_controlled_win_rate=0.0,
-            mean_length_ratio=1.0,
-            length_win_correlation=0.0,
-            verbosity_bias_warning=None,
-            criteria=cfg.criteria,
+        return _aggregate_pairwise_verdict(
+            model_name,
+            (),
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0},
+            alpha,
+            cfg.criteria,
         )
+
+    def _call_judge(user_prompt: str) -> tuple[str, dict[str, int]]:
+        msgs = [{"role": "user", "content": user_prompt}]
+        if complete_fn is None:
+            return _http_complete(cfg, model_name, msgs)
+        res = complete_fn(msgs)
+        if isinstance(res, tuple):
+            txt, ru = res
+            return str(txt), {
+                k: int(ru.get(k, 0)) for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            }
+        return str(res), {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     workers = max(1, min(int(cfg.concurrency), len(indexed)))
     if workers == 1 or complete_fn is not None:
-        results = [grade_one(pair) for pair in indexed]
+        results = [_grade_pairwise_row(i, row, cfg.criteria, _call_judge) for i, row in indexed]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(contextvars.copy_context().run, grade_one, pair) for pair in indexed]
-            results = [fut.result() for fut in futures]
+            futs = [
+                pool.submit(
+                    contextvars.copy_context().run,
+                    _grade_pairwise_row,
+                    i,
+                    row,
+                    cfg.criteria,
+                    _call_judge,
+                )
+                for i, row in indexed
+            ]
+            results = [f.result() for f in futs]
 
-    items = tuple(item for item, _ in results)
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
     for _, u in results:
-        for key in total_usage:
-            total_usage[key] += u[key]
-
-    wins = sum(1 for item in items if item.outcome == "trained")
-    losses = sum(1 for item in items if item.outcome == "original")
-    ties = sum(1 for item in items if item.outcome == "tie")
-    errors = sum(1 for item in items if item.outcome == "error")
-    inconsistent = sum(1 for item in items if item.position_bias_flipped)
-    n = wins + losses + ties
-    consistency_rate = (n - inconsistent) / n if n else 0.0
-    win_rate = (wins + 0.5 * ties) / n if n else 0.0
-    tie_rate = ties / n if n else 0.0
-    loss_rate = losses / n if n else 0.0
-    win_or_tie_rate = (wins + ties) / n if n else 0.0
-
-    lc_win_rate, mean_ratio, length_corr, verbosity_warning = _length_controlled_metrics(
-        items, win_rate
-    )
-
-    if n == 0:
-        p_reg = p_imp = p_two = 1.0
-        delta = 0.0
-        interval = (0.0, 0.0)
-        win_ci = (0.0, 0.0)
-        verdict = "inconclusive"
-    else:
-        st = sign_test(wins, losses, ties, alpha=alpha)
-        p_reg, p_two = mcnemar_exact(gains=wins, losses=losses)
-        p_imp = mcnemar_exact(gains=losses, losses=wins)[0]
-        delta = float(st["delta"])
-        interval = (float(st["interval"][0]), float(st["interval"][1]))
-        decisive = wins + losses
-        if decisive > 0:
-            win_ci = wilson_interval(wins, decisive, alpha=alpha)
-        else:
-            win_ci = (0.5, 0.5)
-        if not significant_regression(better=0, worse=n, alpha=alpha):
-            verdict = "inconclusive"
-        elif significant_regression(better=wins, worse=losses, alpha=alpha):
-            verdict = "regressed"
-        elif significant_improvement(better=wins, worse=losses, alpha=alpha):
-            verdict = "improved"
-        else:
-            verdict = "inconclusive"
-
-    return PairwiseJudgeVerdict(
-        model=model_name,
-        n=n,
-        wins=wins,
-        losses=losses,
-        ties=ties,
-        errors=errors,
-        inconsistent_pairs=inconsistent,
-        consistency_rate=consistency_rate,
-        win_rate=win_rate,
-        p_regression=p_reg,
-        p_improvement=p_imp,
-        p_two_sided=p_two,
-        delta=delta,
-        interval=interval,
-        verdict=verdict,
-        alpha=alpha,
-        usage=total_usage,
-        items=items,
-        tie_rate=tie_rate,
-        loss_rate=loss_rate,
-        win_or_tie_rate=win_or_tie_rate,
-        win_rate_ci=win_ci,
-        length_controlled_win_rate=lc_win_rate,
-        mean_length_ratio=mean_ratio,
-        length_win_correlation=length_corr,
-        verbosity_bias_warning=verbosity_warning,
-        criteria=cfg.criteria,
+        for k in total_usage:
+            total_usage[k] += u[k]
+    return _aggregate_pairwise_verdict(
+        model_name, tuple(it for it, _ in results), total_usage, alpha, cfg.criteria
     )

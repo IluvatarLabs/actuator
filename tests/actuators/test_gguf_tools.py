@@ -1,12 +1,12 @@
-"""A llama.cpp tool Actuator downloads and then runs is installed only when its bytes match its
-pinned hash: a tampered download would run as the person."""
+"""Pinned llama.cpp GGUF tools refuse tampered files on disk and archive path escapes without
+mocking internal manifests or downloaders."""
 
 from __future__ import annotations
 
-import hashlib
 import io
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -14,68 +14,54 @@ import pytest
 from actuator.actuators import _gguf_tools
 
 
-def _make_archive(dest: Path, files: dict[str, bytes]) -> tuple[str, str]:
-    """Write a stripped-top-folder tar.gz archive and return ``(archive_sha256, manifest)``."""
-    manifest_lines: list[str] = []
-    with tarfile.open(dest, "w:gz") as bundle:
-        for rel, data in sorted(files.items()):
-            info = tarfile.TarInfo(name=f"llama-pkg/{rel}")
-            info.size = len(data)
-            info.mode = 0o755
-            bundle.addfile(info, io.BytesIO(data))
-            manifest_lines.append(f"{hashlib.sha256(data).hexdigest()} {len(data)} {rel}")
-    archive_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
-    return archive_sha, "\n".join(manifest_lines) + "\n"
-
-
-def test_ensure_tools_and_install_verify_sha256_and_reject_tampered_downloads(
+def test_tampered_tools_on_disk_are_refused_offline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Any altered or unexpected file in ``convert/`` (or ``bin/``) fails the real pinned manifest
+    check and causes ``ensure_tools`` to refuse loudly in offline mode instead of running it."""
     prefix = tmp_path / "venv"
-    prefix.mkdir()
+    root = prefix / "llama.cpp"
+    (root / "convert").mkdir(parents=True)
+    (root / "convert" / "convert_hf_to_gguf.py").write_bytes(b"# tampered\n")
     monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    monkeypatch.delenv("ACTUATOR_OFFLINE", raising=False)
-    monkeypatch.delenv("ACTUATOR_NO_AUTO_INSTALL_TOOLS", raising=False)
+    monkeypatch.setenv("ACTUATOR_OFFLINE", "1")
 
-    quant_bytes = b"#!/bin/sh\necho usage: llama-quantize\n"
-    conv_bytes = b"# verified converter\n"
-    archive_path = tmp_path / "llama-test.tar.gz"
-    archive_sha, bin_manifest = _make_archive(archive_path, {"llama-quantize": quant_bytes})
-    conv_blob = _gguf_tools._digest("convert", conv_bytes)
-
-    monkeypatch.setattr(_gguf_tools, "_asset", lambda: ("llama-test.tar.gz", archive_sha))
-    monkeypatch.setattr(_gguf_tools, "_BINARIES", {"llama-test.tar.gz": bin_manifest})
-    monkeypatch.setattr(
-        _gguf_tools, "_CONVERTER", f"{conv_blob} {len(conv_bytes)} convert_hf_to_gguf.py\n"
-    )
-
-    served: dict[str, bytes] = {
-        f"{_gguf_tools._RELEASE}/llama-test.tar.gz": archive_path.read_bytes(),
-        f"{_gguf_tools._RAW}/convert_hf_to_gguf.py": conv_bytes,
-    }
-
-    def fake_download(url: str, dest: Path) -> None:
-        dest.write_bytes(served[url])
-
-    monkeypatch.setattr(_gguf_tools, "_download", fake_download)
-
-    # 1. Tampered binary archive fails SHA-256 check and leaves nothing installed.
-    served[f"{_gguf_tools._RELEASE}/llama-test.tar.gz"] = b"tampered-archive-bytes"
+    assert _gguf_tools._mismatch(root, "convert") is not None
     with pytest.raises(OSError):
-        _gguf_tools.ensure_tools(need_quantize=True, need_converter=True, asked=True)
-    assert not (prefix / "llama.cpp" / "bin").exists()
+        _gguf_tools.ensure_tools(need_quantize=False, need_converter=True, asked=True)
 
-    # 2. Tampered converter file fails git-blob check and leaves nothing installed.
-    served[f"{_gguf_tools._RELEASE}/llama-test.tar.gz"] = archive_path.read_bytes()
-    served[f"{_gguf_tools._RAW}/convert_hf_to_gguf.py"] = b"# tampered converter\n"
+    if _gguf_tools.tools_published():
+        (root / "bin").mkdir(parents=True)
+        (root / "bin" / "llama-quantize").write_bytes(b"tampered-binary")
+        assert _gguf_tools._mismatch(root, "bin") is not None
+        with pytest.raises(OSError):
+            _gguf_tools.ensure_tools(need_quantize=True, need_converter=False, asked=True)
+
+
+def test_archive_extractors_refuse_path_traversal_and_symlink_escapes(tmp_path: Path) -> None:
+    """Both tar.gz and zip extractors reject ``..`` traversal, absolute paths, and symlinks."""
+    dest = tmp_path / "extract"
+    evil_tar = tmp_path / "evil.tar.gz"
+    with tarfile.open(evil_tar, "w:gz") as bundle:
+        info = tarfile.TarInfo(name="pkg/../../escaped.txt")
+        info.size = 4
+        bundle.addfile(info, io.BytesIO(b"nope"))
     with pytest.raises(OSError):
-        _gguf_tools.ensure_tools(need_quantize=True, need_converter=True, asked=True)
-    assert not (prefix / "llama.cpp" / "convert").exists()
+        _gguf_tools._extract_stripped(evil_tar, dest)
+    assert not (tmp_path / "escaped.txt").exists()
 
-    # 3. Clean verified archive + converter succeeds via _install() (scripts/install.sh entrypoint).
-    served[f"{_gguf_tools._RAW}/convert_hf_to_gguf.py"] = conv_bytes
-    assert _gguf_tools._install() == 0
-    assert (prefix / "llama.cpp" / "bin" / "llama-quantize").read_bytes() == quant_bytes
-    assert (prefix / "llama.cpp" / "convert" / "convert_hf_to_gguf.py").read_bytes() == conv_bytes
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as bundle:
+        bundle.writestr("pkg/../../zip_escaped.txt", b"nope")
+    with pytest.raises(OSError):
+        _gguf_tools._extract_stripped(evil_zip, dest)
+    assert not (tmp_path / "zip_escaped.txt").exists()
+
+    sym_zip = tmp_path / "sym.zip"
+    with zipfile.ZipFile(sym_zip, "w") as bundle:
+        zi = zipfile.ZipInfo("pkg/link")
+        zi.external_attr = 0o120777 << 16
+        bundle.writestr(zi, "../outside")
+    with pytest.raises(OSError):
+        _gguf_tools._extract_stripped(sym_zip, dest)

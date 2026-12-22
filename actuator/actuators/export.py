@@ -44,7 +44,6 @@ __all__ = [
     "export_kernel_kit",
     "export_lora_gguf",
     "export_mlx",
-    "export_tokenizer_kit",
     "inspect_artifact",
 ]
 
@@ -276,22 +275,28 @@ def export_gguf(
         converter(source, path, tensor_types=dict(declared))
 
     def validate(path: Path) -> dict[str, Any]:
+        from actuator.compress._gguf_io import read_gguf_header
+        from actuator.errors import ActuatorRefusal
+
         if not path.is_file():
             raise ExportRefused(f"the GGUF converter produced no file at {path}")
-        with path.open("rb") as stream:
-            header = stream.read(24)
-        if len(header) < 24 or header[:4] != b"GGUF":
-            raise ExportRefused("converter output does not have the GGUF magic/header")
-        version, tensor_count, metadata_count = struct.unpack("<IQQ", header[4:24])
-        if version not in (2, 3):
-            raise ExportRefused(f"converter output declares unsupported GGUF version {version}")
-        if tensor_count < 1:
+        try:
+            header = read_gguf_header(path)
+        except (ActuatorRefusal, EOFError, ValueError, OSError) as exc:
+            raise ExportRefused(
+                f"converter output does not have a valid GGUF header: {exc}"
+            ) from exc
+        if header.version not in (2, 3):
+            raise ExportRefused(
+                f"converter output declares unsupported GGUF version {header.version}"
+            )
+        if header.tensor_count < 1:
             raise ExportRefused("converter output declares a GGUF artifact with no tensors")
         return {
             "artifact_kind": "file",
-            "gguf_version": version,
-            "tensor_count": tensor_count,
-            "metadata_kv_count": metadata_count,
+            "gguf_version": header.version,
+            "tensor_count": header.tensor_count,
+            "metadata_kv_count": header.kv_count,
             "tensor_types": dict(declared),
         }
 
@@ -641,9 +646,7 @@ def _coerce_verdict(raw: Any) -> Any:
                 else None
             ),
             sanity=dict(raw.get("sanity") or raw.get("harness_sanity") or {}),
-            split_digests={
-                str(k): str(v) for k, v in (raw.get("split_digests") or {}).items()
-            },
+            split_digests={str(k): str(v) for k, v in (raw.get("split_digests") or {}).items()},
             test_reads=int(raw.get("test_reads", 1)),
             trained_reasoning=normalize_reasoning(raw.get("trained_reasoning")),
             evaluated_reasoning=normalize_reasoning(raw.get("evaluated_reasoning")),
@@ -679,7 +682,10 @@ def export_harness_bundle(
 
     if format_name not in ("bundle", "harness_patch"):
         raise ExportRefused(
-            f"unsupported harness export format {format_name!r}; expected 'bundle' or 'harness_patch'"
+            (
+                f"unsupported harness export format {format_name!r}; expected 'bundle' or "
+                "'harness_patch'"
+            )
         )
     if format_name == "harness_patch":
         if adapter_dir is not None:
@@ -688,7 +694,9 @@ def export_harness_bundle(
                 "use format_name='bundle' to include an adapter."
             )
         if harness_patch is None:
-            raise ExportRefused("harness_patch export requires a harness_patch artifact or directory")
+            raise ExportRefused(
+                "harness_patch export requires a harness_patch artifact or directory"
+            )
     elif adapter_dir is None and harness_patch is None:
         raise ExportRefused(
             "bundle export requires at least an adapter_dir or a harness_patch artifact"
@@ -734,9 +742,7 @@ def export_harness_bundle(
 
         ok, problems = verify_harness_bundle(staged_bundle)
         if not ok:
-            raise ExportRefused(
-                f"{format_name} failed SHA-256 verification: {'; '.join(problems)}"
-            )
+            raise ExportRefused(f"{format_name} failed SHA-256 verification: {'; '.join(problems)}")
 
         bundle_manifest = json.loads(
             (staged_bundle / "bundle_manifest.json").read_text(encoding="utf-8")
@@ -794,6 +800,11 @@ def export_harness_patch(
     )
 
 
+_KERNEL_KIT_OPTS = frozenset(
+    {"quality_gate_receipt", "modes", "roofline", "sglang_artifacts", "llamacpp_artifacts"}
+)
+
+
 def export_kernel_kit(
     destination: str | Path,
     *,
@@ -803,20 +814,17 @@ def export_kernel_kit(
     verification_receipts: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
     parity: Any,
     optimization_class: str = "parity_preserving",
-    quality_gate_receipt: Mapping[str, Any] | None = None,
-    modes: list[Any] | tuple[Any, ...] | None = None,
-    roofline: Mapping[str, Any] | None = None,
-    sglang_artifacts: Mapping[str, str] | None = None,
-    llamacpp_artifacts: Mapping[str, str] | None = None,
+    **options: Any,
 ) -> ExportArtifact:
-    """Publish a SHA-256 verified ``serving-kit/`` bundle at ``<destination>/serving-kit/``.
-
-    Stages into a sibling temporary directory via
-    :func:`actuator.kernels.serving_kit.build_serving_kit`, verifies every file's
-    SHA-256 digest and parity/optimization-class contracts via
-    :func:`actuator.kernels.serving_kit.verify_serving_kit`, and atomically moves
-    the verified ``serving-kit/`` directory into place without overwriting.
-    """
+    """Publish a SHA-256 verified ``serving-kit/`` bundle at ``<destination>/serving-kit/``."""
+    bad = sorted(set(options) - _KERNEL_KIT_OPTS)
+    if bad:
+        raise TypeError(f"export_kernel_kit() got unexpected keyword argument(s): {', '.join(bad)}")
+    quality_gate_receipt = options.get("quality_gate_receipt")
+    modes = options.get("modes")
+    roofline = options.get("roofline")
+    sglang_artifacts = options.get("sglang_artifacts")
+    llamacpp_artifacts = options.get("llamacpp_artifacts")
     from actuator.kernels.serving_kit import (
         ParityDeclaration,
         ServingModeSpec,
@@ -865,7 +873,9 @@ def export_kernel_kit(
                     ServingModeSpec(
                         name=str(item.get("name") or "default"),
                         runtime=str(item.get("runtime") or "vllm"),
-                        optimization_class=str(item.get("optimization_class") or optimization_class),
+                        optimization_class=str(
+                            item.get("optimization_class") or optimization_class
+                        ),
                         vllm_flags=tuple(str(f) for f in (item.get("vllm_flags") or ())),
                         env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
                         measured=bool(item.get("measured", False)),
@@ -902,9 +912,7 @@ def export_kernel_kit(
 
         ok, problems = verify_serving_kit(staged_kit)
         if not ok:
-            raise ExportRefused(
-                f"kernel_kit failed SHA-256 verification: {'; '.join(problems)}"
-            )
+            raise ExportRefused(f"kernel_kit failed SHA-256 verification: {'; '.join(problems)}")
 
         manifest = json.loads((staged_kit / "manifest.json").read_text(encoding="utf-8"))
         files = _artifact_files(staged_kit)
@@ -930,146 +938,6 @@ def export_kernel_kit(
             "model_id": manifest.get("model_id", model_id),
             "gpu_arch": manifest.get("gpu_arch", gpu_arch),
             "optimization_class": manifest.get("optimization_class", optimization_class),
-            "parity": manifest.get("parity"),
-            "targets": manifest.get("targets"),
-            "kit_sha256": manifest.get("kit_sha256"),
-            "file_count": len(files),
-        },
-    )
-
-
-def export_tokenizer_kit(
-    destination: str | Path,
-    *,
-    model_id: str,
-    slug: str,
-    source_c: str,
-    atok_bytes: bytes,
-    verification_receipts: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
-    parity: Any | None = None,
-    modes: list[Any] | tuple[Any, ...] | None = None,
-    cpu_arch: str | None = None,
-) -> ExportArtifact:
-    """Publish a SHA-256 verified source-only first-party tokenizer ``serving-kit/`` bundle.
-
-    Enforces the first-party-only C source security invariant via
-    :func:`actuator.kernels.serving_kit.build_tokenizer_serving_kit` and
-    :func:`actuator.kernels.serving_kit.verify_serving_kit`, atomically moving
-    the verified ``serving-kit/`` directory into ``<destination>/serving-kit/``.
-    """
-    from actuator.kernels.serving_kit import (
-        PARITY_MODE_TOKENIZER_BIT_EXACT,
-        ParityDeclaration,
-        ServingModeSpec,
-        build_tokenizer_serving_kit,
-        verify_serving_kit,
-    )
-
-    out_root = Path(destination).expanduser()
-    kit_target = out_root / "serving-kit"
-    if kit_target.exists() or kit_target.is_symlink():
-        raise ExportRefused(
-            f"export destination {kit_target} already exists; Actuator will not overwrite it"
-        )
-    if out_root.exists() and (not out_root.is_dir() or any(out_root.iterdir())):
-        raise ExportRefused(
-            f"export destination {out_root} already exists and is not empty; "
-            "Actuator will not overwrite it"
-        )
-
-    parity_decl: ParityDeclaration | None = None
-    if parity is not None:
-        if isinstance(parity, ParityDeclaration):
-            parity_decl = parity
-        elif isinstance(parity, Mapping):
-            parity_decl = ParityDeclaration(
-                mode=str(parity.get("mode") or PARITY_MODE_TOKENIZER_BIT_EXACT),
-                num_prompts=int(parity.get("num_prompts") or 0),
-                matched_prompts=int(parity.get("matched_prompts") or 0),
-                atol=parity.get("atol"),
-                rtol=parity.get("rtol"),
-                top1_agreement=parity.get("top1_agreement"),
-                dtype=str(parity.get("dtype") or "int32"),
-            )
-        else:
-            raise ExportRefused(
-                f"unsupported parity declaration type {type(parity).__name__}; "
-                "expected ParityDeclaration or mapping"
-            )
-
-    coerced_modes: list[ServingModeSpec] | None = None
-    if modes is not None:
-        coerced_modes = []
-        for item in modes:
-            if isinstance(item, ServingModeSpec):
-                coerced_modes.append(item)
-            elif isinstance(item, Mapping):
-                coerced_modes.append(
-                    ServingModeSpec(
-                        name=str(item.get("name") or "tokenizer_bit_exact_default"),
-                        runtime=str(item.get("runtime") or "cpu_c11"),
-                        optimization_class=str(item.get("optimization_class") or "parity_preserving"),
-                        vllm_flags=tuple(str(f) for f in (item.get("vllm_flags") or ())),
-                        env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
-                        measured=bool(item.get("measured", False)),
-                        measured_shapes=tuple(str(s) for s in (item.get("measured_shapes") or ())),
-                        speedup_vs_stock=(
-                            float(item["speedup_vs_stock"])
-                            if item.get("speedup_vs_stock") is not None
-                            else None
-                        ),
-                    )
-                )
-            else:
-                raise ExportRefused(f"unsupported serving mode spec type {type(item).__name__}")
-
-    out_root.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".actuator-tkit-", dir=out_root.parent) as work:
-        try:
-            staged_kit = build_tokenizer_serving_kit(
-                Path(work),
-                model_id=model_id,
-                slug=slug,
-                source_c=source_c,
-                atok_bytes=atok_bytes,
-                verification_receipts=verification_receipts,
-                parity=parity_decl,
-                modes=coerced_modes,
-                cpu_arch=cpu_arch,
-            )
-        except (OSError, ValueError) as exc:
-            raise ExportRefused(f"failed to assemble tokenizer_kit: {exc}") from exc
-
-        ok, problems = verify_serving_kit(staged_kit)
-        if not ok:
-            raise ExportRefused(
-                f"tokenizer_kit failed SHA-256 verification: {'; '.join(problems)}"
-            )
-
-        manifest = json.loads((staged_kit / "manifest.json").read_text(encoding="utf-8"))
-        files = _artifact_files(staged_kit)
-        names = _relative_names(staged_kit, files)
-        digest = _digest(staged_kit, files)
-
-        if kit_target.exists() or kit_target.is_symlink():
-            raise ExportRefused(
-                f"export destination {kit_target} appeared during kit assembly; "
-                "refusing to overwrite it"
-            )
-        out_root.mkdir(parents=True, exist_ok=True)
-        staged_kit.rename(kit_target)
-
-    return ExportArtifact(
-        format="tokenizer-kit",
-        path=str(kit_target),
-        digest=digest,
-        files=names,
-        exporter="actuator.kernels.serving_kit.build_tokenizer_serving_kit",
-        metadata={
-            "artifact_kind": "tokenizer_kit",
-            "model_id": manifest.get("model_id", model_id),
-            "cpu_arch": manifest.get("cpu_arch"),
-            "optimization_class": manifest.get("optimization_class", "parity_preserving"),
             "parity": manifest.get("parity"),
             "targets": manifest.get("targets"),
             "kit_sha256": manifest.get("kit_sha256"),

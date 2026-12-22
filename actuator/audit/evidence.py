@@ -93,9 +93,7 @@ class Artifact:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> Artifact:
-        return cls(
-            path=str(d["path"]), sha256=str(d["sha256"]), size_bytes=int(d["size_bytes"])
-        )
+        return cls(path=str(d["path"]), sha256=str(d["sha256"]), size_bytes=int(d["size_bytes"]))
 
 
 @dataclass(frozen=True)
@@ -115,7 +113,7 @@ class EvidenceBundle:
         """Re-derive every digest. Returns human-readable mismatches, never raises."""
         problems: list[str] = []
         base = Path(root)
-        for artifact in (*( [self.run_record] if self.run_record else [] ), *self.artifacts):
+        for artifact in (*([self.run_record] if self.run_record else []), *self.artifacts):
             target = base / artifact.path
             try:  # a directory, no permission, a name too long: a problem, not a raise
                 if not target.exists():
@@ -126,9 +124,7 @@ class EvidenceBundle:
                 problems.append(f"{artifact.path}: unreadable ({exc.strerror or exc})")
                 continue
             if actual != artifact.sha256:
-                problems.append(
-                    f"{artifact.path}: recorded {artifact.sha256}, found {actual}"
-                )
+                problems.append(f"{artifact.path}: recorded {artifact.sha256}, found {actual}")
         return tuple(problems)
 
     def as_dict(self) -> dict[str, Any]:
@@ -167,9 +163,7 @@ def bundle_for(
     """
     return EvidenceBundle(
         claim=claim,
-        run_record=(
-            Artifact.of(run_record, root=root) if run_record is not None else None
-        ),
+        run_record=(Artifact.of(run_record, root=root) if run_record is not None else None),
         artifacts=tuple(Artifact.of(a, root=root) for a in artifacts),
         comparison=dict(comparison or {}),
     )

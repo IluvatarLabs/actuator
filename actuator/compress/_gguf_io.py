@@ -145,9 +145,7 @@ GGML_TYPE_INFO: dict[int, GGMLTypeSpec] = {
     )
 }
 
-GGML_TYPE_BY_NAME: dict[str, GGMLTypeSpec] = {
-    spec.name: spec for spec in GGML_TYPE_INFO.values()
-}
+GGML_TYPE_BY_NAME: dict[str, GGMLTypeSpec] = {spec.name: spec for spec in GGML_TYPE_INFO.values()}
 
 UNQUANTIZED_TYPES: frozenset[int] = frozenset({0, 1, 30})
 """ggml type IDs representing unquantized floating-point tensors (``f32``, ``f16``, ``bf16``)."""
@@ -344,9 +342,7 @@ def encode_kv_value(value_type: int, value: Any) -> bytes:
         return struct.pack("<Q", len(encoded)) + encoded
     if value_type == GGUF_VALUE_ARRAY:
         if not isinstance(value, tuple) or len(value) != 2:
-            raise TypeError(
-                "Array encoding requires a (elem_type, sequence) tuple."
-            )
+            raise TypeError("Array encoding requires a (elem_type, sequence) tuple.")
         elem_type, items = value
         items_list = list(items)
         head = struct.pack("<IQ", elem_type, len(items_list))
@@ -453,9 +449,7 @@ def splice_u32_kvs(
             encoded[key] = GGUFKVEntry(
                 key=key,
                 value_type=GGUF_VALUE_ARRAY,
-                raw_value=encode_kv_value(
-                    GGUF_VALUE_ARRAY, (GGUF_VALUE_UNSIGNED_32, seq)
-                ),
+                raw_value=encode_kv_value(GGUF_VALUE_ARRAY, (GGUF_VALUE_UNSIGNED_32, seq)),
             )
 
     seen: set[str] = set()

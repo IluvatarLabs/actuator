@@ -180,7 +180,10 @@ def _check_shell_portability(script_path: Path, rel_label: str) -> list[str]:
             has_std_bins = "/usr/bin" in rhs and "/bin" in rhs
             if not preserves_path and not has_std_bins:
                 issues.append(
-                    f"{rel_label}:{line_no}: overwrites PATH without preserving $PATH or standard /usr/bin:/bin"
+                    (
+                        f"{rel_label}:{line_no}: overwrites PATH without preserving $PATH or "
+                        "standard /usr/bin:/bin"
+                    )
                 )
     return issues
 
@@ -420,12 +423,14 @@ def default_max_concurrent_containers(task_dirs: Sequence[Path]) -> int:
     not limit it.
     """
     ncpu, mem_bytes = _docker_capacity()
-    cpus_per, mem_mb_per = 1.0, float(_DEFAULT_TRIAL_MEMORY_MB)
+    cpus_per = 1.0
+    mem_mb_per = float(_DEFAULT_TRIAL_MEMORY_MB)
     for task_dir in task_dirs:
         env = _load_task_cfg(task_dir).get("environment")
         if not isinstance(env, Mapping):
             continue
-        cpus, mem_mb = env.get("cpus"), env.get("memory_mb")
+        cpus = env.get("cpus")
+        mem_mb = env.get("memory_mb")
         if isinstance(cpus, (int, float)) and not isinstance(cpus, bool) and cpus > 0:
             cpus_per = max(cpus_per, float(cpus))
         if isinstance(mem_mb, (int, float)) and not isinstance(mem_mb, bool) and mem_mb > 0:
@@ -818,7 +823,9 @@ def _run_native_controls(
                 keyed[(idx, control)] = (key, identity)
         pending.append((idx, tasks[idx], control))
 
-    total, done, last_print = len(pending), 0, 0.0
+    total = len(pending)
+    done = 0
+    last_print = 0.0
     if pending:
         print(
             f"actuator: verifier hygiene: running {total} control checks, up to "

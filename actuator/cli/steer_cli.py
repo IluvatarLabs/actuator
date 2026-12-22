@@ -11,7 +11,9 @@ import argparse
 __all__ = ["COMMAND", "HELP", "PRESETS", "add_arguments", "run"]
 
 COMMAND = "steer"
-HELP = "extract portable activation-steering vectors and optionally bake them into an adapter or model"
+HELP = (
+    "extract portable activation-steering vectors and optionally bake them into an adapter or model"
+)
 
 PRESETS: tuple[str, ...] = ("concise", "direct", "formal", "code-only", "decisive")
 
@@ -26,7 +28,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--out",
         required=True,
         metavar="DIR",
-        help="new or empty output directory for steering.safetensors, metadata, and optional baked artifact",
+        help=(
+            "new or empty output directory for steering.safetensors, metadata, and optional "
+            "baked artifact"
+        ),
     )
     parser.add_argument(
         "--preset",
@@ -55,13 +60,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--layers",
         default="auto",
-        help="target layers: 'auto' (middle band), 'START:END', or comma-separated indices (e.g. 10,12,14)",
+        help=(
+            "target layers: 'auto' (middle band), 'START:END', or comma-separated indices "
+            "(e.g. 10,12,14)"
+        ),
     )
     parser.add_argument(
         "--bake",
         choices=("adapter", "merged"),
         default=None,
-        help="optionally bake the steering vector permanently into a LoRA adapter or merged 16-bit model",
+        help=(
+            "optionally bake the steering vector permanently into a LoRA adapter or merged "
+            "16-bit model"
+        ),
     )
     parser.add_argument(
         "--data",

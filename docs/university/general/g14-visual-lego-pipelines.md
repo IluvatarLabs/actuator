@@ -21,13 +21,13 @@ Actuator treats every capability as a **composable Lego block** with declared in
 
 ## Understanding Actuator's Three Recipe Shapes
 
-Actuator's 97-recipe catalog (`actuator recipes list`) uses three clean YAML shapes — all executed by the same `actuator run RECIPE.yaml` command:
+Actuator's 97-recipe catalog across 12 categories (`actuator recipes list`) uses three clean YAML shapes — all executed by the same `actuator run RECIPE.yaml` command:
 
 | Recipe Shape | Top-Level Key | When to Use It | Examples in Catalog |
 | --- | --- | --- | --- |
-| **Single-Stage Recipe** | `transform:` | One training, preference, RL, distillation, specialist, or ES stage + automatic Before/After Verdict | `sft/qwen3-4b-qlora`, `distill/self-distill-1gpu`, `rl/grpo-qwen3-4b-math-1gpu` |
+| **Single-Stage Recipe** | `transform:` | One training, preference, RL, distillation, or specialist stage + automatic Before/After Verdict | `sft/qwen3-4b-qlora`, `distill/self-distill-1gpu`, `rl/grpo-qwen3-4b-math-1gpu` |
 | **Linear Multi-Stage Pipeline** | `stages:` | Sequential model transformations where each stage feeds its output artifact into the next (train → prune/rotate → quantize → quantized eval; or kernel-opt) | `compress/local-agent-8gb`, `compress/moe-long-context-12gb`, `science/biomed-decision-sft`, `kernels/kernel-opt-triton` |
-| **DAG / Multi-Step Pipeline** | `steps:` | Named steps with explicit `inputs:` wiring (`from_step` / `artifact`), harness qualification, alternating co-optimization, Forge RSI loops, or multi-lever attribution | `harness/coopt-alternating`, `harness/company-brain-sdft-skald`, `rsi/harness-weight-forge`, `rsi/triaxis-coopt` |
+| **DAG / Multi-Step Pipeline** | `steps:` | Named steps with explicit `inputs:` wiring (`from_step` / `artifact`), harness qualification, alternating co-optimization, specialist bundling, or multi-lever attribution | `harness/coopt-alternating`, `harness/company-brain-sdft-skald`, `specialist/decision-triage-pipeline`, `distill/cspd-compose-qwen3-4b` |
 
 ---
 

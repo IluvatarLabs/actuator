@@ -2,7 +2,20 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "actuator-train[cuda]",
+#     "torch",
+#     "torchvision",
+#     "torchao; sys_platform == 'linux' and platform_machine == 'x86_64'",
 # ]
+#
+# [[tool.uv.index]]
+# name = "pytorch-cu126"
+# url = "https://download.pytorch.org/whl/cu126"
+# explicit = true
+#
+# [tool.uv.sources]
+# torch = [{ index = "pytorch-cu126", marker = "sys_platform == 'linux'" }]
+# torchvision = [{ index = "pytorch-cu126", marker = "sys_platform == 'linux'" }]
+# torchao = [{ index = "pytorch-cu126", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
 # ///
 """Run ``actuator train`` on Hugging Face Jobs via ``hf jobs uv run``.
 
@@ -24,6 +37,7 @@ and optionally upload the finished model with ``actuator push``.
 
 from __future__ import annotations
 
+import argparse
 import shlex
 import shutil
 import subprocess
@@ -37,46 +51,14 @@ def _parse_wrapper_args(argv: list[str]) -> tuple[list[str], str, str, bool]:
     """Split wrapper-only push flags from arguments forwarded to ``actuator train``."""
     if argv and argv[0] == "--":
         argv = argv[1:]
-    train_args: list[str] = []
-    out_dir = ""
-    push_repo = ""
-    push_public = False
-
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--push-repo":
-            if i + 1 >= len(argv):
-                raise SystemExit("error: --push-repo requires OWNER/REPO")
-            push_repo = argv[i + 1]
-            i += 2
-            continue
-        if arg.startswith("--push-repo="):
-            push_repo = arg.split("=", 1)[1]
-            i += 1
-            continue
-        if arg == "--push-public":
-            push_public = True
-            i += 1
-            continue
-        if arg == "--out" and i + 1 < len(argv):
-            out_dir = argv[i + 1]
-            train_args.extend([arg, out_dir])
-            i += 2
-            continue
-        if arg.startswith("--out="):
-            out_dir = arg.split("=", 1)[1]
-            train_args.append(arg)
-            i += 1
-            continue
-        train_args.append(arg)
-        i += 1
-
-    if not out_dir:
-        out_dir = DEFAULT_OUT_DIR
-        train_args.extend(["--out", out_dir])
-
-    return train_args, out_dir, push_repo, push_public
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--push-repo", default="")
+    parser.add_argument("--push-public", action="store_true")
+    parser.add_argument("--out", default="")
+    known, train_args = parser.parse_known_args(argv)
+    out_dir = known.out or DEFAULT_OUT_DIR
+    train_args.extend(["--out", out_dir])
+    return train_args, out_dir, known.push_repo, bool(known.push_public)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -88,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(["actuator", "train", "--help"], check=False).returncode
 
     train_args, out_dir, push_repo, push_public = _parse_wrapper_args(raw)
-    is_dry_run = "--dry-run" in train_args
+    is_dry_run = "--dry-run" in train_args or "--plan" in train_args
 
     train_cmd = ["actuator", "train", *train_args]
     print("$", shlex.join(train_cmd), flush=True)

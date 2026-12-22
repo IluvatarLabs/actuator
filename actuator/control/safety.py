@@ -271,10 +271,13 @@ class NonFiniteSensor:
             else ("non-finite loss tensor detected" if loss_bad else "")
         )
         return NonFiniteReading(
-            detected, value,
+            detected,
+            value,
             0 if walk is None else walk.n_tensors,
             0 if walk is None else walk.n_non_finite,
-            bool(loss_bad), unmeasurable, cause,
+            bool(loss_bad),
+            unmeasurable,
+            cause,
         )
 
 
@@ -329,7 +332,9 @@ class GradientInterlock:
         self.observe(step=step, prevented_tensors=neutralised)
         logger.warning(
             "gradient interlock: zeroed %d tensor(s) at step %d (%d non-finite)",
-            neutralised, step, walk.n_non_finite,
+            neutralised,
+            step,
+            walk.n_non_finite,
         )
         return neutralised
 
@@ -339,8 +344,11 @@ class GradientInterlock:
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "armed": self.armed, "breaches": self.breaches, "prevented": self.prevented,
-            "tensors_zeroed": self.tensors_zeroed, "steps": list(self.steps),
+            "armed": self.armed,
+            "breaches": self.breaches,
+            "prevented": self.prevented,
+            "tensors_zeroed": self.tensors_zeroed,
+            "steps": list(self.steps),
             "breaching_update_applied": self.breaching_update_applied,
         }
 
@@ -476,10 +484,14 @@ class ZClip:
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "mean": self.mean, "variance": self.variance, "initialized": self.initialized,
-            "armed": self.armed, "latched": self.latched,
+            "mean": self.mean,
+            "variance": self.variance,
+            "initialized": self.initialized,
+            "armed": self.armed,
+            "latched": self.latched,
             "consecutive_strikes": self.consecutive_strikes,
-            "warmup": list(self._warmup), "seen": self._seen,
+            "warmup": list(self._warmup),
+            "seen": self._seen,
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
@@ -584,7 +596,8 @@ class SafetyGuard:
             return self
         scaler = getattr(self._accelerator, "scaler", None)
         reasons = [
-            r for r, cond in (
+            r
+            for r, cond in (
                 ("args.fp16=True", bool(getattr(args, "fp16", False))),
                 (f"live GradScaler ({type(scaler).__name__})", scaler is not None),
             )
@@ -629,13 +642,19 @@ class SafetyGuard:
 
     def _request_rollback(self, step: int, reason: str) -> RollbackRequest:
         req = RollbackRequest(
-            int(step), reason, self.latest_checkpoint,
-            self.consecutive_non_finite, self.consecutive_loss_spikes, self.lr_backoffs,
+            int(step),
+            reason,
+            self.latest_checkpoint,
+            self.consecutive_non_finite,
+            self.consecutive_loss_spikes,
+            self.lr_backoffs,
         )
         self.rollback_request = req
         logger.warning(
             "SafetyGuard: rollback requested at step %d (reason=%s, checkpoint=%s)",
-            req.step, req.reason, req.checkpoint,
+            req.step,
+            req.reason,
+            req.checkpoint,
         )
         return req
 
@@ -662,9 +681,7 @@ class SafetyGuard:
             return res
 
         if walk.non_finite:
-            zeroed = self.interlock.check_and_neutralize(
-                model, walk, step, optimizer=resolved_opt
-            )
+            zeroed = self.interlock.check_and_neutralize(model, walk, step, optimizer=resolved_opt)
             self.consecutive_non_finite += 1
             z_res = self.zclip.update(float("nan")) if self.config.zclip else None
             self.last_applied_norm = float("nan")
@@ -693,7 +710,8 @@ class SafetyGuard:
         else:
             self.last_applied_norm = walk.grad_norm
 
-        lr_backed_off, rollback_now = False, False
+        lr_backed_off = False
+        rollback_now = False
         if z_res is not None and self.zclip.latched:
             if (
                 self.lr_backoffs < self.config.max_lr_backoffs
@@ -755,27 +773,43 @@ class SafetyGuard:
         return "ok"
 
     def on_pre_optimizer_step(
-        self, args: Any, state: Any, control: Any, model: Any = None,
-        optimizer: Any = None, lr_scheduler: Any = None, **kwargs: Any,
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        model: Any = None,
+        optimizer: Any = None,
+        lr_scheduler: Any = None,
+        **kwargs: Any,
     ) -> Any:
         if model is None:
             return control
         res = self.before_optimizer_step(
-            model, step=int(getattr(state, "global_step", 0)),
-            optimizer=optimizer, lr_scheduler=lr_scheduler,
+            model,
+            step=int(getattr(state, "global_step", 0)),
+            optimizer=optimizer,
+            lr_scheduler=lr_scheduler,
         )
         if res.rollback_requested and self.config.halt_on_rollback and control is not None:
             control.should_training_stop = True
         return control
 
     def on_log(
-        self, args: Any, state: Any, control: Any, logs: Mapping[str, Any] | None = None,
-        optimizer: Any = None, lr_scheduler: Any = None, **kwargs: Any,
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        logs: Mapping[str, Any] | None = None,
+        optimizer: Any = None,
+        lr_scheduler: Any = None,
+        **kwargs: Any,
     ) -> Any:
         if logs and isinstance(logs.get("loss"), (int, float)):
             action = self.observe_loss(
-                float(logs["loss"]), step=int(getattr(state, "global_step", 0)),
-                optimizer=optimizer, lr_scheduler=lr_scheduler,
+                float(logs["loss"]),
+                step=int(getattr(state, "global_step", 0)),
+                optimizer=optimizer,
+                lr_scheduler=lr_scheduler,
             )
             if action == "rollback" and self.config.halt_on_rollback and control is not None:
                 control.should_training_stop = True
@@ -799,8 +833,12 @@ class SafetyGuard:
             "consecutive_loss_spikes": self.consecutive_loss_spikes,
             "lr_backoffs": self.lr_backoffs,
             "latest_checkpoint": self.latest_checkpoint,
-            "rollback_request": None if req is None else {
-                "step": req.step, "reason": req.reason, "checkpoint": req.checkpoint,
+            "rollback_request": None
+            if req is None
+            else {
+                "step": req.step,
+                "reason": req.reason,
+                "checkpoint": req.checkpoint,
                 "consecutive_non_finite": req.consecutive_non_finite,
                 "consecutive_loss_spikes": req.consecutive_loss_spikes,
                 "lr_backoffs": req.lr_backoffs,

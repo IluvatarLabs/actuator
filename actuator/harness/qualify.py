@@ -521,9 +521,7 @@ def qualify_tasks(
                 )
             )
 
-    outcomes: list[RolloutResult] = (
-        list(rollout_runner.run_rollouts(requests)) if requests else []
-    )
+    outcomes: list[RolloutResult] = list(rollout_runner.run_rollouts(requests)) if requests else []
     by_task: dict[str, list[RolloutResult]] = defaultdict(list)
     for res in outcomes:
         by_task[res.task_id].append(res)
@@ -674,9 +672,7 @@ def frontier_difficulty_score(
     if isinstance(pass_rate, bool) or not math.isfinite(p) or not (0.0 <= p <= 1.0):
         raise ValueError(f"pass_rate must be finite in [0.0, 1.0], got {pass_rate!r}")
     if isinstance(target_pass_rate, bool) or not math.isfinite(p_star) or not (0.0 < p_star < 1.0):
-        raise ValueError(
-            f"target_pass_rate must be finite in (0.0, 1.0), got {target_pass_rate!r}"
-        )
+        raise ValueError(f"target_pass_rate must be finite in (0.0, 1.0), got {target_pass_rate!r}")
     if isinstance(concentration, bool) or not math.isfinite(conc) or conc <= 0.0:
         raise ValueError(f"concentration must be finite and > 0, got {concentration!r}")
     if p <= 0.0 or p >= 1.0:
@@ -865,7 +861,13 @@ def verify_checker_four_case_canary(
     3. ``near_miss`` -> must fail (``< pass_threshold``).
     4. ``alternate_valid`` -> must pass (``>= pass_threshold``).
     """
-    specs: tuple[tuple[Literal["do_nothing", "confident_false_report", "near_miss", "alternate_valid"], Literal["zero", "fail", "pass"]], ...] = (
+    specs: tuple[
+        tuple[
+            Literal["do_nothing", "confident_false_report", "near_miss", "alternate_valid"],
+            Literal["zero", "fail", "pass"],
+        ],
+        ...,
+    ] = (
         ("do_nothing", "zero"),
         ("confident_false_report", "zero"),
         ("near_miss", "fail"),
@@ -879,7 +881,8 @@ def verify_checker_four_case_canary(
             raw = checker_fn(case_name)
             score, err = _extract_checker_score(raw)
         except Exception as exc:  # noqa: BLE001 - capture verifier crashes as canary failures
-            score, err = None, f"checker raised {type(exc).__name__}: {exc}"
+            score = None
+            err = f"checker raised {type(exc).__name__}: {exc}"
 
         if err is not None or score is None:
             outcomes.append(
@@ -914,7 +917,10 @@ def verify_checker_four_case_canary(
             reason = (
                 f"{case_name} scored {score:.4f} (>= {pass_threshold:.4f}, passed)"
                 if ok
-                else f"{case_name} scored {score:.4f} (expected pass >= {pass_threshold:.4f}; checker may be overfitted)"
+                else (
+                    f"{case_name} scored {score:.4f} (expected pass >= {pass_threshold:.4f}; "
+                    "checker may be overfitted)"
+                )
             )
 
         if not ok:

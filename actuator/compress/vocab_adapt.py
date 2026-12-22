@@ -284,7 +284,9 @@ def inspect_tokenizer_model_type(
             from huggingface_hub import hf_hub_download
 
             repo, _, rev = raw_spec.rpartition("@")
-            repo_id, revision = (repo, rev) if (rev and repo and "@" not in repo) else (raw_spec, None)
+            repo_id, revision = (
+                (repo, rev) if (rev and repo and "@" not in repo) else (raw_spec, None)
+            )
             downloaded = hf_hub_download(
                 repo_id=repo_id,
                 filename="tokenizer.json",
@@ -505,7 +507,11 @@ def _count_tokens(tokenizer: Any, texts: Sequence[str]) -> int:
                 ids = tok.encode(text, add_special_tokens=False)
                 total += len(ids)
             else:
-                enc = tok.encode(text, add_special_tokens=False) if "add_special_tokens" in sig else tok.encode(text)
+                enc = (
+                    tok.encode(text, add_special_tokens=False)
+                    if "add_special_tokens" in sig
+                    else tok.encode(text)
+                )
                 total += len(enc.ids) if hasattr(enc, "ids") else len(enc)
     return total
 
@@ -531,9 +537,8 @@ def _clone_with_merges(
     mined_merges: Sequence[tuple[str, str, str]],
 ) -> tuple[Any, list[tuple[int, str]]]:
     """Deep-clone ``tokenizer`` without mutating it, appending ``mined_merges`` if non-empty."""
-    is_bare_backend = (
-        getattr(tokenizer, "backend_tokenizer", None) is None
-        and callable(getattr(tokenizer, "to_str", None))
+    is_bare_backend = getattr(tokenizer, "backend_tokenizer", None) is None and callable(
+        getattr(tokenizer, "to_str", None)
     )
     if is_bare_backend:
         from tokenizers import Tokenizer
@@ -581,7 +586,9 @@ def _clone_with_merges(
             "unk_token": getattr(tokenizer, "unk_token", None),
             "additional_special_tokens": _existing_extra_special_tokens(tokenizer),
             "chat_template": getattr(tokenizer, "chat_template", None),
-            "model_max_length": getattr(tokenizer, "model_max_length", 1000000000000000019884624838656),
+            "model_max_length": getattr(
+                tokenizer, "model_max_length", 1000000000000000019884624838656
+            ),
             "padding_side": getattr(tokenizer, "padding_side", "right"),
             "truncation_side": getattr(tokenizer, "truncation_side", "right"),
         }
@@ -677,7 +684,10 @@ def _assert_zero_id_shift(base_tokenizer: Any, adapted_tokenizer: Any) -> None:
         new_id = _lookup_id(adapted_tok, tok_str)
         if new_id != int(old_id):
             raise ActuatorRefusal(
-                f"vocab_adapt shifted existing base token {tok_str!r} from ID {old_id} to {new_id}.",
+                (
+                    f"vocab_adapt shifted existing base token {tok_str!r} from ID {old_id} to "
+                    f"{new_id}."
+                ),
                 code="vocab_adapt_id_shift",
                 facts={"token": tok_str, "old_id": int(old_id), "new_id": new_id},
             )
@@ -689,7 +699,10 @@ def _assert_zero_id_shift(base_tokenizer: Any, adapted_tokenizer: Any) -> None:
             new_id = _lookup_id(adapted_tok, tok_str)
             if old_id is not None and new_id != old_id:
                 raise ActuatorRefusal(
-                    f"vocab_adapt shifted special token {attr}={tok_str!r} from ID {old_id} to {new_id}.",
+                    (
+                        f"vocab_adapt shifted special token {attr}={tok_str!r} from ID "
+                        f"{old_id} to {new_id}."
+                    ),
                     code="vocab_adapt_id_shift",
                     facts={"attr": attr, "token": tok_str, "old_id": old_id, "new_id": new_id},
                 )
@@ -935,11 +948,7 @@ def apply_vocab_adapt_to_model(
     padded_vocab_size = int(inp.weight.shape[0])
 
     base_rows = min(orig_rows, plan.original_vocab_size, padded_vocab_size)
-    has_untied_out = (
-        out is not None
-        and not tied
-        and getattr(out, "weight", None) is not None
-    )
+    has_untied_out = out is not None and not tied and getattr(out, "weight", None) is not None
 
     if init_method in ("exp_subtoken", "subword_mean"):
         base_tok = _unwrap_tokenizer(base_tokenizer)
@@ -951,7 +960,9 @@ def apply_vocab_adapt_to_model(
             inp_mean = inp_weight[:base_rows].float().mean(dim=0)
 
             out_weight = out.weight if has_untied_out else None
-            out_mean = out_weight[:base_rows].float().mean(dim=0) if out_weight is not None else None
+            out_mean = (
+                out_weight[:base_rows].float().mean(dim=0) if out_weight is not None else None
+            )
             out_bias = (
                 getattr(out, "bias", None)
                 if has_untied_out and getattr(out, "bias", None) is not None
@@ -970,11 +981,15 @@ def apply_vocab_adapt_to_model(
                     weights_in = _subtoken_weights(len(sub_ids), init_method, alpha=2.0)
                     w_inp = torch.tensor(weights_in, dtype=torch.float32, device=inp_weight.device)
                     idx_inp = torch.tensor(sub_ids, dtype=torch.long, device=inp_weight.device)
-                    vec_inp = (inp_weight.index_select(0, idx_inp).float() * w_inp.unsqueeze(1)).sum(dim=0)
+                    vec_inp = (
+                        inp_weight.index_select(0, idx_inp).float() * w_inp.unsqueeze(1)
+                    ).sum(dim=0)
                     inp_weight[tok_id].copy_(vec_inp.to(dtype=inp_weight.dtype))
                     if out_weight is not None:
                         weights_out = _subtoken_weights(len(sub_ids), init_method, alpha=-2.0)
-                        w_out = torch.tensor(weights_out, dtype=torch.float32, device=out_weight.device)
+                        w_out = torch.tensor(
+                            weights_out, dtype=torch.float32, device=out_weight.device
+                        )
                         idx_out = torch.tensor(sub_ids, dtype=torch.long, device=out_weight.device)
                         vec_out = (
                             out_weight.index_select(0, idx_out).float() * w_out.unsqueeze(1)
@@ -1011,7 +1026,9 @@ def apply_vocab_adapt_to_model(
             inp_weight = inp.weight
             inp_mean = inp_weight[:base_rows].float().mean(dim=0)
             out_weight = out.weight if has_untied_out else None
-            out_mean = out_weight[:base_rows].float().mean(dim=0) if out_weight is not None else None
+            out_mean = (
+                out_weight[:base_rows].float().mean(dim=0) if out_weight is not None else None
+            )
             out_bias = (
                 getattr(out, "bias", None)
                 if has_untied_out and getattr(out, "bias", None) is not None

@@ -1,23 +1,16 @@
 """Documents as text: PDF, Word, PowerPoint, Excel, HTML, Markdown, plain text, and safe URLs.
 
-``actuator data generate --documents PATH`` turns a document, a folder of them, or an opted-in
-HTTP(S) URL into text chunks for Q&A generation. When ``markitdown`` (the ``[documents]`` extra)
-is installed it converts rich office and PDF formats to Markdown; clean stdlib fallbacks handle
-plain text, Markdown, HTML, and OOXML office files (``.docx``, ``.pptx``, ``.xlsx``) even when
-``markitdown`` is absent. Optional ``docling`` OCR and table extraction is enabled with
-``use_ocr=True``.
-
-URL intake is opt-in (``allow_urls=True``) and enforces strict SSRF protection: DNS resolution is
-verified before every request and every redirect hop, refusing private, loopback, link-local,
-metadata, and non-public IP ranges, with bounded response size and request timeout.
+Uses ``markitdown`` when installed, optional ``docling`` when ``use_ocr=True``, and pure-stdlib
+extractors for plain text, Markdown, HTML, and OOXML archives (``.docx``, ``.pptx``, ``.xlsx``).
+URL intake is opt-in (``allow_urls=True``) and delegates all SSRF validation and DNS-pinned
+connections to canonical :mod:`actuator.net.ssrf`.
 """
 
 from __future__ import annotations
 
 import http.client
-import ipaddress
+import importlib
 import re
-import socket
 import ssl
 import tempfile
 import urllib.parse
@@ -27,7 +20,15 @@ from collections.abc import Sequence
 from html.parser import HTMLParser
 from pathlib import Path
 
+from actuator.data.connectors.http_pinned import read_bounded_body
 from actuator.data.rows import DataRefusal
+from actuator.net.ssrf import (
+    REDIRECT_STATUSES,
+    SSRFError,
+    open_pinned_connection,
+    validate_redirect_target,
+    validate_url_target,
+)
 
 __all__ = [
     "MAX_URL_BYTES",
@@ -41,34 +42,10 @@ __all__ = [
 ]
 
 SUFFIXES = (".pdf", ".docx", ".md", ".markdown", ".txt", ".html", ".htm", ".pptx", ".xlsx")
-"""Supported document file extensions."""
-
 MAX_URL_BYTES = 10 * 1024 * 1024
-"""Default maximum downloaded size for URL intake (10 MiB)."""
-
 URL_TIMEOUT_SECONDS = 30.0
-"""Default per-request network timeout for URL intake (30 seconds)."""
-
 MAX_URL_REDIRECTS = 5
-"""Maximum number of HTTP redirects followed during URL intake."""
-
 _MAX_OOXML_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
-"""Safety ceiling on total uncompressed XML bytes read from an office archive."""
-
-_FORBIDDEN_NETWORKS = (
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("224.0.0.0/4"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("::/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-    ipaddress.ip_network("ff00::/8"),
-)
 
 _SKIP_HTML_TAGS = frozenset({"script", "style", "noscript", "template", "svg"})
 _BLOCK_HTML_TAGS = frozenset(
@@ -101,6 +78,16 @@ _BLOCK_HTML_TAGS = frozenset(
         "title",
     }
 )
+_CONTENT_TYPE_SUFFIX = {
+    "text/html": ".html",
+    "application/xhtml+xml": ".html",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+}
 
 
 class _TextHTMLParser(HTMLParser):
@@ -115,25 +102,19 @@ class _TextHTMLParser(HTMLParser):
         lower = tag.lower()
         if lower in _SKIP_HTML_TAGS:
             self._skip_depth += 1
-            return
-        if self._skip_depth:
-            return
-        if lower == "br":
-            self._parts.append("\n")
-        elif lower in ("td", "th"):
-            self._parts.append(" | ")
-        elif lower in _BLOCK_HTML_TAGS:
-            self._parts.append("\n\n")
+        elif self._skip_depth == 0:
+            if lower == "br":
+                self._parts.append("\n")
+            elif lower in ("td", "th"):
+                self._parts.append(" | ")
+            elif lower in _BLOCK_HTML_TAGS:
+                self._parts.append("\n\n")
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
         if lower in _SKIP_HTML_TAGS:
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
-            return
-        if self._skip_depth:
-            return
-        if lower in _BLOCK_HTML_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif self._skip_depth == 0 and lower in _BLOCK_HTML_TAGS:
             self._parts.append("\n\n")
 
     def handle_data(self, data: str) -> None:
@@ -142,9 +123,8 @@ class _TextHTMLParser(HTMLParser):
 
     def get_text(self) -> str:
         raw = "".join(self._parts)
-        lines = [" ".join(line.split()) for line in raw.splitlines()]
-        joined = "\n".join(lines)
-        return re.sub(r"\n{3,}", "\n\n", joined).strip()
+        lines = [" ".join(line.split()) for line in raw.split("\n")]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def extract_html_text(html: str) -> str:
@@ -156,176 +136,28 @@ def extract_html_text(html: str) -> str:
 
 
 def _is_url(value: str | Path) -> bool:
-    if not isinstance(value, str):
-        return False
-    lower = value.strip().lower()
-    return lower.startswith(("http://", "https://"))
-
-
-def _is_forbidden_ip(address: str) -> bool:
-    """Return True if ``address`` is private, loopback, link-local, metadata, or non-public."""
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if (
-        not ip.is_global
-        or ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return True
-    return any(ip in net for net in _FORBIDDEN_NETWORKS)
-
-
-def _resolve_url_safe(url: str) -> tuple[str, str, str, int, str, str]:
-    """Validate ``url`` and resolve it to a pinned public IP address.
-
-    Returns ``(normalized_url, pinned_ip, hostname, port, scheme, path_and_query)`` or raises
-    :class:`DataRefusal` for non-HTTP(S) schemes, malformed ports, unresolvable hosts, or any
-    private, loopback, link-local, metadata, group-routed, or non-public IP address.
-    """
-    cleaned = url.strip()
-    parsed = urllib.parse.urlsplit(cleaned)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        raise DataRefusal(
-            f"{cleaned}: only http:// and https:// URLs are supported for document intake, "
-            f"not {scheme or 'a missing scheme'}",
-            code="refused",
-        )
-    hostname = parsed.hostname
-    if not hostname:
-        raise DataRefusal(f"{cleaned}: URL is missing a hostname", code="refused")
-    try:
-        explicit_port = parsed.port
-    except ValueError:
-        raise DataRefusal(f"{cleaned}: URL has an invalid port", code="refused") from None
-    if explicit_port is not None and not (1 <= explicit_port <= 65535):
-        raise DataRefusal(
-            f"{cleaned}: URL port {explicit_port} is out of range (1-65535)",
-            code="refused",
-        )
-    port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
-    path = parsed.path or "/"
-    if not path.startswith("/"):
-        path = "/" + path
-    path_and_query = f"{path}?{parsed.query}" if parsed.query else path
-
-    # Reject literal forbidden IP addresses immediately before DNS resolution.
-    try:
-        ipaddress.ip_address(hostname)
-    except ValueError:
-        pass
-    else:
-        if _is_forbidden_ip(hostname):
-            raise DataRefusal(
-                f"{cleaned}: refused URL targeting private, loopback, or link-local IP {hostname}",
-                code="refused",
-            )
-        return cleaned, hostname, hostname, port, scheme, path_and_query
-
-    try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise DataRefusal(
-            f"{cleaned}: could not resolve hostname {hostname!r}: {exc}",
-            code="refused",
-        ) from None
-    if not infos:
-        raise DataRefusal(
-            f"{cleaned}: hostname {hostname!r} resolved to no IP addresses",
-            code="refused",
-        )
-    pinned_ip: str | None = None
-    for info in infos:
-        sockaddr = info[4]
-        addr = str(sockaddr[0])
-        if _is_forbidden_ip(addr):
-            raise DataRefusal(
-                f"{cleaned}: refused URL because hostname {hostname!r} resolves to private, "
-                f"loopback, or link-local address {addr}",
-                code="refused",
-            )
-        if pinned_ip is None:
-            pinned_ip = addr
-    assert pinned_ip is not None
-    return cleaned, pinned_ip, hostname, port, scheme, path_and_query
+    return isinstance(value, str) and value.strip().lower().startswith(("http://", "https://"))
 
 
 def validate_url_safe(url: str) -> str:
-    """Validate that ``url`` is an HTTP(S) URL resolving strictly to public IP addresses.
-
-    Refuses private, loopback, link-local, metadata, and non-public IP addresses to prevent SSRF.
-    Returns the normalized URL string on success, or raises :class:`DataRefusal`.
-    """
-    normalized, *_ = _resolve_url_safe(url)
-    return normalized
-
-
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """HTTP connection pinned directly to a validated IP address (bypasses DNS rebinding & proxies)."""
-
-    def __init__(self, pinned_ip: str, port: int, *, timeout: float) -> None:
-        super().__init__(host=pinned_ip, port=port, timeout=timeout)
-        self._pinned_ip = pinned_ip
-
-    def connect(self) -> None:
-        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPS connection pinned directly to a validated IP with TLS SNI & hostname verification."""
-
-    def __init__(
-        self,
-        pinned_ip: str,
-        port: int,
-        *,
-        server_hostname: str,
-        timeout: float,
-        context: ssl.SSLContext | None = None,
-    ) -> None:
-        ctx = context if context is not None else ssl.create_default_context()
-        super().__init__(host=pinned_ip, port=port, timeout=timeout, context=ctx)
-        self._pinned_ip = pinned_ip
-        self._server_hostname = server_hostname
-
-    def connect(self) -> None:
-        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        try:
-            self.sock = self._context.wrap_socket(
-                raw_sock, server_hostname=self._server_hostname
-            )
-        except Exception:
-            raw_sock.close()
-            raise
-
-
-def _format_host_header(hostname: str, scheme: str, port: int) -> str:
-    host_part = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
-    default_port = 443 if scheme == "https" else 80
-    return host_part if port == default_port else f"{host_part}:{port}"
+    """Validate that ``url`` is an HTTP(S) URL resolving strictly to public IP addresses."""
+    try:
+        validate_url_target(
+            url,
+            allow_loopback=False,
+            allow_private=False,
+            allowed_schemes=("http", "https"),
+            resolve_dns=True,
+        )
+    except SSRFError as exc:
+        raise DataRefusal(str(exc), code=exc.code, facts=exc.facts) from None
+    return url.strip()
 
 
 def _suffix_from_content_type(content_type: str, url: str) -> str:
     lower_ct = content_type.split(";", 1)[0].strip().lower()
-    mapping = {
-        "text/html": ".html",
-        "application/xhtml+xml": ".html",
-        "text/plain": ".txt",
-        "text/markdown": ".md",
-        "application/pdf": ".pdf",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-    }
-    if lower_ct in mapping:
-        return mapping[lower_ct]
+    if lower_ct in _CONTENT_TYPE_SUFFIX:
+        return _CONTENT_TYPE_SUFFIX[lower_ct]
     url_suffix = Path(urllib.parse.urlsplit(url).path).suffix.lower()
     if url_suffix in SUFFIXES:
         return url_suffix
@@ -341,90 +173,76 @@ def fetch_url_text(
     timeout: float = URL_TIMEOUT_SECONDS,
     max_redirects: int = MAX_URL_REDIRECTS,
 ) -> str:
-    """Fetch a public HTTP(S) URL with strict SSRF checks and extract its readable text.
-
-    Requires explicit ``allow_urls=True`` opt-in. Re-validates DNS and IP safety on every
-    redirect hop, enforces ``max_bytes`` while streaming, and enforces ``timeout``.
-    """
+    """Fetch a public HTTP(S) URL via DNS-pinned SSRF checks and extract readable text."""
     if not allow_urls:
         raise DataRefusal(
             f"{url}: URL document intake is disabled by default; pass allow_urls=True "
-            f"(or --allow-urls) to fetch public HTTP(S) documents",
+            "(or --allow-urls) to fetch public HTTP(S) documents",
             code="refused",
         )
     if max_bytes < 1:
         raise DataRefusal("max_bytes must be a positive integer")
 
-    current_url, pinned_ip, hostname, port, scheme, path_and_query = _resolve_url_safe(url)
+    current_url = url.strip()
+    try:
+        target = validate_url_target(
+            current_url,
+            allow_loopback=False,
+            allow_private=False,
+            allowed_schemes=("http", "https"),
+            resolve_dns=True,
+        )
+    except SSRFError as exc:
+        raise DataRefusal(str(exc), code=exc.code, facts=exc.facts) from None
+
     body = b""
     content_type = ""
-
     for hop in range(max_redirects + 1):
-        host_header = _format_host_header(hostname, scheme, port)
         headers = {
-            "Host": host_header,
+            "Host": target.host_header,
             "User-Agent": "ActuatorDocumentIntake/1.0",
             "Connection": "close",
         }
-        conn: http.client.HTTPConnection
-        if scheme == "https":
-            conn = _PinnedHTTPSConnection(
-                pinned_ip,
-                port,
-                server_hostname=hostname,
-                timeout=timeout,
-            )
-        else:
-            conn = _PinnedHTTPConnection(pinned_ip, port, timeout=timeout)
+        conn = open_pinned_connection(target, timeout=timeout)
         try:
-            conn.request("GET", path_and_query, headers=headers)
+            conn.request("GET", target.path_and_query, headers=headers)
             response = conn.getresponse()
-            status = response.status
-            if status in (301, 302, 303, 307, 308):
+            if response.status in REDIRECT_STATUSES:
                 location = response.getheader("Location")
                 if not location:
                     raise DataRefusal(
-                        f"{current_url}: HTTP {status} redirect without Location header"
+                        (
+                            f"{target.safe_url}: HTTP {response.status} redirect without "
+                            "Location header"
+                        )
                     )
                 if hop >= max_redirects:
-                    raise DataRefusal(
-                        f"{url}: exceeded maximum redirect hops ({max_redirects})"
+                    raise DataRefusal(f"{url}: exceeded maximum redirect hops ({max_redirects})")
+                current_url = urllib.parse.urljoin(current_url, location.strip())
+                try:
+                    target = validate_redirect_target(
+                        target.safe_url, location, allow_loopback=False, allow_private=False
                     )
-                next_url = urllib.parse.urljoin(current_url, location)
-                current_url, pinned_ip, hostname, port, scheme, path_and_query = _resolve_url_safe(
-                    next_url
-                )
+                except SSRFError as exc:
+                    raise DataRefusal(str(exc), code=exc.code, facts=exc.facts) from None
                 continue
-            if status < 200 or status >= 300:
+            if not (200 <= response.status < 300):
                 raise DataRefusal(
-                    f"{current_url}: HTTP error {status}: {response.reason}"
+                    f"{target.safe_url}: HTTP error {response.status}: {response.reason}"
                 )
             content_type = str(response.getheader("Content-Type") or "")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = response.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise DataRefusal(
-                        f"{current_url}: response exceeded the {max_bytes}-byte size limit"
-                    )
-                chunks.append(chunk)
-            body = b"".join(chunks)
+            body = read_bounded_body(response, max_bytes=max_bytes, safe_url=target.safe_url)
             break
         except DataRefusal:
             raise
         except (http.client.HTTPException, ssl.SSLError, OSError) as exc:
-            raise DataRefusal(f"{current_url}: network error: {exc}") from None
+            raise DataRefusal(f"{target.safe_url}: network error: {exc}") from None
         finally:
             conn.close()
 
     suffix = _suffix_from_content_type(content_type, current_url)
     if suffix in (".html", ".htm"):
-        decoded = body.decode("utf-8", errors="replace")
-        text = extract_html_text(decoded)
+        text = extract_html_text(body.decode("utf-8", errors="replace"))
     elif suffix in (".txt", ".md", ".markdown"):
         text = body.decode("utf-8", errors="replace").strip()
     else:
@@ -456,6 +274,25 @@ def _safe_zip_read(zf: zipfile.ZipFile, member: str, budget: list[int]) -> bytes
     return b"".join(chunks)
 
 
+def _xml_paragraphs(root: ET.Element) -> list[str]:
+    paragraphs: list[str] = []
+    for elem in root.iter():
+        if elem.tag.endswith("}p") or elem.tag == "p":
+            line = "".join(
+                node.text
+                for node in elem.iter()
+                if (node.tag.endswith("}t") or node.tag == "t") and node.text
+            ).strip()
+            if line:
+                paragraphs.append(line)
+    return paragraphs
+
+
+def _xml_trailing_index(name: str) -> int:
+    match = re.search(r"(\d+)\.xml$", name)
+    return int(match.group(1)) if match else 0
+
+
 def _extract_docx_stdlib(path: Path) -> str:
     budget = [0]
     try:
@@ -463,24 +300,12 @@ def _extract_docx_stdlib(path: Path) -> str:
             if "word/document.xml" not in zf.namelist():
                 raise DataRefusal(f"{path}: not a valid DOCX archive (missing word/document.xml)")
             xml_bytes = _safe_zip_read(zf, "word/document.xml", budget)
-    except (zipfile.BadZipFile, OSError, KeyError) as exc:
-        raise DataRefusal(f"{path}: could not be read as a Word document: {exc}") from None
-    try:
         root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
-        raise DataRefusal(f"{path}: malformed XML in Word document: {exc}") from None
-    paragraphs: list[str] = []
-    for elem in root.iter():
-        if elem.tag.endswith("}p") or elem.tag == "p":
-            runs = [
-                node.text
-                for node in elem.iter()
-                if (node.tag.endswith("}t") or node.tag == "t") and node.text
-            ]
-            line = "".join(runs).strip()
-            if line:
-                paragraphs.append(line)
-    return "\n\n".join(paragraphs)
+    except DataRefusal:
+        raise
+    except (zipfile.BadZipFile, ET.ParseError, OSError, KeyError) as exc:
+        raise DataRefusal(f"{path}: could not be read as a Word document: {exc}") from None
+    return "\n\n".join(_xml_paragraphs(root))
 
 
 def _extract_pptx_stdlib(path: Path) -> str:
@@ -488,37 +313,57 @@ def _extract_pptx_stdlib(path: Path) -> str:
     try:
         with zipfile.ZipFile(path, "r") as zf:
             slides = sorted(
-                (
-                    name
-                    for name in zf.namelist()
-                    if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)
-                ),
-                key=lambda n: int(re.search(r"(\d+)\.xml$", n).group(1)),  # type: ignore[union-attr]
+                (n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                key=_xml_trailing_index,
             )
             if not slides:
                 raise DataRefusal(f"{path}: not a valid PPTX archive (no slides found)")
-            slide_blocks: list[str] = []
+            blocks: list[str] = []
             for idx, slide_name in enumerate(slides, start=1):
-                xml_bytes = _safe_zip_read(zf, slide_name, budget)
-                root = ET.fromstring(xml_bytes)
-                lines: list[str] = []
-                for elem in root.iter():
-                    if elem.tag.endswith("}p") or elem.tag == "p":
-                        runs = [
-                            node.text
-                            for node in elem.iter()
-                            if (node.tag.endswith("}t") or node.tag == "t") and node.text
-                        ]
-                        text = "".join(runs).strip()
-                        if text:
-                            lines.append(text)
+                lines = _xml_paragraphs(ET.fromstring(_safe_zip_read(zf, slide_name, budget)))
                 if lines:
-                    slide_blocks.append(f"## Slide {idx}\n" + "\n".join(lines))
+                    blocks.append(f"## Slide {idx}\n" + "\n".join(lines))
     except DataRefusal:
         raise
     except (zipfile.BadZipFile, ET.ParseError, OSError, KeyError) as exc:
         raise DataRefusal(f"{path}: could not be read as a PowerPoint file: {exc}") from None
-    return "\n\n".join(slide_blocks)
+    return "\n\n".join(blocks)
+
+
+def _extract_xlsx_cell(cell: ET.Element, shared_strings: Sequence[str]) -> str:
+    cell_type = cell.attrib.get("t", "")
+    if cell_type == "inlineStr":
+        return "".join(
+            node.text
+            for node in cell.iter()
+            if (node.tag.endswith("}t") or node.tag == "t") and node.text
+        ).strip()
+    v_node = next((node for node in cell if node.tag.endswith("}v") or node.tag == "v"), None)
+    if v_node is None or v_node.text is None:
+        return ""
+    raw_v = v_node.text
+    if cell_type == "s":
+        try:
+            return shared_strings[int(raw_v)].strip()
+        except (ValueError, IndexError):
+            return raw_v.strip()
+    return raw_v.strip()
+
+
+def _extract_xlsx_sheet(xml_bytes: bytes, shared_strings: Sequence[str]) -> list[str]:
+    root = ET.fromstring(xml_bytes)
+    row_lines: list[str] = []
+    for row_el in root.iter():
+        if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+            continue
+        cells = [
+            _extract_xlsx_cell(cell, shared_strings)
+            for cell in row_el
+            if cell.tag.endswith("}c") or cell.tag == "c"
+        ]
+        if any(cells):
+            row_lines.append(" | ".join(cells))
+    return row_lines
 
 
 def _extract_xlsx_stdlib(path: Path) -> str:
@@ -529,78 +374,42 @@ def _extract_xlsx_stdlib(path: Path) -> str:
             shared_strings: list[str] = []
             if "xl/sharedStrings.xml" in names:
                 ss_root = ET.fromstring(_safe_zip_read(zf, "xl/sharedStrings.xml", budget))
-                for si in ss_root:
-                    if si.tag.endswith("}si") or si.tag == "si":
-                        pieces = [
-                            node.text
-                            for node in si.iter()
-                            if (node.tag.endswith("}t") or node.tag == "t") and node.text
-                        ]
-                        shared_strings.append("".join(pieces))
+                shared_strings = [
+                    "".join(
+                        node.text
+                        for node in si.iter()
+                        if (node.tag.endswith("}t") or node.tag == "t") and node.text
+                    )
+                    for si in ss_root
+                    if si.tag.endswith("}si") or si.tag == "si"
+                ]
             sheets = sorted(
-                (
-                    name
-                    for name in names
-                    if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name)
-                ),
-                key=lambda n: int(re.search(r"(\d+)\.xml$", n).group(1)),  # type: ignore[union-attr]
+                (n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
+                key=_xml_trailing_index,
             )
             if not sheets:
                 raise DataRefusal(f"{path}: not a valid XLSX archive (no worksheets found)")
-            sheet_blocks: list[str] = []
-            for idx, sheet_name in enumerate(sheets, start=1):
-                root = ET.fromstring(_safe_zip_read(zf, sheet_name, budget))
-                row_lines: list[str] = []
-                for row_el in root.iter():
-                    if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
-                        continue
-                    cells: list[str] = []
-                    for cell in row_el:
-                        if not (cell.tag.endswith("}c") or cell.tag == "c"):
-                            continue
-                        cell_type = cell.attrib.get("t", "")
-                        val = ""
-                        if cell_type == "inlineStr":
-                            parts = [
-                                node.text
-                                for node in cell.iter()
-                                if (node.tag.endswith("}t") or node.tag == "t") and node.text
-                            ]
-                            val = "".join(parts)
-                        else:
-                            v_node = next(
-                                (
-                                    node
-                                    for node in cell
-                                    if node.tag.endswith("}v") or node.tag == "v"
-                                ),
-                                None,
-                            )
-                            if v_node is not None and v_node.text is not None:
-                                raw_v = v_node.text
-                                if cell_type == "s":
-                                    try:
-                                        val = shared_strings[int(raw_v)]
-                                    except (ValueError, IndexError):
-                                        val = raw_v
-                                else:
-                                    val = raw_v
-                        cells.append(val.strip())
-                    if any(cells):
-                        row_lines.append(" | ".join(cells))
-                if row_lines:
-                    sheet_blocks.append(f"## Sheet {idx}\n" + "\n".join(row_lines))
+            blocks = [
+                f"## Sheet {idx}\n" + "\n".join(rows)
+                for idx, sheet_name in enumerate(sheets, start=1)
+                if (
+                    rows := _extract_xlsx_sheet(
+                        _safe_zip_read(zf, sheet_name, budget), shared_strings
+                    )
+                )
+            ]
     except DataRefusal:
         raise
     except (zipfile.BadZipFile, ET.ParseError, OSError, KeyError) as exc:
         raise DataRefusal(f"{path}: could not be read as an Excel workbook: {exc}") from None
-    return "\n\n".join(sheet_blocks)
+    return "\n\n".join(blocks)
 
 
 def _read_with_docling(file: Path) -> str:
     """Convert ``file`` using optional ``docling`` with OCR and table extraction enabled."""
     try:
-        from docling.document_converter import DocumentConverter
+        dc_mod = importlib.import_module("docling.document_converter")
+        DocumentConverter = dc_mod.DocumentConverter
     except ImportError:
         raise DataRefusal(
             "OCR and table extraction (--use-ocr) requires docling, which is not installed. "
@@ -614,30 +423,28 @@ def _read_with_docling(file: Path) -> str:
         converter = None
         if file.suffix.lower() == ".pdf":
             try:
-                from docling.datamodel.base_models import InputFormat
-                from docling.datamodel.pipeline_options import PdfPipelineOptions
-                from docling.document_converter import PdfFormatOption
-
-                opts = PdfPipelineOptions()
+                base_models = importlib.import_module("docling.datamodel.base_models")
+                pipe_opts = importlib.import_module("docling.datamodel.pipeline_options")
+                opts = pipe_opts.PdfPipelineOptions()
                 if hasattr(opts, "do_ocr"):
                     opts.do_ocr = True
                 if hasattr(opts, "do_table_structure"):
                     opts.do_table_structure = True
                 converter = DocumentConverter(
-                    format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
+                    format_options={
+                        base_models.InputFormat.PDF: dc_mod.PdfFormatOption(pipeline_options=opts)
+                    }
                 )
-            except Exception:  # noqa: BLE001 - fall back to default DocumentConverter options
+            except (ImportError, AttributeError, TypeError, ValueError):
                 converter = DocumentConverter()
-        if converter is None:
-            converter = DocumentConverter()
-        result = converter.convert(str(file))
-        doc = getattr(result, "document", result)
-        return str(doc.export_to_markdown())
+        result = (converter or DocumentConverter()).convert(str(file))
+        return str(getattr(result, "document", result).export_to_markdown())
     except DataRefusal:
         raise
-    except Exception as exc:  # noqa: BLE001
-        reason = " ".join(str(exc).split())
-        raise DataRefusal(f"{file}: docling OCR conversion failed: {reason}") from None
+    except Exception as exc:
+        raise DataRefusal(
+            f"{file}: docling OCR conversion failed: {' '.join(str(exc).split())}"
+        ) from None
 
 
 def _read_file_text(file: Path, *, use_ocr: bool = False) -> str:
@@ -646,24 +453,32 @@ def _read_file_text(file: Path, *, use_ocr: bool = False) -> str:
     if use_ocr and suffix in (".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm"):
         return _read_with_docling(file)
 
-    # Prefer markitdown when installed for consistent Markdown conversion.
     try:
-        from markitdown import MarkItDown, MarkItDownException
+        md_mod = importlib.import_module("markitdown")
     except ImportError:
-        MarkItDown = None  # type: ignore[assignment]
-        MarkItDownException = OSError  # type: ignore[assignment]
+        md_mod = None
 
-    if MarkItDown is not None:
+    if md_mod is not None:
+        md_err = getattr(md_mod, "MarkItDownException", OSError)
         try:
-            text = MarkItDown().convert(file).markdown
+            text = md_mod.MarkItDown().convert(file).markdown
             if text and text.strip():
                 return text.strip()
-        except (MarkItDownException, OSError) as exc:
-            if suffix not in (".md", ".markdown", ".txt", ".html", ".htm", ".docx", ".pptx", ".xlsx"):
-                reason = " ".join(str(exc).split())
-                raise DataRefusal(f"{file}: could not be read as a document: {reason}") from None
+        except (md_err, OSError) as exc:
+            if suffix not in (
+                ".md",
+                ".markdown",
+                ".txt",
+                ".html",
+                ".htm",
+                ".docx",
+                ".pptx",
+                ".xlsx",
+            ):
+                raise DataRefusal(
+                    f"{file}: could not be read as a document: {' '.join(str(exc).split())}"
+                ) from None
 
-    # Clean stdlib fallbacks when markitdown is absent or returned empty text.
     if suffix in (".md", ".markdown", ".txt"):
         try:
             return file.read_text(encoding="utf-8-sig").strip()
@@ -688,10 +503,7 @@ def _read_file_text(file: Path, *, use_ocr: bool = False) -> str:
         f"extra: {install_command('documents')}",
         code="addon_missing",
         facts={"addon": "documents"},
-        remedies=(
-            {"addon": "documents"},
-            {"command": install_command("documents")},
-        ),
+        remedies=({"addon": "documents"}, {"command": install_command("documents")}),
     )
 
 
@@ -703,14 +515,8 @@ def read_documents(
     max_url_bytes: int = MAX_URL_BYTES,
     timeout: float = URL_TIMEOUT_SECONDS,
 ) -> list[tuple[str, str]]:
-    """Read one document, a folder of documents, a URL, or a sequence of them.
-
-    Returns a list of ``(source_name, text)`` tuples in deterministic order, skipping empty
-    documents. Refuses with :class:`DataRefusal` when no text can be read.
-    """
-    items: Sequence[str | Path] = (
-        [source] if isinstance(source, (str, Path)) else list(source)
-    )
+    """Read one document, a folder of documents, a URL, or a sequence of them."""
+    items: Sequence[str | Path] = [source] if isinstance(source, (str, Path)) else list(source)
     if not items:
         raise DataRefusal("no document path or URL was provided")
 
@@ -736,13 +542,15 @@ def read_documents(
             if not files:
                 raise DataRefusal(
                     f"{path}: holds no document to read ({', '.join(SUFFIXES)} files); put the "
-                    f"documents in this folder, or name one file"
+                    "documents in this folder, or name one file"
                 )
         elif path.is_file():
             if path.suffix.lower() not in SUFFIXES:
                 raise DataRefusal(
-                    f"{path}: reads {', '.join(SUFFIXES)} documents, "
-                    f"not {path.suffix or 'a file with no extension'}"
+                    (
+                        f"{path}: reads {', '.join(SUFFIXES)} documents, not "
+                        f"{path.suffix or 'a file with no extension'}"
+                    )
                 )
             files = [path]
         else:
@@ -766,9 +574,7 @@ def texts(
     max_url_bytes: int = MAX_URL_BYTES,
     timeout: float = URL_TIMEOUT_SECONDS,
 ) -> list[str]:
-    """The text of each document at ``path``: a file, a folder of files, a public URL (with
-    ``allow_urls=True``), or a sequence of them, in name order; documents with no text are left
-    out. Refused where nothing can be read."""
+    """Return readable text strings for each document at ``path``."""
     return [
         text
         for _, text in read_documents(

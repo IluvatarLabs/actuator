@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +28,8 @@ from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorRefusal
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "HARNESS_ADAPTER_TAG",
@@ -169,64 +172,45 @@ def _build_tags(
 
 
 def _what(artifact_dir: Path, *, export_anyway: bool = False) -> tuple[Path, Path | None, bool]:
-    """The folder to upload, the run whose receipt writes its card (``None``: no card), and
-    whether its run's gate held it back. A run's model is found by the one rule export, chat and
-    judging use (``quantize.kept_model``: given a run's folder, the model it kept; given that
-    model, itself) and checked as ``actuator export`` checks it (``quantize.run_adapter``,
-    ``quantize.run_export``): its bytes against the receipt, and a model the gate held back
-    (or any other model inside a run whose gate blocked its export, ``quantize.held_back_by``)
-    refused unless ``export_anyway`` (``--export-anyway``), the person's own choice."""
+    """Return ``(upload_folder, card_run_dir, held)`` with receipt/gate checks matching ``export``."""
     from actuator.actuators.quantize import (
         held_back_by,
         kept_model,
         refuse_held,
         run_adapter,
-        run_export,
+        run_export_with_state,
     )
-    from actuator.recipes.pipeline import SCORED_EXPORT
+
+    def _check_bundle(bundle: Path, default_run: Path | None) -> tuple[Path, Path | None, bool]:
+        blocked = held_back_by(bundle)
+        if blocked is not None:
+            refuse_held(blocked, bundle, export_anyway=export_anyway)
+        elif export_anyway:
+            raise ActuatorRefusal(
+                f"--export-anyway uploads a model a run's gate held back, and {artifact_dir} is "
+                "not one. Leave out --export-anyway. Nothing was uploaded."
+            )
+        if default_run is not None:
+            card_src: Path | None = default_run
+        elif (bundle / "receipt.json").is_file():
+            card_src = bundle
+        elif (bundle.parent / "receipt.json").is_file():
+            card_src = bundle.parent
+        else:
+            card_src = bundle
+        return bundle, card_src, blocked is not None
 
     candidate = artifact_dir
     if _is_bundle_dir(candidate):
-        blocked_parent = held_back_by(candidate)
-        held_bundle = blocked_parent is not None
-        if held_bundle:
-            assert blocked_parent is not None
-            refuse_held(blocked_parent, candidate, export_anyway=export_anyway)
-        if export_anyway and not held_bundle:
-            raise ActuatorRefusal(
-                f"--export-anyway uploads a model a run's gate held back, and {artifact_dir} is "
-                f"not one. Leave out --export-anyway. Nothing was uploaded."
-            )
-        card_source: Path | None = (
-            candidate
-            if (candidate / "receipt.json").is_file()
-            else (
-                candidate.parent
-                if (candidate.parent / "receipt.json").is_file()
-                else candidate
-            )
-        )
-        return candidate, card_source, held_bundle
-
+        return _check_bundle(candidate, None)
     if (candidate / "receipt.json").is_file():
         found = kept_model(candidate)
         if found is None:
-            bundle_sub = candidate / "bundle"
-            if _is_bundle_dir(bundle_sub):
-                blocked_parent = held_back_by(bundle_sub)
-                held_bundle = blocked_parent is not None
-                if held_bundle:
-                    assert blocked_parent is not None
-                    refuse_held(blocked_parent, bundle_sub, export_anyway=export_anyway)
-                if export_anyway and not held_bundle:
-                    raise ActuatorRefusal(
-                        f"--export-anyway uploads a model a run's gate held back, and "
-                        f"{artifact_dir} is not one. Leave out --export-anyway. Nothing was uploaded."
-                    )
-                return bundle_sub, candidate, held_bundle
+            if _is_bundle_dir(candidate / "bundle"):
+                return _check_bundle(candidate / "bundle", candidate)
             raise ActuatorRefusal(
                 f"The run in {candidate} kept no model to upload (`actuator explain {candidate}` "
-                f"says how it ended). Nothing was uploaded."
+                "says how it ended). Nothing was uploaded."
             )
         candidate = found[0]
     held: bool | None = None
@@ -234,25 +218,27 @@ def _what(artifact_dir: Path, *, export_anyway: bool = False) -> tuple[Path, Pat
     if adapter is not None:
         run, folder, held = adapter
     else:
-        associated = run_export(candidate, export_anyway=export_anyway)
+        associated = run_export_with_state(candidate, export_anyway=export_anyway)
         if associated is not None:
-            run, folder = associated
-            held = folder.name == SCORED_EXPORT
-        elif (blocked := held_back_by(candidate)) is not None:  # another model in such a run
-            refuse_held(blocked, candidate, export_anyway=export_anyway)
-            run, folder, held = blocked, candidate, True
+            run, folder, held = associated
+        else:
+            blocked = held_back_by(candidate)
+            if blocked is not None:
+                refuse_held(blocked, candidate, export_anyway=export_anyway)
+                run = blocked
+                folder = candidate
+                held = True
     if export_anyway and not held:
         raise ActuatorRefusal(
             f"--export-anyway uploads a model a run's gate held back, and {artifact_dir} is not "
-            f"one. Leave out --export-anyway. Nothing was uploaded."
+            "one. Leave out --export-anyway. Nothing was uploaded."
         )
     if held is not None:
         return folder, run, held
     if not artifact_dir.is_dir() or not any(artifact_dir.iterdir()):
         raise ActuatorRefusal(
             f"{artifact_dir} is not a directory with a model in it. Give a run's directory, its "
-            f"export-adapter or export-native, or a directory `actuator export` wrote. Nothing was "
-            f"uploaded."
+            "export-adapter or export-native, or a directory `actuator export` wrote. Nothing was uploaded."
         )
     return artifact_dir, None, False
 
@@ -298,9 +284,10 @@ def _card(
 
     existing_tags = _read_existing_readme_tags(artifact_dir, run_dir)
     receipt_dir = run_dir
-    if not (receipt_dir / "receipt.json").is_file() and (
-        receipt_dir / "against-1" / "receipt.json"
-    ).is_file():
+    if (
+        not (receipt_dir / "receipt.json").is_file()
+        and (receipt_dir / "against-1" / "receipt.json").is_file()
+    ):
         receipt_dir = receipt_dir / "against-1"
 
     if not (receipt_dir / "receipt.json").is_file():
@@ -356,7 +343,8 @@ def _card(
     if raw_model and raw_model != "-":
         name, revision = hub_source(raw_model)
     else:
-        name, revision = "", None
+        name = ""
+        revision = None
     base = None if not name or Path(name).expanduser().is_dir() else name  # TRL's rule
     method = str(run.get("transform") or "")
     has_bundle_adapter = bool(
@@ -364,20 +352,17 @@ def _card(
     )
     effective_adapter = adapter or has_bundle_adapter
     is_harness = _is_harness_artifact(document, run_dir, artifact_dir)
-    is_weightless_patch = (
-        not effective_adapter
-        and (
-            str(document.get("artifact_kind") or "") == "harness_patch"
-            or (
-                artifact_dir is not None
-                and (
-                    (artifact_dir / "patch_metadata.json").is_file()
-                    or (artifact_dir / "patch.diff").is_file()
-                    or (artifact_dir / "harness_patch").is_dir()
-                )
-                and not (artifact_dir / "config.json").is_file()
-                and not (artifact_dir / "adapter_config.json").is_file()
+    is_weightless_patch = not effective_adapter and (
+        str(document.get("artifact_kind") or "") == "harness_patch"
+        or (
+            artifact_dir is not None
+            and (
+                (artifact_dir / "patch_metadata.json").is_file()
+                or (artifact_dir / "patch.diff").is_file()
+                or (artifact_dir / "harness_patch").is_dir()
             )
+            and not (artifact_dir / "config.json").is_file()
+            and not (artifact_dir / "adapter_config.json").is_file()
         )
     )
     tags = _build_tags(
@@ -618,9 +603,7 @@ def _inspect_dataset_path(path: str | Path) -> dict[str, Any]:
 
     if target.is_dir():
         data_files = sorted(
-            p
-            for p in target.iterdir()
-            if p.is_file() and _is_dataset_data_file(p, SUFFIXES)
+            p for p in target.iterdir() if p.is_file() and _is_dataset_data_file(p, SUFFIXES)
         )
         if not data_files:
             raise ActuatorRefusal(
@@ -690,15 +673,9 @@ def _render_dataset_card_from_info(
     shape = str(info["shape"])
     methods = list(info["methods"])
     pretty_name = clean_repo.split("/", 1)[1]
-
     task_map = {
         "messages": ["text-generation", "conversational"],
         "prompt-completion": ["question-answering", "text-generation"],
-        "preference": ["text-generation"],
-        "unpaired-preference": ["text-generation"],
-        "prompt-only": ["text-generation"],
-        "text": ["text-generation"],
-        "tasks": ["text-generation"],
     }
     frontmatter = {
         "pretty_name": pretty_name,
@@ -707,11 +684,9 @@ def _render_dataset_card_from_info(
         "task_categories": task_map.get(shape, ["text-generation"]),
         "tags": ["actuator", shape, *methods],
     }
-    yaml_block = yaml.safe_dump(frontmatter, sort_keys=False).strip()
-
     lines = [
         "---",
-        yaml_block,
+        yaml.safe_dump(frontmatter, sort_keys=False).strip(),
         "---",
         "",
         f"# {pretty_name}",
@@ -730,55 +705,59 @@ def _render_dataset_card_from_info(
         f"| Source digest | `{info['sha256']}` |",
         "",
     ]
-
     if q:
-        struct = q.get("structure") or {}
-        pii = q.get("pii") or {}
-        enc = q.get("encrypted_reasoning") or {}
-        near = q.get("near_duplicates") or {}
-        overlap = q.get("cross_split_overlap")
+        struct, pii, enc, near, overlap = (
+            q.get(k) or {}
+            for k in (
+                "structure",
+                "pii",
+                "encrypted_reasoning",
+                "near_duplicates",
+                "cross_split_overlap",
+            )
+        )
         lines.extend(
             [
                 "## Quality Report",
                 "",
                 (
-                    f"- **Structural issues:** {int(struct.get('issue_rows', 0))} affected row(s) "
-                    f"out of {int(struct.get('total_rows', row_count))}"
+                    f"- **Structural issues:** {int(struct.get('issue_rows', 0))} affected "
+                    f"row(s) out of {int(struct.get('total_rows', row_count))}"
                 ),
                 (
-                    f"- **PII & secrets scan:** {int(pii.get('total_findings', 0))} finding(s) across "
-                    f"{int(pii.get('affected_rows', 0))} row(s)"
-                    + (" (scrubbed)" if pii.get("scrubbed") else "")
-                ),
+                    f"- **PII & secrets scan:** {int(pii.get('total_findings', 0))} "
+                    f"finding(s) across {int(pii.get('affected_rows', 0))} row(s)"
+                )
+                + (" (scrubbed)" if pii.get("scrubbed") else ""),
                 (
-                    f"- **Encrypted reasoning blocks:** "
-                    f"{int(enc.get('total_blocks', pii.get('encrypted_reasoning_blocks', 0)))} block(s) "
-                    f"across {int(enc.get('affected_rows', pii.get('rows_with_encrypted_reasoning', 0)))} row(s)"
-                    + (" (stripped)" if enc.get("stripped") else "")
-                ),
-                (
-                    f"- **Near-duplicates:** {int(near.get('duplicate_count', 0))} detected"
-                    + (
-                        f" (threshold {near.get('threshold')})"
-                        if near.get("threshold") is not None
-                        else ""
-                    )
-                    + (" (removed)" if near.get("applied") else "")
-                ),
+                    "- **Encrypted reasoning blocks:** "
+                    f"{int(enc.get('total_blocks', pii.get('encrypted_reasoning_blocks', 0)))}"
+                    " block(s) across "
+                    f"{int(enc.get('affected_rows', pii.get('rows_with_encrypted_reasoning', 0)))}"
+                    " row(s)"
+                )
+                + (" (stripped)" if enc.get("stripped") else ""),
+                f"- **Near-duplicates:** {int(near.get('duplicate_count', 0))} detected"
+                + (
+                    f" (threshold {near.get('threshold')})"
+                    if near.get("threshold") is not None
+                    else ""
+                )
+                + (" (removed)" if near.get("applied") else ""),
             ]
         )
-        if isinstance(overlap, Mapping):
+        if isinstance(overlap, Mapping) and overlap:
             lines.append(
-                f"- **Cross-split overlap:** {int(overlap.get('exact_matches', 0))} exact match(es), "
-                f"{int(overlap.get('ngram_overlap_count', 0))} n-gram overlap row(s)"
+                (
+                    f"- **Cross-split overlap:** {int(overlap.get('exact_matches', 0))} exact "
+                    f"match(es), {int(overlap.get('ngram_overlap_count', 0))} n-gram overlap "
+                    "row(s)"
+                )
             )
         lines.append("")
-
-    lines.append("## Provenance")
-    lines.append("")
+    lines.extend(["## Provenance", ""])
     if isinstance(source_info, Mapping):
-        for key, value in source_info.items():
-            lines.append(f"- **{key}:** {value}")
+        lines.extend(f"- **{k}:** {v}" for k, v in source_info.items())
     elif isinstance(source_info, str) and source_info.strip():
         lines.append(source_info.strip())
     else:
@@ -882,7 +861,13 @@ def _scan_dataset_upload_privacy(
 
     target: Path = info["path"]
     if info.get("is_dir") and target.is_dir():
-        for meta_name in ("split.json", "generation.json", "plan.json", "manifest.json", "eval_plan.json"):
+        for meta_name in (
+            "split.json",
+            "generation.json",
+            "plan.json",
+            "manifest.json",
+            "eval_plan.json",
+        ):
             meta_path = target / meta_name
             if not meta_path.is_file():
                 continue
@@ -890,7 +875,9 @@ def _scan_dataset_upload_privacy(
                 meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            _scan_records(meta_name, [meta_obj if isinstance(meta_obj, Mapping) else {"value": meta_obj}])
+            _scan_records(
+                meta_name, [meta_obj if isinstance(meta_obj, Mapping) else {"value": meta_obj}]
+            )
 
     _scan_records("README.md", [{"text": card_markdown}])
 
@@ -940,13 +927,10 @@ def push_dataset_to_hub(
     if privacy_scan["has_findings"] and not allow_pii:
         details: list[str] = []
         if privacy_scan["total_pii_findings"]:
-            cats = ", ".join(
-                f"{k}={v}" for k, v in sorted(privacy_scan["pii_counts"].items())
-            )
+            cats = ", ".join(f"{k}={v}" for k, v in sorted(privacy_scan["pii_counts"].items()))
             details.append(
                 f"{privacy_scan['total_pii_findings']} PII/secret finding(s) across "
-                f"{privacy_scan['rows_with_pii']} row(s)"
-                + (f" ({cats})" if cats else "")
+                f"{privacy_scan['rows_with_pii']} row(s)" + (f" ({cats})" if cats else "")
             )
         if privacy_scan["encrypted_reasoning_blocks"]:
             details.append(
@@ -1090,11 +1074,17 @@ def _infer_recipe_fit(
     lower_tags = " ".join(str(t).lower() for t in tags)
     blob = f"{lower_id} {lower_tags} {(task_hint or '').lower()}"
 
-    if any(k in blob for k in ("dpo", "orpo", "kto", "preference", "rlhf", "ultrafeedback", "helpsteer")):
+    if any(
+        k in blob
+        for k in ("dpo", "orpo", "kto", "preference", "rlhf", "ultrafeedback", "helpsteer")
+    ):
         return "dpo / orpo / kto (preference)"
     if any(k in blob for k in ("vision", "vqa", "image", "multimodal", "llava", "ocr")):
         return "sft (vision)"
-    if any(k in blob for k in ("gsm8k", "math", "code", "humaneval", "mbpp", "reasoning", "rlvr", "grpo")):
+    if any(
+        k in blob
+        for k in ("gsm8k", "math", "code", "humaneval", "mbpp", "reasoning", "rlvr", "grpo")
+    ):
         return "grpo / sft (verifiable rl)"
     if any(k in blob for k in ("safety", "guard", "refusal", "xstest", "harm")):
         return "safety eval / circuit-breaker"
@@ -1192,8 +1182,9 @@ def search_hub_datasets(
             )
         return results
     except ImportError:
-        pass
-    except Exception as exc:  # noqa: BLE001 - fall back to stdlib HTTP query cleanly
+        fallback_err: Exception | None = None
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.debug("HfApi.list_datasets failed (%s); falling back to stdlib HTTP query", exc)
         fallback_err = exc
     else:
         fallback_err = None

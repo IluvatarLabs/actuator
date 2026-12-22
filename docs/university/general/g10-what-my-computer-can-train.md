@@ -22,7 +22,7 @@ actuator doctor --json
 
 ## Hardware Fit Guide (Catalog Recipes Across 6 Tiers)
 
-All starter recipes below live in Actuator's 97-recipe catalog across 12 categories (`actuator recipes list`) and use Apache-2.0 or permissive default models unless marked as requiring a Hugging Face license acceptance (such as Llama).
+All starter recipes below live in Actuator's 106-recipe catalog across 13 categories (`actuator recipes list`) and use Apache-2.0 or permissive default models unless marked as requiring a Hugging Face license acceptance (such as Llama).
 
 ### 1. 8 GB NVIDIA GPU (RTX 3060 8 GB, RTX 4060, laptop GPUs)
 
@@ -37,12 +37,11 @@ All starter recipes below live in Actuator's 97-recipe catalog across 12 categor
 
 ### 2. 12 GB NVIDIA GPU (RTX 3060 12 GB, RTX 4070)
 
-- **Sweet spot:** 4B–8B QLoRA SFT, 4B KTO/DPO preference tuning, 3B–4B GRPO & Evolution Strategies, and long-context compression.
+- **Sweet spot:** 4B–8B QLoRA SFT, 4B KTO/DPO preference tuning, 3B–4B GRPO, and long-context compression.
 - **Starter recipes:**
   - `sft/llama3.1-8b-qlora` (`meta-llama/Llama-3.1-8B-Instruct`)
   - `sft/qwen3.5-4b-qlora` (`Qwen/Qwen3.5-4B`, hybrid linear-attention)
   - `preference/kto-qwen3-4b-qlora` (`Qwen/Qwen3-4B` KTO)
-  - `rl/es-countdown-3b` (`Qwen/Qwen2.5-3B-Instruct` full-parameter ES)
   - `science/sci-math-units-grpo`, `science/sci-chem-grpo`, `science/sci-code-grpo` (`Qwen/Qwen3-4B`)
   - `compress/long-context-12gb`, `compress/moe-long-context-12gb`
 
@@ -59,18 +58,18 @@ All starter recipes below live in Actuator's 97-recipe catalog across 12 categor
 
 ### 4. 24 GB NVIDIA GPU (RTX 3090, RTX 4090, 24 GB L4)
 
-- **Sweet spot:** Full bf16 LoRA up to 8B, 4-bit QLoRA up to 32B (with offload), 11B Vision QLoRA, full-parameter 7B Evolution Strategies (`vllm`), 16-bit directional surgery (`actuator abliterate --heal`), and 24 GB MoE specialist compression.
+- **Sweet spot:** Full bf16 LoRA up to 8B, 4-bit QLoRA up to 32B (with offload), 11B Vision QLoRA, full-weight 7B ActGRA GRPO (`vllm_weight_sharing: shared`), 16-bit directional surgery (`actuator abliterate --heal`), and 24 GB MoE specialist compression.
 - **Starter recipes:**
   - `sft/qwen3-8b-lora` (bf16 LoRA), `sft/qwen3-32b-qlora` (32B QLoRA + offload)
   - `vision/llama3.2-11b-vision-qlora`
   - `preference/dpo-llama3.1-8b-lora` (bf16 DPO LoRA)
-  - `rl/es-math-7b-24gb` (`Qwen/Qwen2.5-7B-Instruct` full-weight vLLM ES)
+  - `rl/grpo-qwen2.5-7b-actgra-1gpu` (`Qwen/Qwen2.5-Math-7B` full-weight ActGRA + shared vLLM)
   - `safety/de-preachify-overrefusal`, `safety/topic-abliterate-protected`
   - `compress/moe-specialist-24gb`
 
 ### 5. Multi-GPU (2× 24 GB, 2×–4× 48 GB / 80 GB GPUs)
 
-- **Sweet spot:** Full-parameter 7B–8B fine-tuning (`FSDP2`), 70B QLoRA (`FSDP2`), 2-GPU Async GRPO (dedicated vLLM rollout GPU + training GPU), and multi-GPU Evolution Strategies.
+- **Sweet spot:** Full-parameter 7B–8B fine-tuning (`FSDP2`), 70B QLoRA (`FSDP2`), and 2-GPU Async GRPO (dedicated vLLM rollout GPU + training GPU).
 - **Starter recipes:**
   - `sft/mistral-7b-full-finetune` (48 GB single GPU or 2× 24 GB FSDP2)
   - `sft/llama3.3-70b-fsdp2-qlora` (2×–4× 48 GB FSDP2 QLoRA)
@@ -78,11 +77,11 @@ All starter recipes below live in Actuator's 97-recipe catalog across 12 categor
 
 ### 6. Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ Unified Memory)
 
-- **Sweet spot:** Native `mlx` engine (`uv pip install "actuator-train[mlx]"`) for SFT, DPO, ORPO, Evolution Strategies, and DWQ compression — with native `mlx_lm` held-out Verdicts and zero CUDA dependency.
+- **Sweet spot:** Native `mlx` engine (`uv pip install "actuator-train[mlx]"`) for SFT, DPO, ORPO, harness GRPO, and DWQ compression — with native `mlx_lm` held-out Verdicts and zero CUDA dependency.
 - **Starter recipes:**
   - `sft/apple-silicon-mlx-qwen3-4b` (16 GB+ unified memory)
   - `preference/mac-dpo-qwen3-4b`, `preference/mac-orpo-qwen3-4b` (16 GB+ unified memory)
-  - `rl/es-mac-mlx-4b` (backpropagation-free MLX ES, 16 GB+ unified memory)
+  - `harness/mlx-harness-adapter-mac` (native MLX harness GRPO, 16 GB+ unified memory)
   - `compress/mac-apple-silicon-dwq` (4-bit MLX deployment)
 - On 32 GB–64 GB+ unified memory Macs, 8B–14B MLX LoRA runs comfortably; pass `--model Qwen/Qwen3-8B` and check `actuator train --dry-run` first.
 

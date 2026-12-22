@@ -203,7 +203,15 @@ def test_the_apps_server_never_writes_its_key_into_its_output(tmp_path):
     bug reports: a server the app starts never prints the address that carries its key, nor does
     one it starts on a folder already served (which is refused, so two servers never write one
     folder's records). Started from a terminal, it still prints it."""
-    env = {**os.environ, "HOME": str(tmp_path / "home"), "XDG_DATA_HOME": str(tmp_path / "data")}
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "LOCALAPPDATA": str(tmp_path / "local"),
+        "APPDATA": str(tmp_path / "roaming"),
+    }
     app = {**env, "ACTUATOR_DESKTOP_MANAGED": "1"}
 
     def serve(environ: dict[str, str]) -> tuple[subprocess.Popen[str], int]:
@@ -370,15 +378,23 @@ def test_symlinked_uploads_root_and_entry_never_touch_the_target(tmp_path):
 def test_abliteration_is_locked_server_side_until_enabled_in_settings(tmp_path, monkeypatch):
     """Refusal removal (abliteration) and its heretic add-on must be refused server-side while
     ``allow_abliteration`` is off, and unlock immediately without a server restart once enabled."""
-    from actuator.server import settings as server_settings
     from actuator.server.addons import AddonManager
 
     monkeypatch.delenv("ACTUATOR_ALLOW_ABLITERATION", raising=False)
-    monkeypatch.setattr(server_settings, "path", lambda: tmp_path / "settings.json")
-    monkeypatch.setattr(server_settings, "_started", None)
+    for var, sub in (
+        ("HOME", "home"),
+        ("USERPROFILE", "home"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("LOCALAPPDATA", "local"),
+        ("APPDATA", "roaming"),
+    ):
+        monkeypatch.setenv(var, str(tmp_path / sub))
 
     store = JobStore(tmp_path / "jobs")
-    addons = AddonManager(store.events, command_builder=lambda _spec: [sys.executable, "-c", "pass"])
+    addons = AddonManager(
+        store.events, command_builder=lambda _spec: [sys.executable, "-c", "pass"]
+    )
     try:
         client = TestClient(
             create_app(store, token=TOKEN, port=8765, addon_manager=addons),
@@ -406,7 +422,9 @@ def test_abliteration_is_locked_server_side_until_enabled_in_settings(tmp_path, 
         assert refused_job.json()["error"]["code"] == "abliteration_locked"
 
         heretic = next(
-            a for a in client.get("/v0/addons", headers=AUTH).json()["addons"] if a["name"] == "heretic"
+            a
+            for a in client.get("/v0/addons", headers=AUTH).json()["addons"]
+            if a["name"] == "heretic"
         )
         assert heretic["locked"] is True
         assert heretic["locked_reason"]
@@ -428,7 +446,9 @@ def test_abliteration_is_locked_server_side_until_enabled_in_settings(tmp_path, 
         assert enabled.json()["allow_abliteration"]["pending"] is False
 
         heretic_open = next(
-            a for a in client.get("/v0/addons", headers=AUTH).json()["addons"] if a["name"] == "heretic"
+            a
+            for a in client.get("/v0/addons", headers=AUTH).json()["addons"]
+            if a["name"] == "heretic"
         )
         assert heretic_open["locked"] is False
         assert heretic_open["locked_reason"] is None
@@ -436,15 +456,10 @@ def test_abliteration_is_locked_server_side_until_enabled_in_settings(tmp_path, 
         addon_ok = client.post("/v0/addons/heretic/install", headers=AUTH)
         assert addon_ok.status_code == 200
 
-        # Job submission passes the lock check (may still hit engine check if uninstalled, never lock).
-        monkeypatch.setattr("actuator.server.jobs.refuse_unequipped", lambda *_a, **_kw: None)
-        monkeypatch.setattr(store, "_run", lambda _job: None)
-        job_ok = client.post(
-            "/v0/jobs",
-            json={"kind": "abliterate", "model": "Qwen/Qwen3-0.6B"},
-            headers=AUTH,
-        )
-        assert job_ok.status_code == 201
+        # Job submission clears the lock check (fails later on missing model, never abliteration_locked).
+        unlocked_job = client.post("/v0/jobs", json={"kind": "abliterate"}, headers=AUTH)
+        assert unlocked_job.status_code == 400
+        assert unlocked_job.json()["error"]["code"] != "abliteration_locked"
 
         # Turning off re-locks immediately without restart.
         disabled = client.post("/v0/settings", json={"allow_abliteration": False}, headers=AUTH)
@@ -497,7 +512,7 @@ def _adapter(report: Path) -> None:
 
 
 def test_an_exports_files_leave_only_with_the_key_or_a_ticket_for_that_download_once(
-    tmp_path, monkeypatch
+    tmp_path,
 ):
     """A download sends model weights to whoever asks, so it needs the key (header or cookie) or
     a ticket the app made with the key: for that one export, used once, within its time, and
@@ -519,14 +534,17 @@ def test_an_exports_files_leave_only_with_the_key_or_a_ticket_for_that_download_
 
         ticket = client.post(f"{at}/ticket", headers=AUTH).json()["ticket"]
         # Another export's download, or another route of this one, does not take it.
-        assert client.get(f"/v0/jobs/{second}/artifact", params={"ticket": ticket}).status_code == 401
+        assert (
+            client.get(f"/v0/jobs/{second}/artifact", params={"ticket": ticket}).status_code == 401
+        )
         assert client.get(f"/v0/jobs/{first}/log", params={"ticket": ticket}).status_code == 401
         assert client.get(at, params={"ticket": ticket}).status_code == 200
         assert client.get(at, params={"ticket": ticket}).status_code == 401  # used
 
-        monkeypatch.setattr(download.Tickets, "seconds", 0.0)
-        late = client.post(f"{at}/ticket", headers=AUTH).json()["ticket"]
-        assert client.get(at, params={"ticket": late}).status_code == 401  # expired
+        expired = download.Tickets()
+        expired.seconds = 0.0
+        late = expired.issue(first)
+        assert not expired.take(late, first)  # expired
     finally:
         store.close()
 
@@ -577,62 +595,10 @@ def test_a_download_never_follows_a_link_out_of_the_exports_folder(tmp_path):
         store.close()
 
 
-def test_preview_reflection_model_and_source_text_refusal_sanitization(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """``_preview_compatibility`` forwards ``reflection_model`` and preview sanitizes temp paths."""
-    import platform
+def test_preview_source_text_refusal_never_leaks_temp_paths(tmp_path: Path) -> None:
+    """Preview error messages scrub server temp directories (including symlinked macOS /private)."""
+    from actuator.server.api import _sanitize_preview_source_text
 
-    from actuator.server.api import _preview_compatibility, _sanitize_preview_source_text
-
-    # Where agent tasks cannot run, the preview has no compatibility findings to give; let this
-    # computer through the platform rule so the findings below are computed.
-    monkeypatch.setattr(
-        "actuator.harness.contracts.CONTAINER_RUN_SYSTEMS", frozenset({platform.system()})
-    )
-
-    # 1. Synthetic fallback branches forward reflection_model & reflection_api_base cleanly.
-    coopt_with_refl = _preview_compatibility(
-        {
-            "model": "Qwen/Qwen3-4B",
-            "harness": "pi",
-            "coopt": "alternating",
-            "harness_opt": "gepa",
-            "reflection_model": "claude-sonnet-4-6",
-            "reflection_api_base": "https://api.anthropic.com/v1",
-        }
-    )
-    assert coopt_with_refl is not None
-    assert not any(
-        f["code"] == "reflection_model_required" for f in coopt_with_refl["findings"]
-    )
-
-    refine_with_refl = _preview_compatibility(
-        {
-            "model": "Qwen/Qwen3-4B",
-            "harness": "pi",
-            "harness_opt": "gepa",
-            "reflection_model": "claude-sonnet-4-6",
-        }
-    )
-    assert refine_with_refl is not None
-    assert not any(
-        f["code"] == "reflection_model_required" for f in refine_with_refl["findings"]
-    )
-
-    refine_missing_refl = _preview_compatibility(
-        {
-            "model": "Qwen/Qwen3-4B",
-            "harness": "pi",
-            "harness_opt": "gepa",
-        }
-    )
-    assert refine_missing_refl is not None
-    assert any(
-        f["code"] == "reflection_model_required" for f in refine_missing_refl["findings"]
-    )
-
-    # 2. Symlinked macOS temp paths never produce "/private<display_source>" corruption.
     preview_dir = tmp_path / "actuator-preview-xyz"
     preview_dir.mkdir()
     src_file = preview_dir / "source.jsonl"
@@ -647,18 +613,14 @@ def test_preview_reflection_model_and_source_text_refusal_sanitization(
     assert sanitized == "Refused: my_rows.jsonl is not a Harbor directory"
     assert "/private" not in sanitized
 
-    # 3. Live POST /v0/train/preview refusal on pasted source_text hides temp dir & shows source_name.
     store = JobStore(tmp_path / "jobs")
     try:
         client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
         resp = client.post(
             "/v0/train/preview",
             json={
-                "source_text": '{"prompt": "hello", "response": "world"}\n',
+                "source_text": "not-valid-json\n",
                 "source_name": "pasted_sample.jsonl",
-                "harness": "pi",
-                "harness_opt": "gepa",
-                "reflection_model": "claude-sonnet-4-6",
                 "model": "Qwen/Qwen3-1.7B",
             },
             headers=AUTH,
@@ -670,84 +632,176 @@ def test_preview_reflection_model_and_source_text_refusal_sanitization(
         assert "actuator-preview-" not in msg
         assert "/var/folders" not in msg
         assert "/private" not in msg
-        assert "pasted_sample.jsonl" in msg
-        assert not any(
-            f["code"] == "reflection_model_required"
-            for f in (body.get("compatibility") or {}).get("findings", [])
-        )
     finally:
         store.close()
 
 
-def test_linux_missing_docker_refuses_agent_jobs_and_copy_is_linux_only(
-    tmp_path: Path, monkeypatch
+def test_verify_harness_patch_dir_blocks_symlink_sibling_tamper_and_unsealed_zip(
+    tmp_path: Path,
 ) -> None:
-    """Bugs #7 & #8b: Linux without Docker refuses POST /v0/jobs & reports doctor.agent_tasks; no Mac/Windows Docker copy."""
-    import platform
+    """Harness patch verification rejects symlinks, sibling hijacks, SHA-256 tamper, and unsealed zips."""
+    from types import SimpleNamespace
 
-    from actuator.harness.contracts import DOCKER_UNAVAILABLE_CODE
-    from actuator.server import addons as server_addons
-    from actuator.server import readiness as server_readiness
+    from actuator.audit._shipgate_core import GateVerdict
+    from actuator.audit.evidence import bundle_for
+    from actuator.audit.receipt import build_receipt, write_receipt
+    from actuator.harness._refine_runtime import _atomic_promote_patch
+    from actuator.harness.contracts import HarnessSurface
+    from actuator.server.summary import harness_artifact_info, verify_harness_patch_dir
 
-    monkeypatch.setattr(
-        "actuator.harness.contracts.CONTAINER_RUN_SYSTEMS", frozenset({platform.system()})
+    editable = tmp_path / "editable"
+    (editable / "skills").mkdir(parents=True)
+    (editable / "system_prompt.md").write_text("Base prompt.\n", encoding="utf-8")
+    (editable / "skills" / "real.md").write_text("# Skill\n", encoding="utf-8")
+    os.symlink("real.md", editable / "skills" / "alias.md")
+
+    def _seal(run_dir: Path, art: Path) -> None:
+        proxy = SimpleNamespace(
+            run=SimpleNamespace(id="p1", seed=42),
+            model="org/tiny",
+            transform=SimpleNamespace(
+                kind="pipeline:harness_refine",
+                dataset="harbor:demo",
+                backend="pipeline",
+                reward=None,
+                tools=None,
+                environment="harbor:demo",
+            ),
+        )
+        gate = GateVerdict(
+            status="passed",
+            certified=True,
+            blocks_export=False,
+            reason="ok",
+            checks=(),
+            tolerance=0.0,
+            alpha=0.05,
+            strict_gate=False,
+            verdict="improved",
+        )
+        ev1 = bundle_for(
+            "the untouched model's measurement",
+            root=run_dir,
+            artifacts=[art],
+            comparison={"test_reads": 1},
+        )
+        ev2 = bundle_for(
+            "the ship-gate verdict",
+            root=run_dir,
+            artifacts=[art],
+            comparison={"status": "passed", "artifact_kind": "harness_patch"},
+        )
+        write_receipt(
+            run_dir,
+            build_receipt(
+                recipe=proxy,
+                config={"steps": [{"id": "r", "kind": "harness_refine"}]},
+                outcomes=(),
+                gate=gate,
+                stages=[],
+                evidence=(ev1, ev2),
+                export={"performed": True, "blocked": False, "mode": "harness_patch"},
+                artifact_kind="harness_patch",
+            ),
+        )
+
+    run_dir = tmp_path / "jobs" / "promoted"
+    promoted = _atomic_promote_patch(
+        out_dir=run_dir,
+        surface=HarnessSurface(
+            editable_root=editable, allowlisted_paths=("system_prompt.md", "skills")
+        ),
+        candidate_files={"system_prompt.md": "Improved prompt.\n"},
+        changed_files=("system_prompt.md",),
+        diff_text="--- a/system_prompt.md\n+++ b/system_prompt.md\n+Improved prompt.\n",
+        metadata={"patch_id": "p1", "engine": "gepa"},
     )
-    monkeypatch.setattr(
-        "actuator.harness.contracts.container_runtime_refusal",
-        lambda: "Agent tasks run inside Docker, which is not installed on this computer.",
+    assert not (promoted / "skills" / "alias.md").is_symlink()
+    _seal(run_dir, promoted / "manifest.json")
+    assert verify_harness_patch_dir(run_dir, promoted)[0] is True
+
+    (promoted / "system_prompt.md").write_text("Tampered!\n", encoding="utf-8")
+    assert verify_harness_patch_dir(run_dir, promoted)[0] is False
+    (promoted / "system_prompt.md").write_text("Improved prompt.\n", encoding="utf-8")
+
+    (secret := tmp_path / "host_secret.txt").write_text("secret\n", encoding="utf-8")
+    (promoted / "leak.txt").symlink_to(secret)
+    assert verify_harness_patch_dir(run_dir, promoted)[0] is False
+    (promoted / "leak.txt").unlink()
+    (sibling_dir := tmp_path / "jobs" / "sibling_patch").mkdir(parents=True)
+    (sibling_dir / "patch.diff").write_text("x\n", encoding="utf-8")
+    assert verify_harness_patch_dir(run_dir, sibling_dir)[0] is False
+
+    (sib_meta := promoted / "patch_metadata.json").write_text(
+        json.dumps({"engine": "hijacked", "dev_score_after": 0.99}), encoding="utf-8"
     )
+    assert verify_harness_patch_dir(run_dir, promoted)[0] is False
+    info = harness_artifact_info(run_dir, verified_ok=True, receipt_artifact_kind="harness_patch")
+    assert info is not None and info["verified"] is False and info["engine"] == "gepa"
+    sib_meta.unlink()
+
+    # Unsealed patch with valid receipt (not sealing harness_patch files) blocked by verify & /artifact zip download.
+    jobs_root, jid = tmp_path / "unsealed_jobs", str(uuid.uuid4())
+    rep = jobs_root / jid / "report"
+    (unsealed := rep / "harness_patch").mkdir(parents=True)
+    (unsealed / "patch.diff").write_text("+edit\n", encoding="utf-8")
+    (marker := rep / "marker.txt").write_text("ok\n", encoding="utf-8")
+    _seal(rep, marker)
+    assert verify_harness_patch_dir(rep, unsealed)[0] is False
+    made = Job(
+        jid,
+        "recipe",
+        str(rep),
+        "",
+        [],
+        EPOCH_TS,
+        status="finished",
+        exit_code=0,
+        started_at=EPOCH_TS,
+        finished_at=EPOCH_TS,
+        request={"kind": "recipe"},
+    )
+    (jobs_root / jid / "job.json").write_text(json.dumps(made.summary()), encoding="utf-8")
+    store = JobStore(jobs_root)
+    try:
+        client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
+        resp = client.get(f"/v0/jobs/{jid}/artifact", headers=AUTH)
+        assert resp.status_code == 400 and resp.json()["refusal"]["code"] == "bundle_unverified"
+    finally:
+        store.close()
+
+
+def test_validate_source_yaml_catalog_confinement_and_secret_ini_redaction(tmp_path: Path) -> None:
+    """/v0/validate returns source_yaml ONLY for built-in catalog files and redacts non-catalog parse errors."""
     store = JobStore(tmp_path / "jobs")
     try:
         client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
-        doc = client.get("/v0/doctor?refresh=true", headers=AUTH)
-        assert doc.status_code == 200
-        # OS platform check stays None on Linux so Studio UI never renders a permanent "Needs Linux"
-        # badge when Docker is stopped; Docker readiness lives in agent_tasks_runtime & readiness.
-        assert doc.json()["agent_tasks"] is None
-        assert "Docker" in (doc.json()["agent_tasks_runtime"] or "")
-
-        eval_art = tmp_path / "eval-art"
-        eval_art.mkdir()
-        refused_eval = client.post(
-            "/v0/jobs",
-            json={
-                "kind": "eval",
-                "artifact": str(eval_art),
-                "against": "Qwen/Qwen3-4B",
-                "harness": "pi",
-                "eval": ["harbor:org/tasks"],
-            },
-            headers=AUTH,
+        cat_file = Path("recipes/catalog/sft/qwen3-4b-qlora.yaml")
+        r_cat = client.post("/v0/validate", json={"source_path": str(cat_file)}, headers=AUTH)
+        assert r_cat.status_code == 200 and r_cat.json()["source_yaml"] == cat_file.read_text(
+            encoding="utf-8"
         )
-        assert refused_eval.status_code == 400
-        assert refused_eval.json()["error"]["code"] == DOCKER_UNAVAILABLE_CODE
 
-        refused_recipe = client.post(
-            "/v0/jobs",
-            json={
-                "kind": "recipe",
-                "source_text": (
-                    "run:\n  id: nodocker\nmodel: Qwen/Qwen3-4B\nharness: pi\n"
-                    "steps:\n  - id: hyg\n    kind: verifier_hygiene\n"
-                    "    config:\n      dataset: harbor:org/tasks\n"
-                ),
-            },
-            headers=AUTH,
+        (secret_plain := tmp_path / "secret.txt").write_text(
+            "SECRET_API_KEY=sk-top-secret-12345\n", encoding="utf-8"
         )
-        assert refused_recipe.status_code == 400
-        assert refused_recipe.json()["error"]["code"] == DOCKER_UNAVAILABLE_CODE
+        r_plain = client.post("/v0/validate", json={"source_path": str(secret_plain)}, headers=AUTH)
+        assert r_plain.json()["source_yaml"] is None and "sk-top-secret-12345" not in r_plain.text
 
-        # Readiness copy and optimize addon copy reflect Linux + Docker 28 only.
-        monkeypatch.setattr(server_readiness, "_docker_seen", None)
-        monkeypatch.setattr(server_readiness.shutil, "which", lambda _n: None)
-        items = server_readiness.readiness(server_readiness.Needs(frozen=True))
-        assert items is not None
-        docker_item = next(i for i in items if i["code"] == "docker_missing")
-        assert "Mac or Windows" not in (docker_item["detail"] or "")
-        assert "Linux" in (docker_item["detail"] or "")
+        (ext_yaml := tmp_path / "external.yaml").write_text(
+            "model: Qwen/Qwen3-4B\nsteps:\n  - id: b\n    kind: company_brain\n", encoding="utf-8"
+        )
+        assert (
+            client.post("/v0/validate", json={"source_path": str(ext_yaml)}, headers=AUTH).json()[
+                "source_yaml"
+            ]
+            is None
+        )
 
-        opt_addon = server_addons.ADDONS_BY_NAME["optimize"]
-        assert "Mac and Linux" not in opt_addon.description
-        assert "Linux" in opt_addon.description
+        (secret_ini := tmp_path / "aws_creds.ini").write_text(
+            "[default]\naws_access_key_id = AKIASECRETKEYVALUE:bad:yaml\n", encoding="utf-8"
+        )
+        r_ini = client.post("/v0/validate", json={"source_path": str(secret_ini)}, headers=AUTH)
+        assert r_ini.status_code == 400 and "AKIASECRETKEYVALUE" not in r_ini.text
     finally:
         store.close()

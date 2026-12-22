@@ -6,26 +6,21 @@ import { useApp } from "../context";
 import { canInvoke, filesHere, openExternal } from "../desktop";
 import type { JobSummary, ServerConnection } from "../types";
 
-/** A Download is offered for a completed export that still has its files, wherever those files
- * may not be on this computer: in a browser (Colab, a tunnel, another computer) and in the
- * desktop app attached to another computer. The desktop app on its own server shows them in
- * Finder instead (`PathAction`). */
+/** Download is offered for completed exports and finished pipelines with a downloadable artifact
+ * wherever the files are not local (browser, Colab, tunnel, or desktop attached to a remote). */
 export function downloadable(job: JobSummary, connection: ServerConnection): boolean {
-  return job.kind === "export" && job.ended === "completed" && Boolean(job.artifact) && !filesHere(connection.mode);
+  if (filesHere(connection.mode) || !job.artifact || job.outcome === "unverified") return false;
+  if (job.kind === "export") return job.ended === "completed";
+  return (job.kind === "pipeline" || job.kind === "resume") && (job.ended === "completed" || job.ended === "stopped");
 }
 
-/** Download: the browser saves the export's file, or its folder as one .zip, where it saves
- * downloads. The desktop app hands the address to the web browser, which shows the download and
- * where it went (the app's own window keeps to its page). */
-export function DownloadButton({ job, className = "btn btn-sm" }: { job: JobSummary; className?: string }) {
+export function useArtifactDownload(jobId: string, failed = "Can't download"): { busy: boolean; start: () => Promise<void> } {
   const { client, say, fail } = useApp();
   const [busy, setBusy] = useState(false);
-  if (!downloadable(job, client.connection)) return null;
-  const folder = !(job.artifact?.path ?? "").toLowerCase().endsWith(".gguf");
   const start = async () => {
     setBusy(true);
     try {
-      const url = await client.artifactUrl(job.id);
+      const url = await client.artifactUrl(jobId);
       if (canInvoke()) {
         await openExternal(url);
         say("The download opens in your web browser.", "neutral");
@@ -39,11 +34,19 @@ export function DownloadButton({ job, className = "btn btn-sm" }: { job: JobSumm
         link.remove();
       }
     } catch (err) {
-      fail(err, { failed: "Can't download" });
+      fail(err, { failed });
     } finally {
       setBusy(false);
     }
   };
+  return { busy, start };
+}
+
+export function DownloadButton({ job, className = "btn btn-sm" }: { job: JobSummary; className?: string }) {
+  const { client } = useApp();
+  const { busy, start } = useArtifactDownload(job.id);
+  if (!downloadable(job, client.connection)) return null;
+  const folder = !(job.artifact?.path ?? "").toLowerCase().endsWith(".gguf");
   return (
     <button
       type="button"

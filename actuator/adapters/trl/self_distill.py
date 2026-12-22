@@ -53,7 +53,6 @@ import math
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -63,13 +62,11 @@ __all__ = [
     "HINT_COLUMNS",
     "TEACHER_PROMPT",
     "SsdRunAccounting",
-    "SsdThresholdSelection",
     "build_trainer",
     "compute_token_jsd",
     "hint_rows",
     "make_ssd_sdft_trainer_cls",
     "prompt_and_hint",
-    "select_ssd_threshold_on_val",
     "should_teacher_intervene",
     "teacher_kind",
 ]
@@ -97,6 +94,7 @@ own default is ``base``."""
 
 EMA_FILE = "teacher_ema.safetensors"
 """The moving-average teacher's adapter weights, in each checkpoint folder."""
+
 
 def teacher_kind(recipe: Any) -> str:
     """``transform.teacher_model_kind``, else :data:`DEFAULT_TEACHER`."""
@@ -394,140 +392,6 @@ def should_teacher_intervene(jsd: float, threshold: float | None) -> bool:
     return j > tau
 
 
-@dataclass(frozen=True)
-class SsdThresholdSelection:
-    """Validation-selected SSD JSD intervention threshold and diagnostics."""
-
-    threshold: float
-    val_score: float
-    intervention_rate: float
-    split_name: str
-    candidates_evaluated: int
-    per_threshold: tuple[dict[str, float], ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "threshold": self.threshold,
-            "val_score": self.val_score,
-            "intervention_rate": self.intervention_rate,
-            "split_name": self.split_name,
-            "candidates_evaluated": self.candidates_evaluated,
-            "per_threshold": [dict(row) for row in self.per_threshold],
-        }
-
-
-def _flatten_jsd_values(values: Any) -> list[float]:
-    flat: list[float] = []
-    for item in values:
-        if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
-            flat.extend(_flatten_jsd_values(item))
-        else:
-            val = float(item)
-            if not math.isfinite(val):
-                raise ValueError(f"Non-finite JSD value encountered: {item!r}.")
-            flat.append(val)
-    return flat
-
-
-def select_ssd_threshold_on_val(
-    val_jsd_curves: Mapping[float, Sequence[Any]] | Sequence[Any],
-    val_scores: Mapping[float, float] | Sequence[tuple[float, float]],
-    *,
-    split_name: str = "val",
-    intervention_cost_weight: float = 0.0,
-) -> SsdThresholdSelection:
-    """Select the SSD JSD switching threshold strictly on a validation split (never test).
-
-    Explicitly refuses test splits (``split_name`` containing ``"test"``) to prevent test-set
-    threshold overfitting. Among candidates maximizing
-    ``val_score - intervention_cost_weight * intervention_rate``, ties break toward larger
-    ``threshold`` (fewer teacher interventions).
-    """
-    clean_split = str(split_name).strip().lower()
-    if not clean_split or "test" in clean_split:
-        raise ValueError(
-            f"select_ssd_threshold_on_val refuses split_name={split_name!r}; "
-            "SSD JSD threshold must be tuned strictly on a validation split, never a test split."
-        )
-    if not math.isfinite(float(intervention_cost_weight)) or float(intervention_cost_weight) < 0.0:
-        raise ValueError(
-            f"intervention_cost_weight must be a non-negative finite float, got {intervention_cost_weight!r}."
-        )
-
-    score_pairs: list[tuple[float, float]] = []
-    if isinstance(val_scores, Mapping):
-        for tau_raw, sc_raw in val_scores.items():
-            tau = _validate_ssd_threshold(float(tau_raw))
-            sc = float(sc_raw)
-            if not math.isfinite(sc):
-                raise ValueError(f"Validation score for threshold {tau} must be finite, got {sc_raw!r}.")
-            score_pairs.append((tau, sc))
-    else:
-        for entry in val_scores:
-            tau_raw, sc_raw = entry
-            tau = _validate_ssd_threshold(float(tau_raw))
-            sc = float(sc_raw)
-            if not math.isfinite(sc):
-                raise ValueError(f"Validation score for threshold {tau} must be finite, got {sc_raw!r}.")
-            score_pairs.append((tau, sc))
-
-    if not score_pairs:
-        raise ValueError("val_scores must contain at least one candidate threshold.")
-
-    shared_jsds: list[float] | None = None
-    curve_by_tau: dict[float, list[float]] | None = None
-    if isinstance(val_jsd_curves, Mapping):
-        curve_by_tau = {
-            _validate_ssd_threshold(float(k)): _flatten_jsd_values(v)
-            for k, v in val_jsd_curves.items()
-        }
-    else:
-        shared_jsds = _flatten_jsd_values(val_jsd_curves)
-
-    rows: list[dict[str, float]] = []
-    best_row: dict[str, float] | None = None
-    cost_w = float(intervention_cost_weight)
-
-    for tau, val_score in sorted(score_pairs, key=lambda pair: pair[0]):
-        if curve_by_tau is not None:
-            jsds = curve_by_tau.get(tau, [])
-        else:
-            jsds = shared_jsds or []
-        if jsds:
-            n_int = sum(1 for v in jsds if should_teacher_intervene(v, tau))
-            rate = float(n_int) / float(len(jsds))
-        else:
-            rate = 0.0
-        objective = val_score - cost_w * rate
-        row = {
-            "threshold": tau,
-            "val_score": val_score,
-            "intervention_rate": rate,
-            "objective": objective,
-        }
-        rows.append(row)
-        if best_row is None:
-            best_row = row
-        else:
-            if row["objective"] > best_row["objective"] + 1e-12:
-                best_row = row
-            elif (
-                abs(row["objective"] - best_row["objective"]) <= 1e-12
-                and row["threshold"] > best_row["threshold"]
-            ):
-                best_row = row
-
-    assert best_row is not None
-    return SsdThresholdSelection(
-        threshold=best_row["threshold"],
-        val_score=best_row["val_score"],
-        intervention_rate=best_row["intervention_rate"],
-        split_name=str(split_name),
-        candidates_evaluated=len(rows),
-        per_threshold=tuple(rows),
-    )
-
-
 class SsdRunAccounting:
     """Tracks SSD teacher intervention counts, rate, wall-clock seconds, and GPU-hours."""
 
@@ -560,7 +424,10 @@ class SsdRunAccounting:
     ) -> dict[str, Any]:
         if interventions < 0 or total_tokens < 0 or interventions > total_tokens:
             raise ValueError(
-                f"Invalid intervention counts: interventions={interventions}, total_tokens={total_tokens}."
+                (
+                    f"Invalid intervention counts: interventions={interventions}, "
+                    f"total_tokens={total_tokens}."
+                )
             )
         self.ssd_interventions += int(interventions)
         self.ssd_total_tokens += int(total_tokens)
@@ -690,16 +557,9 @@ def build_trainer(
         train_ds, eval_ds, skald_summary = _skald_rows(recipe, dataset, eval_dataset=eval_dataset)
     else:
         train_ds = hint_rows(dataset)
-        eval_ds = (
-            None
-            if eval_dataset is None
-            else hint_rows(eval_dataset, what="development rows")
-        )
+        eval_ds = None if eval_dataset is None else hint_rows(eval_dataset, what="development rows")
 
     transform = recipe.transform
-    trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
-    trsd_epsilon = getattr(transform, "trsd_epsilon", None)
-    trsd_divergence = str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl")
     skald_tilt_init = float(getattr(transform, "skald_tilt_init", 0.0) or 0.0)
     eff_ssd_threshold = (
         ssd_jsd_threshold
@@ -710,19 +570,6 @@ def build_trainer(
         eff_ssd_threshold = _validate_ssd_threshold(eff_ssd_threshold)
 
     args_obj = SDFTConfig(**_arguments(recipe, common))
-    if (
-        trsd_enabled
-        and trsd_divergence == "hellinger"
-        and args_obj.distillation_mode == "sampled_token"
-    ):
-        from actuator.recipes.pipeline import FlowError
-
-        raise FlowError(
-            "transform.trsd_divergence='hellinger' is not supported with self_distill "
-            "distillation_mode='sampled_token'; use 'reverse_kl' or set "
-            "trainer_args.distillation_mode to 'topk_logits' or 'full_logits'. "
-            "Nothing was trained."
-        )
     if skald_tilt_init > 0.0 and args_obj.distillation_mode == "sampled_token":
         from actuator.recipes.pipeline import FlowError
 
@@ -761,27 +608,12 @@ def build_trainer(
         )
     trainer_cls: type = SDFTTrainer
     extra_kwargs: dict[str, Any] = {}
-    trsd_meta: dict[str, Any] | None = None
-    if trsd_enabled or skald_tilt_init > 0.0:
-        from actuator.adapters.trl.trsd import (
-            DEFAULT_TRSD_EPSILON,
-            make_trsd_sdft_trainer_cls,
-        )
+    if skald_tilt_init > 0.0:
+        from actuator.adapters.trl._skald_hooks import make_skald_sdft_trainer_cls
 
-        eff_eps = float(DEFAULT_TRSD_EPSILON if trsd_epsilon is None else trsd_epsilon)
-        trainer_cls = make_trsd_sdft_trainer_cls(SDFTTrainer)
-        extra_kwargs = {
-            "trsd_enabled": trsd_enabled,
-            "trsd_epsilon": eff_eps,
-            "trsd_divergence": trsd_divergence,
-            "skald_tilt_init": skald_tilt_init,
-        }
-        trsd_meta = {
-            "enabled": trsd_enabled,
-            "epsilon": eff_eps,
-            "divergence": trsd_divergence,
-            "skald_tilt_init": skald_tilt_init,
-        }
+        trainer_cls = make_skald_sdft_trainer_cls(SDFTTrainer)
+        extra_kwargs = {"skald_tilt_init": skald_tilt_init}
+        skald_summary = {**(skald_summary or {}), "skald_tilt_init": skald_tilt_init}
 
     if eff_ssd_threshold is not None:
         trainer_cls = make_ssd_sdft_trainer_cls(trainer_cls)
@@ -801,8 +633,6 @@ def build_trainer(
     _keep_teacher_apart(trainer, recipe)
     if skald_summary is not None:
         trainer.actuator_skald = skald_summary
-    if trsd_meta is not None:
-        trainer.actuator_trsd = trsd_meta
     return trainer
 
 
@@ -880,7 +710,9 @@ def _kept_teacher_class() -> type:
 
         def _model(self) -> Any:
             model = self.ema.model
-            return model if self.ema.accelerator is None else self.ema.accelerator.unwrap_model(model)
+            return (
+                model if self.ema.accelerator is None else self.ema.accelerator.unwrap_model(model)
+            )
 
         def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
             kept = None if self.resume is None else Path(self.resume) / EMA_FILE

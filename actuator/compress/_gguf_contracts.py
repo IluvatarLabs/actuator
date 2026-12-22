@@ -39,7 +39,9 @@ __all__ = [
 GGUF_BASE_MANIFEST = "actuator_gguf_base.json"
 """Provenance and HF<->GGUF tensor map saved alongside PEFT adapters trained on a packed GGUF."""
 
-GGUF_SHARD_RE = re.compile(r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+GGUF_SHARD_RE = re.compile(
+    r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE
+)
 """Standard llama.cpp multi-shard GGUF filename pattern."""
 
 TierKind = Literal["vram", "ram", "ssd"]
@@ -184,7 +186,9 @@ def write_gguf_base_manifest(directory: str | Path, manifest: GgufBaseManifest) 
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / GGUF_BASE_MANIFEST
     tmp = out_dir / f".{GGUF_BASE_MANIFEST}.tmp"
-    tmp.write_text(json.dumps(manifest.as_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(manifest.as_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     tmp.replace(target)
     return target
 

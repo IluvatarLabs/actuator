@@ -390,11 +390,20 @@ def _build_deterministic_corpus_spec(
                 values=("standard", "adversarial", "malformed_input", "boundary_condition"),
             )
         )
-        refinements_applied.append("added an edge_case variety axis (adversarial/malformed/boundary)")
+        refinements_applied.append(
+            "added an edge_case variety axis (adversarial/malformed/boundary)"
+        )
 
     wants_abstain = any(
         kw in combined_lower
-        for kw in ("abstain", "abstention", "refuse", "missing info", "missing context", "unanswerable")
+        for kw in (
+            "abstain",
+            "abstention",
+            "refuse",
+            "missing info",
+            "missing context",
+            "unanswerable",
+        )
     )
     if wants_abstain:
         axes.append(
@@ -582,7 +591,9 @@ def _refine_corpus_via_assistant(
     complete_fn: Callable[..., str] | None,
 ) -> tuple[ConceptDataSpec | None, str | None, str | None]:
     """Optionally ask an assistant provider to refine ``ConceptDataSpec`` YAML."""
-    base_yaml = yaml.safe_dump(base_spec.model_dump(mode="json", exclude_none=True), sort_keys=False)
+    base_yaml = yaml.safe_dump(
+        base_spec.model_dump(mode="json", exclude_none=True), sort_keys=False
+    )
     chat_text = "\n".join(f"{m['role']}: {m['content']}" for m in chat_history[-8:])
     example_text = "\n".join(
         f"- Input: {ex['input']}\n  Expected: {ex['output']}" for ex in examples[:5]
@@ -632,7 +643,11 @@ def _refine_corpus_via_assistant(
     except ActuatorRefusal:
         raise
     except Exception as exc:  # noqa: BLE001
-        return None, f"Assistant provider unavailable ({exc}); drafted deterministically instead.", None
+        return (
+            None,
+            f"Assistant provider unavailable ({exc}); drafted deterministically instead.",
+            None,
+        )
 
     cleaned = _extract_yaml_block(raw)
     try:
@@ -640,13 +655,19 @@ def _refine_corpus_via_assistant(
     except ActuatorRefusal as exc:
         return (
             None,
-            f"Assistant output did not validate as ConceptDataSpec ({exc}); kept deterministic draft.",
+            (
+                f"Assistant output did not validate as ConceptDataSpec ({exc}); kept "
+                "deterministic draft."
+            ),
             None,
         )
     return (
         spec,
         None,
-        f"Refined the corpus spec via {assistant_provider} ({spec.count} train + {spec.heldout_count} held-out rows).",
+        (
+            f"Refined the corpus spec via {assistant_provider} ({spec.count} train + "
+            f"{spec.heldout_count} held-out rows)."
+        ),
     )
 
 
@@ -690,9 +711,19 @@ def draft_vibe_corpus(
 
     raw_target = body.get("target_rows", 100)
     raw_heldout = body.get("heldout_rows", 20)
-    if isinstance(raw_target, bool) or not isinstance(raw_target, int) or raw_target < 1 or raw_target > 50_000:
+    if (
+        isinstance(raw_target, bool)
+        or not isinstance(raw_target, int)
+        or raw_target < 1
+        or raw_target > 50_000
+    ):
         raise ActuatorRefusal("target_rows must be an integer between 1 and 50000.")
-    if isinstance(raw_heldout, bool) or not isinstance(raw_heldout, int) or raw_heldout < 0 or raw_heldout > 10_000:
+    if (
+        isinstance(raw_heldout, bool)
+        or not isinstance(raw_heldout, int)
+        or raw_heldout < 0
+        or raw_heldout > 10_000
+    ):
         raise ActuatorRefusal("heldout_rows must be an integer between 0 and 10000.")
 
     provider = str(body.get("provider") or "ollama/qwen3:8b").strip()
@@ -767,7 +798,12 @@ def preview_vibe_corpus(
     spec, _canonical = validate_concept_spec_yaml(str(spec_yaml or ""))
 
     raw_count = body.get("count", 5)
-    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 1 or raw_count > 10:
+    if (
+        isinstance(raw_count, bool)
+        or not isinstance(raw_count, int)
+        or raw_count < 1
+        or raw_count > 10
+    ):
         raise ActuatorRefusal("count must be an integer between 1 and 10.")
 
     return preview_concept_dataset(
@@ -811,7 +847,9 @@ def normalize_corpus_pull_request(
                 raise ActuatorRefusal("Uploaded JSONL source requires source_path.")
             cand = Path(src_path).expanduser()
             if not cand.is_file():
-                raise ActuatorRefusal(f"source_path {src_path!r} is not a file this server can read.")
+                raise ActuatorRefusal(
+                    f"source_path {src_path!r} is not a file this server can read."
+                )
             sanitized["source"] = str(cand.resolve())
             sanitized.pop("source_path", None)
         elif source_low not in VALID_PULL_SOURCES and not Path(raw_source).expanduser().is_file():
@@ -829,12 +867,19 @@ def normalize_corpus_pull_request(
                     "Embedded credentials in source URL are not allowed; send tokens separately."
                 )
             if parsed_src.query or parsed_src.fragment or "?" in raw_source or "#" in raw_source:
+                raise ActuatorRefusal("Query strings and fragments are not allowed in source URL.")
+            if parsed_src.scheme.lower() not in (
+                "sitrep",
+                "sitrep+http",
+                "sitrep+https",
+                "http",
+                "https",
+            ):
                 raise ActuatorRefusal(
-                    "Query strings and fragments are not allowed in source URL."
-                )
-            if parsed_src.scheme.lower() not in ("sitrep", "sitrep+http", "sitrep+https", "http", "https"):
-                raise ActuatorRefusal(
-                    f"Unknown trace source {raw_source!r}; choose one of {sorted(VALID_PULL_SOURCES)}."
+                    (
+                        f"Unknown trace source {raw_source!r}; choose one of "
+                        f"{sorted(VALID_PULL_SOURCES)}."
+                    )
                 )
 
         host = sanitized.get("host")
@@ -853,7 +898,10 @@ def normalize_corpus_pull_request(
                     or "@" in parsed_host.netloc
                 ):
                     raise ActuatorRefusal(
-                        "Embedded credentials in host URL are not allowed; pass tokens in credential fields."
+                        (
+                            "Embedded credentials in host URL are not allowed; pass tokens "
+                            "in credential fields."
+                        )
                     )
                 if parsed_host.query or parsed_host.fragment or "?" in host_str or "#" in host_str:
                     raise ActuatorRefusal(
@@ -876,9 +924,7 @@ def normalize_corpus_pull_request(
 
         raw_shape = str(sanitized.get("shape") or "sft").strip().lower()
         if raw_shape not in VALID_PULL_SHAPES:
-            raise ActuatorRefusal(
-                f"shape {raw_shape!r} is not one of {sorted(VALID_PULL_SHAPES)}."
-            )
+            raise ActuatorRefusal(f"shape {raw_shape!r} is not one of {sorted(VALID_PULL_SHAPES)}.")
         sanitized["shape"] = raw_shape
 
         limit = sanitized.get("limit")

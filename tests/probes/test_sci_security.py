@@ -40,7 +40,10 @@ def test_sci_math_blocks_code_injection(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             validate_safe_math_expr(bad)
         assert grade_sci_math(f"\\boxed{{{bad}}}", "2", mode="numeric").reward == 0.0, bad
-        assert grade_sci_math(f"\\boxed{{{bad}}}", "x + 1", mode="symbolic", variables=("x",)).reward == 0.0, bad
+        assert (
+            grade_sci_math(f"\\boxed{{{bad}}}", "x + 1", mode="symbolic", variables=("x",)).reward
+            == 0.0
+        ), bad
     assert not marker.exists(), "code injection created a file"
 
 
