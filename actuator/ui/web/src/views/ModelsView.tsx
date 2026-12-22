@@ -23,15 +23,11 @@ export function ModelsView({ onUseModel }: ModelsViewProps) {
   const [searchError, setSearchError] = useState<unknown>(null);
   const [error, setError] = useState<unknown>(null);
 
-  const readCache = () =>
-    client.cache().then(
+  useEffect(() => {
+    void client.cache().then(
       (c) => (setCache(c), setCacheError(null)),
       (err) => setCacheError(err),
     );
-  // Read again once an add-on can be used (the engine brings Hugging Face's library).
-  useEffect(() => {
-    void readCache();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, usable]);
 
   useEffect(() => {

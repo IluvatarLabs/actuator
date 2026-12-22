@@ -16,17 +16,14 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from actuator.adapters import loading as adapter_loading
-from actuator.adapters.inference import chat as inference_chat
 from actuator.errors import ActuatorRefusal
 from actuator.server import settings as server_settings
 from actuator.server.api import create_app
-from actuator.server.chat import ChatSessionManager, _LoadedModel, validate_chat_steering
+from actuator.server.chat import _LoadedModel, validate_chat_steering
 from actuator.server.jobs import JobStore
 from actuator.surgery.steer import STEERING_SCHEMA
 
@@ -36,9 +33,15 @@ LOOPBACK = "http://127.0.0.1:8765"
 
 
 def _isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "home" / "data"))
-    monkeypatch.setattr(server_settings, "_started", None)
+    for var, sub in (
+        ("HOME", "home"),
+        ("USERPROFILE", "home"),
+        ("XDG_DATA_HOME", "home/data"),
+        ("XDG_CONFIG_HOME", "home/config"),
+        ("LOCALAPPDATA", "home/local"),
+        ("APPDATA", "home/roaming"),
+    ):
+        monkeypatch.setenv(var, str(tmp_path / sub))
     server_settings.apply(None)
 
 
@@ -123,33 +126,7 @@ def test_chat_steering_stays_inside_the_runs_folder(
             encoding="utf-8",
         )
 
-        class _NeverLoaded:
-            def __init__(self, artifact_path: str, base_model: str | None = None) -> None:
-                self.artifact = str(artifact_path)
-
-            def stream_tokens(self, *args: Any, **kwargs: Any):
-                raise AssertionError("a refused request reached the model")
-                yield ""
-
-            def close(self) -> None:
-                return None
-
-        # Avoid importing transformers/torch when inspecting the minimal fake model directory.
-        monkeypatch.setattr(inference_chat, "thinking_of", lambda _target: (False, None))
-        monkeypatch.setattr(adapter_loading, "holds_processor", lambda _target: False)
-
-        manager = ChatSessionManager(
-            store.admission_lock,
-            store.has_active_jobs,
-            loader=lambda path, base_model=None: _NeverLoaded(path, base_model=base_model),
-            allowed_steering_root=store.root,
-        )
-        monkeypatch.setattr(manager, "refuse_without_engine", lambda: None)
-        client = TestClient(
-            create_app(store, token=TOKEN, port=8765, chat_manager=manager),
-            base_url=LOOPBACK,
-        )
-
+        client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
         base_payload = {
             "artifact": str(model_dir),
             "messages": [{"role": "user", "content": "Hello"}],
@@ -185,7 +162,9 @@ def test_chat_steering_stays_inside_the_runs_folder(
         store.close()
 
 
-def test_chat_steering_swap_after_validation_is_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chat_steering_swap_after_validation_is_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A steering file swapped for a link outside the runs folder after the request validated it is
     caught before it is opened (zero PyTorch needed)."""
     torch_preloaded = "torch" in sys.modules

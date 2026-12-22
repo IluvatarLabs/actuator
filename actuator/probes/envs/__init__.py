@@ -1,24 +1,4 @@
-"""Zero-config starter RL environments and unified environment registry.
-
-Exposes zero-setup built-in environments (``env:<name>``):
-
-1. ``math-verify`` — exact symbolic and numeric math equivalence (GSM8K / MATH)
-2. ``python-exec`` — model-written Python run inside a locked-down Docker container automatically when Docker and the Python image are available (falling back to a separate local process with a warning otherwise; set ``ACTUATOR_PYTHON_EXEC_DOCKER=1`` to require Docker fail-closed), scored by unit-test pass rate checked outside it
-3. ``json-schema`` — strict JSON validity and recursive JSON Schema conformance
-4. ``tool-call`` — multi-turn calculator, search, and KV-store tool calling
-5. ``sql-exec`` — in-memory SQLite execution + result-set equivalence
-6. ``format-follow`` — verifiable instruction-following constraints (IFEval-style)
-7. ``sci-math`` — symbolic math, formula derivation, significant figures, and SI unit conversions
-8. ``sci-chem`` — SMILES canonicalization, RDKit molecular design, and reaction stoichiometry balancing
-9. ``sci-code`` — deterministic scientific computing, statistics, and numerical verification
-10. ``sci-provenance`` — grounded citation, numeric faithfulness, and abstention verification
-11. ``kernel-bench`` — 15-family LLM-inference GPU kernel optimization suite (60 tasks) with parent-graded parity and physical roofline checks
-
-:func:`load_environment` also dispatches ``vf:<name>`` (Prime Intellect ``verifiers``),
-``harbor:<dataset>`` (Harbor Docker container task sets), and
-``openenv:<url|hf-space|docker://image>`` (OpenEnv protocol servers) through the TRL
-adapter so every caller uses one uniform registry.
-"""
+"""Zero-config starter RL environments and unified ``env:``/``vf:``/``harbor:``/``openenv:`` registry."""
 
 from __future__ import annotations
 
@@ -47,11 +27,6 @@ from actuator.probes.envs.sci_math import SciMathEnvironment
 from actuator.probes.envs.sci_provenance import SciProvenanceEnvironment
 from actuator.probes.envs.sql_exec import SQLExecEnvironment
 from actuator.probes.envs.tool_call import ToolCallEnvironment
-
-try:
-    from actuator.probes.envs.context_compaction import ContextCompactionEnv
-except ImportError:
-    ContextCompactionEnv = None  # type: ignore[assignment,misc]
 
 __all__ = [
     "BUILTIN_ENV_NAMES",
@@ -93,10 +68,6 @@ _REGISTRY: dict[str, Callable[..., RolloutEnvironment]] = {
     "sci-provenance": SciProvenanceEnvironment,
     "kernel-bench": KernelBenchEnvironment,
 }
-if ContextCompactionEnv is not None:
-    _REGISTRY["context-compaction"] = ContextCompactionEnv
-    __all__.append("ContextCompactionEnv")
-    __all__.sort()
 
 BUILTIN_ENV_NAMES: tuple[str, ...] = tuple(_REGISTRY)
 
@@ -129,15 +100,14 @@ def list_environments() -> list[dict[str, Any]]:
 
 
 def load_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
-    """Load an RL environment by spec: ``env:<name>``, ``vf:<name>``, ``harbor:<dataset>``, or ``openenv:<url>``.
-
-    Also accepts bare built-in names (e.g. ``"math-verify"``). Raises
-    :class:`~actuator.errors.ActuatorRefusal` for unknown names.
-    """
+    """Load an RL environment by ``env:``, ``vf:``, ``harbor:``, ``openenv:``, or bare name."""
     raw = (spec or "").strip()
     if not raw:
         raise ActuatorRefusal(
-            f"Empty environment spec. Built-in environments: {', '.join(f'env:{n}' for n in _REGISTRY)}."
+            (
+                "Empty environment spec. Built-in environments: "
+                f"{', '.join(f'env:{n}' for n in _REGISTRY)}."
+            )
         )
     if raw.startswith("vf:"):
         from actuator.adapters.trl.environments import load_verifiers_environment

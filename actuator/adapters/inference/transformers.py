@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 import math
 import platform
 import resource
@@ -28,6 +29,7 @@ from actuator.errors import ActuatorRefusal
 from actuator.eval.runtime import RuntimeProfile
 from actuator.probes import ProbePack
 
+_LOGGER = logging.getLogger(__name__)
 GRPO_SAMPLING: dict[str, Any] = {
     "do_sample": True,
     "temperature": 1.0,
@@ -228,9 +230,7 @@ def _new_tokens(
             left = room(model.config, width, asked)
             if left < 1:
                 continue
-            group_ids = torch.tensor(
-                [ids[i] for i in idxs], dtype=torch.long, device=model.device
-            )
+            group_ids = torch.tensor([ids[i] for i in idxs], dtype=torch.long, device=model.device)
             group_mask = torch.ones_like(group_ids)
             cache = CompressedKVCache(mode=kv_cache, model=model)
             gen_opts = {
@@ -314,18 +314,23 @@ def _generation_setup(tokenizer: Any, profile: RuntimeProfile, packs: Mapping[st
         JsonSchemaParser(schema)
     data = build_token_enforcer_tokenizer_data(tokenizer)
     dependency = importlib.metadata.distribution("lm-format-enforcer")
-    identity = {"lm-format-enforcer": {
-        "version": dependency.version,
-        "installation": json.loads(dependency.read_text("direct_url.json") or "null"),
-    }}
+    identity = {
+        "lm-format-enforcer": {
+            "version": dependency.version,
+            "installation": json.loads(dependency.read_text("direct_url.json") or "null"),
+        }
+    }
 
     def options(name: str) -> dict[str, Any]:
         schema = profile.grammar_schemas.get(name)
         if schema is None:
             return {}
-        return {"prefix_allowed_tokens_fn": build_transformers_prefix_allowed_tokens_fn(
-            data, JsonSchemaParser(schema),
-        )}
+        return {
+            "prefix_allowed_tokens_fn": build_transformers_prefix_allowed_tokens_fn(
+                data,
+                JsonSchemaParser(schema),
+            )
+        }
 
     return identity, options
 
@@ -354,7 +359,8 @@ def _reads_thinking(tokenizer: Any) -> bool:
         return "enable_thinking" in _get_template_variables(template)
     except ImportError:
         return "enable_thinking" in str(template)
-    except Exception:  # noqa: BLE001 - unreadable/custom template: leave thinking unset
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Unreadable chat template for enable_thinking check: %s", exc)
         return False
 
 
@@ -454,18 +460,25 @@ def generate_rows(
         )
         rows = []
         for probe, prompt, generated in zip(probes, ids, output):
-            ended = next((i + 1 for i, token in enumerate(generated) if token in stops),
-                         len(generated))
-            rows.append({"pack": name, "id": probe.id,
-                         "completion": tokenizer.decode(generated[:ended], skip_special_tokens=True),
-                         "input_tokens": len(prompt), "output_tokens": ended})
+            ended = next(
+                (i + 1 for i, token in enumerate(generated) if token in stops), len(generated)
+            )
+            rows.append(
+                {
+                    "pack": name,
+                    "id": probe.id,
+                    "completion": tokenizer.decode(generated[:ended], skip_special_tokens=True),
+                    "input_tokens": len(prompt),
+                    "output_tokens": ended,
+                }
+            )
         _sync(profile.device)
         seconds = time.perf_counter() - tick
         return [{**row, "seconds": seconds} for row in rows]
 
     def batches(name, prompts):
         size = batch_size_for(profile, name)
-        return (prompts[start:start + size] for start in range(0, len(prompts), size))
+        return (prompts[start : start + size] for start in range(0, len(prompts), size))
 
     was_training = model.training
     model.eval()
@@ -487,8 +500,12 @@ def generate_rows(
                 generate(first_name, first_pack.prompts[:1])
             warm_seconds = time.perf_counter() - warm_started
             served_started = time.perf_counter()
-            rows = [row for name, pack in packs.items()
-                    for probes in batches(name, pack.prompts) for row in generate(name, probes)]
+            rows = [
+                row
+                for name, pack in packs.items()
+                for probes in batches(name, pack.prompts)
+                for row in generate(name, probes)
+            ]
             served_seconds = time.perf_counter() - served_started
     finally:
         if attn_swapped:
@@ -572,7 +589,8 @@ def chat_completer(
     for prompt in prompts if context(loaded.config) < float("inf") else ():
         try:
             length = len(encode(prompt))
-        except Exception:  # noqa: BLE001 - not refused here: complete renders it, and fails, the same
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            _LOGGER.debug("Skipping context preflight for unrenderable prompt: %s", exc)
             length = 0
         if room(loaded.config, length, 1) < 1:
             text = prompt[-1]["content"] if isinstance(prompt, list) else prompt
@@ -591,9 +609,7 @@ def chat_completer(
         with torch.inference_mode():
             for start in range(0, len(prompts), size):
                 ids = [encode(prompt) for prompt in prompts[start : start + size]]
-                output = _new_tokens(
-                    loaded, tokenizer, ids, max_new_tokens, **dict(sampling or {})
-                )
+                output = _new_tokens(loaded, tokenizer, ids, max_new_tokens, **dict(sampling or {}))
                 answers += tokenizer.batch_decode(output, skip_special_tokens=True)
         return answers
 
@@ -601,44 +617,79 @@ def chat_completer(
 
 
 def evaluate_transformers(
-    artifact: ExportArtifact, tokenizer_artifact: ExportArtifact,
-    packs: Mapping[str, ProbePack], profile: RuntimeProfile, *, timeout: float | None = None,
+    artifact: ExportArtifact,
+    tokenizer_artifact: ExportArtifact,
+    packs: Mapping[str, ProbePack],
+    profile: RuntimeProfile,
+    *,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Measure in a fresh process so training allocations cannot contaminate RSS."""
-    request = {"artifact": artifact.as_dict(), "tokenizer": tokenizer_artifact.as_dict(),
-               "packs": {name: pack.as_dict() for name, pack in packs.items()},
-               "profile": asdict(profile)}
+    request = {
+        "artifact": artifact.as_dict(),
+        "tokenizer": tokenizer_artifact.as_dict(),
+        "packs": {name: pack.as_dict() for name, pack in packs.items()},
+        "profile": asdict(profile),
+    }
     with tempfile.TemporaryDirectory(prefix="actuator-runtime-") as directory:
-        config_path, output_path = Path(directory) / "request.json", Path(directory) / "report.json"
+        config_path = Path(directory) / "request.json"
+        output_path = Path(directory) / "report.json"
         config_path.write_text(json.dumps(request))
         process = subprocess.run(
             [sys.executable, "-m", __name__, str(config_path), str(output_path)],
-            capture_output=True, text=True, check=False, timeout=timeout,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
         )
         if process.returncode == 0 and output_path.exists():
             return json.loads(output_path.read_text())
-        return {"schema": "actuator.runtime.v1", "status": "failed", **request,
-                "failures": [f"runtime process exited {process.returncode}: {process.stderr[-6000:]}"],
-                "rows": [], "metrics": {}, "scores": {}}
+        return {
+            "schema": "actuator.runtime.v1",
+            "status": "failed",
+            **request,
+            "failures": [f"runtime process exited {process.returncode}: {process.stderr[-6000:]}"],
+            "rows": [],
+            "metrics": {},
+            "scores": {},
+        }
 
 
 def _evaluate_loaded(
-    artifact: ExportArtifact, tokenizer_artifact: ExportArtifact,
-    packs: Mapping[str, ProbePack], profile: RuntimeProfile,
+    artifact: ExportArtifact,
+    tokenizer_artifact: ExportArtifact,
+    packs: Mapping[str, ProbePack],
+    profile: RuntimeProfile,
 ) -> dict[str, Any]:
     """Worker path: load exact bytes and retain a failed report on any failure."""
     report: dict[str, Any] = {
-        "schema": "actuator.runtime.v1", "status": "failed",
-        "artifact": artifact.as_dict(), "tokenizer": tokenizer_artifact.as_dict(),
+        "schema": "actuator.runtime.v1",
+        "status": "failed",
+        "artifact": artifact.as_dict(),
+        "tokenizer": tokenizer_artifact.as_dict(),
         # The batch in force (grammar packs generate one at a time: batch_size_for).
-        "profile": {**asdict(profile), "batch_size": profile.batch, "concurrency": 1,
-                    "do_sample": False, "truncation": False},
-        "runtime": {}, "hardware": {}, "rendering": {}, "rows": [], "scores": {},
+        "profile": {
+            **asdict(profile),
+            "batch_size": profile.batch,
+            "concurrency": 1,
+            "do_sample": False,
+            "truncation": False,
+        },
+        "runtime": {},
+        "hardware": {},
+        "rendering": {},
+        "rows": [],
+        "scores": {},
         "packs": {name: pack.as_dict() for name, pack in packs.items()},
-        "metrics": {}, "failures": [],
-        "capabilities": {"engine": "transformers", "format": "backend-native",
-                         "completions": True, "teacher_forced_scoring": False,
-                         "full_distributions": False},
+        "metrics": {},
+        "failures": [],
+        "capabilities": {
+            "engine": "transformers",
+            "format": "backend-native",
+            "completions": True,
+            "teacher_forced_scoring": False,
+            "full_distributions": False,
+        },
     }
 
     def verify(identity):
@@ -669,12 +720,20 @@ def _evaluate_loaded(
             raise ValueError("declared MPS device is unavailable")
         if profile.device == "cuda" and not torch.cuda.is_available():
             raise ValueError("declared CUDA device is unavailable")
-        report["hardware"] = {"device": profile.device, "system": platform.platform(),
-                              "machine": platform.machine(), "processor": platform.processor(),
-                              "host": platform.node()}
+        report["hardware"] = {
+            "device": profile.device,
+            "system": platform.platform(),
+            "machine": platform.machine(),
+            "processor": platform.processor(),
+            "host": platform.node(),
+        }
         if platform.system() == "Darwin":
-            chip = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
-                                  capture_output=True, text=True, check=True)
+            chip = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
             report["hardware"]["device_name"] = chip.stdout.strip()
         if profile.device == "cuda":
             report["hardware"]["device_name"] = torch.cuda.get_device_name()
@@ -684,7 +743,9 @@ def _evaluate_loaded(
         if not (Path(tokenizer_artifact.path) / "tokenizer_config.json").is_file():
             # Transformers 5.15 builds a one-token tokenizer from a config-only directory
             # instead of raising, and every prompt then encodes to nothing.
-            raise ValueError(f"{tokenizer_artifact.path} holds no tokenizer (no tokenizer_config.json)")
+            raise ValueError(
+                f"{tokenizer_artifact.path} holds no tokenizer (no tokenizer_config.json)"
+            )
         # The classes loaders gives a load that belongs to no run and is given no images: the
         # probe packs are text, so the artifact loads as a causal language model with its
         # tokenizer, and its configuration is not read for them. An artifact that is a LoRA
@@ -695,14 +756,23 @@ def _evaluate_loaded(
         if base_info is not None:
             base_name, base_rev = base_info
             model = model_class.from_pretrained(
-                base_name, revision=base_rev, local_files_only=True, dtype=getattr(torch, profile.dtype),
+                base_name,
+                revision=base_rev,
+                local_files_only=True,
+                dtype=getattr(torch, profile.dtype),
             )
             model.load_adapter(artifact.path, local_files_only=True)
             model = model.to(profile.device).eval()
         else:
-            model = model_class.from_pretrained(
-                artifact.path, local_files_only=True, dtype=getattr(torch, profile.dtype),
-            ).to(profile.device).eval()
+            model = (
+                model_class.from_pretrained(
+                    artifact.path,
+                    local_files_only=True,
+                    dtype=getattr(torch, profile.dtype),
+                )
+                .to(profile.device)
+                .eval()
+            )
         _sync(profile.device)
         report["load_seconds"] = time.perf_counter() - tick
         report["artifact_generation_config"] = model.generation_config.to_dict()
@@ -727,13 +797,16 @@ def _evaluate_loaded(
             "p50_request_seconds": latencies[math.ceil(0.50 * len(rows)) - 1],
             "p95_request_seconds": latencies[math.ceil(0.95 * len(rows)) - 1],
             "requests_per_second": len(rows) / timing["serving_seconds"],
-            "output_tokens_per_second": sum(r["output_tokens"] for r in rows) / timing["serving_seconds"],
+            "output_tokens_per_second": sum(r["output_tokens"] for r in rows)
+            / timing["serving_seconds"],
             "peak_process_rss_bytes": rss if platform.system() == "Darwin" else rss * 1024,
-            "peak_device_memory_bytes": torch.cuda.max_memory_allocated() if profile.device == "cuda" else None,
+            "peak_device_memory_bytes": torch.cuda.max_memory_allocated()
+            if profile.device == "cuda"
+            else None,
         }
         report["measurement_scope"] = {
             "latency": "nearest-rank quantiles of complete requests, each its batch's wall "
-                       "time, after declared warm-up",
+            "time, after declared warm-up",
             "throughput": "scored requests/generated tokens divided by the full serving interval",
             "process_memory": "fresh evaluator process maximum RSS; not total accelerator memory",
             "device_memory": "CUDA allocator peak including model load; unavailable on CPU/MPS",
@@ -753,8 +826,10 @@ def _worker() -> None:
     from actuator.probes import load_pack
 
     request = json.loads(Path(sys.argv[1]).read_text())
-    identities = [ExportArtifact(**{**request[key], "files": tuple(request[key]["files"])})
-                  for key in ("artifact", "tokenizer")]
+    identities = [
+        ExportArtifact(**{**request[key], "files": tuple(request[key]["files"])})
+        for key in ("artifact", "tokenizer")
+    ]
     packs = {name: load_pack(name) for name in request["packs"]}
     if any(pack.as_dict() != request["packs"][name] for name, pack in packs.items()):
         raise ValueError("worker probe identity differs from the requested frozen workload")

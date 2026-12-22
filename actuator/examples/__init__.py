@@ -19,4 +19,9 @@ written.
 ``env:kernel-bench`` kernel optimization SFT rows and six execution-outcome DPO pairs used by
 ``recipes/catalog/rsi/selfforge-kernel-rsi.yaml`` (``example:tiny-kernel-sft`` and
 ``example:tiny-kernel-dpo``).
+
+``specialist-triage.jsonl`` and ``specialist-router.jsonl`` hold ACL-tagged starter rows for the
+frozen-backbone specialist pipelines (``example:specialist-triage`` and
+``example:specialist-router``) used by ``recipes/catalog/specialist/decision-triage-pipeline.yaml``
+and ``recipes/catalog/specialist/router-pareto-pipeline.yaml``.
 """

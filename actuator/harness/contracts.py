@@ -97,7 +97,9 @@ def normalize_reasoning(raw: Any) -> dict[str, Any]:
     effort = raw.get("effort")
     thinking = raw.get("thinking")
     out: dict[str, Any] = {
-        "effort": str(effort).strip().lower() if isinstance(effort, str) and effort.strip() else None,
+        "effort": str(effort).strip().lower()
+        if isinstance(effort, str) and effort.strip()
+        else None,
         "thinking": thinking if isinstance(thinking, bool) else None,
     }
     mixed = raw.get("mixed")
@@ -124,7 +126,9 @@ def combine_reasoning(settings: Sequence[Mapping[str, Any] | None]) -> dict[str,
     flat: list[dict[str, Any]] = []
     for raw in settings:
         clean = normalize_reasoning(raw)
-        flat.extend(clean.get("mixed") or [{"effort": clean["effort"], "thinking": clean["thinking"]}])
+        flat.extend(
+            clean.get("mixed") or [{"effort": clean["effort"], "thinking": clean["thinking"]}]
+        )
     parts = _distinct_settings(flat)
     if not parts:
         return {"effort": None, "thinking": None}
@@ -211,7 +215,8 @@ def reasoning_warning(
         )
     if {"effort": t["effort"], "thinking": t["thinking"]} == judged:
         return None
-    t_rank, e_rank = _reasoning_rank(t), _reasoning_rank(e)
+    t_rank = _reasoning_rank(t)
+    e_rank = _reasoning_rank(e)
     lower = t_rank is not None and e_rank is not None and e_rank < t_rank
     tail = (
         "Adapters often do worse than the original model when used at a lower setting than "
@@ -302,7 +307,10 @@ def harness_runnable(name: str, version: str | None = None) -> tuple[bool, str]:
     try:
         pin = resolve_harness_version(label, version)
     except ValueError as exc:
-        return False, f"{exc}. Pin an exact release, for example harness_versions: {{{label}: \"1.2.3\"}}."
+        return (
+            False,
+            f'{exc}. Pin an exact release, for example harness_versions: {{{label}: "1.2.3"}}.',
+        )
     if pin is not None:
         return True, f"Actuator installs {label} {pin} into each task image before rollouts."
     if label in _HOST_SIDE_HARNESSES:
@@ -316,7 +324,7 @@ def harness_runnable(name: str, version: str | None = None) -> tuple[bool, str]:
     return False, (
         f"No release is pinned for the {label} harness, which Actuator installs into each task "
         f"image before rollouts. Actuator pins releases for {offered}; for {label}, pin one at "
-        f"the top of the recipe, for example harness_versions: {{{label}: \"1.2.3\"}}."
+        f'the top of the recipe, for example harness_versions: {{{label}: "1.2.3"}}.'
     )
 
 

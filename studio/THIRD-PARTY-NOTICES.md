@@ -68,14 +68,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Optional dependencies for agentic RL, harness adapters, and Studio add-ons
+## Optional dependencies and Studio add-ons
 
-The optional Python extras declared in `pyproject.toml` (`[harbor]`, `[safeagents]`, `[optimize]`,
-`[harness]`, and `[rl]`) and Actuator Studio's on-demand add-on installer
-(`actuator/server/addons.py`) install the following direct third-party packages from PyPI into the
+The optional Python extras declared in `pyproject.toml` and Actuator Studio's on-demand add-on
+installer (`actuator/server/addons.py`) install the following direct third-party packages into the
 user's environment rather than vendoring or bundling their source into `actuator-train` or
 `actuator-studio`. Each package remains governed by its own upstream licence and copyright notices
-shipped in its PyPI distribution:
+shipped in its distribution:
+
+### Agentic RL, harness adapters, and prompt/skill optimizers
 
 - **`harbor`** (<https://pypi.org/project/harbor/>) — Apache License 2.0 (`Apache-2.0`; full text
   in `LICENSE`). Containerized task runner and verifier framework for `[harbor]` / `[harness]`.
@@ -90,8 +91,44 @@ shipped in its PyPI distribution:
 - **`skillopt`** (<https://pypi.org/project/skillopt/>) — MIT License (`MIT`; see standard terms
   above and the package's distribution metadata). Skill and instruction optimizer for `[optimize]` /
   `[harness]`.
-- **`renderers`** (<https://pypi.org/project/renderers/>) — Apache License 2.0 (`Apache-2.0`; full
-  text in `LICENSE`). Prompt and trajectory renderer helpers used alongside agentic RL extras.
 - **`verifiers`** (<https://pypi.org/project/verifiers/>) — MIT License (`MIT`; see standard terms
   above and the package's distribution metadata). Verifiable multi-turn RL environment runtime for
   `[rl]`.
+
+### Training, compression, evaluation, export, and Studio add-on libraries
+
+- **`heretic-llm`** (<https://github.com/p-e-w/heretic>) — GNU Affero General Public License v3.0
+  or later (`AGPL-3.0-or-later`). Isolated-environment refusal-removal tool invoked as an external
+  subprocess by `actuator abliterate --backend heretic` and Studio's Refusal Removal add-on.
+- **`mergekit`** (<https://pypi.org/project/mergekit/>) — GNU Lesser General Public License v3.0
+  only (`LGPL-3.0-only`). Model-merging engine for `[merge]`.
+- **`llmcompressor`** (<https://pypi.org/project/llmcompressor/>) — Apache License 2.0
+  (`Apache-2.0`). Quantized vLLM export and compression runtime for `[vllm-export]`.
+- **`vllm`** (<https://pypi.org/project/vllm/>) — Apache License 2.0 (`Apache-2.0`). Rollout and
+  serving engine for `[vllm]` and `[rl]`.
+- **`sentence-transformers`** (<https://pypi.org/project/sentence-transformers/>) — Apache License
+  2.0 (`Apache-2.0`). Bi-encoder embedding and cross-encoder reranker trainer for `[embed]`.
+- **`mlx-lm`** (<https://pypi.org/project/mlx-lm/>) — MIT License (`MIT`), and **`mlx-lm-lora`**
+  (<https://pypi.org/project/mlx-lm-lora/>) — Apache License 2.0 (`Apache-2.0`). Apple Silicon
+  training, evaluation, and compression runtimes for `[mlx]`.
+- **`liger-kernel`** (<https://pypi.org/project/liger-kernel/>) — BSD 2-Clause License
+  (`BSD-2-Clause`), **`bitsandbytes`** (<https://pypi.org/project/bitsandbytes/>) — MIT License
+  (`MIT`), **`flash-linear-attention`** (<https://pypi.org/project/flash-linear-attention/>) — MIT
+  License (`MIT`), and **`torchao`** (<https://pypi.org/project/torchao/>) — BSD 3-Clause License
+  (`BSD-3-Clause`). Optional CUDA kernel, quantization, and linear-attention packages for `[cuda]`.
+- **`lm-eval`** (<https://pypi.org/project/lm-eval/>) — MIT License (`MIT`). Benchmark evaluation
+  harness for `[eval]`.
+- **`optuna`** (<https://pypi.org/project/optuna/>) — MIT License (`MIT`). Hyperparameter search
+  engine for `[search]`.
+- **`markitdown`** (<https://pypi.org/project/markitdown/>) — MIT License (`MIT`). Document
+  extraction (PDF/DOCX) for `[documents]`.
+- **`trackio`** (<https://pypi.org/project/trackio/>) — MIT License (`MIT`), and **`tensorboard`**
+  (<https://pypi.org/project/tensorboard/>) — Apache License 2.0 (`Apache-2.0`). Experiment
+  tracking backends for `[track]`.
+- **`math-verify`** (<https://pypi.org/project/math-verify/>) — Apache License 2.0 (`Apache-2.0`),
+  and **`datasketch`** (<https://pypi.org/project/datasketch/>) — MIT License (`MIT`). Math
+  verification and MinHash LSH deduplication in `[trl]`.
+- **`sympy`** (<https://pypi.org/project/sympy/>), **`pint`** (<https://pypi.org/project/pint/>),
+  **`rdkit`** (<https://pypi.org/project/rdkit/>), and **`scipy`**
+  (<https://pypi.org/project/scipy/>) — BSD 3-Clause License (`BSD-3-Clause`). Scientific verifier
+  packages for `[science]`.

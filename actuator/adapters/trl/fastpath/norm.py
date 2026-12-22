@@ -163,7 +163,9 @@ from actuator.adapters.trl.fastpath.families import family
 
 __all__ = ["FusedRMSNorm", "install", "unavailable"]
 
-_PRE_NORM_SITES = frozenset({"norm", "input_layernorm", "post_attention_layernorm", "q_norm", "k_norm"})
+_PRE_NORM_SITES = frozenset(
+    {"norm", "input_layernorm", "post_attention_layernorm", "q_norm", "k_norm"}
+)
 """Pre-norm module attribute names where in-place gradient reuse is safe for known pre-norm families."""
 
 _PRE_NORM_FAMILIES = frozenset({"llama", "mistral", "qwen2", "qwen3"})
@@ -225,8 +227,7 @@ def _single_tensor_forward(cls: type) -> bool:
         p
         for name, p in sig.parameters.items()
         if name != "self"
-        and p.kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     required = [p for p in params if p.default is inspect.Parameter.empty]
     return len(required) == 1 and len(params) == 1
@@ -399,7 +400,11 @@ def _candidates(
                 if w is None or getattr(module, "with_scale", True) is False:
                     reason = "it has no weight to scale by"
                     skipped[reason] = skipped.get(reason, 0) + 1
-                elif isinstance(w, torch.Tensor) and w.dim() == 1 and _is_grouped_norm(module, int(w.shape[0])):
+                elif (
+                    isinstance(w, torch.Tensor)
+                    and w.dim() == 1
+                    and _is_grouped_norm(module, int(w.shape[0]))
+                ):
                     reason = "it normalizes in groups rather than across the full width"
                     skipped[reason] = skipped.get(reason, 0) + 1
             continue
@@ -511,14 +516,36 @@ class FusedRMSNorm(torch.autograd.Function):
         if not ctx.needs_input_grad[1]:
             # ``x`` stands in for the weight-gradient buffer, which the kernel then never reads.
             _KERNELS[1][(rows,)](
-                grad, x, weight, dx, x, rows, eps, width, block, offset, first, False,
+                grad,
+                x,
+                weight,
+                dx,
+                x,
+                rows,
+                eps,
+                width,
+                block,
+                offset,
+                first,
+                False,
                 num_warps=warps,
             )
             return dx, None, None
         programs = min(rows, programs)
         partial = torch.empty((programs, width), dtype=torch.float32, device=x.device)
         _KERNELS[1][(programs,)](
-            grad, x, weight, dx, partial, rows, eps, width, block, offset, first, True,
+            grad,
+            x,
+            weight,
+            dx,
+            partial,
+            rows,
+            eps,
+            width,
+            block,
+            offset,
+            first,
+            True,
             num_warps=warps,
         )
         return dx, partial.sum(0).to(weight.dtype), None

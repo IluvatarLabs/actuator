@@ -31,7 +31,6 @@ nav:
   - Quickstart: docs/quickstart.md
   - Recipes: docs/recipes.md
   - Reinforcement Learning: docs/rl.md
-  - Evolution Strategies: docs/es.md
   - Embeddings & Rerankers: docs/embed.md
   - Agent Harnesses: docs/harness.md
   - Company Brain: docs/company-brain.md
@@ -55,8 +54,7 @@ nav:
           - Vibe-Corpus & Decision/Router Specialists: docs/university/general/g12-vibe-corpus-and-specialist-routers.md
           - On-Policy Distillation (SDFT/SDPO/MOPD): docs/university/general/g13-on-policy-distillation.md
           - Visual Lego Pipelines: docs/university/general/g14-visual-lego-pipelines.md
-          - Tri-Axis RSI, Forge & Kernel-Opt: docs/university/general/g15-triaxis-forge-and-kernel-opt.md
-          - Train a Local Multi-Agent Swarm: docs/university/general/g16-train-a-local-swarm.md
+          - Custom GPU & Metal Kernel Optimization: docs/university/general/g15-triaxis-forge-and-kernel-opt.md
       - Scientific AI & Life Sciences:
           - Overview: docs/university/life-sciences/index.md
           - Lab Protocols Assistant: docs/university/life-sciences/l1-lab-protocols-assistant.md
@@ -88,6 +86,7 @@ nav:
   - Cloud & Docker: docs/cloud.md
   - Python SDK & API: docs/python-sdk.md
   - Reference Hub: docs/usage.md
+  - Research & Method References: docs/references.md
   - Forgetting Study: docs/forgetting-study.md
   - Changelog: CHANGELOG.md
   - Examples: examples/README.md
@@ -102,7 +101,6 @@ exclude_docs: |
   !/docs/quickstart.md
   !/docs/recipes.md
   !/docs/rl.md
-  !/docs/es.md
   !/docs/embed.md
   !/docs/harness.md
   !/docs/company-brain.md
@@ -125,7 +123,6 @@ exclude_docs: |
   !/docs/university/general/g13-on-policy-distillation.md
   !/docs/university/general/g14-visual-lego-pipelines.md
   !/docs/university/general/g15-triaxis-forge-and-kernel-opt.md
-  !/docs/university/general/g16-train-a-local-swarm.md
   !/docs/university/life-sciences/index.md
   !/docs/university/life-sciences/l1-lab-protocols-assistant.md
   !/docs/university/life-sciences/l2-literature-qa-citations.md
@@ -154,6 +151,7 @@ exclude_docs: |
   !/docs/cloud.md
   !/docs/python-sdk.md
   !/docs/usage.md
+  !/docs/references.md
   !/docs/forgetting-study.md
   !/CHANGELOG.md
   !/examples/README.md

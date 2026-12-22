@@ -9,12 +9,6 @@ tokens without disturbing non-looping capabilities, and measure paired McNemar l
   detector for token ID sequences or text completions.
 - :func:`build_antidoom_pairs`: mines ``(chosen, rejected)`` preference pairs combining either
   a clean sibling termination or the pre-loop prefix against the loop-onset continuation.
-- :func:`compute_loop_suppression_loss`: lazy-PyTorch (plus pure-Python reference
-  :func:`compute_loop_suppression_loss_ref`) token-masked loop suppression loss that applies
-  gradient strictly to loop-onset tokens (``loop_mask == True``) and exact zero gradient to
-  non-looping tokens.
-- :func:`measure_loop_rate`: single-arm or paired before/after loop-rate report using exact
-  conditional McNemar statistics from :mod:`actuator.eval.stats`.
 """
 
 from __future__ import annotations
@@ -23,22 +17,13 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-from actuator.eval.stats import ALPHA, mcnemar_exact, paired_counts, paired_delta_ci
-
-if TYPE_CHECKING:
-    import torch
+from typing import Any
 
 __all__ = [
     "AntidoomPair",
     "DoomLoopDetection",
-    "LoopRateReport",
     "build_antidoom_pairs",
-    "compute_loop_suppression_loss",
-    "compute_loop_suppression_loss_ref",
     "detect_doom_loop",
-    "measure_loop_rate",
 ]
 
 _WS_TOKEN_RE = re.compile(r"\S+")
@@ -94,46 +79,6 @@ class AntidoomPair:
     loop_ratio: float
     repeating_span: tuple[Any, ...] | str
     source: str
-
-
-@dataclass(frozen=True)
-class LoopRateReport:
-    """Loop-rate measurement for a single set of completions or a paired before/after comparison."""
-
-    total: int
-    loop_count: int
-    loop_rate: float
-    mean_loop_ratio: float
-    after_loop_count: int | None = None
-    after_loop_rate: float | None = None
-    after_mean_loop_ratio: float | None = None
-    loop_rate_delta: float | None = None
-    loops_eliminated: int | None = None
-    loops_introduced: int | None = None
-    mcnemar_p_one_sided: float | None = None
-    mcnemar_p_two_sided: float | None = None
-    delta_ci: tuple[float, float] | None = None
-    alpha: float = ALPHA
-    significant_reduction: bool | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "total": self.total,
-            "loop_count": self.loop_count,
-            "loop_rate": self.loop_rate,
-            "mean_loop_ratio": self.mean_loop_ratio,
-            "after_loop_count": self.after_loop_count,
-            "after_loop_rate": self.after_loop_rate,
-            "after_mean_loop_ratio": self.after_mean_loop_ratio,
-            "loop_rate_delta": self.loop_rate_delta,
-            "loops_eliminated": self.loops_eliminated,
-            "loops_introduced": self.loops_introduced,
-            "mcnemar_p_one_sided": self.mcnemar_p_one_sided,
-            "mcnemar_p_two_sided": self.mcnemar_p_two_sided,
-            "delta_ci": list(self.delta_ci) if self.delta_ci is not None else None,
-            "alpha": self.alpha,
-            "significant_reduction": self.significant_reduction,
-        }
 
 
 def _tokenize_input(
@@ -249,10 +194,7 @@ def _find_noncontiguous_loop(
 
             span_len = max(1, end_idx - first_idx)
             matched_tokens = len(chain) * min_ngram
-            gaps = [
-                tokens[chain[i] + min_ngram : chain[i + 1]]
-                for i in range(len(chain) - 1)
-            ]
+            gaps = [tokens[chain[i] + min_ngram : chain[i + 1]] for i in range(len(chain) - 1)]
             shared_gap_tokens = 0
             if len(gaps) >= 2:
                 max_g_len = max((len(g) for g in gaps), default=0)
@@ -297,10 +239,10 @@ def detect_doom_loop(
         raise ValueError(f"min_repeats must be an integer >= 2, got {min_repeats!r}.")
     if isinstance(max_gap, bool) or not isinstance(max_gap, int) or max_gap < 0:
         raise ValueError(f"max_gap must be a non-negative integer, got {max_gap!r}.")
-    if not math.isfinite(float(min_trailing_ratio)) or not (0.0 <= float(min_trailing_ratio) <= 1.0):
-        raise ValueError(
-            f"min_trailing_ratio must be in [0.0, 1.0], got {min_trailing_ratio!r}."
-        )
+    if not math.isfinite(float(min_trailing_ratio)) or not (
+        0.0 <= float(min_trailing_ratio) <= 1.0
+    ):
+        raise ValueError(f"min_trailing_ratio must be in [0.0, 1.0], got {min_trailing_ratio!r}.")
 
     tokens, spans, is_text = _tokenize_input(token_ids_or_text)
     total = len(tokens)
@@ -458,7 +400,11 @@ def build_antidoom_pairs(
             loop_continuation = seq[det.onset_index :]
             rejected_val = seq
 
-        sibling_clean = explicit_clean if explicit_clean is not None else clean_by_prompt.get(_prompt_key(prompt))
+        sibling_clean = (
+            explicit_clean
+            if explicit_clean is not None
+            else clean_by_prompt.get(_prompt_key(prompt))
+        )
         if sibling_clean is not None:
             chosen_val = sibling_clean
             source = "clean_termination"
@@ -479,201 +425,3 @@ def build_antidoom_pairs(
             )
         )
     return pairs
-
-
-def compute_loop_suppression_loss_ref(
-    logprobs: Sequence[float],
-    loop_mask: Sequence[bool | int | float],
-    *,
-    beta: float = 0.1,
-    ref_logprobs: Sequence[float] | None = None,
-) -> tuple[float, list[float]]:
-    """Pure-Python reference for token-masked loop suppression loss and exact token gradients.
-
-    Returns ``(loss, dloss_dlogprobs)`` where every position with ``loop_mask[i] == 0`` receives
-    strictly ``0.0`` gradient and every active loop-onset position receives a positive gradient
-    pushing its log-probability down.
-    """
-    if not math.isfinite(float(beta)) or float(beta) <= 0.0:
-        raise ValueError(f"beta must be a positive finite float, got {beta!r}.")
-    if len(logprobs) != len(loop_mask):
-        raise ValueError(
-            f"logprobs and loop_mask must have the same length, got {len(logprobs)} and {len(loop_mask)}."
-        )
-    if ref_logprobs is not None and len(ref_logprobs) != len(logprobs):
-        raise ValueError(
-            f"ref_logprobs must match logprobs length, got {len(ref_logprobs)} and {len(logprobs)}."
-        )
-
-    b = float(beta)
-    active_indices = [i for i, m in enumerate(loop_mask) if bool(m)]
-    grads = [0.0] * len(logprobs)
-    if not active_indices:
-        return 0.0, grads
-
-    total_loss = 0.0
-    eps = 1e-6
-    denom = float(len(active_indices))
-    for i in active_indices:
-        lp = float(logprobs[i])
-        if ref_logprobs is not None:
-            delta = b * (lp - float(ref_logprobs[i]))
-            if delta > 30.0:
-                tok_loss = delta
-                sig = 1.0
-            elif delta < -30.0:
-                tok_loss = math.exp(delta)
-                sig = tok_loss
-            else:
-                tok_loss = math.log1p(math.exp(delta))
-                sig = 1.0 / (1.0 + math.exp(-delta))
-            total_loss += tok_loss
-            grads[i] = (b * sig) / denom
-        else:
-            clamped_lp = min(lp, -eps)
-            prob = min(1.0 - eps, max(0.0, math.exp(clamped_lp)))
-            tok_loss = -b * math.log(max(eps, 1.0 - prob))
-            total_loss += tok_loss
-            grads[i] = (b * prob / max(eps, 1.0 - prob)) / denom
-
-    return total_loss / denom, grads
-
-
-def compute_loop_suppression_loss(
-    logprobs: torch.Tensor,
-    loop_mask: torch.Tensor,
-    *,
-    beta: float = 0.1,
-    ref_logprobs: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Lazy-PyTorch FTPO / Antidoom token-masked loop suppression loss.
-
-    Applies suppression loss strictly to tokens where ``loop_mask`` is truthy (loop-onset tokens),
-    leaving non-looping tokens untouched with exact zero gradient (even if non-loop tokens hold
-    extreme log-probabilities).
-
-    - When ``ref_logprobs`` is provided: computes anchored negative preference loss
-      ``softplus(beta * (logprobs - ref_logprobs.detach()))`` over masked loop tokens.
-    - When ``ref_logprobs`` is ``None``: computes bounded unlikelihood suppression loss
-      ``-beta * log(1 - clamp(exp(logprobs), max=1 - 1e-6))`` over masked loop tokens.
-    """
-    import torch
-    import torch.nn.functional as F
-
-    if not math.isfinite(float(beta)) or float(beta) <= 0.0:
-        raise ValueError(f"beta must be a positive finite float, got {beta!r}.")
-
-    b = float(beta)
-    mask_bool = loop_mask.to(device=logprobs.device, dtype=torch.bool)
-    mask_f = mask_bool.to(dtype=logprobs.dtype)
-    active_count = mask_f.sum()
-
-    # Keep non-loop tokens completely out of exp/log ops so 0 * inf never poisons gradients.
-    safe_lp = torch.where(mask_bool, logprobs, torch.full_like(logprobs, -10.0))
-
-    if ref_logprobs is not None:
-        safe_ref = torch.where(
-            mask_bool,
-            ref_logprobs.detach().to(device=logprobs.device, dtype=logprobs.dtype),
-            torch.full_like(logprobs, -10.0),
-        )
-        per_token = F.softplus(b * (safe_lp - safe_ref))
-    else:
-        eps = 1e-6
-        probs = torch.exp(safe_lp.clamp(max=-eps)).clamp(max=1.0 - eps)
-        per_token = -b * torch.log((1.0 - probs).clamp(min=eps))
-
-    zero_loss = logprobs.sum() * 0.0
-    masked_sum = (per_token * mask_f).sum()
-    return torch.where(
-        active_count > 0,
-        masked_sum / active_count.clamp(min=1.0),
-        zero_loss,
-    )
-
-
-def measure_loop_rate(
-    completions: Sequence[str | Sequence[Any]],
-    *,
-    after_completions: Sequence[str | Sequence[Any]] | None = None,
-    min_ngram: int = 4,
-    min_repeats: int = 3,
-    alpha: float = ALPHA,
-) -> LoopRateReport:
-    """Measure doom-loop rate and optional paired McNemar reduction via :mod:`actuator.eval.stats`."""
-    if not completions:
-        raise ValueError("completions must contain at least one item.")
-    before_dets = [
-        detect_doom_loop(item, min_ngram=min_ngram, min_repeats=min_repeats)
-        for item in completions
-    ]
-    total = len(before_dets)
-    before_flags = [det.detected for det in before_dets]
-    before_count = sum(before_flags)
-    before_rate = before_count / total
-    before_mean_ratio = sum(det.loop_ratio for det in before_dets) / total
-
-    if after_completions is None:
-        return LoopRateReport(
-            total=total,
-            loop_count=before_count,
-            loop_rate=before_rate,
-            mean_loop_ratio=before_mean_ratio,
-            alpha=alpha,
-        )
-
-    if len(after_completions) != total:
-        raise ValueError(
-            f"Paired loop-rate evaluation requires equal lengths, got {total} and {len(after_completions)}."
-        )
-
-    after_dets = [
-        detect_doom_loop(item, min_ngram=min_ngram, min_repeats=min_repeats)
-        for item in after_completions
-    ]
-    after_flags = [det.detected for det in after_dets]
-    after_count = sum(after_flags)
-    after_rate = after_count / total
-    after_mean_ratio = sum(det.loop_ratio for det in after_dets) / total
-
-    # Encode clean (no loop) = 1, looped = 0 so paired_counts tracks clean-rate gains/losses.
-    ref_clean = [0 if looped else 1 for looped in before_flags]
-    cand_clean = [0 if looped else 1 for looped in after_flags]
-    both_clean, loops_introduced, loops_eliminated, both_looped = paired_counts(
-        ref_clean, cand_clean
-    )
-    # mcnemar_exact's one-sided p-value tests the upper tail of its `losses` argument;
-    # passing losses=loops_eliminated gives exact P(Binomial(d, 0.5) >= loops_eliminated).
-    p_reduction_one_sided, p_two_sided = mcnemar_exact(
-        gains=loops_introduced,
-        losses=loops_eliminated,
-    )
-    clean_ci_low, clean_ci_high = paired_delta_ci(
-        both_hit=both_clean,
-        ref_only=loops_introduced,
-        cand_only=loops_eliminated,
-        both_miss=both_looped,
-        alpha=alpha,
-    )
-    # loop_rate_delta = after_loop_rate - before_loop_rate = -(after_clean - before_clean)
-    delta = after_rate - before_rate
-    delta_ci = (-clean_ci_high, -clean_ci_low)
-    sig_reduction = bool(delta < 0.0 and p_reduction_one_sided <= alpha)
-
-    return LoopRateReport(
-        total=total,
-        loop_count=before_count,
-        loop_rate=before_rate,
-        mean_loop_ratio=before_mean_ratio,
-        after_loop_count=after_count,
-        after_loop_rate=after_rate,
-        after_mean_loop_ratio=after_mean_ratio,
-        loop_rate_delta=delta,
-        loops_eliminated=loops_eliminated,
-        loops_introduced=loops_introduced,
-        mcnemar_p_one_sided=p_reduction_one_sided,
-        mcnemar_p_two_sided=p_two_sided,
-        delta_ci=delta_ci,
-        alpha=alpha,
-        significant_reduction=sig_reduction,
-    )

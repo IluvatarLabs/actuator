@@ -336,7 +336,9 @@ def synthesize_hf_config(
                 if comp_ratios is not None
                 else [0] * num_layers
             ),
-            compress_rope_theta=float(_arch_kv(kv, arch, "attention.compress_rope_freq_base", 160000.0)),
+            compress_rope_theta=float(
+                _arch_kv(kv, arch, "attention.compress_rope_freq_base", 160000.0)
+            ),
             kv_source_layer_ids=[int(x) for x in kv_src],
             index_source_layer_ids=[int(x) for x in idx_src],
             index_n_heads=int(_arch_kv(kv, arch, "attention.indexer.head_count", 32)),
@@ -377,9 +379,7 @@ def synthesize_hf_config(
             q4_eos = eos_id if eos_id is not None else 248044
         rope_dim = _arch_kv(kv, arch, "rope.dimension_count")
         partial_rotary = (
-            float(rope_dim) / float(head_dim)
-            if rope_dim is not None and head_dim > 0
-            else 0.25
+            float(rope_dim) / float(head_dim) if rope_dim is not None and head_dim > 0 else 0.25
         )
         lin_k_heads = int(_arch_kv(kv, arch, "ssm.group_count", 16))
         lin_v_heads = int(_arch_kv(kv, arch, "ssm.time_step_rank", 32))
@@ -431,8 +431,7 @@ def synthesize_hf_config(
         recurrent = _arch_kv(kv, arch, "attention.recurrent_layers")
         if recurrent is not None:
             q4_kwargs["layer_types"] = [
-                "linear_attention" if r else "full_attention"
-                for r in list(recurrent)[:q4_layers]
+                "linear_attention" if r else "full_attention" for r in list(recurrent)[:q4_layers]
             ]
         else:
             q4_kwargs["full_attention_interval"] = int(
@@ -452,7 +451,9 @@ def synthesize_hf_config(
             )
             q4_kwargs["indexer_n_heads"] = int(idx_heads)
             q4_kwargs["indexer_kv_heads"] = 1
-            q4_kwargs["indexer_head_dim"] = int(_arch_kv(kv, arch, "attention.indexer.key_length", 128))
+            q4_kwargs["indexer_head_dim"] = int(
+                _arch_kv(kv, arch, "attention.indexer.key_length", 128)
+            )
             q4_kwargs["indexer_budget"] = int(_arch_kv(kv, arch, "attention.indexer.top_k", 2048))
             q4_kwargs["indexer_compress_ratio"] = int(idx_comp)
 

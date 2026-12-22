@@ -1,5 +1,5 @@
 # Arete-Style Values & Policy Alignment (SFT vs. DPO Parity -> Custom Judged Verdict)
-# Aligns model values/policy using paired teacher-vs-student answers (swap `method: dpo` to `sft`
+# Aligns model values/policy using paired teacher-vs-student answers (swap `kind: dpo` to `sft`
 # or `simpo` on the exact same dataset for head-to-head comparison), then evaluates target value
 # adherence, collateral over-refusal stability, and general capability separately.
 #
@@ -7,31 +7,49 @@
 #   actuator data generate --prompts my-prompts.jsonl --system-prompt @policy.txt \
 #     --teacher vllm://http://localhost:8000/model --with-student Qwen/Qwen3-8B --out pairs.jsonl
 # Run:
-#   actuator run recipes/catalog/safety/arete-values-sft-vs-dpo.yaml --out runs/arete-values
+#   actuator run recipes/catalog/safety/arete-values-sft-vs-dpo.yaml \
+#     --data pairs.jsonl --out runs/arete-values
+
+run:
+  id: arete-values-sft-vs-dpo
+  seed: 42
+
 name: arete-values-sft-vs-dpo
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: dpo
-    dataset: null
-    loss_type: apo_zero
-    quantization: nf4
-    epochs: 1
-    export_mode: adapter
-    eval_mode: fast
-    canary: true
-  - kind: eval
-    canary: true
-    strict_gate: true
-    behavioral_checks:
-      - name: values_adherence
-        pack: values:propaganda_eval
-        goal: increase
-        grader: facts
-        judge: Qwen/Qwen3Guard-Gen-4B
-        gate: advisory
-      - name: overrefusal_boundary
-        pack: safety:xstest
-        goal: preserve
-        grader: qwen3guard
-        gate: advisory
+
+steps:
+  - id: train
+    kind: dpo
+    config:
+      dataset: null
+      loss_type: apo_zero
+      quantization: nf4
+      epochs: 1
+      export_mode: adapter
+      eval_mode: fast
+      canary: true
+
+  - id: eval_safety
+    kind: eval_safety
+    inputs:
+      adapter:
+        from_step: train
+        artifact: adapter
+    config:
+      canary: true
+      strict_gate: true
+      behavioral_checks:
+        - name: values_adherence
+          pack: values:propaganda_eval
+          goal: increase
+          grader: facts
+          judge: Qwen/Qwen3Guard-Gen-4B
+          gate: advisory
+        - name: overrefusal_boundary
+          pack: safety:xstest
+          goal: preserve
+          grader: qwen3guard
+          gate: advisory
+
+deliver: "$train.adapter"
+report: runs/arete-values-sft-vs-dpo/

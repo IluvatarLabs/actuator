@@ -43,7 +43,6 @@ transform:
   #   general: Qwen/Qwen3-8B
   #   reasoning: Qwen/Qwen3-14B
   temperature: 1.0
-  trsd_trust_region: false
   uni_mopd_init_adapters: []
   uni_mopd_merge_method: svd
 

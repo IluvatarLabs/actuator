@@ -4,7 +4,7 @@
 import { useMemo, useState } from "react";
 import { IconChevronDown, IconMore } from "../components/Icons";
 import { Menu, useMenu, type MenuEntry } from "../components/Menu";
-import { judgesCopy, pipelineRoot } from "../compress";
+import { canTrainAgain, judgesCopy, pipelineRoot } from "../exportHelpers";
 import { useApp, usePrimary } from "../context";
 import { PathAction } from "../components/PathAction";
 import { DownloadButton } from "../components/Download";
@@ -90,7 +90,7 @@ export function ProjectView({ project }: { project: string }) {
     return top?.job ?? null;
   }, [runs]);
   const latest = runs[runs.length - 1] ?? null;
-  const againFrom = [...runs].reverse().find((j) => ["train", "recipe"].includes(j.kind) && readRun(j).phase === "ended") ?? null;
+  const againFrom = [...runs].reverse().find((j) => canTrainAgain(j, jobs) && readRun(j).phase === "ended") ?? null;
 
   const header = (key: SortKey, label: string, numeric = false) => (
     <th aria-sort={sort.key === key ? (sort.dir === 1 ? "ascending" : "descending") : "none"} className={numeric ? "num" : ""}>
@@ -107,7 +107,7 @@ export function ProjectView({ project }: { project: string }) {
       { label: "Open", run: () => openRun(job) },
       { label: "Chat", disabled: !r.hasModel, run: () => go({ to: "run", jobId: job.id, stage: "chat" }) },
       { label: "Export…", disabled: !(r.canExport || r.hasHarnessArtifact), run: () => go({ to: "run", jobId: job.id, stage: "export" }) },
-      { label: "Train Again", disabled: !(["train", "recipe"].includes(job.kind) && r.phase === "ended"), run: () => trainAgain(job) },
+      { label: "Train Again", disabled: !(canTrainAgain(job, jobs) && r.phase === "ended"), run: () => trainAgain(job) },
       { label: here ? REVEAL_LABEL : "Copy Folder Path", run: () => revealOrCopy(job.report, here, say) },
       "separator",
       {

@@ -7,7 +7,7 @@ import { MOD } from "../desktop";
 import { examplesName } from "../draft";
 import { CONVERT_CHECK_WORDS, countsSentence, gettingModel, listText, phaseWords, projectRuns, readRun, runName, type Tone } from "../run";
 import { formatGib, lastPart, timeLeft, words } from "../strings";
-import { judgesCopy } from "../compress";
+import { judgesCopy } from "../exportHelpers";
 import type { DoctorReport, JobSummary, Place, ServerConnection, ThemePreference } from "../types";
 import { IconBlocks, IconChat, IconCpu, IconCube, IconFile, IconGear, IconMoon, IconPlus, IconPuzzle, IconSearch, IconShrink, IconSidebar, IconSun } from "./Icons";
 import { Menu, useMenu } from "./Menu";

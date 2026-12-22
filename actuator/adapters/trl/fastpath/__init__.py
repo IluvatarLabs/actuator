@@ -64,8 +64,6 @@ __all__ = [
     "patch_chunked_moe_mlp",
     "unpatch_chunked_moe_mlp",
 ]
-if (_HERE / "sparse_attn.py").is_file():
-    __all__.extend(("OpenDBSAConfig", "disable_open_dbsa", "enable_open_dbsa"))
 if (_HERE / "qwen4_qsa.py").is_file():
     __all__.extend(
         (
@@ -260,7 +258,10 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         return f"switched off (engine_args.{part}: false)"
     if part == "fused_loss" and _needs_preservation_logits(recipe):
         if _uses_agem_projection(recipe):
-            return "disabled while A-GEM gradient conflict projection computes separable task/retain losses"
+            return (
+                "disabled while A-GEM gradient conflict projection computes separable "
+                "task/retain losses"
+            )
         return (
             "disabled while preservation KL anchor computes eager logits "
             "(control.preserve.fused: false)"
@@ -277,9 +278,14 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         getattr(getattr(recipe, "trainer_settings", None), "vllm_mode", None),
         use_vllm=getattr(getattr(recipe, "trainer_settings", None), "use_vllm", False),
     ):
-        return "disabled while training.vllm_mode: sequential offloads policy weights between CPU and GPU"
+        return (
+            "disabled while training.vllm_mode: sequential offloads policy weights between "
+            "CPU and GPU"
+        )
     if part == "fused_lora" and _is_packed_gguf(recipe, model):
-        return "disabled on packed GGUF base linears (ActuatorGGUFLinear runs Triton packed kernels)"
+        return (
+            "disabled on packed GGUF base linears (ActuatorGGUFLinear runs Triton packed kernels)"
+        )
     if part == "fused_nf4" and _is_packed_gguf(recipe, model):
         return "disabled on packed GGUF base linears (native GGUF Triton kernels own dequant/GEMM)"
     if part == "compile_layers" and getattr(
@@ -287,8 +293,10 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
     ):
         return "disabled while training.moe_chunk_size chunked MoE MLP is active"
     settings = getattr(recipe, "trainer_settings", None)
-    if part == "compile_layers" and settings is not None and bool(
-        getattr(settings, "cpu_offload_activations", False)
+    if (
+        part == "compile_layers"
+        and settings is not None
+        and bool(getattr(settings, "cpu_offload_activations", False))
     ):
         return (
             "disabled while training.cpu_offload_activations is active "
@@ -603,11 +611,7 @@ def _checkpoint_skip_context(trainer: Any, recipe: Any) -> dict[str, Any]:
             shared_handle_active = False
     from actuator.adapters.trl.vllm_placement import is_colocated_vllm
 
-    vllm_colocate = (
-        is_colocated_vllm(use_vllm, vllm_mode)
-        or sharing_active
-        or shared_handle_active
-    )
+    vllm_colocate = is_colocated_vllm(use_vllm, vllm_mode) or sharing_active or shared_handle_active
     max_seq_len = (
         getattr(settings, "max_length", None)
         or getattr(args, "max_length", None)
@@ -709,7 +713,9 @@ def _install_checkpoint(trainer: Any, recipe: Any) -> dict[str, Any]:
     from actuator.adapters.trl.fastpath import compile as compiling
 
     gc_kwargs = getattr(args, "gradient_checkpointing_kwargs", None) if args is not None else None
-    cpu_offload_on = bool(settings is not None and getattr(settings, "cpu_offload_activations", False))
+    cpu_offload_on = bool(
+        settings is not None and getattr(settings, "cpu_offload_activations", False)
+    )
     if cpu_offload_on or (
         isinstance(gc_kwargs, dict)
         and ((checkpoint._TORCH_ONLY & set(gc_kwargs)) or gc_kwargs.get("use_reentrant") is False)
@@ -723,7 +729,10 @@ def _install_checkpoint(trainer: Any, recipe: Any) -> dict[str, Any]:
             "active": False,
             "modules": 0,
             "why_not": (
-                "disabled while training.cpu_offload_activations owns non-reentrant activation offload"
+                (
+                    "disabled while training.cpu_offload_activations owns non-reentrant "
+                    "activation offload"
+                )
                 if cpu_offload_on
                 else "non-reentrant gradient_checkpointing_kwargs are active"
             ),
@@ -917,7 +926,9 @@ def _checked(part: str, report: Any) -> dict[str, Any]:
             f"{', '.join(REPORT_KEYS)}"
         )
     if not report["active"] and not report["why_not"]:
-        raise ActuatorDefect(f"the fast path's {part} install reported itself inactive with no reason")
+        raise ActuatorDefect(
+            f"the fast path's {part} install reported itself inactive with no reason"
+        )
     try:
         json.dumps(report)
     except (TypeError, ValueError) as exc:
@@ -1014,11 +1025,7 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
         off.update(lora.liger_switches(trainer.model))
     if reports["fused_norm"]["active"]:
         off["rms_norm"] = False
-    if (
-        reports["compile_layers"]["active"]
-        and _preference(trainer)
-        and _liger_rotary(trainer)
-    ):
+    if reports["compile_layers"]["active"] and _preference(trainer) and _liger_rotary(trainer):
         off["rope"] = False
     if off and getattr(trainer.args, "use_liger_kernel", False):
         trainer.args.liger_kernel_config = {**(trainer.args.liger_kernel_config or {}), **off}
@@ -1036,14 +1043,7 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
 
 
 def __getattr__(name: str) -> Any:
-    """Lazy exports for opt-in sparse attention utilities without eager ML imports."""
-    if name in ("OpenDBSAConfig", "enable_open_dbsa", "disable_open_dbsa"):
-        try:
-            from actuator.adapters.trl.fastpath import sparse_attn
-        except ImportError as exc:
-            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
-
-        return getattr(sparse_attn, name)
+    """Lazy exports for opt-in fastpath utilities without eager ML imports."""
     if name in (
         "chunked_qsa_indexer_forward",
         "patch_qwen4_qsa_fastpath",

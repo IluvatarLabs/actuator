@@ -58,17 +58,28 @@ def _meta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor) ->
 
 @torch.library.custom_op("actuator::gated_delta_chunk", mutates_args=())
 def _chunk(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
     scale: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-           torch.Tensor]:
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
     forward, _, norm_forward, _ = _FLA
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
     with torch.cuda.device(q.device):
         qn, q_rstd = norm_forward(q)
         kn, k_rstd = norm_forward(k)
         g_cum, o, a = forward(
-            q=qn, k=kn, v=v, g=g, beta=beta, scale=scale, initial_state=None,
+            q=qn,
+            k=kn,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=None,
             output_final_state=False,
         )[:3]
     return tuple(t.contiguous() for t in (o.to(q.dtype), qn, q_rstd, kn, k_rstd, g_cum, a))
@@ -83,15 +94,32 @@ def _chunk_fake(q, k, v, g, beta, scale):
 
 @torch.library.custom_op("actuator::gated_delta_chunk_backward", mutates_args=())
 def _chunk_backward(
-    qn: torch.Tensor, q_rstd: torch.Tensor, kn: torch.Tensor, k_rstd: torch.Tensor,
-    v: torch.Tensor, g_cum: torch.Tensor, beta: torch.Tensor, a: torch.Tensor, do: torch.Tensor,
+    qn: torch.Tensor,
+    q_rstd: torch.Tensor,
+    kn: torch.Tensor,
+    k_rstd: torch.Tensor,
+    v: torch.Tensor,
+    g_cum: torch.Tensor,
+    beta: torch.Tensor,
+    a: torch.Tensor,
+    do: torch.Tensor,
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _, backward, _, norm_backward = _FLA
-    v, beta, do = v.contiguous(), beta.contiguous(), do.contiguous()
+    v = v.contiguous()
+    beta = beta.contiguous()
+    do = do.contiguous()
     with torch.cuda.device(qn.device):
         dq, dk, dv, db, dg = backward(
-            q=qn, k=kn, v=v, g=g_cum, beta=beta, A=a, scale=scale, initial_state=None, do=do,
+            q=qn,
+            k=kn,
+            v=v,
+            g=g_cum,
+            beta=beta,
+            A=a,
+            scale=scale,
+            initial_state=None,
+            do=do,
             dht=None,
         )[:5]
         dq = norm_backward(qn, q_rstd, dq)
@@ -148,7 +176,8 @@ def _rule_for(original: Any) -> Any:
 def _depthwise(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """A causal depthwise convolution of ``x`` (batch, channels, length) by ``weight`` (channels,
     width) as ``width`` shifted products summed in float32."""
-    length, padding = x.shape[-1], weight.shape[-1] - 1
+    length = x.shape[-1]
+    padding = weight.shape[-1] - 1
     padded = F.pad(x, (padding, 0)).float()
     w = weight.float()
     out = padded[:, :, 0:length] * w[:, 0, None]
@@ -190,10 +219,11 @@ def _check(heads: int, k_dim: int, v_dim: int, device: torch.device, dtype: torc
     def draw(*shape: int, kind: torch.dtype = dtype) -> torch.Tensor:
         return torch.randn(*shape, device=device, dtype=kind, generator=generator)
 
-    rows, length = 2, 160
-    q, k, v = draw(rows, length, heads, k_dim), draw(rows, length, heads, k_dim), draw(
-        rows, length, heads, v_dim
-    )
+    rows = 2
+    length = 160
+    q = draw(rows, length, heads, k_dim)
+    k = draw(rows, length, heads, k_dim)
+    v = draw(rows, length, heads, v_dim)
     g = -torch.rand(rows, length, heads, device=device, generator=generator) * 0.1
     beta = draw(rows, length, heads).sigmoid()
     do = draw(rows, length, heads, v_dim)
@@ -221,7 +251,8 @@ def install(module_name: str, layers: list[Any]) -> str | None:
     global _FLA, _RULE_PARAMETERS
 
     module = importlib.import_module(module_name)
-    rule, conv = module.torch_chunk_gated_delta_rule, module.causal_conv1d_fn
+    rule = module.torch_chunk_gated_delta_rule
+    conv = module.causal_conv1d_fn
     if hasattr(rule, "actuator_replaced") and hasattr(conv, "actuator_replaced"):
         return None
     deltanet = next(
@@ -244,8 +275,9 @@ def install(module_name: str, layers: list[Any]) -> str | None:
             )
             weight = deltanet.in_proj_qkv.weight
             dtype = weight.dtype if weight.dtype.is_floating_point else torch.bfloat16
-            if not _check(deltanet.num_v_heads, deltanet.head_k_dim, deltanet.head_v_dim,
-                          weight.device, dtype):
+            if not _check(
+                deltanet.num_v_heads, deltanet.head_k_dim, deltanet.head_v_dim, weight.device, dtype
+            ):
                 _FLA = False
         except Exception:  # noqa: BLE001 - any failure leaves the layers uncompiled, with the reason
             _FLA = False

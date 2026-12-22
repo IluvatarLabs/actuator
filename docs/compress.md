@@ -192,7 +192,7 @@ Preconfigured compression recipes in `recipes/catalog/compress/` (see also the [
 | `compress/domain-specialist-tiny` | 12-16 GB train -> 4 GB serve | `Qwen3-4B` rsLoRA + KL/A-GEM -> `kl-surrogate` 4 GB GGUF + Rule-P Vocab Trim |
 | `compress/long-context-12gb` | 16-24 GB train -> 12 GB serve | `Qwen3-8B` 8K QLoRA -> 12 GB Dynamic GGUF budgeted for `32,768` ctx + `q8_0` KV |
 | `compress/moe-long-context-12gb` | 24 GB+ prune -> 12 GB serve | `Qwen3-30B-A3B` REAP 25% MoE prune -> 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) -> Long-Context Verdict (`32K`) |
-| `compress/blackwell-nvfp4-eagle3` | 24 GB+ Blackwell Linux CUDA | `Qwen3-8B` `NVFP4` QAT (`20`-step warmup) -> vLLM `NVFP4` (`fp8` KV) -> EAGLE-3 draft head -> vLLM Verdict |
+| `compress/blackwell-nvfp4-qat` | 24 GB+ Blackwell Linux CUDA | `Qwen3-8B` `NVFP4` QAT (`20`-step warmup) -> vLLM `NVFP4` (`fp8` KV) -> vLLM Verdict |
 | `compress/convert-hybrid-gguf` | 24 GB+ CUDA convert -> 8 GB serve | `Qwen3-1.7B` Dense->Hybrid (`standard`, 4x smaller KV) -> Dynamic GGUF (`max_kld: 0.05`, `32K` ctx, `q8_0` KV) -> Long-Context Verdict |
 | `compress/convert-hybrid-mlx` | Apple Silicon Mac (CUDA convert recommended) | `Qwen3-1.7B` Dense->Hybrid (`standard`, fixed interval) -> Native 4-Bit Affine MLX -> Native MLX Verdict |
 | `compress/vocab-trim-gemma4-gguf` | 8 GB GPU / Mac / CPU | `google/gemma-4-E2B-it` quantized GGUF + zero-requantization multi-format vocab trim (Rule-P/L/U + `llama-tokenize` parity) -> Quantized Verdict |

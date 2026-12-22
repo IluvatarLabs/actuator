@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 104,
+  "count": 97,
   "categories": [
     "sft",
     "vision",
@@ -12,8 +12,8 @@
     "compress",
     "safety",
     "harness",
-    "rsi",
-    "kernels"
+    "kernels",
+    "specialist"
   ],
   "recipes": [
     {
@@ -397,7 +397,7 @@
       "model": "Qwen/Qwen3-30B-A3B",
       "method": "grpo",
       "min_vram_gb": 80,
-      "hardware": "2× 80–96 GB CUDA GPUs (bf16) (optional 1-GPU 24 GB NF4 toggle)",
+      "hardware": "2\u00d7 80\u201396 GB CUDA GPUs (bf16) (optional 1-GPU 24 GB NF4 toggle)",
       "path": "recipes/catalog/rl/grpo-moe-stable.yaml",
       "description": "Reinforcement learning for a mixture-of-experts model: its expert routing is kept fixed, training matches the merged model the answer server runs, answers with broken tokens are left out, and the verdict compares it before and after."
     },
@@ -411,39 +411,6 @@
       "hardware": "2 NVIDIA GPUs with 16 GB+ each (bf16; one serves vLLM, one trains), Linux with bubblewrap",
       "path": "recipes/catalog/rl/grpo-external-agent-proxy.yaml",
       "description": "Runs your agent command on each task in a sandbox, pointed at the run's own model through an exact-token proxy; each task's own check is the reward, and GRPO trains on the tokens the model sampled."
-    },
-    {
-      "id": "rl/es-math-7b-24gb",
-      "category": "rl",
-      "title": "Full-Parameter Evolution Strategies Math RL (Qwen2.5-7B, Single 24 GB GPU)",
-      "model": "Qwen/Qwen2.5-7B-Instruct",
-      "method": "es",
-      "min_vram_gb": 24,
-      "hardware": "1x 24 GB+ CUDA GPU (RTX 3090, RTX 4090, 24 GB L4, or multi-GPU)",
-      "path": "recipes/catalog/rl/es-math-7b-24gb.yaml",
-      "description": "Backpropagation-free full-parameter Evolution Strategies on Qwen2.5-7B-Instruct with env:math-verify, antithetic mirrored noise pairs, and exact FP32 CPU master weights fitting inside a single 24 GB card."
-    },
-    {
-      "id": "rl/es-countdown-3b",
-      "category": "rl",
-      "title": "Evolution Strategies Symbolic & Countdown Reasoning (Qwen2.5-3B)",
-      "model": "Qwen/Qwen2.5-3B-Instruct",
-      "method": "es",
-      "min_vram_gb": 12,
-      "hardware": "1x 12-24 GB CUDA GPU (RTX 3060 12 GB, RTX 4070, RTX 3090, free Colab 15 GB GPU)",
-      "path": "recipes/catalog/rl/es-countdown-3b.yaml",
-      "description": "Fast full-parameter Evolution Strategies on Qwen2.5-3B-Instruct using verifiable math/symbolic rewards (env:math-verify out of the box, or swap in a custom Countdown reward function) with zero-drift FP32 CPU master weights."
-    },
-    {
-      "id": "rl/es-mac-mlx-4b",
-      "category": "rl",
-      "title": "Apple Silicon MLX Full-Parameter Evolution Strategies (Qwen3-4B)",
-      "model": "Qwen/Qwen3-4B",
-      "method": "es",
-      "min_vram_gb": 16,
-      "hardware": "Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory)",
-      "path": "recipes/catalog/rl/es-mac-mlx-4b.yaml",
-      "description": "Native Apple Silicon backpropagation-free full-parameter Evolution Strategies on Qwen3-4B via mlx-lm with antithetic mirrored pairs and verifiable env:math-verify rewards."
     },
     {
       "id": "distill/distill-on-policy-14b-to-4b",
@@ -624,13 +591,13 @@
     {
       "id": "compress/vllm-autoround-fp8",
       "category": "compress",
-      "title": "vLLM AutoRound W4A16 Compressed-Tensors + Verdict",
+      "title": "vLLM AutoRound FP8_DYNAMIC Compressed-Tensors + Verdict",
       "model": "Qwen/Qwen3-8B",
       "method": "compress",
       "min_vram_gb": 16,
       "hardware": "1x 16-24 GB+ CUDA GPU (vLLM serving)",
       "path": "recipes/catalog/compress/vllm-autoround-fp8.yaml",
-      "description": "One-shot AutoRound W4A16 quantization via llm-compressor with assistant-dense calibration, emitting a vLLM-ready compressed-tensors checkpoint judged against the 16-bit reference."
+      "description": "One-shot AutoRound FP8_DYNAMIC quantization via llm-compressor with assistant-dense calibration, emitting a vLLM-ready compressed-tensors checkpoint judged against the 16-bit reference."
     },
     {
       "id": "compress/moe-specialist-24gb",
@@ -641,7 +608,7 @@
       "min_vram_gb": 24,
       "hardware": "1x 24 GB CUDA GPU for training (+ >=32 GB system RAM for 16-bit CPU-spill merge, or 32-48 GB GPU for all-GPU merge/eval); serves in 4 GB VRAM",
       "path": "recipes/catalog/compress/moe-specialist-24gb.yaml",
-      "description": "Specializes OLMoE-1B-7B-0125-Instruct (6.9B total / 1.3B active, 64 experts) with damped live-batch KL preservation and A-GEM conflict projection (~6.2 GiB train peak; 16-bit merge/eval peaks near ~27 GiB and uses host RAM/CPU spill on 24 GB cards), then applies stock-safe uniform MoE expert pruning (64 -> 48 experts with automatic imatrix subsetting) and dynamic mixed-precision 4 GB GGUF export."
+      "description": "Specializes OLMoE-1B-7B-0125-Instruct (6.9B total / 1.3B active, 64 experts) with static live-batch KL preservation and A-GEM conflict projection (~6.2 GiB train peak; 16-bit merge/eval peaks near ~27 GiB and uses host RAM/CPU spill on 24 GB cards), then applies stock-safe uniform MoE expert pruning (64 -> 48 experts with automatic imatrix subsetting) and dynamic mixed-precision 4 GB GGUF export."
     },
     {
       "id": "compress/domain-specialist-tiny",
@@ -652,7 +619,7 @@
       "min_vram_gb": 12,
       "hardware": "1x 12-16 GB CUDA GPU (RTX 3060 12 GB, RTX 4070, free Colab 15 GB GPU); serves in 4 GB VRAM",
       "path": "recipes/catalog/compress/domain-specialist-tiny.yaml",
-      "description": "Concentrates domain behavior with rank-32 rsLoRA anchored by damped KL preservation and A-GEM conflict projection, then exports a stock-safe 4 GB GGUF using empirical kl-surrogate allocation and Rule-P BPE vocabulary trimming (byte-exact quantized row copy for kept tokens; dropped entries cannot be generated on off-domain text)."
+      "description": "Concentrates domain behavior with rank-32 rsLoRA anchored by static KL preservation and A-GEM conflict projection, then exports a stock-safe 4 GB GGUF using empirical kl-surrogate allocation and Rule-P BPE vocabulary trimming (byte-exact quantized row copy for kept tokens; dropped entries cannot be generated on off-domain text)."
     },
     {
       "id": "compress/long-context-12gb",
@@ -675,103 +642,19 @@
       "requires_cuda": true,
       "hardware": "1x CUDA GPU (24 GB+ recommended for REAP pruning); serves 262,144-token context in 12 GB VRAM with CPU-MoE offload",
       "path": "recipes/catalog/compress/moe-long-context-12gb.yaml",
-      "description": "Prunes 25% of rarely used routed MoE experts via REAP, exports an Open Dynamic GGUF budgeted for 12 GB VRAM with 262,144-token q4_0 KV cache, automatic CPU-MoE offload, and assistant-dense imatrix calibration, then verifies KV-matched long-context recall at 32,768 tokens.",
-      "stages": [
-        {
-          "kind": "prune",
-          "config": {
-            "method": "reap",
-            "keep_ratio": 0.75
-          }
-        },
-        {
-          "kind": "export",
-          "config": {
-            "runtime": "gguf",
-            "target_vram": "12GB",
-            "context": 262144,
-            "kv_quant": "q4_0",
-            "cpu_moe": "auto",
-            "imatrix": true,
-            "calibration_mode": "assistant-dense"
-          }
-        },
-        {
-          "kind": "eval",
-          "config": {
-            "eval": "quantized,long-context",
-            "runtime": "gguf",
-            "kv_quant": "q4_0",
-            "context": 32768
-          }
-        }
-      ]
+      "description": "Prunes 25% of rarely used routed MoE experts via REAP, exports an Open Dynamic GGUF budgeted for 12 GB VRAM with 262,144-token q4_0 KV cache, automatic CPU-MoE offload, and assistant-dense imatrix calibration, then verifies KV-matched long-context recall at 32,768 tokens."
     },
     {
-      "id": "compress/blackwell-nvfp4-eagle3",
+      "id": "compress/blackwell-nvfp4-qat",
       "category": "compress",
-      "title": "Blackwell NVFP4 QAT + vLLM NVFP4 + EAGLE-3 Speculative Draft Head",
+      "title": "Blackwell NVFP4 QAT + vLLM NVFP4 Quantized Verdict",
       "model": "Qwen/Qwen3-8B",
       "method": "compress",
       "min_vram_gb": 24,
       "requires_cuda": true,
       "hardware": "1x NVIDIA Blackwell CUDA GPU (SM100+, 24 GB+ VRAM, Linux)",
-      "path": "recipes/catalog/compress/blackwell-nvfp4-eagle3.yaml",
-      "description": "Runs native Blackwell NVFP4 quantization-aware training with a 20-step full-precision warmup, exports a vLLM NVFP4 checkpoint with FP8 KV cache, trains a SpecForge EAGLE-3 speculative draft head, and judges the result against the 16-bit reference.",
-      "stages": [
-        {
-          "kind": "train",
-          "config": {
-            "engine": "actuator",
-            "epochs": 1,
-            "qat_scheme": "nvfp4",
-            "qat_warmup_steps": 20,
-            "export_mode": "merged"
-          }
-        },
-        {
-          "kind": "export",
-          "config": {
-            "runtime": "vllm",
-            "scheme": "NVFP4",
-            "kv_quant": "fp8"
-          }
-        },
-        {
-          "kind": "draft_head",
-          "config": {
-            "method": "eagle3"
-          }
-        },
-        {
-          "kind": "eval",
-          "config": {
-            "eval": "quantized",
-            "runtime": "vllm",
-            "kv_quant": "fp8"
-          }
-        }
-      ]
-    },
-    {
-      "id": "compress/speculative-speedup",
-      "category": "compress",
-      "title": "Zero-Quantization Speculative Speedup (EAGLE-3 Draft Head)",
-      "model": "Qwen/Qwen3-8B",
-      "method": "compress",
-      "min_vram_gb": 24,
-      "requires_cuda": true,
-      "hardware": "1x 24 GB+ Linux CUDA GPU (SpecForge speculative add-on)",
-      "path": "recipes/catalog/compress/speculative-speedup.yaml",
-      "description": "Keeps your 16-bit or FP8 model weights untouched while training a SpecForge EAGLE-3 speculative draft head and emitting ready-to-run SGLang, vLLM, and llama-server launch commands.",
-      "stages": [
-        {
-          "kind": "draft_head",
-          "config": {
-            "method": "eagle3"
-          }
-        }
-      ]
+      "path": "recipes/catalog/compress/blackwell-nvfp4-qat.yaml",
+      "description": "Runs native Blackwell NVFP4 quantization-aware training with a 20-step full-precision warmup, exports a vLLM NVFP4 checkpoint with FP8 KV cache, and judges the result against the 16-bit reference."
     },
     {
       "id": "compress/convert-hybrid-gguf",
@@ -783,36 +666,7 @@
       "requires_cuda": true,
       "hardware": "1x 24-48 GB+ Linux CUDA GPU for conversion; serves long-context GGUF on 8 GB+ GPU, Mac, or CPU",
       "path": "recipes/catalog/compress/convert-hybrid-gguf.yaml",
-      "description": "Converts a dense transformer into a native Qwen3_5ForCausalLM Gated DeltaNet hybrid (4x smaller KV cache, standard RADLADS budget with three export checks), exports a dynamic GGUF (max_kld: 0.05) with q8_0 KV cache and assistant-dense imatrix calibration, and verifies quantized and long-context quality.",
-      "stages": [
-        {
-          "kind": "convert",
-          "config": {
-            "preset": "standard",
-            "full_attn_ratio": 0.25
-          }
-        },
-        {
-          "kind": "export",
-          "config": {
-            "runtime": "gguf",
-            "max_kld": 0.05,
-            "context": 32768,
-            "kv_quant": "q8_0",
-            "imatrix": true,
-            "calibration_mode": "assistant-dense"
-          }
-        },
-        {
-          "kind": "eval",
-          "config": {
-            "eval": "quantized,long-context",
-            "runtime": "gguf",
-            "kv_quant": "q8_0",
-            "context": 32768
-          }
-        }
-      ]
+      "description": "Converts a dense transformer into a native Qwen3_5ForCausalLM Gated DeltaNet hybrid (4x smaller KV cache, standard RADLADS budget with three export checks), exports a dynamic GGUF (max_kld: 0.05) with q8_0 KV cache and assistant-dense imatrix calibration, and verifies quantized and long-context quality."
     },
     {
       "id": "compress/convert-hybrid-mlx",
@@ -823,33 +677,7 @@
       "min_vram_gb": 16,
       "hardware": "Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory; CUDA GPU recommended for full-budget conversion)",
       "path": "recipes/catalog/compress/convert-hybrid-mlx.yaml",
-      "description": "Converts a dense transformer into a fixed-interval Qwen3_5ForCausalLM Gated DeltaNet hybrid (4x smaller KV cache), exports a native 4-bit affine Apple Silicon MLX checkpoint, and runs the native MLX quantized verdict against the 16-bit hybrid reference.",
-      "stages": [
-        {
-          "kind": "convert",
-          "config": {
-            "preset": "standard",
-            "full_attn_ratio": 0.25
-          }
-        },
-        {
-          "kind": "export",
-          "config": {
-            "runtime": "mlx",
-            "mlx_method": "convert",
-            "q_bits": 4,
-            "q_mode": "affine"
-          }
-        },
-        {
-          "kind": "eval",
-          "config": {
-            "eval": "quantized",
-            "runtime": "mlx",
-            "context": 2048
-          }
-        }
-      ]
+      "description": "Converts a dense transformer into a fixed-interval Qwen3_5ForCausalLM Gated DeltaNet hybrid (4x smaller KV cache), exports a native 4-bit affine Apple Silicon MLX checkpoint, and runs the native MLX quantized verdict against the 16-bit hybrid reference."
     },
     {
       "id": "preference/simpo-qwen3-8b-qlora",
@@ -1083,17 +911,6 @@
       "description": "Two-layer Company Brain pipeline chaining safe Brightendata ACL consolidation ($company_brain and $company_brain_skills) into Stage-1 on-policy self-distillation (SDFT anchored to the frozen base model) with abstract SKALD skill-card teacher views and built-in fast held-out and canary verification."
     },
     {
-      "id": "harness/local-swarm-self-distill",
-      "category": "harness",
-      "title": "Local Multi-Agent Swarm Self-Distillation (Shared Board + Silence Verdict)",
-      "model": "Qwen/Qwen3-4B",
-      "method": "sft",
-      "min_vram_gb": 16,
-      "hardware": "1x 16-24 GB CUDA GPU (or 8-16 GB with NF4 QLoRA) or Apple Silicon Mac (no Docker required)",
-      "path": "recipes/catalog/harness/local-swarm-self-distill.yaml",
-      "description": "Leaderless multi-agent swarm self-distillation pipeline chaining shared-board Team@4 rollouts (swarm_rollout), collaborative passing own-turn trace expansion (swarm_filter -> $swarm_filter), own-turn masked LoRA SFT (or optional SDFT), and paired Base vs. Trained Team@4, Solo, silent-agent rate, and anchoring Verdict (eval_swarm)."
-    },
-    {
       "id": "embed/bge-small-mnrl",
       "category": "embed",
       "title": "BGE-Small Retrieval Embeddings (MNRL + Matryoshka)",
@@ -1226,50 +1043,6 @@
       "description": "Profiles model hotspots with Amdahl priority tiers, calibrates dual-denominator HBM roofline floors, runs deterministic autotuning and Fork-and-Flush verification, and exports a SHA-256 sealed vLLM serving-kit."
     },
     {
-      "id": "rsi/harness-weight-forge",
-      "category": "rsi",
-      "title": "Combined Harness Refinement & Generational Weight Forge (Pi)",
-      "model": "Qwen/Qwen3-4B",
-      "method": "pipeline",
-      "min_vram_gb": 24,
-      "hardware": "1x 24 GB+ CUDA GPU (Linux + Docker >= 28.0)",
-      "path": "recipes/catalog/rsi/harness-weight-forge.yaml",
-      "description": "Pairs Semantic-Floor harness refinement with generational online GRPO weight updates inside the Forge orchestrator using disjoint confirmation slices, per-family non-regression floors, and hard rollback into SIM memory."
-    },
-    {
-      "id": "rsi/pr-feedback-rsi",
-      "category": "rsi",
-      "title": "Git / PR & Compiler-Error Recovery RSI Loop (SFT -> DPO)",
-      "model": "Qwen/Qwen3-4B",
-      "method": "pipeline",
-      "min_vram_gb": 12,
-      "hardware": "1x 12-24 GB CUDA GPU or Apple Silicon",
-      "path": "recipes/catalog/rsi/pr-feedback-rsi.yaml",
-      "description": "Mines PII-scrubbed bug-fix commits, PR review revisions, and compiler-error recovery traces into SFT/DPO datasets, then runs a gated generational Forge loop with cumulative family-stratified replay and rollback."
-    },
-    {
-      "id": "rsi/selfforge-kernel-rsi",
-      "category": "rsi",
-      "title": "SelfForge Generational Kernel Optimization (SFT -> Execution DPO)",
-      "model": "Qwen/Qwen3-4B",
-      "method": "pipeline",
-      "min_vram_gb": 16,
-      "hardware": "1x 16-24 GB CUDA GPU",
-      "path": "recipes/catalog/rsi/selfforge-kernel-rsi.yaml",
-      "description": "Runs multi-generation Envelope-Matched SFT followed by Execution-Outcome DPO on shared-backbone LoRA targets with family-stratified replay, disjoint confirmation slices, and automatic rollback to prior champions."
-    },
-    {
-      "id": "rsi/triaxis-coopt",
-      "category": "rsi",
-      "title": "Tri-Axis Co-Optimization (Weights <-> Kernels CLI; Harness + Multi-Harness SDK)",
-      "model": "Qwen/Qwen3-4B",
-      "method": "pipeline",
-      "min_vram_gb": 24,
-      "hardware": "1x 24 GB+ CUDA GPU (Linux + Docker >= 28.0)",
-      "path": "recipes/catalog/rsi/triaxis-coopt.yaml",
-      "description": "Runs parent-graded GPU kernel optimization and generational shared-backbone SFT -> DPO weight updates under a sealed 3-way split and unified spend accounting out of the box, with Semantic-Floor harness refinement and multi-harness generalization opt-in via the Python SDK."
-    },
-    {
       "id": "sft/domain-vocab-adapt-sft",
       "category": "sft",
       "title": "Domain Vocabulary Adaptation SFT (1-GPU 16-Bit LoRA + Additive BPE Expansion)",
@@ -1284,12 +1057,34 @@
       "id": "compress/vocab-trim-gemma4-gguf",
       "category": "compress",
       "title": "Multi-Format GGUF Vocabulary Trimming (BPE / Gemma 4 / SPM / Unigram)",
-      "model": "Qwen/Qwen3-4B",
+      "model": "google/gemma-4-E2B-it",
       "method": "pipeline",
       "min_vram_gb": 8,
       "hardware": "1x 8-24 GB CUDA GPU or Apple Silicon (llama.cpp tools)",
       "path": "recipes/catalog/compress/vocab-trim-gemma4-gguf.yaml",
       "description": "Exports a quantized GGUF and trims unused vocabulary entries byte-for-byte with zero requantization using family-aware closure (Rule-P for gpt2/bpe/gemma4, Rule-L for llama SentencePiece, Rule-U for t5 Unigram) gated by llama-tokenize ID-mapped parity and trim-aware quantized KLD/coverage verification."
+    },
+    {
+      "id": "specialist/decision-triage-pipeline",
+      "category": "specialist",
+      "title": "ACL-Governed Decision Specialist Pipeline (ACL Filter -> Decision -> Bundle)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "pipeline",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/specialist/decision-triage-pipeline.yaml",
+      "description": "Multi-step modular specialist pipeline that ACL-filters records, trains a calibrated multi-question decision classifier head (choice, boolean, ordinal score) over a frozen backbone, and packages the verified decision_bundle."
+    },
+    {
+      "id": "specialist/router-pareto-pipeline",
+      "category": "specialist",
+      "title": "ACL-Governed Cost-Quality Router Pipeline (ACL Filter -> Router -> Bundle)",
+      "model": "Qwen/Qwen3-0.6B",
+      "method": "pipeline",
+      "min_vram_gb": 4,
+      "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
+      "path": "recipes/catalog/specialist/router-pareto-pipeline.yaml",
+      "description": "Multi-step modular specialist pipeline that ACL-filters per-(prompt, model) traces, trains a calibrated frozen-backbone cost-quality Pareto router head within max_quality_drop, and packages the verified router_bundle."
     }
   ]
 }

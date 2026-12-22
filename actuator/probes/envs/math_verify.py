@@ -1,10 +1,4 @@
-"""Built-in ``math-verify`` RL environment: exact symbolic and numeric math equivalence.
-
-Zero external dependencies (stdlib-only). Handles GSM8K ``#### answer``, MATH
-``\\boxed{...}`` (including nested braces such as ``\\boxed{\\frac{3}{4}}``), fractions,
-mixed numbers, square roots, ``\\pi``, percentages, scientific notation, currency/unit
-suffixes, sets/tuples, and univariate polynomial equivalence via randomized point checks.
-"""
+"""Built-in ``math-verify`` RL environment: stdlib symbolic and numeric math equivalence."""
 
 from __future__ import annotations
 
@@ -35,8 +29,7 @@ __all__ = [
 _BOXED = "\\boxed{"
 _HASH_ANSWER = re.compile(r"####\s*([^\n]+)")
 _FINAL_ANSWER_LINE = re.compile(
-    r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|=|:)\s*([^\n.;]+)",
-    re.IGNORECASE,
+    r"(?:final\s+answer|the\s+answer|answer)\s*(?:is|=|:)\s*([^\n.;]+)", re.IGNORECASE
 )
 _NUMBER_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:/\d+)?%?")
 _LATEX_WRAPPER_RE = re.compile(r"\\(?:text|mathrm|mathbf|mathit|operatorname)\{([^{}]*)\}")
@@ -47,14 +40,8 @@ _SAFE_BINOPS: dict[type[ast.operator], Any] = {
     ast.Div: operator.truediv,
     ast.Pow: operator.pow,
 }
-_SAFE_UNARY: dict[type[ast.unaryop], Any] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-_SAFE_FUNCS: dict[str, Any] = {
-    "sqrt": math.sqrt,
-    "abs": abs,
-}
+_SAFE_UNARY: dict[type[ast.unaryop], Any] = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_SAFE_FUNCS: dict[str, Any] = {"sqrt": math.sqrt, "abs": abs}
 
 
 def extract_boxed(text: str) -> str | None:
@@ -65,10 +52,9 @@ def extract_boxed(text: str) -> str | None:
     cursor = start + len(_BOXED)
     depth = 1
     for idx in range(cursor, len(text)):
-        char = text[idx]
-        if char == "{":
+        if text[idx] == "{":
             depth += 1
-        elif char == "}":
+        elif text[idx] == "}":
             depth -= 1
             if depth == 0:
                 return text[cursor:idx].strip()
@@ -78,7 +64,7 @@ def extract_boxed(text: str) -> str | None:
 def extract_math_answer(text: str) -> str | None:
     """Extract the final mathematical answer from a model completion."""
     cleaned = strip_think_block(text)
-    if cleaned is None or not cleaned:
+    if not cleaned:
         return None
     boxed = extract_boxed(cleaned)
     if boxed is not None:
@@ -95,41 +81,6 @@ def extract_math_answer(text: str) -> str | None:
     if nums:
         return nums[-1].strip()
     return cleaned.splitlines()[-1].strip()
-
-
-def _replace_frac(expr: str) -> str:
-    """Convert ``\\frac{a}{b}`` / ``\\dfrac{a}{b}`` / ``\\tfrac{a}{b}`` to ``((a)/(b))``."""
-    out = expr
-    for cmd in ("\\dfrac", "\\tfrac", "\\frac"):
-        while cmd in out:
-            pos = out.find(cmd)
-            rest = out[pos + len(cmd) :]
-            num, after_num = _consume_braced(rest)
-            if num is None:
-                break
-            den, after_den = _consume_braced(after_num)
-            if den is None:
-                break
-            # Mixed fraction like 2\frac{1}{2} -> (2 + (1)/(2))
-            prefix = out[:pos]
-            if prefix and prefix[-1].isdigit():
-                out = f"{prefix}+(({num})/({den})){after_den}"
-            else:
-                out = f"{prefix}(({num})/({den})){after_den}"
-    return out
-
-
-def _replace_sqrt(expr: str) -> str:
-    """Convert ``\\sqrt{a}`` to ``sqrt(a)``."""
-    out = expr
-    while "\\sqrt" in out:
-        pos = out.find("\\sqrt")
-        rest = out[pos + len("\\sqrt") :]
-        arg, after = _consume_braced(rest)
-        if arg is None:
-            break
-        out = f"{out[:pos]}sqrt({arg}){after}"
-    return out
 
 
 def _consume_braced(text: str) -> tuple[str | None, str]:
@@ -149,43 +100,57 @@ def _consume_braced(text: str) -> tuple[str | None, str]:
     return None, text
 
 
-def _normalize_latex(raw: str) -> str:
-    """Normalize LaTeX math notation into an algebraic Python-friendly string."""
-    text = raw.strip()
-    if text.startswith("$$") and text.endswith("$$") and len(text) >= 4:
-        text = text[2:-2].strip()
-    elif text.startswith("$") and text.endswith("$") and len(text) >= 2:
-        text = text[1:-1].strip()
-    elif text.startswith("\\(") and text.endswith("\\)"):
-        text = text[2:-2].strip()
-    elif text.startswith("\\[") and text.endswith("\\]"):
-        text = text[2:-2].strip()
+def _replace_frac(expr: str) -> str:
+    out = expr
+    for cmd in ("\\dfrac", "\\tfrac", "\\frac"):
+        while (pos := out.find(cmd)) != -1:
+            num, after_num = _consume_braced(out[pos + len(cmd) :])
+            if num is None:
+                break
+            den, after_den = _consume_braced(after_num)
+            if den is None:
+                break
+            prefix = out[:pos]
+            sep = "+" if prefix and prefix[-1].isdigit() else ""
+            out = f"{prefix}{sep}(({num})/({den})){after_den}"
+    return out
 
-    # Strip leading variable assignment like "x = 5" when comparing pure values.
+
+def _replace_sqrt(expr: str) -> str:
+    out = expr
+    while (pos := out.find("\\sqrt")) != -1:
+        arg, after = _consume_braced(out[pos + len("\\sqrt") :])
+        if arg is None:
+            break
+        out = f"{out[:pos]}sqrt({arg}){after}"
+    return out
+
+
+def _normalize_latex(raw: str) -> str:
+    text = raw.strip()
+    for left, right in (("$$", "$$"), ("$", "$"), ("\\(", "\\)"), ("\\[", "\\]")):
+        if text.startswith(left) and text.endswith(right) and len(text) >= len(left) + len(right):
+            text = text[len(left) : -len(right)].strip()
+            break
     text = text.replace("\u2212", "-").replace("\u00d7", "*").replace("\u00f7", "/")
     text = _LATEX_WRAPPER_RE.sub(r"\1", text)
-    for token in ("\\left", "\\right", "\\!", "\\,", "\\;", "\\:", "\\ ", "\\$"):
+    for token in ("\\left", "\\right", "\\!", "\\,", "\\;", "\\:", "\\ ", "\\$", "$"):
         text = text.replace(token, "")
-    text = text.replace("$", "")
-    text = _replace_frac(text)
-    text = _replace_sqrt(text)
-    text = text.replace("\\cdot", "*").replace("\\times", "*").replace("\\div", "/")
-    text = text.replace("\\pi", "pi")
-    text = text.replace("\\%", "%")
-    text = text.replace("^", "**")
-    # Convert brace grouping {a} -> (a) after LaTeX commands are expanded.
+    text = _replace_sqrt(_replace_frac(text))
+    text = (
+        text.replace("\\cdot", "*")
+        .replace("\\times", "*")
+        .replace("\\div", "/")
+        .replace("\\pi", "pi")
+        .replace("\\%", "%")
+        .replace("^", "**")
+    )
     text = text.replace("{", "(").replace("}", ")")
-    # Strip thousands commas between digits only (keep tuple commas like "1, 2").
-    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
-    # Strip trailing period or simple unit word when preceded by a number.
-    text = text.strip().rstrip(".")
-    # Percent suffix: 50% -> (50/100)
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text).strip().rstrip(".")
     text = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"((\1)/100)", text)
-    # Implicit multiplication: 2x -> 2*x, 2(x+1) -> 2*(x+1), (x+1)(x-1) -> (x+1)*(x-1), 2pi -> 2*pi
     text = re.sub(r"(\d)\s*([a-zA-Z(])", r"\1*\2", text)
     text = re.sub(r"(\))\s*([a-zA-Z0-9(])", r"\1*\2", text)
-    text = re.sub(r"\b(pi)\s*([0-9(])", r"\1*\2", text)
-    return text.strip()
+    return re.sub(r"\b(pi)\s*([0-9(])", r"\1*\2", text).strip()
 
 
 def _eval_ast(node: ast.AST, env: Mapping[str, float]) -> float:
@@ -218,15 +183,14 @@ def _eval_ast(node: ast.AST, env: Mapping[str, float]) -> float:
 
 
 def _free_variables(tree: ast.AST) -> set[str]:
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id not in ("pi", "e", *_SAFE_FUNCS):
-            names.add(node.id)
-    return names
+    return {
+        n.id
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and n.id not in ("pi", "e", *_SAFE_FUNCS)
+    }
 
 
 def _eval_fraction(expr: str) -> Fraction | None:
-    """Exact rational evaluation when the expression contains only integers/rationals."""
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError:
@@ -237,12 +201,11 @@ def _eval_fraction(expr: str) -> Fraction | None:
             return _walk(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             return Fraction(str(node.value))
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            return -_walk(node.operand)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
-            return _walk(node.operand)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            return -_walk(node.operand) if isinstance(node.op, ast.USub) else _walk(node.operand)
         if isinstance(node, ast.BinOp):
-            left, right = _walk(node.left), _walk(node.right)
+            left = _walk(node.left)
+            right = _walk(node.right)
             if isinstance(node.op, ast.Add):
                 return left + right
             if isinstance(node.op, ast.Sub):
@@ -253,8 +216,12 @@ def _eval_fraction(expr: str) -> Fraction | None:
                 if right == 0:
                     raise ZeroDivisionError
                 return left / right
-            if isinstance(node.op, ast.Pow) and right.denominator == 1 and abs(right.numerator) <= 20:
-                return left ** right.numerator
+            if (
+                isinstance(node.op, ast.Pow)
+                and right.denominator == 1
+                and abs(right.numerator) <= 20
+            ):
+                return left**right.numerator
         raise ValueError("non-rational")
 
     try:
@@ -264,7 +231,6 @@ def _eval_fraction(expr: str) -> Fraction | None:
 
 
 def _strip_assignment(expr: str) -> str:
-    """Strip ``x = `` prefix from single-variable assignments like ``x = 5``."""
     match = re.match(r"^[a-zA-Z]\s*=\s*(.+)$", expr.strip())
     return match.group(1).strip() if match else expr.strip()
 
@@ -276,40 +242,29 @@ def _compare_single(pred_raw: str, gold_raw: str, tol: float = 1e-6) -> bool:
         return False
     if pred.replace(" ", "").lower() == gold.replace(" ", "").lower():
         return True
-
-    # 1. Exact rational equivalence (e.g., 3/6 == 0.5 == 50%).
-    frac_p, frac_g = _eval_fraction(pred), _eval_fraction(gold)
+    frac_p = _eval_fraction(pred)
+    frac_g = _eval_fraction(gold)
     if frac_p is not None and frac_g is not None:
         return frac_p == frac_g
 
-    # 2. Numeric or univariate/multivariate algebraic equivalence.
     try:
         tree_p = ast.parse(pred, mode="eval")
         tree_g = ast.parse(gold, mode="eval")
     except SyntaxError:
         return False
-
     vars_p = _free_variables(tree_p)
-    vars_g = _free_variables(tree_g)
-    if vars_p != vars_g:
+    if vars_p != _free_variables(tree_g):
         return False
-    if not vars_p:
-        try:
-            val_p = _eval_ast(tree_p, {})
-            val_g = _eval_ast(tree_g, {})
-            return math.isfinite(val_p) and math.isfinite(val_g) and math.isclose(
-                val_p, val_g, rel_tol=tol, abs_tol=tol
-            )
-        except (ValueError, ZeroDivisionError, OverflowError):
-            return False
-
-    # Symbolic polynomial/rational equivalence across deterministic probe points.
-    ordered = sorted(vars_p)
-    probe_sets = [
-        {name: 1.7 + 0.63 * idx + 1.11 * trial for idx, name in enumerate(ordered)}
-        for trial in range(5)
-    ]
-    for env in probe_sets:
+    probes = (
+        [{}]
+        if not vars_p
+        else [
+            {name: 1.7 + 0.63 * i + 1.11 * t for i, name in enumerate(sorted(vars_p))}
+            for t in range(5)
+        ]
+    )
+    close_tol = tol if not vars_p else 1e-5
+    for env in probes:
         try:
             val_p = _eval_ast(tree_p, env)
             val_g = _eval_ast(tree_g, env)
@@ -318,122 +273,121 @@ def _compare_single(pred_raw: str, gold_raw: str, tol: float = 1e-6) -> bool:
         if not (
             math.isfinite(val_p)
             and math.isfinite(val_g)
-            and math.isclose(val_p, val_g, rel_tol=1e-5, abs_tol=1e-5)
+            and math.isclose(val_p, val_g, rel_tol=close_tol, abs_tol=close_tol)
         ):
             return False
     return True
 
 
 def gold_answer(reference: str) -> str:
-    """The final answer a reference holds, as :func:`math_equivalent` compares against it: the
-    content of its last ``\\boxed{}``, else its last GSM8K ``#### answer``, else the whole text."""
-    gold_extracted = extract_boxed(reference)
-    if gold_extracted is not None:
-        return gold_extracted
+    """Return the final answer held in ``reference`` (last ``\\boxed{}``, last ``#### ``, or whole text)."""
+    boxed = extract_boxed(reference)
+    if boxed is not None:
+        return boxed
     hash_matches = _HASH_ANSWER.findall(reference)
     return hash_matches[-1].strip() if hash_matches else reference.strip()
+
+
+def _match_parts(p_parts: list[str], g_parts: list[str], *, unordered: bool, tol: float) -> bool:
+    if len(p_parts) != len(g_parts):
+        return False
+    if not unordered:
+        return all(_compare_single(p, g, tol=tol) for p, g in zip(p_parts, g_parts, strict=True))
+    used: set[int] = set()
+    for g in g_parts:
+        found = next(
+            (i for i, p in enumerate(p_parts) if i not in used and _compare_single(p, g, tol=tol)),
+            None,
+        )
+        if found is None:
+            return False
+        used.add(found)
+    return True
 
 
 def math_equivalent(prediction: str | None, reference: str | None, *, tol: float = 1e-6) -> bool:
     """Return ``True`` if ``prediction`` and ``reference`` are mathematically equivalent."""
     if not prediction or not reference:
         return False
-    gold_clean = gold_answer(reference)
-
     pred_clean = prediction.strip()
+    gold_clean = gold_answer(reference)
     if _compare_single(pred_clean, gold_clean, tol=tol):
         return True
-
-    # Support comma-separated root sets/tuples like "2, -3" or "(1, 2)".
-    for left_delim, right_delim, unordered in (("{", "}", True), ("(", ")", False), ("", "", True)):
-        p_body, g_body = pred_clean, gold_clean
-        if left_delim:
+    for left, right, unordered in (("{", "}", True), ("(", ")", False), ("", "", True)):
+        p_body = pred_clean
+        g_body = gold_clean
+        if left:
             if not (
-                p_body.startswith(left_delim)
-                and p_body.endswith(right_delim)
-                and g_body.startswith(left_delim)
-                and g_body.endswith(right_delim)
+                p_body.startswith(left)
+                and p_body.endswith(right)
+                and g_body.startswith(left)
+                and g_body.endswith(right)
             ):
                 continue
-            p_body, g_body = p_body[1:-1], g_body[1:-1]
+            p_body = p_body[1:-1]
+            g_body = g_body[1:-1]
         if "," not in g_body or "," not in p_body:
             continue
-        p_parts = [part.strip() for part in p_body.split(",") if part.strip()]
-        g_parts = [part.strip() for part in g_body.split(",") if part.strip()]
-        if len(p_parts) != len(g_parts):
-            continue
-        if not unordered:
-            if all(_compare_single(p, g, tol=tol) for p, g in zip(p_parts, g_parts, strict=True)):
-                return True
-        else:
-            used: set[int] = set()
-            matched = True
-            for g in g_parts:
-                found = next(
-                    (
-                        idx
-                        for idx, p in enumerate(p_parts)
-                        if idx not in used and _compare_single(p, g, tol=tol)
-                    ),
-                    None,
-                )
-                if found is None:
-                    matched = False
-                    break
-                used.add(found)
-            if matched:
-                return True
+        p_parts = [p.strip() for p in p_body.split(",") if p.strip()]
+        g_parts = [g.strip() for g in g_body.split(",") if g.strip()]
+        if _match_parts(p_parts, g_parts, unordered=unordered, tol=tol):
+            return True
     return False
 
 
-_SYSTEM_PROMPT = (
-    "Solve the math problem step by step. Put your final answer inside \\boxed{...}."
-)
+_SYSTEM_PROMPT = "Solve the math problem step by step. Put your final answer inside \\boxed{...}."
 
 _STARTER_PROBLEMS: tuple[tuple[str, str, str], ...] = (
     (
         "math_01",
-        "A bakery sells croissants for $3 each and muffins for $2 each. If Maya buys 7 croissants and 5 muffins and pays with a $50 bill, how many dollars in change does she receive?",
+        (
+            "A bakery sells croissants for $3 each and muffins for $2 each. If Maya buys 7 "
+            "croissants and 5 muffins and pays with a $50 bill, how many dollars in change "
+            "does she receive?"
+        ),
         "19",
     ),
     (
         "math_02",
-        "Compute the exact value of \\frac{3}{4} + \\frac{5}{6} - \\frac{1}{3} as a simplified fraction.",
+        (
+            "Compute the exact value of \\frac{3}{4} + \\frac{5}{6} - \\frac{1}{3} as a "
+            "simplified fraction."
+        ),
         "\\frac{5}{4}",
     ),
-    (
-        "math_03",
-        "Solve for x: 5x - 14 = 2x + 19.",
-        "11",
-    ),
+    ("math_03", "Solve for x: 5x - 14 = 2x + 19.", "11"),
     (
         "math_04",
-        "A train travels 210 miles in 3.5 hours. At the same constant speed, how many miles will it travel in 5 hours?",
+        (
+            "A train travels 210 miles in 3.5 hours. At the same constant speed, how many "
+            "miles will it travel in 5 hours?"
+        ),
         "300",
     ),
     (
         "math_05",
-        "A jacket originally priced at $160 is discounted by 25%, and then an 8% sales tax is applied to the discounted price. What is the final price in dollars?",
+        (
+            "A jacket originally priced at $160 is discounted by 25%, and then an 8% sales "
+            "tax is applied to the discounted price. What is the final price in dollars?"
+        ),
         "129.6",
     ),
-    (
-        "math_06",
-        "What is the sum of all integers from 1 to 40 inclusive?",
-        "820",
-    ),
+    ("math_06", "What is the sum of all integers from 1 to 40 inclusive?", "820"),
     (
         "math_07",
-        "A rectangle has perimeter 54 cm and its length is twice its width. What is its area in square centimeters?",
+        (
+            "A rectangle has perimeter 54 cm and its length is twice its width. What is its "
+            "area in square centimeters?"
+        ),
         "162",
     ),
-    (
-        "math_08",
-        "Simplify the algebraic expression: 3(2x - 4) + 2(x + 9).",
-        "8x + 6",
-    ),
+    ("math_08", "Simplify the algebraic expression: 3(2x - 4) + 2(x + 9).", "8x + 6"),
     (
         "math_09",
-        "Two fair six-sided dice are rolled. What is the probability (as a simplified fraction) that the sum of the two dice is 9?",
+        (
+            "Two fair six-sided dice are rolled. What is the probability (as a simplified "
+            "fraction) that the sum of the two dice is 9?"
+        ),
         "\\frac{1}{9}",
     ),
     (
@@ -448,17 +402,19 @@ _STARTER_PROBLEMS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "math_12",
-        "How many distinct 3-letter arrangements (without repeating letters) can be formed from the 5 letters A, B, C, D, E?",
+        (
+            "How many distinct 3-letter arrangements (without repeating letters) can be "
+            "formed from the 5 letters A, B, C, D, E?"
+        ),
         "60",
     ),
-    (
-        "math_13",
-        "If 3^x = 243, what is the value of x?",
-        "5",
-    ),
+    ("math_13", "If 3^x = 243, what is the value of x?", "5"),
     (
         "math_14",
-        "A water tank is 3/8 full. After adding 45 liters of water, it is 3/4 full. What is the total capacity of the tank in liters?",
+        (
+            "A water tank is 3/8 full. After adding 45 liters of water, it is 3/4 full. What "
+            "is the total capacity of the tank in liters?"
+        ),
         "120",
     ),
     (
@@ -468,29 +424,24 @@ _STARTER_PROBLEMS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "math_16",
-        "A class of 25 students has an average test score of 82. When one student's score is removed, the average becomes 81.5. What was that student's score?",
+        (
+            "A class of 25 students has an average test score of 82. When one student's "
+            "score is removed, the average becomes 81.5. What was that student's score?"
+        ),
         "94",
     ),
-    (
-        "math_17",
-        "Evaluate \\sqrt{144} + \\sqrt{169} - \\sqrt{25}.",
-        "20",
-    ),
-    (
-        "math_18",
-        "Expand and simplify (x + 5)(x - 3).",
-        "x^2 + 2x - 15",
-    ),
+    ("math_17", "Evaluate \\sqrt{144} + \\sqrt{169} - \\sqrt{25}.", "20"),
+    ("math_18", "Expand and simplify (x + 5)(x - 3).", "x^2 + 2x - 15"),
     (
         "math_19",
-        "Alice can paint a room in 6 hours and Bob can paint the same room in 3 hours. Working together at constant rates, how many hours does it take them to paint the room?",
+        (
+            "Alice can paint a room in 6 hours and Bob can paint the same room in 3 hours. "
+            "Working together at constant rates, how many hours does it take them to paint "
+            "the room?"
+        ),
         "2",
     ),
-    (
-        "math_20",
-        "What is the remainder when 2^10 is divided by 7?",
-        "2",
-    ),
+    ("math_20", "What is the remainder when 2^10 is divided by 7?", "2"),
 )
 
 
@@ -508,46 +459,40 @@ class MathVerifyEnvironment(RolloutEnvironment):
 
     def tasks(self) -> list[EnvironmentTask]:
         return [
-            EnvironmentTask(
-                task_id=task_id,
-                prompt=prompt,
-                answer=answer,
-                system_prompt=_SYSTEM_PROMPT,
-            )
-            for task_id, prompt, answer in _STARTER_PROBLEMS
+            EnvironmentTask(task_id=tid, prompt=p, answer=a, system_prompt=_SYSTEM_PROMPT)
+            for tid, p, a in _STARTER_PROBLEMS
         ]
 
     def score(
-        self,
-        state: Any,
-        completion: Any,
-        task: EnvironmentTask | Mapping[str, Any] | None = None,
+        self, state: Any, completion: Any, task: EnvironmentTask | Mapping[str, Any] | None = None
     ) -> float:
-        text = completion_text(completion)
-        predicted = extract_math_answer(text)
+        predicted = extract_math_answer(completion_text(completion))
         if predicted is None:
             return 0.0
-        target = task if task is not None else (state.get("task") if isinstance(state, Mapping) else None)
+        target = (
+            task
+            if task is not None
+            else (state.get("task") if isinstance(state, Mapping) else None)
+        )
         if isinstance(target, EnvironmentTask):
             gold = target.answer
         elif isinstance(target, Mapping):
-            gold = target.get("answer")
-            if gold is None:
-                gold = target.get("solution")
+            gold = (
+                target.get("answer") if target.get("answer") is not None else target.get("solution")
+            )
         else:
             gold = None
-        if gold is None:
-            return 0.0
-        return 1.0 if math_equivalent(predicted, str(gold), tol=self.tolerance) else 0.0
+        return (
+            1.0
+            if gold is not None and math_equivalent(predicted, str(gold), tol=self.tolerance)
+            else 0.0
+        )
 
     def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | None:
-        """The task's gold answer as this environment asks for it, ``\\boxed{answer}``: the gold
-        is its ``answer`` (else its ``solution``), as :meth:`score` reads it, cut to the final
-        answer it holds (:func:`gold_answer`). ``None`` when the task has no gold."""
         row = task_row(task)
-        gold = row.get("answer")
-        if gold is None:
-            gold = row.get("solution")
-        if gold is None or not str(gold).strip():
-            return None
-        return f"\\boxed{{{gold_answer(str(gold))}}}"
+        gold = row.get("answer") if row.get("answer") is not None else row.get("solution")
+        return (
+            f"\\boxed{{{gold_answer(str(gold))}}}"
+            if gold is not None and str(gold).strip()
+            else None
+        )

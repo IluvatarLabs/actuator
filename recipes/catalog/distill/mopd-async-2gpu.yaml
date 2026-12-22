@@ -33,7 +33,6 @@ transform:
   teacher_models:
     default: Qwen/Qwen3-8B
   temperature: 1.0
-  trsd_trust_region: false
 
 budget:
   steps: 80

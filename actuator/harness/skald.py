@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +21,10 @@ from typing import Any
 import yaml
 
 from actuator.errors import ActuatorRefusal
-from actuator.harness.semantic_floor import scan_benchmark_hint_leakage
+from actuator.harness.semantic_floor import (
+    scan_benchmark_hint_leakage,
+    scan_benchmark_hint_leakage_text,
+)
 from actuator.proxy.redact import RedactionStats, redact_text
 from actuator.recipes.stages import acl_allows_target, validate_acl_scope
 
@@ -146,9 +148,7 @@ def _normalize_ws(text: str) -> str:
 
 def _content_tokens(text: str) -> set[str]:
     return {
-        tok
-        for tok in _WORD_RE.findall(text.lower())
-        if len(tok) >= 3 and tok not in _STOPWORDS
+        tok for tok in _WORD_RE.findall(text.lower()) if len(tok) >= 3 and tok not in _STOPWORDS
     }
 
 
@@ -177,9 +177,13 @@ def _is_turn_sequence(value: Any) -> bool:
 def _extract_student_prompt(row: Mapping[str, Any]) -> tuple[Any, str, str] | None:
     """Return ``(student_prompt, prompt_text, trailing_assistant_text)`` or ``None``."""
     raw_prompt = row.get("prompt")
-    if not _is_turn_sequence(raw_prompt) and not (isinstance(raw_prompt, str) and raw_prompt.strip()):
+    if not _is_turn_sequence(raw_prompt) and not (
+        isinstance(raw_prompt, str) and raw_prompt.strip()
+    ):
         raw_prompt = row.get("messages")
-    if not _is_turn_sequence(raw_prompt) and not (isinstance(raw_prompt, str) and raw_prompt.strip()):
+    if not _is_turn_sequence(raw_prompt) and not (
+        isinstance(raw_prompt, str) and raw_prompt.strip()
+    ):
         raw_prompt = row.get("question")
 
     trailing_assistant = ""
@@ -217,7 +221,10 @@ def _parse_frontmatter(raw_text: str, *, rel_path: str) -> tuple[dict[str, Any],
         return {}, body
     if not isinstance(parsed, Mapping):
         raise ActuatorRefusal(
-            f"Skill card {rel_path!r} frontmatter must be a YAML mapping, got {type(parsed).__name__}.",
+            (
+                f"Skill card {rel_path!r} frontmatter must be a YAML mapping, got "
+                f"{type(parsed).__name__}."
+            ),
             code="skald_invalid_frontmatter",
             facts={"card": rel_path},
         )
@@ -281,7 +288,10 @@ def load_consolidation_manifest(
             target = candidate.resolve()
             if not target.is_relative_to(resolved_cards.parent):
                 raise ActuatorRefusal(
-                    f"Manifest symlink {candidate} escapes parent directory {resolved_cards.parent}.",
+                    (
+                        f"Manifest symlink {candidate} escapes parent directory "
+                        f"{resolved_cards.parent}."
+                    ),
                     code="skald_symlink_escape",
                 )
         if candidate.is_file():
@@ -310,14 +320,12 @@ def _check_inline_hint_leakage(
     benchmark_names: Sequence[str] = (),
 ) -> None:
     """Enforce the same fail-closed benchmark/verifier hint scan on inline skill cards as disk cards."""
-    with tempfile.TemporaryDirectory(prefix="actuator-skald-inline-") as tmpdir:
-        card_path = Path(tmpdir) / "inline_skill_card.md"
-        card_path.write_text(text, encoding="utf-8")
-        leakage = scan_benchmark_hint_leakage(
-            card_path,
-            forbidden_task_ids=forbidden_task_ids,
-            benchmark_names=benchmark_names,
-        )
+    leakage = scan_benchmark_hint_leakage_text(
+        text,
+        "inline_skill_card.md",
+        forbidden_task_ids=forbidden_task_ids,
+        benchmark_names=benchmark_names,
+    )
     if leakage:
         raise ActuatorRefusal(
             f"Skill card {label!r} failed benchmark/verifier hint leakage scan: {leakage[:5]}. "
@@ -369,7 +377,7 @@ def load_and_validate_skill_cards(
     revoked_shas: set[str] = set()
     if manifest is not None:
         status = str(manifest.get("status") or "active").strip().lower()
-        if status in ("invalidated", "revoked"):
+        if status != "active":
             raise ActuatorRefusal(
                 f"Consolidation manifest for {resolved_root} has status={status!r}; "
                 "rebuild consolidated skill cards before training.",
@@ -485,8 +493,12 @@ def load_and_validate_skill_cards(
                     },
                 )
 
-        doc_id = str(frontmatter["doc_id"]).strip() if frontmatter.get("doc_id") is not None else None
-        doc_sha = str(frontmatter["doc_sha"]).strip() if frontmatter.get("doc_sha") is not None else None
+        doc_id = (
+            str(frontmatter["doc_id"]).strip() if frontmatter.get("doc_id") is not None else None
+        )
+        doc_sha = (
+            str(frontmatter["doc_sha"]).strip() if frontmatter.get("doc_sha") is not None else None
+        )
         if doc_id == "":
             doc_id = None
         if doc_sha == "":
@@ -514,7 +526,9 @@ def load_and_validate_skill_cards(
                 facts={"card": rel_path},
             )
 
-        headings = tuple(m.group(1).strip() for m in _HEADING_RE.finditer(body) if m.group(1).strip())
+        headings = tuple(
+            m.group(1).strip() for m in _HEADING_RE.finditer(body) if m.group(1).strip()
+        )
         raw_title = frontmatter.get("title")
         if isinstance(raw_title, str) and raw_title.strip():
             title = raw_title.strip()
@@ -627,7 +641,9 @@ def _truncate_clean(text: str, max_chars: int) -> tuple[str, bool]:
 
 
 def _non_heading_chars(text: str) -> int:
-    body_lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    body_lines = [
+        ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+    ]
     return sum(len(ln) for ln in body_lines)
 
 
@@ -772,7 +788,10 @@ def attach_skald_privileged_context(
         extracted = _extract_student_prompt(raw_row)
         if extracted is None:
             raise ActuatorRefusal(
-                f"SKALD row {idx} has no usable prompt or user turn in messages. Nothing was trained.",
+                (
+                    f"SKALD row {idx} has no usable prompt or user turn in messages. Nothing "
+                    "was trained."
+                ),
                 code="skald_missing_prompt",
             )
         student_prompt, prompt_text, trailing_assistant = extracted
@@ -823,7 +842,11 @@ def attach_skald_privileged_context(
                 filtered = after
             if not filtered and card is not None:
                 filtered = f"# {card.title}"
-            elif card is not None and _non_heading_chars(filtered) == 0 and not filtered.startswith("#"):
+            elif (
+                card is not None
+                and _non_heading_chars(filtered) == 0
+                and not filtered.startswith("#")
+            ):
                 filtered = f"# {card.title}"
             privileged_context, was_truncated = _truncate_clean(filtered, max_chars)
             if was_truncated:

@@ -17,7 +17,10 @@ from actuator.data.rows import DataRefusal
 __all__ = ["COMMAND", "HELP", "add_arguments", "add_pull_arguments", "build_pull_filters", "run"]
 
 COMMAND = "corpus"
-HELP = "draft a vibe-corpus spec from a topic, pull traces from SITREP/observability tools, or inspect a corpus"
+HELP = (
+    "draft a vibe-corpus spec from a topic, pull traces from SITREP/observability tools, or "
+    "inspect a corpus"
+)
 
 
 def add_pull_arguments(parser: argparse.ArgumentParser) -> None:
@@ -48,13 +51,18 @@ def add_pull_arguments(parser: argparse.ArgumentParser) -> None:
         "--host",
         default=None,
         metavar="URL",
-        help="override connector host URL (e.g. http://127.0.0.1:7487 or https://cloud.langfuse.com)",
+        help=(
+            "override connector host URL (e.g. http://127.0.0.1:7487 or https://cloud.langfuse.com)"
+        ),
     )
     parser.add_argument(
         "--project",
         default=None,
         metavar="PROJECT",
-        help="project name or ID (SITREP project, LangSmith project, Braintrust project, PostHog numeric ID)",
+        help=(
+            "project name or ID (SITREP project, LangSmith project, Braintrust project, "
+            "PostHog numeric ID)"
+        ),
     )
     parser.add_argument(
         "--tag",
@@ -66,7 +74,9 @@ def add_pull_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--model", default=None, metavar="MODEL", help="filter by model name")
     parser.add_argument("--environment", default=None, metavar="ENV", help="filter by environment")
-    parser.add_argument("--session-id", default=None, metavar="ID", help="filter by session/thread ID")
+    parser.add_argument(
+        "--session-id", default=None, metavar="ID", help="filter by session/thread ID"
+    )
     parser.add_argument(
         "--from",
         "--since",
@@ -255,7 +265,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SLUG",
         help="optional corpus slug name",
     )
-    vibe.add_argument("--seed", type=int, default=42, help="deterministic sampling seed (default: 42)")
+    vibe.add_argument(
+        "--seed", type=int, default=42, help="deterministic sampling seed (default: 42)"
+    )
     vibe.add_argument(
         "--mask-pii",
         action="store_true",
@@ -286,7 +298,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     # actuator corpus inspect
     inspect_p = sub.add_parser(
         "inspect",
-        help="verify SHA-256 digests in corpus.json and summarize rows, shape, source, and redaction",
+        help=(
+            "verify SHA-256 digests in corpus.json and summarize rows, shape, source, and redaction"
+        ),
     )
     inspect_p.add_argument("path", help="corpus directory or corpus.json manifest path")
     inspect_p.add_argument(
@@ -364,7 +378,9 @@ def run(args: argparse.Namespace) -> int:
             strip_reasoning_blobs=not bool(args.keep_reasoning_blobs),
             allow_insecure_http=bool(args.allow_insecure_http),
             allow_private_lan=bool(getattr(args, "allow_private_lan", False)),
-            allow_env_credentials_on_custom_host=bool(getattr(args, "allow_env_credentials", False)),
+            allow_env_credentials_on_custom_host=bool(
+                getattr(args, "allow_env_credentials", False)
+            ),
             limit=args.limit,
         )
         if getattr(args, "as_json", False):
@@ -402,7 +418,12 @@ def run(args: argparse.Namespace) -> int:
                 f"encrypted_reasoning_stripped={red.get('encrypted_reasoning_stripped', 0)}"
             )
         for fname, finfo in report["files"].items():
-            print(f"  file {fname}: {finfo.get('bytes', 0)} bytes, sha256={finfo.get('sha256', '')[:16]}...")
+            print(
+                (
+                    f"  file {fname}: {finfo.get('bytes', 0)} bytes, sha256="
+                    f"{finfo.get('sha256', '')[:16]}..."
+                )
+            )
         previews = report.get("preview")
         if previews:
             print("  preview:")

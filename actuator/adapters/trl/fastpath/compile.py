@@ -185,6 +185,7 @@ def _resolve_cold_min_microbatches() -> int:
     except ValueError:
         return COLD_COMPILE_MIN_MICROBATCHES
 
+
 _TOWER_SEGMENTS = (
     "vision",
     "visual",
@@ -528,8 +529,7 @@ def install(
 
     layer_names = [cls.__name__ for cls in by_class]
     has_quantized = any(
-        getattr(mod, "quant_state", None) is not None
-        or hasattr(mod, "_actuator_gguf_weight")
+        getattr(mod, "quant_state", None) is not None or hasattr(mod, "_actuator_gguf_weight")
         for mod in layers[0].modules()
     )
     cache_options: dict[str, Any] = {
@@ -545,7 +545,9 @@ def install(
         "liger_rotary": bool(liger_rotary),
         "dtype": str(first_param.dtype),
         "quantized": has_quantized,
-        "skip_down": {cls.__name__: _supports_skip_down(key, group) for cls, group in by_class.items()},
+        "skip_down": {
+            cls.__name__: _supports_skip_down(key, group) for cls, group in by_class.items()
+        },
         **(compile_context or {}),
     }
     cache_model_key = key or layer_names[0]
@@ -605,7 +607,9 @@ def install(
         )
         for layer in group:
             layer.forward = regions.forward_for(layer)
-    live_skip = checkpoint_skip if checkpoint_skip is not None else checkpoint.live_summary_for(model)
+    live_skip = (
+        checkpoint_skip if checkpoint_skip is not None else checkpoint.live_summary_for(model)
+    )
     if live_skip is None:
         live_skip = {
             "kept_layers": 0,
@@ -766,9 +770,7 @@ class _Regions:
         self.running["down_skipped"] += skip
         return output
 
-    def _stop(
-        self, reason: str, layer: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> Any:
+    def _stop(self, reason: str, layer: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         """Record why the region stops compiling, say so in one line, and run this call as every
         later one runs: a graph already compiled for the same input, or uncompiled. The call that
         raised ran nothing, since it raised while compiling, so it is taken back out of
@@ -903,9 +905,11 @@ def _mask_layout(mask: Any, length: int) -> tuple | None:
         heads = mask.shape[1]
     else:
         return None
-    shape, stride = mask.shape, mask.stride()
+    shape = mask.shape
+    stride = mask.stride()
     broadcast = tuple(i for i in range(mask.dim()) if stride[i] == 0 and shape[i] > 1)
-    expected, step = [0] * mask.dim(), 1
+    expected = [0] * mask.dim()
+    step = 1
     for i in reversed(range(mask.dim())):
         if i in broadcast:
             continue

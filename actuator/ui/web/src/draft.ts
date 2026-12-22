@@ -3,7 +3,7 @@
 
 // A new training run as the person is setting it up, and the request it becomes.
 
-import { BIND, ES_BIND, listedValues, optionForFlag, optionMap } from "./settings";
+import { BIND, listedValues, optionForFlag, optionMap } from "./settings";
 import { lastPart } from "./strings";
 import type { JobSummary, ModelCatalogEntry, ModelsResponse, QaPair, RemedyItem, SetupDraft, TrainOption } from "./types";
 
@@ -186,24 +186,13 @@ export const HARNESS_VALUES = [
   BIND.reflectionBase,
 ] as const;
 
-/** The settings only examples take (the Held Back and What It Learns wells, plus ES and Distill options). */
+/** The settings only examples take (the Held Back and What It Learns wells, plus Distill options). */
 export const EXAMPLE_ONLY_VALUES = [
   BIND.goal,
   BIND.noEval,
   BIND.strict,
   BIND.unseen,
   BIND.teacher,
-  ES_BIND.population,
-  ES_BIND.sigma,
-  ES_BIND.alpha,
-  ES_BIND.antithetic,
-  "es_no_antithetic",
-  ES_BIND.lora,
-  ES_BIND.backend,
-  ES_BIND.masterWeights,
-  ES_BIND.batchSize,
-  ES_BIND.rewardShaping,
-  ES_BIND.maxTokens,
 ] as const;
 
 /** `d`'s values with the settings of the source being left set aside, and the ones set aside

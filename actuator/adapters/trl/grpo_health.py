@@ -535,7 +535,9 @@ class GrpoHealthMonitor:
             af = w["all_fail_zero_spread_rate"]
             ep = w["equal_partial_zero_spread_rate"]
             if af >= ap and af >= ep:
-                hint = "Dominated by all-fail groups; re-run qualification or inspect harness setup."
+                hint = (
+                    "Dominated by all-fail groups; re-run qualification or inspect harness setup."
+                )
             elif ap >= af and ap >= ep:
                 hint = "Dominated by all-pass groups; training set may be saturated."
             else:

@@ -69,11 +69,13 @@ _DOING = {
 
 
 def _model_name(model: str) -> str:
+    from actuator.errors import ActuatorRefusal
+
     try:
         from actuator.recipes.schema import hub_source
 
         return hub_source(model)[0]
-    except Exception:  # noqa: BLE001 - shown only: a name it cannot parse is shown as given
+    except (ActuatorRefusal, ValueError, TypeError, OSError):
         return str(model).split("@", 1)[0]
 
 
@@ -149,15 +151,12 @@ def render_plan(
     engine = getattr(settings, "engine", None)
     from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
 
-    vllm_serves = (
-        is_dedicated_vllm_server(
-            getattr(settings, "vllm_mode", None),
-            use_vllm=getattr(settings, "use_vllm", False),
-        )
-        and (
-            kind == "grpo"
-            or (kind == "distill" and bool(getattr(settings, "distill_on_policy", False)))
-        )
+    vllm_serves = is_dedicated_vllm_server(
+        getattr(settings, "vllm_mode", None),
+        use_vllm=getattr(settings, "use_vllm", False),
+    ) and (
+        kind == "grpo"
+        or (kind == "distill" and bool(getattr(settings, "distill_on_policy", False)))
     )
     single_process_trl = (
         eval_mode in ("fast", "none")
@@ -232,11 +231,13 @@ def render_account(
     """A finished run in plain words, from its receipt."""
     from actuator.audit import narrate
 
-    gate, export = dict(document.get("ship_gate") or {}), dict(document.get("export") or {})
+    gate = dict(document.get("ship_gate") or {})
+    export = dict(document.get("export") or {})
     result = [*_ended_early(document), *narrate.plain_results(document)]
     if gate.get("status") not in (None, "certified") or narrate.canary_regressed(document):
         result.append(narrate.plain_gate(document))
-    if judged_note := narrate.plain_judged_note(document):
+    judged_note = narrate.plain_judged_note(document)
+    if judged_note:
         result.append(judged_note)
     if any(
         stage.get("name") == "baseline" and stage.get("status") == "cached"
@@ -257,7 +258,8 @@ def render_account(
     if canary_line:
         out += labelled("Canary", [canary_line])
     training = dict(document.get("training") or {})
-    shortened, dropped = training.get("pairs_shortened"), training.get("pairs_dropped")
+    shortened = training.get("pairs_shortened")
+    dropped = training.get("pairs_dropped")
     if isinstance(shortened, int) and isinstance(dropped, int) and (shortened or dropped):
         length = "--max-length" if typed_flags else "training.max_length"
         were = "was" if dropped == 1 else "were"
@@ -266,7 +268,8 @@ def render_account(
             f"and {dropped} {were} left out because the prompt alone fills it."
         )
         out += labelled("Note", [note])
-    answers, unscored = training.get("answers"), training.get("answers_unscored")
+    answers = training.get("answers")
+    unscored = training.get("answers_unscored")
     if isinstance(answers, int) and isinstance(unscored, int) and unscored:
         causes = dict(training.get("unscored_causes") or {})
         by = ", ".join(f"{name} {count}" for name, count in sorted(causes.items()))
@@ -285,10 +288,12 @@ def render_account(
             out += labelled("Note", [export_note])
     elif export.get("refused"):
         out += labelled("Saved", [f"no model: {export['refused']}"])
-    elif kept := narrate.kept_path(document):
-        out += labelled(
-            "Kept", [f"{kept} (your model; actuator export exports it with --export-anyway)"]
-        )
+    else:
+        kept = narrate.kept_path(document)
+        if kept:
+            out += labelled(
+                "Kept", [f"{kept} (your model; actuator export exports it with --export-anyway)"]
+            )
     if any(check.get("verdict") == "regressed" for check in gate.get("checks") or ()):
         out += labelled(
             "Try",
@@ -324,9 +329,19 @@ def render_account(
             scores = "PROMPTS: a file of prompts; your model scores the answers written to them"
             commands = [f"actuator train PROMPTS --reward rm:{model}   ({scores})", loads]
         elif kind == "embed":
-            commands = [f"from sentence_transformers import SentenceTransformer; SentenceTransformer({model!r}).encode([...])"]
+            commands = [
+                (
+                    "from sentence_transformers import SentenceTransformer; "
+                    f"SentenceTransformer({model!r}).encode([...])"
+                )
+            ]
         elif kind == "rerank":
-            commands = [f"from sentence_transformers import CrossEncoder; CrossEncoder({model!r}).predict([(query, doc)])"]
+            commands = [
+                (
+                    f"from sentence_transformers import CrossEncoder; CrossEncoder({model!r}"
+                    ").predict([(query, doc)])"
+                )
+            ]
         else:
             # The run's folder, as the guides give it: chat finds the model the run kept in it
             # (``quantize.kept_model``), export-adapter or export-native alike.
@@ -337,7 +352,8 @@ def render_account(
 def _ended_early(document: Mapping[str, Any]) -> list[str]:
     """Where training ended, when it ended before its last planned step."""
     training = dict(document.get("training") or {})
-    ran, planned = training.get("steps"), training.get("max_steps")
+    ran = training.get("steps")
+    planned = training.get("max_steps")
     if not (isinstance(ran, int) and isinstance(planned, int) and ran < planned):
         return []
     halts = dict.fromkeys(
@@ -370,7 +386,10 @@ def _budget(budget: Any) -> str:
     steps = getattr(budget, "steps", None)
     epochs = getattr(budget, "epochs", None)
     if epochs is not None and steps is not None:
-        return f"{steps} optimizer steps ({epochs} epoch(s), counted for one process; --gpus N takes fewer)"
+        return (
+            f"{steps} optimizer steps ({epochs} epoch(s), counted for one process; --gpus N "
+            "takes fewer)"
+        )
     if epochs is not None:
         return f"{epochs} epoch(s)"
     if steps is not None:
@@ -419,7 +438,9 @@ def render_validation(
     out.append(heading("  EVALUATION & EXPORT"))
     out.append(row("eval mode", eval_mode))
     out.append(row("export mode", export_mode))
-    out.append(row("ship-gate", "strict (blocks export on regression)" if strict_gate else "advisory"))
+    out.append(
+        row("ship-gate", "strict (blocks export on regression)" if strict_gate else "advisory")
+    )
     if canary:
         out.append(row("canary", "enabled (general-capability forgetting check)"))
     if judge:

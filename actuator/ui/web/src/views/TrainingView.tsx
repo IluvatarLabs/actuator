@@ -9,8 +9,8 @@ import { DownloadButton } from "../components/Download";
 import { PathAction } from "../components/PathAction";
 import { convertAt, ConvertProgress, convertSubline } from "../components/ConvertProgress";
 import { Refusal, refusalCause, useTryAgain } from "../components/Refusal";
-import { CloseVerdict, StageList, useJobDocuments } from "../components/Shrink";
-import { judgesCopy, pipelineRoot } from "../compress";
+import { CloseVerdict, StageList, useJobDocuments } from "../components/ExportWidgets";
+import { canTrainAgain, judgesCopy, pipelineRoot } from "../exportHelpers";
 import { convertNote, processorNote } from "../components/Sidebar";
 import { SurgeryParetoChart } from "../components/SurgeryParetoChart";
 import { useApp, usePrimary } from "../context";
@@ -448,7 +448,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
   const step = p?.step ?? lastStep;
   const hasLoss = series.has("loss") || series.has("eval_loss");
   const hasRewardMean = series.has("reward_mean") || series.has("eval_reward");
-  const isEsRun = (job.request as Record<string, unknown> | null)?.goal === "es" || (!hasLoss && hasRewardMean);
+  const isRewardOnlyRun = !hasLoss && hasRewardMean;
   // Before its first step, a run getting its model shows the download: its words, and the bar at its fraction.
   const getting = reading.phase === "running" && step === null ? gettingModel(p) : null;
   const lastSurgery = surgeryTrials[surgeryTrials.length - 1] ?? null;
@@ -491,7 +491,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
       : reading.phase === "running"
         ? [
             step !== null
-              ? `${p?.phase === "search" ? "Trial" : isEsRun ? "Iteration" : "Step"} ${step}${total ? ` of ${total}` : ""}`
+              ? `${p?.phase === "search" ? "Trial" : "Step"} ${step}${total ? ` of ${total}` : ""}`
               : lastSurgery
                 ? `Trial ${lastSurgery.trial}${lastSurgery.total_trials ? ` of ${lastSurgery.total_trials}` : ""}`
                 : getting
@@ -567,13 +567,13 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
   };
 
   const kpis: { key: string; label: string; unit: string; value: number }[] = [];
-  if (!hasLoss && (hasRewardMean || isEsRun)) {
+  if (isRewardOnlyRun) {
     const rewardMean = latestMetric("reward_mean", p?.reward_mean);
     const evalReward = latestMetric("eval_reward", p?.eval_reward);
     const totalRollouts = latestMetric("total_rollouts", p?.total_rollouts);
     if (rewardMean !== null) kpis.push({ key: "reward_mean", label: "Mean reward", unit: "", value: rewardMean });
     if (evalReward !== null) kpis.push({ key: "eval_reward", label: "Eval reward", unit: "", value: evalReward });
-    if (step !== null) kpis.push({ key: "es_iterations", label: "ES iterations", unit: total ? `of ${total}` : "", value: step });
+    if (step !== null) kpis.push({ key: "steps", label: "Steps", unit: total ? `of ${total}` : "", value: step });
     if (zeroVarianceSteps !== null) kpis.push({ key: "zero_variance_steps", label: "Zero-variance skipped", unit: "", value: zeroVarianceSteps });
     if (totalRollouts !== null) kpis.push({ key: "total_rollouts", label: "Total rollouts", unit: "", value: totalRollouts });
     const speed = latestMetric("tokens_per_second");
@@ -632,7 +632,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
               Resume
             </button>
           )}
-          {reading.phase === "ended" && ["train", "recipe"].includes(job.kind) && (
+          {reading.phase === "ended" && canTrainAgain(job, jobs) && (
             <button type="button" className="btn" onClick={() => trainAgain(job)}>
               Train Again
             </button>

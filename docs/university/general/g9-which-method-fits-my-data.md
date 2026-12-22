@@ -25,7 +25,7 @@ Actuator inspects your columns automatically and prints the exact list of method
 | **`(prompt, completion)` or `messages` demonstrations** (docs Q&A, JSON extraction, OpenAI JSONL, passing agent traces) | **SFT** (`--method sft`) | Fastest, lowest variance, teaches new formats, terminology, and structured outputs cleanly | Held-out NLL / accuracy + `format-invariants` + `--canary` | `sft/qwen3-4b-qlora` |
 | **Matched `(prompt, chosen, rejected)` pairs** (human edits vs. drafts, teacher vs. student replies) | **DPO** (`--goal preference`, incl. `ipo` / `apo_zero`), **SimPO** (`--method simpo`), or **ORPO** (`transform.kind: orpo`) | Directly pushes preferred style/reasoning above rejected habits; SimPO/ORPO need no reference copy | Logprob margin + blind order-swapped pairwise win rate (length-controlled) | `preference/dpo-qwen3-8b-qlora` · `preference/simpo-qwen3-8b-qlora` |
 | **Single-response thumbs up / thumbs down logs** (`prompt`, `completion`, boolean `label`) | **KTO** (`--goal auto` / `transform.kind: kto`) | Trains natively on unpaired binary feedback without synthesizing fake rejected answers | Blind order-swapped pairwise win rate + `position_consistency` | `preference/kto-qwen3-4b-qlora` |
-| **Prompts + a deterministic checker or environment** (math, code tests, RDKit molecules, JSON schema, citations) | **GRPO** (`--reward ...` / `transform.kind: grpo`) or **Evolution Strategies** (`--goal es`) | Discovers stronger reasoning policies beyond static SFT; ES runs backpropagation-free in inference memory | Unseen environment pass rate + hidden-test `cheating_rate` (when configured) | `rl/grpo-python-code-exec` · `rl/es-math-7b-24gb` |
+| **Prompts + a deterministic checker or environment** (math, code tests, RDKit molecules, JSON schema, citations) | **GRPO** (`--reward ...` / `transform.kind: grpo`) | Discovers stronger reasoning policies beyond static SFT | Unseen environment pass rate + hidden-test `cheating_rate` (when configured) | `rl/grpo-python-code-exec` · `rl/grpo-qwen3-4b-math-1gpu` |
 | **Prompts + a written scoring rubric** (no deterministic unit test) | **GRPO with `judge:`** or **Best-of-N SFT / DPO** (`actuator data generate --best-of N --pairs`) | Optimizes open-ended quality; always calibrate judge on 25 hand-graded rows first | Calibrated rubric score (human agreement & Cohen's κ) + blind win rate | `rl/grpo-llm-judge-rubric` |
 | **Pairs of ranked outputs / experimental measurements** (need a fast scalar scorer) | **Reward Model** (`transform.kind: reward`) | Trains a 1-output `SEQ_CLS` scoring head for millisecond candidate ranking | Held-out pairwise concordance / ranking agreement | [Train Your Own Judge](g7-train-your-own-judge.md) |
 | **Large teacher model + compact student sharing a vocabulary** (or long system prompt) | **Knowledge Distillation** (`--goal distill`) or **Prompt Distillation** (`actuator data distill-prompt`) | Transfers teacher probability distributions or prompt behavior into a small, fast model | Held-out task parity vs. teacher + latency/VRAM reduction | `distill/distill-qlora-8b-to-3b` |
@@ -47,7 +47,7 @@ Order matters when combining blocks — `actuator validate pipeline.yaml` enforc
 ## Quick Decision Tree
 
 1. **Can you write a deterministic checker for a correct answer?**
-   - Yes → Start with **GRPO** (or **ES** if VRAM is tight and you want full-parameter updates without backprop). Warm-start with a short **SFT** if the base model solves 0% of tasks (`actuator data filter` checks this automatically).
+   - Yes → Start with **GRPO**. Warm-start with a short **SFT** if the base model solves 0% of tasks (`actuator data filter` checks this automatically).
 2. **Do you have examples of good answers?**
    - Yes → Start with **SFT**.
    - Also have human edits or bad drafts? → Follow SFT with **DPO** (`apo_zero` / `ipo`) or **SimPO**.
@@ -64,7 +64,7 @@ Order matters when combining blocks — `actuator validate pipeline.yaml` enforc
 ```text
 Load SKILL.md and inspect ./my_dataset.jsonl to choose the best Actuator post-training method:
 1. Run `actuator data validate ./my_dataset.jsonl` and `actuator doctor --json`.
-2. Based on the detected row shape, my hardware, and my task goal, recommend the exact method (SFT, DPO/SimPO/KTO/ORPO, GRPO/ES, reward, distillation, or surgery) and starter recipe from `actuator recipes list`.
+2. Based on the detected row shape, my hardware, and my task goal, recommend the exact method (SFT, DPO/SimPO/KTO/ORPO, GRPO, reward, distillation, or surgery) and starter recipe from `actuator recipes list`.
 3. Generate a dry-run preview (`actuator train --dry-run --json` or `actuator validate --json`) and wait for my approval before starting training.
 ```
 
@@ -79,7 +79,6 @@ Use this quick summary to sanity-check data volume, memory model, and the main V
 | **SFT** | 100–5,000 clean rows | Yes (QLoRA / LoRA / Full) | Overfitting, EOS loops, calibration drift (`--eval epistemic`) |
 | **DPO / SimPO / KTO / ORPO** | 300–5,000 pairs / ratings | Yes (1× VRAM with LoRA) | Verbosity gaming (check length-controlled win rate) |
 | **GRPO** | 100+ verifiable prompts | Yes (on-policy rollouts) | Reward hacking (check hidden-test `cheating_rate`) |
-| **Evolution Strategies (`es`)** | 100+ verifiable prompts | No (inference-memory only) | High variance if population size is too small |
 | **Directional Surgery / Steering** | 32–128 contrastive prompts | No (single-pass extraction) | Collateral boundary drift (check Axis 2 & Axis 3 KL) |
 
 ---

@@ -45,15 +45,18 @@ class TimeLeft:
     ``update(n)`` does. Times are ``time.monotonic()`` seconds."""
 
     def __init__(self, step: int, now: float) -> None:
-        self.first_step, self.started = step, now
+        self.first_step = step
+        self.started = now
         self.sampled = (step, now)  # (step, time) at the last sample
-        self.steps, self.seconds = _EMA(), _EMA()
+        self.steps = _EMA()
+        self.seconds = _EMA()
 
     def update(self, step: int, now: float) -> None:
         """tqdm's ``update`` (``std.py:1237-1247``, ``:1266-1267``): a sample once
         :data:`MININTERVAL` has passed since the last one and a step has been done."""
         last, then = self.sampled
-        steps, seconds = step - last, now - then
+        steps = step - last
+        seconds = now - then
         if seconds >= MININTERVAL and steps > 0:
             self.steps(steps)
             self.seconds(seconds)
@@ -65,6 +68,7 @@ class TimeLeft:
         if self.seconds():
             rate = self.steps() / self.seconds()  # tqdm's smoothed rate (std.py:1466)
         else:
-            done, elapsed = step - self.first_step, now - self.started
+            done = step - self.first_step
+            elapsed = now - self.started
             rate = done / elapsed if done > 0 and elapsed > 0 else 0.0  # (:550-551)
         return round((total - step) / rate, 3) if rate > 0 and total else None  # (:573)

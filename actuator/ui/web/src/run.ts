@@ -6,7 +6,7 @@
 // `outcome`, `counts`, `progress`, `stopped_at` (where a failed or stopped run stopped), `model`,
 // `exit_code` and `started_at`. A field the server has not sent is not known.
 
-import { pipelineRoot } from "./compress";
+import { pipelineRoot } from "./exportHelpers";
 import { formatBytes, lastPart } from "./strings";
 import type { ArtifactKind, ConvertKernels, ConvertWhere, Counts, Ended, JobSummary, Progress, RefusalRecord } from "./types";
 
@@ -231,7 +231,6 @@ const STAGE_WORDS: Record<string, string> = {
   rotate: "rotating the weights",
   prune: "removing experts",
   recover: "recovering quality (EoRA)",
-  draft_head: "training the draft head",
   train: "training",
   merge: "merging",
   surgery: "removing refusals",
@@ -317,37 +316,10 @@ export function readRun(job: JobSummary): RunReading {
 
   // A cancel the server accepted speaks for the job until it ends: no progress, nothing to stop or cancel.
   if (job.status !== "finished" && job.cancel_requested) {
-    return {
-      ...base,
-      phase: job.status,
-      ended: null,
-      word: "Cancelling…",
-      headline: "Cancelling…",
-      tone: "live",
-      progress: null,
-      hasModel: false,
-      hasHarnessArtifact: false,
-      artifactKind: null,
-      canStop: false,
-      canResume: false,
-      cancelling: true,
-    };
+    return { ...base, phase: job.status, ended: null, word: "Cancelling…", headline: "Cancelling…", tone: "live", progress: null, hasModel: false, canStop: false, canResume: false, cancelling: true };
   }
   if (job.status === "queued") {
-    return {
-      ...base,
-      phase: "queued",
-      ended: null,
-      word: "Waiting",
-      headline: "Waiting to start",
-      tone: "live",
-      progress: null,
-      hasModel: false,
-      hasHarnessArtifact: false,
-      artifactKind: null,
-      canStop: false,
-      canResume: false,
-    };
+    return { ...base, phase: "queued", ended: null, word: "Waiting", headline: "Waiting to start", tone: "live", progress: null, hasModel: false, canStop: false, canResume: false };
   }
   if (job.status === "running" && job.kind === "convert") {
     const at = job.progress?.convert;
@@ -399,10 +371,8 @@ export function readRun(job: JobSummary): RunReading {
       tone: "live",
       progress: job.progress ?? null,
       hasModel: false,
-      hasHarnessArtifact: false,
-      artifactKind: null,
       // Before its first step (or first completed pipeline step) there is nothing to keep.
-      canStop: KEEP_KINDS.has(job.kind) && !job.stop_requested && !job.trains_to_end && ((typeof step === "number" && step >= 1) || hasCompletedStep),
+      canStop: (KEEP_KINDS.has(job.kind) || (job.kind === "pipeline" && steps.length > 0)) && !job.stop_requested && !job.trains_to_end && ((typeof step === "number" && step >= 1) || hasCompletedStep),
       canResume: false,
       stopping,
     };
@@ -568,8 +538,6 @@ export const KIND_WORDS: Record<string, string> = {
   "compress-rotate": "Weights rotated",
   "compress-prune": "Experts removed",
   "compress-recover": "Quality recovered (EoRA)",
-  "compress-draft-head": "Draft head trained",
-  "compress-search": "Quantization search",
   export: "Export",
   push: "Push",
   generate: "Writing examples",

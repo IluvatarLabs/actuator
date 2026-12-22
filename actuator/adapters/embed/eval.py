@@ -181,7 +181,11 @@ def compute_rerank_group_metrics(
                 rr = 1.0 / rank
                 break
         mrr10_list.append(rr)
-        recall1_list.append(1.0 if (ranked_labels and ranked_labels[0] >= pos_threshold and ranked_labels[0] > 0.0) else 0.0)
+        recall1_list.append(
+            1.0
+            if (ranked_labels and ranked_labels[0] >= pos_threshold and ranked_labels[0] > 0.0)
+            else 0.0
+        )
         all_scores.extend(float(s) for s in scores)
         all_labels.extend(float(y) for y in labels)
 
@@ -236,7 +240,9 @@ def compute_similarity_metrics(
 ) -> dict[str, Any]:
     """Compute per-pair similarity alignment (higher is better) + Spearman / Pearson."""
     if len(predicted) != len(gold) or not predicted:
-        raise ValueError("similarity evaluation requires non-empty aligned predicted and gold scores")
+        raise ValueError(
+            "similarity evaluation requires non-empty aligned predicted and gold scores"
+        )
     gold_vals = [float(g) for g in gold]
     max_gold = max(abs(g) for g in gold_vals)
     scale = max_gold if max_gold > 1.0 else 1.0
@@ -252,7 +258,9 @@ def compute_similarity_metrics(
 
 def _extract_retrieval_fields(row: Mapping[str, Any]) -> tuple[str, str, list[str]]:
     """Extract ``(query, positive, negatives)`` from a normalized or raw retrieval row."""
-    query = str(row.get("query") or row.get("anchor") or row.get("question") or row.get("sentence1") or "").strip()
+    query = str(
+        row.get("query") or row.get("anchor") or row.get("question") or row.get("sentence1") or ""
+    ).strip()
     positive = str(row.get("positive") or row.get("passage") or row.get("sentence2") or "").strip()
     negatives: list[str] = []
     if row.get("negative") is not None and str(row["negative"]).strip():
@@ -268,8 +276,17 @@ def _extract_retrieval_fields(row: Mapping[str, Any]) -> tuple[str, str, list[st
 
 def _extract_scored_fields(row: Mapping[str, Any]) -> tuple[str, str, float]:
     """Extract ``(text_a, text_b, score)`` from a scored-pairs row."""
-    text_a = str(row.get("query") or row.get("sentence1") or row.get("text_a") or row.get("anchor") or "").strip()
-    text_b = str(row.get("document") or row.get("passage") or row.get("sentence2") or row.get("text_b") or row.get("positive") or "").strip()
+    text_a = str(
+        row.get("query") or row.get("sentence1") or row.get("text_a") or row.get("anchor") or ""
+    ).strip()
+    text_b = str(
+        row.get("document")
+        or row.get("passage")
+        or row.get("sentence2")
+        or row.get("text_b")
+        or row.get("positive")
+        or ""
+    ).strip()
     raw_score = row.get("label") if row.get("label") is not None else row.get("score")
     if raw_score is None:
         raise ValueError("scored pair row missing 'label' or 'score'")
@@ -313,8 +330,18 @@ def score_embedding_rows(
             texts_a.append(query_prefix + a)
             texts_b.append(document_prefix + b)
             gold.append(s)
-        emb_a = np.asarray(model.encode(texts_a, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
-        emb_b = np.asarray(model.encode(texts_b, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
+        emb_a = np.asarray(
+            model.encode(
+                texts_a, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False
+            ),
+            dtype=np.float32,
+        )
+        emb_b = np.asarray(
+            model.encode(
+                texts_b, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False
+            ),
+            dtype=np.float32,
+        )
         sims = np.sum(emb_a * emb_b, axis=1).tolist()
         sim_metrics = compute_similarity_metrics(sims, gold)
         full_dim = int(emb_a.shape[1]) if emb_a.ndim == 2 else 0
@@ -326,9 +353,23 @@ def score_embedding_rows(
             sub_b = sub_b / np.maximum(np.linalg.norm(sub_b, axis=1, keepdims=True), 1e-12)
             sub_sims = np.sum(sub_a * sub_b, axis=1).tolist()
             sub_m = compute_similarity_metrics(sub_sims, gold)
-            dim_table.append({"dim": dim, "spearman": sub_m["spearman"], "pearson": sub_m["pearson"], "mean_alignment": sub_m["mean_alignment"]})
+            dim_table.append(
+                {
+                    "dim": dim,
+                    "spearman": sub_m["spearman"],
+                    "pearson": sub_m["pearson"],
+                    "mean_alignment": sub_m["mean_alignment"],
+                }
+            )
         if dim_table:
-            dim_table.append({"dim": full_dim, "spearman": sim_metrics["spearman"], "pearson": sim_metrics["pearson"], "mean_alignment": sim_metrics["mean_alignment"]})
+            dim_table.append(
+                {
+                    "dim": full_dim,
+                    "spearman": sim_metrics["spearman"],
+                    "pearson": sim_metrics["pearson"],
+                    "mean_alignment": sim_metrics["mean_alignment"],
+                }
+            )
         details = {
             "mode": "similarity",
             "n_pairs": sim_metrics["n_pairs"],
@@ -379,15 +420,26 @@ def score_embedding_rows(
 
     q_texts = [query_prefix + q for q in query_order]
     c_texts = [document_prefix + d for d in corpus_docs]
-    q_emb = np.asarray(model.encode(q_texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
-    c_emb = np.asarray(model.encode(c_texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
+    q_emb = np.asarray(
+        model.encode(
+            q_texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False
+        ),
+        dtype=np.float32,
+    )
+    c_emb = np.asarray(
+        model.encode(
+            c_texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False
+        ),
+        dtype=np.float32,
+    )
 
     full_dim = int(q_emb.shape[1]) if q_emb.ndim == 2 else 0
     pos_indices = [query_pos[q] for q in query_order]
 
     def _eval_at_dim(dim: int | None) -> dict[str, Any]:
         if dim is None or dim >= full_dim:
-            qe, ce = q_emb, c_emb
+            qe = q_emb
+            ce = c_emb
         else:
             qe = q_emb[:, :dim]
             ce = c_emb[:, :dim]
@@ -401,23 +453,27 @@ def score_embedding_rows(
     requested = sorted({int(d) for d in matryoshka_dims if 0 < int(d) < full_dim})
     for dim in requested:
         dm = _eval_at_dim(dim)
-        dim_table.append({
-            "dim": dim,
-            "mrr@10": dm["mrr@10"],
-            "ndcg@10": dm["ndcg@10"],
-            "recall@1": dm["recall@1"],
-            "recall@5": dm["recall@5"],
-            "recall@10": dm["recall@10"],
-        })
+        dim_table.append(
+            {
+                "dim": dim,
+                "mrr@10": dm["mrr@10"],
+                "ndcg@10": dm["ndcg@10"],
+                "recall@1": dm["recall@1"],
+                "recall@5": dm["recall@5"],
+                "recall@10": dm["recall@10"],
+            }
+        )
     if dim_table:
-        dim_table.append({
-            "dim": full_dim,
-            "mrr@10": full_m["mrr@10"],
-            "ndcg@10": full_m["ndcg@10"],
-            "recall@1": full_m["recall@1"],
-            "recall@5": full_m["recall@5"],
-            "recall@10": full_m["recall@10"],
-        })
+        dim_table.append(
+            {
+                "dim": full_dim,
+                "mrr@10": full_m["mrr@10"],
+                "ndcg@10": full_m["ndcg@10"],
+                "recall@1": full_m["recall@1"],
+                "recall@5": full_m["recall@5"],
+                "recall@10": full_m["recall@10"],
+            }
+        )
 
     # Top-1 retrieved document previews stored in details (never in HeldoutScore.answers,
     # because ship_gate() runs generative text sanity checks whenever answers is non-empty).
@@ -520,15 +576,12 @@ def score_cross_encoder_rows(
     multi_doc = sum(1 for _, s, e, _, _ in slices if (e - s) >= 2)
     if multi_doc >= max(1, len(slices) // 2):
         group_inputs = [
-            (q, flat_scores[s:e], labels)
-            for q, s, e, _, labels in slices
-            if (e - s) >= 2
+            (q, flat_scores[s:e], labels) for q, s, e, _, labels in slices if (e - s) >= 2
         ]
         group_docs = [docs for _, s, e, docs, _ in slices if (e - s) >= 2]
         gm = compute_rerank_group_metrics(group_inputs)
         top1_previews = [
-            group_docs[i][gm["top1_indices"][i]]
-            for i in range(min(8, len(group_docs)))
+            group_docs[i][gm["top1_indices"][i]] for i in range(min(8, len(group_docs)))
         ]
         details = {
             "mode": "rerank_grouped",

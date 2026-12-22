@@ -1,27 +1,13 @@
 """Training-free clean-room EoRA quantization recovery adapter (Apache-2.0).
 
-Implements Eigenspace Low-Rank Approximation from the published ICLR paper math
-(Liu et al., "EoRA: Training-free Compensation for Compressed LLM with Eigenspace
-Low-Rank Approximation") with zero external proprietary or AGPL dependencies:
+Streams decoder layers one at a time onto GPU so >= 8B models recover comfortably within
+24 GB VRAM: keeps dequantized reference weights on CPU in native dtype, captures layer-0
+inputs on CPU, runs one transformer layer at a time on GPU to accumulate CPU float64 input
+Gram matrices, immediately solves per-layer eigenspace SVD (with CUDA OOM -> CPU float64
+fallback), pops processed layer tensors, and empties CUDA cache between layers.
 
-1. Collects per-layer input Gram matrices :math:`G = \\frac{1}{N} \\sum X^T X` on the
-   16-bit reference model over calibration batches.
-2. Computes the Tikhonov-damped eigendecomposition
-   :math:`G + \\lambda I = Q \\Lambda Q^T` in float64.
-3. Forms the quantization residual :math:`\\Delta W = W_{\\text{ref}} - \\text{dequant}(W_q)`
-   using ``compressed_tensors`` decompression, projects :math:`E = \\Delta W Q \\Lambda^{1/2}`,
-   computes top-:math:`r` SVD :math:`U_r \\Sigma_r V_r^T`, and recovers balanced LoRA
-   factors :math:`B = U_r \\Sigma_r^{1/2}` and
-   :math:`A = \\Sigma_r^{1/2} V_r^T \\Lambda^{-1/2} Q^T` so :math:`BA \\approx \\Delta W`
-   in the input activation eigenspace.
-4. Writes a standard PEFT LoRA adapter (``adapter_config.json`` with
-   ``lora_alpha = r`` and ``adapter_model.safetensors``) plus a digest-verified
-   ``eora_receipt.json`` binding the adapter to the target quantized artifact's
-   SHA-256 digest.
-
-Pure stdlib at import time: heavy ML libraries (``numpy``, ``torch``,
-``transformers``, ``compressed_tensors``, ``safetensors``) are imported lazily
-inside worker/math functions only.
+Pure stdlib at import time: ``torch``, ``transformers``, ``compressed_tensors``, and
+``safetensors`` load lazily inside the worker only.
 """
 
 from __future__ import annotations
@@ -31,6 +17,7 @@ import gc
 import importlib.util
 import json
 import math
+import os
 import shlex
 import subprocess
 import sys
@@ -40,12 +27,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from actuator.io.atomic import atomic_write_json
+
 __all__ = [
     "DENSE_LORA_QUANT_PROJECTIONS",
     "EORA_RECEIPT_FILE",
     "EORA_SCHEMA",
     "EoRAResult",
-    "compute_eora_factors_numpy",
     "recover_eora",
     "verify_eora_binding",
 ]
@@ -53,6 +41,8 @@ __all__ = [
 EORA_SCHEMA = "actuator.eora/v1"
 EORA_RECEIPT_FILE = "eora_receipt.json"
 REFUSED_EXIT = 2
+_RECOVER_OPTS = frozenset({"max_samples", "max_seq_len", "export_anyway", "dry_run"})
+_MAX_GPU_EIGH_DIM = 16384
 
 DENSE_LORA_QUANT_PROJECTIONS: frozenset[str] = frozenset(
     {
@@ -82,8 +72,6 @@ DENSE_LORA_QUANT_PROJECTIONS: frozenset[str] = frozenset(
         "wo",
     }
 )
-"""Linear projection leaf names supported for vLLM dense quantized + LoRA serving."""
-
 _MOE_MODULE_MARKERS: tuple[str, ...] = (
     "fusedmoe",
     "sparsemoe",
@@ -120,152 +108,110 @@ class EoRAResult:
     vllm_example: str
 
 
-def compute_eora_factors_numpy(
-    delta_w: Any,
-    gram: Any,
-    *,
-    rank: int,
-    tikhonov: float = 1e-4,
+def _top_svd(
+    projected: Any, r_eff: int, *, fro_before: float, use_gram: bool
+) -> tuple[Any, Any, Any]:
+    import torch
+
+    if not use_gram or fro_before <= 0.0:
+        u, s, vh = torch.linalg.svd(projected, full_matrices=False)
+        return u[:, :r_eff], torch.clamp(s[:r_eff], min=0.0), vh[:r_eff, :]
+    d_out = int(projected.shape[0])
+    d_in = int(projected.shape[1])
+    p_norm = projected / fro_before
+    m = (p_norm @ p_norm.T) if d_out <= d_in else (p_norm.T @ p_norm)
+    ev, evecs = torch.linalg.eigh(0.5 * (m + m.T))
+    s_r = torch.sqrt(torch.clamp(ev[-r_eff:].flip(0), min=0.0)) * fro_before
+    vecs = evecs[:, -r_eff:].flip(1)
+    safe_s = torch.clamp(s_r, min=1e-30)
+    if d_out <= d_in:
+        vh_r = torch.where(
+            (s_r > 1e-30).unsqueeze(1),
+            (vecs.T @ projected) / safe_s.unsqueeze(1),
+            torch.zeros((r_eff, d_in), dtype=projected.dtype, device=projected.device),
+        )
+        return vecs, s_r, vh_r
+    u_r = torch.where(
+        (s_r > 1e-30).unsqueeze(0),
+        (projected @ vecs) / safe_s.unsqueeze(0),
+        torch.zeros((d_out, r_eff), dtype=projected.dtype, device=projected.device),
+    )
+    return u_r, s_r, vecs.T
+
+
+def _solve_eora_on_device(
+    delta_w: Any, gram: Any, *, rank: int, tikhonov: float, device: Any
 ) -> dict[str, Any]:
-    """Compute exact EoRA low-rank factors ``(B, A)`` in float64 using NumPy.
-
-    Parameters
-    ----------
-    delta_w:
-        Quantization error matrix ``W_ref - W_quant`` of shape ``(d_out, d_in)``.
-    gram:
-        Empirical input Gram matrix ``(1 / N) * X^T X`` of shape ``(d_in, d_in)``.
-    rank:
-        Target LoRA rank ``r > 0``. When ``r > min(d_out, d_in)``, factors are
-        zero-padded to uniform rank ``r`` for PEFT/vLLM compatibility.
-    tikhonov:
-        Positive diagonal damping ``lambda`` added to ``G`` for numerical stability.
-
-    Returns
-    -------
-    dict
-        Keys ``lora_B`` (shape ``(d_out, rank)``), ``lora_A`` (shape ``(rank, d_in)``),
-        ``effective_rank``, ``fro_before``, ``fro_after``, and ``error_reduction``.
-    """
-    import numpy as np
-
-    if not isinstance(rank, int) or isinstance(rank, bool) or rank <= 0:
-        raise ValueError(f"rank must be a positive integer, got {rank!r}")
-    if not isinstance(tikhonov, (int, float)) or isinstance(tikhonov, bool) or tikhonov <= 0:
-        raise ValueError(f"tikhonov must be a positive float, got {tikhonov!r}")
-
-    dw = np.asarray(delta_w, dtype=np.float64)
-    g = np.asarray(gram, dtype=np.float64)
-    if dw.ndim != 2:
-        raise ValueError(f"delta_w must be 2-D, got shape {dw.shape}")
-    d_out, d_in = dw.shape
-    if g.shape != (d_in, d_in):
-        raise ValueError(f"gram must have shape ({d_in}, {d_in}), got {g.shape}")
+    import torch
 
     lam = float(tikhonov)
-    g_sym = 0.5 * (g + g.T)
-    g_reg = g_sym + lam * np.eye(d_in, dtype=np.float64)
-    eigvals, eigvecs = np.linalg.eigh(g_reg)
-    eigvals = np.maximum(eigvals, max(lam, 1e-12))
-    sqrt_lam = np.sqrt(eigvals)
-    inv_sqrt_lam = 1.0 / sqrt_lam
-
-    # Project residual into whitened activation eigenspace: E = DeltaW * Q * Lambda^(1/2).
-    projected = (dw @ eigvecs) * sqrt_lam[None, :]
-    fro_before = float(np.linalg.norm(projected, ord="fro"))
-
-    u, s, vt = np.linalg.svd(projected, full_matrices=False)
-    r_eff = min(rank, int(s.shape[0]))
-    u_r = u[:, :r_eff]
-    s_r = np.maximum(s[:r_eff], 0.0)
-    vt_r = vt[:r_eff, :]
-
-    sqrt_s = np.sqrt(s_r)
-    b_eff = u_r * sqrt_s[None, :]
-    # A = Sigma_r^(1/2) * V_r^T * Lambda^(-1/2) * Q^T
-    a_eff = ((sqrt_s[:, None] * vt_r) * inv_sqrt_lam[None, :]) @ eigvecs.T
-
+    solve_dtype = (
+        torch.float32 if (getattr(device, "type", "") == "cuda" and lam >= 1e-6) else torch.float64
+    )
+    dw = delta_w.to(device=device, dtype=solve_dtype)
+    g = gram.to(device=device, dtype=solve_dtype)
+    d_out = int(dw.shape[0])
+    d_in = int(dw.shape[1])
+    eigvals, eigvecs = torch.linalg.eigh(
+        0.5 * (g + g.T) + lam * torch.eye(d_in, dtype=solve_dtype, device=device)
+    )
+    eigvals = torch.clamp(eigvals, min=max(lam, 1e-12))
+    projected = (dw @ eigvecs) * torch.sqrt(eigvals).unsqueeze(0)
+    fro_before = float(torch.linalg.norm(projected, ord="fro").item())
+    r_eff = min(rank, d_out, d_in)
+    u_r, s_r, vh_r = _top_svd(
+        projected,
+        r_eff,
+        fro_before=fro_before,
+        use_gram=getattr(device, "type", "") == "cuda" and max(d_out, d_in) > 2048,
+    )
+    sqrt_s = torch.sqrt(s_r)
+    b_eff = u_r * sqrt_s.unsqueeze(0)
+    a_eff = ((sqrt_s.unsqueeze(1) * vh_r) * torch.rsqrt(eigvals).unsqueeze(0)) @ eigvecs.T
     if r_eff < rank:
-        b_full = np.zeros((d_out, rank), dtype=np.float64)
-        a_full = np.zeros((rank, d_in), dtype=np.float64)
-        b_full[:, :r_eff] = b_eff
-        a_full[:r_eff, :] = a_eff
+        b_full = torch.cat(
+            [b_eff, torch.zeros((d_out, rank - r_eff), dtype=solve_dtype, device=device)], dim=1
+        )
+        a_full = torch.cat(
+            [a_eff, torch.zeros((rank - r_eff, d_in), dtype=solve_dtype, device=device)], dim=0
+        )
     else:
         b_full = b_eff
         a_full = a_eff
-
-    captured_sq = float(np.sum(s_r * s_r))
-    fro_after = math.sqrt(max(0.0, fro_before * fro_before - captured_sq))
-    reduction = (1.0 - (fro_after / fro_before)) if fro_before > 0.0 else 0.0
+    fro_after = math.sqrt(max(0.0, fro_before * fro_before - float(torch.sum(s_r * s_r).item())))
     return {
-        "lora_B": b_full,
-        "lora_A": a_full,
+        "lora_B": b_full.cpu(),
+        "lora_A": a_full.cpu(),
         "effective_rank": r_eff,
         "fro_before": fro_before,
         "fro_after": fro_after,
-        "error_reduction": reduction,
+        "error_reduction": (1.0 - fro_after / fro_before) if fro_before > 0.0 else 0.0,
     }
 
 
 def _compute_eora_factors_torch(
-    delta_w: Any,
-    gram: Any,
-    *,
-    rank: int,
-    tikhonov: float = 1e-4,
+    delta_w: Any, gram: Any, *, rank: int, tikhonov: float = 1e-4, device: Any = None
 ) -> dict[str, Any]:
-    """Compute exact EoRA low-rank factors ``(B, A)`` in float64 using PyTorch."""
+    """Compute exact EoRA low-rank factors ``(B, A)`` in float64 with CUDA OOM -> CPU fallback."""
     import torch
 
-    dw = delta_w.to(dtype=torch.float64)
-    g = gram.to(dtype=torch.float64)
-    d_out, d_in = int(dw.shape[0]), int(dw.shape[1])
-    lam = float(tikhonov)
-
-    g_sym = 0.5 * (g + g.T)
-    eye = torch.eye(d_in, dtype=torch.float64, device=g_sym.device)
-    eigvals, eigvecs = torch.linalg.eigh(g_sym + lam * eye)
-    eigvals = torch.clamp(eigvals, min=max(lam, 1e-12))
-    sqrt_lam = torch.sqrt(eigvals)
-    inv_sqrt_lam = torch.rsqrt(eigvals)
-
-    projected = (dw @ eigvecs) * sqrt_lam.unsqueeze(0)
-    fro_before = float(torch.linalg.norm(projected, ord="fro").item())
-
-    u, s, vh = torch.linalg.svd(projected, full_matrices=False)
-    r_eff = min(rank, int(s.shape[0]))
-    u_r = u[:, :r_eff]
-    s_r = torch.clamp(s[:r_eff], min=0.0)
-    vh_r = vh[:r_eff, :]
-
-    sqrt_s = torch.sqrt(s_r)
-    b_eff = u_r * sqrt_s.unsqueeze(0)
-    a_eff = ((sqrt_s.unsqueeze(1) * vh_r) * inv_sqrt_lam.unsqueeze(0)) @ eigvecs.T
-
-    if r_eff < rank:
-        b_full = torch.zeros((d_out, rank), dtype=torch.float64, device=dw.device)
-        a_full = torch.zeros((rank, d_in), dtype=torch.float64, device=dw.device)
-        b_full[:, :r_eff] = b_eff
-        a_full[:r_eff, :] = a_eff
-    else:
-        b_full = b_eff
-        a_full = a_eff
-
-    captured_sq = float(torch.sum(s_r * s_r).item())
-    fro_after = math.sqrt(max(0.0, fro_before * fro_before - captured_sq))
-    reduction = (1.0 - (fro_after / fro_before)) if fro_before > 0.0 else 0.0
-    return {
-        "lora_B": b_full,
-        "lora_A": a_full,
-        "effective_rank": r_eff,
-        "fro_before": fro_before,
-        "fro_after": fro_after,
-        "error_reduction": reduction,
-    }
+    d_in = int(delta_w.shape[1])
+    use_cuda = (
+        device is not None and getattr(device, "type", "") == "cuda" and d_in <= _MAX_GPU_EIGH_DIM
+    )
+    if use_cuda:
+        try:
+            res = _solve_eora_on_device(delta_w, gram, rank=rank, tikhonov=tikhonov, device=device)
+            torch.cuda.empty_cache()
+            return res
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+    return _solve_eora_on_device(
+        delta_w, gram, rank=rank, tikhonov=tikhonov, device=torch.device("cpu")
+    )
 
 
 def _digest_artifact_dir(path: Path) -> str | None:
-    """Compute a deterministic SHA-256 content digest over a local model directory."""
     if not path.exists():
         return None
     if path.is_file():
@@ -277,10 +223,7 @@ def _digest_artifact_dir(path: Path) -> str | None:
     return inspect_artifact(path).digest
 
 
-def verify_eora_binding(
-    adapter_dir: str | Path,
-    quantized_dir: str | Path,
-) -> tuple[bool, str]:
+def verify_eora_binding(adapter_dir: str | Path, quantized_dir: str | Path) -> tuple[bool, str]:
     """Verify an EoRA adapter receipt still matches ``quantized_dir``'s SHA-256 digest."""
     adp = Path(adapter_dir).expanduser()
     q_dir = Path(quantized_dir).expanduser()
@@ -300,169 +243,99 @@ def verify_eora_binding(
     if current != recorded:
         return (
             False,
-            f"EoRA adapter in {adp} is bound to quantized digest {recorded}, "
-            f"but {q_dir} now has digest {current} (requantized or modified).",
+            (
+                f"EoRA adapter in {adp} is bound to quantized digest {recorded}, but {q_dir} "
+                f"now has digest {current}."
+            ),
         )
     return True, "ok"
 
 
-def _resolve_worker_python() -> tuple[Path | None, str]:
-    """Locate the Python interpreter that can run compressed-tensors EoRA recovery.
+def _worker_subprocess_env() -> dict[str, str]:
+    pkg_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ)
+    existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and p != pkg_root]
+    env["PYTHONPATH"] = os.pathsep.join([pkg_root, *existing])
+    return env
 
-    Prefers Actuator's isolated ``vllm-export`` (``llm-compressor``) venv; falls back to
-    the current Python when ``compressed_tensors``, ``torch``, ``transformers``, and
-    ``safetensors`` are installed directly.
-    """
+
+def _resolve_worker_python() -> tuple[Path | None, str]:
     from actuator.adapters.llmcompressor import python as vllm_export_python
 
     isolated = vllm_export_python()
     if isolated.is_file():
         return isolated, "vllm-export"
-
-    needed = ("compressed_tensors", "torch", "transformers", "safetensors")
-    if all(importlib.util.find_spec(mod) is not None for mod in needed):
+    if all(
+        importlib.util.find_spec(m) is not None
+        for m in ("compressed_tensors", "torch", "transformers", "safetensors")
+    ):
         return Path(sys.executable), "current"
-
     return None, "missing"
 
 
 def _build_vllm_example(quantized: str | Path, adapter_dir: str | Path) -> str:
-    q = shlex.quote(str(quantized))
-    a = shlex.quote(str(adapter_dir))
-    return f"vllm serve {q} --enable-lora --lora-modules eora={a}"
-
-
-def _read_calibration_texts_worker(
-    cal_path: Path,
-    *,
-    max_samples: int,
-) -> list[str]:
-    """Load up to ``max_samples`` plain-text calibration strings inside the worker."""
-    rows: list[Any] = []
-    suffix = cal_path.suffix.lower()
-    raw_text = cal_path.read_text(encoding="utf-8")
-    if suffix == ".jsonl":
-        from actuator.data.jsonl import iter_jsonl_lines
-
-        for line in iter_jsonl_lines(raw_text):
-            rows.append(json.loads(line.strip()))
-    elif suffix == ".json":
-        parsed = json.loads(raw_text)
-        rows = parsed if isinstance(parsed, list) else [parsed]
-    else:
-        rows = [line for line in raw_text.splitlines() if line.strip()]
-
-    texts: list[str] = []
-    for row in rows:
-        if len(texts) >= max_samples:
-            break
-        if isinstance(row, str):
-            val = row.strip()
-            if val:
-                texts.append(val)
-        elif isinstance(row, Mapping):
-            if isinstance(row.get("messages"), list):
-                parts = []
-                for msg in row["messages"]:
-                    if isinstance(msg, Mapping):
-                        role = str(msg.get("role") or "user").strip()
-                        content = msg.get("content")
-                        if isinstance(content, str) and content.strip():
-                            parts.append(f"{role}: {content.strip()}")
-                joined = "\n".join(parts).strip()
-                if joined:
-                    texts.append(joined)
-            elif isinstance(row.get("text"), str) and row["text"].strip():
-                texts.append(row["text"].strip())
-            else:
-                pieces = [
-                    str(row[k]).strip()
-                    for k in (
-                        "system",
-                        "instruction",
-                        "prompt",
-                        "input",
-                        "question",
-                        "completion",
-                        "output",
-                        "response",
-                        "answer",
-                    )
-                    if isinstance(row.get(k), str) and str(row[k]).strip()
-                ]
-                if pieces:
-                    texts.append("\n".join(pieces))
-    return texts
+    return (
+        f"vllm serve {shlex.quote(str(quantized))} --enable-lora --lora-modules eora="
+        f"{shlex.quote(str(adapter_dir))}"
+    )
 
 
 def _is_moe_module(name: str, module: Any) -> bool:
-    low_name = f".{name.lower()}."
-    if any(marker in low_name for marker in _MOE_PATH_MARKERS):
-        return True
-    cls_low = type(module).__name__.lower()
-    return any(marker in cls_low for marker in _MOE_MODULE_MARKERS)
+    return any(m in f".{name.lower()}." for m in _MOE_PATH_MARKERS) or any(
+        m in type(module).__name__.lower() for m in _MOE_MODULE_MARKERS
+    )
 
 
 def _is_dense_target_linear(name: str, module: Any, linear_cls: type[Any]) -> bool:
-    if not isinstance(module, linear_cls):
-        return False
     leaf = name.rsplit(".", 1)[-1]
-    if leaf in ("lm_head", "embed_tokens", "wte", "score", "classifier"):
-        return False
-    return leaf in DENSE_LORA_QUANT_PROJECTIONS
+    return (
+        isinstance(module, linear_cls)
+        and leaf not in ("lm_head", "embed_tokens", "wte", "score", "classifier")
+        and leaf in DENSE_LORA_QUANT_PROJECTIONS
+    )
 
 
 def _decompress_quantized_model(model: Any) -> Any:
-    """Decompress a ``compressed-tensors`` model in-place to dense float weights.
-
-    Uses ``compressed_tensors.compressors.ModelCompressor`` (verified against
-    ``compressed-tensors 0.20.1``), with ``from_compression_config`` and
-    Transformers auto-decompression fallbacks.
-    """
     import torch
 
-    def _has_decompressed_dense_weights() -> bool:
-        for mod_name, mod in model.named_modules():
-            if not mod_name:
-                continue
-            leaf = mod_name.rsplit(".", 1)[-1]
-            if leaf not in DENSE_LORA_QUANT_PROJECTIONS:
-                continue
-            weight = getattr(mod, "weight", None)
-            if isinstance(weight, torch.Tensor) and weight.ndim == 2 and weight.is_floating_point():
-                return True
-        return False
-
-    def _has_compressed_modules() -> bool:
-        for _, mod in model.named_modules():
-            status = getattr(mod, "quantization_status", None)
-            status_val = getattr(status, "value", status)
-            if isinstance(status_val, str) and status_val.lower() == "compressed":
-                return True
-            if hasattr(mod, "weight_packed"):
-                return True
-        return False
-
-    # If Transformers already auto-decompressed every module during from_pretrained, skip work.
-    if not _has_compressed_modules() and _has_decompressed_dense_weights():
+    has_dense = any(
+        n
+        and n.rsplit(".", 1)[-1] in DENSE_LORA_QUANT_PROJECTIONS
+        and isinstance(w := getattr(m, "weight", None), torch.Tensor)
+        and w.ndim == 2
+        and w.is_floating_point()
+        for n, m in model.named_modules()
+    )
+    has_comp = any(
+        hasattr(m, "weight_packed")
+        or (
+            isinstance(
+                st := getattr(
+                    getattr(m, "quantization_status", None),
+                    "value",
+                    getattr(m, "quantization_status", None),
+                ),
+                str,
+            )
+            and st.lower() == "compressed"
+        )
+        for _, m in model.named_modules()
+    )
+    if not has_comp and has_dense:
         return model
-
     try:
         from compressed_tensors.compressors import ModelCompressor
-    except Exception as exc:
-        if _has_decompressed_dense_weights():
+    except ImportError as exc:
+        if has_dense:
             return model
         raise RuntimeError(
-            "compressed_tensors.compressors.ModelCompressor is unavailable and model weights "
-            f"were not auto-decompressed by transformers: {exc}"
+            f"compressed_tensors.compressors.ModelCompressor unavailable: {exc}"
         ) from exc
-
     compressor: Any = None
     try:
         compressor = ModelCompressor.from_pretrained_model(model)
-    except Exception:
+    except (RuntimeError, ValueError, TypeError, AttributeError):
         compressor = None
-
     if compressor is None or (
         getattr(compressor, "quantization_config", None) is None
         and getattr(compressor, "transform_config", None) is None
@@ -472,25 +345,63 @@ def _decompress_quantized_model(model: Any) -> Any:
             try:
                 from transformers import CompressedTensorsConfig
 
-                ct_cfg = qcfg
-                if not isinstance(ct_cfg, CompressedTensorsConfig) and hasattr(qcfg, "to_dict"):
-                    ct_cfg = CompressedTensorsConfig(**qcfg.to_dict())
-                if isinstance(ct_cfg, CompressedTensorsConfig):
-                    compressor = ModelCompressor.from_compression_config(ct_cfg)
-            except Exception:
-                pass
-
+                ct = (
+                    qcfg
+                    if isinstance(qcfg, CompressedTensorsConfig)
+                    else (
+                        CompressedTensorsConfig(**qcfg.to_dict())
+                        if hasattr(qcfg, "to_dict")
+                        else None
+                    )
+                )
+                compressor = (
+                    ModelCompressor.from_compression_config(ct)
+                    if isinstance(ct, CompressedTensorsConfig)
+                    else None
+                )
+            except (ImportError, TypeError, ValueError, RuntimeError):
+                compressor = None
     if compressor is not None:
         compressor.decompress_model(model)
         return model
-
-    if _has_decompressed_dense_weights():
+    if has_dense:
         return model
-
     raise RuntimeError(
-        "Could not construct compressed_tensors.compressors.ModelCompressor to decompress "
-        "quantized model weights."
+        "Could not construct compressed_tensors.compressors.ModelCompressor to decompress weights."
     )
+
+
+def _validate_recover_args(
+    method: str, rank: int, tikhonov: float, max_samples: int, max_seq_len: int
+) -> str:
+    from actuator.errors import ActuatorRefusal
+
+    norm = str(method or "eora").strip().lower()
+    if norm != "eora":
+        raise ActuatorRefusal(
+            (
+                f"Unsupported recovery method {method!r}; supported method is 'eora'. Nothing "
+                "was written."
+            ),
+            code="compat_conflict",
+            facts={"method": method},
+        )
+    for flag, val in (
+        ("--rank", rank),
+        ("--max-samples", max_samples),
+        ("--max-seq-len", max_seq_len),
+    ):
+        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+            raise ActuatorRefusal(
+                f"{flag} must be a positive integer, got {val!r}. Nothing was written.",
+                code="compat_conflict",
+            )
+    if not isinstance(tikhonov, (int, float)) or isinstance(tikhonov, bool) or tikhonov <= 0:
+        raise ActuatorRefusal(
+            f"--tikhonov must be a positive float, got {tikhonov!r}. Nothing was written.",
+            code="compat_conflict",
+        )
+    return norm
 
 
 def recover_eora(
@@ -502,72 +413,38 @@ def recover_eora(
     rank: int = 64,
     tikhonov: float = 1e-4,
     calibration_data: str | Path | None = None,
-    max_samples: int = 64,
-    max_seq_len: int = 1024,
-    export_anyway: bool = False,
-    dry_run: bool = False,
+    **options: Any,
 ) -> dict[str, Any]:
-    """Build a training-free EoRA recovery LoRA adapter for a dense ``compressed-tensors`` model.
-
-    Validates artifact compatibility before loading weights, supports read-only
-    ``dry_run=True``, and runs the heavy decompression/SVD computation inside the
-    isolated ``vllm-export`` environment (or current Python when ``compressed_tensors``
-    is installed locally).
-    """
+    """Build a training-free EoRA recovery LoRA adapter for a dense ``compressed-tensors`` model."""
+    bad = sorted(set(options) - _RECOVER_OPTS)
+    if bad:
+        raise TypeError(f"recover_eora() got unexpected keyword argument(s): {', '.join(bad)}")
     from actuator.actuators import quantize
     from actuator.audit.evidence import write_with_digest
     from actuator.errors import ActuatorRefusal, installer_command
     from actuator.recipes import compat
 
-    norm_method = str(method or "eora").strip().lower()
-    if norm_method != "eora":
-        raise ActuatorRefusal(
-            f"Unsupported recovery method {method!r}; supported method is 'eora'. Nothing was written.",
-            code="compat_conflict",
-            facts={"method": method},
-        )
-    if not isinstance(rank, int) or isinstance(rank, bool) or rank <= 0:
-        raise ActuatorRefusal(
-            f"--rank must be a positive integer, got {rank!r}. Nothing was written.",
-            code="compat_conflict",
-            facts={"rank": rank},
-        )
-    if not isinstance(tikhonov, (int, float)) or isinstance(tikhonov, bool) or tikhonov <= 0:
-        raise ActuatorRefusal(
-            f"--tikhonov must be a positive float, got {tikhonov!r}. Nothing was written.",
-            code="compat_conflict",
-            facts={"tikhonov": tikhonov},
-        )
-    if not isinstance(max_samples, int) or isinstance(max_samples, bool) or max_samples <= 0:
-        raise ActuatorRefusal(
-            f"--max-samples must be a positive integer, got {max_samples!r}. Nothing was written.",
-            code="compat_conflict",
-            facts={"max_samples": max_samples},
-        )
-    if not isinstance(max_seq_len, int) or isinstance(max_seq_len, bool) or max_seq_len <= 0:
-        raise ActuatorRefusal(
-            f"--max-seq-len must be a positive integer, got {max_seq_len!r}. Nothing was written.",
-            code="compat_conflict",
-            facts={"max_seq_len": max_seq_len},
-        )
+    max_samples = int(options.get("max_samples", 64))
+    max_seq_len = int(options.get("max_seq_len", 1024))
+    export_anyway = bool(options.get("export_anyway", False))
+    dry_run = bool(options.get("dry_run", False))
+    norm_method = _validate_recover_args(method, rank, tikhonov, max_samples, max_seq_len)
 
     q_str = str(quantized)
     ref_str = str(against)
     out_path = Path(out).expanduser()
     cal_str = str(calibration_data) if calibration_data is not None else None
-
     q_traits = compat.inspect_model_traits(q_str, allow_hub=not dry_run)
     ref_traits = compat.inspect_model_traits(ref_str, allow_hub=not dry_run)
-    has_ref_16bit = ref_traits.artifact_kind == "hf-16bit"
-
-    if not has_ref_16bit:
+    if ref_traits.artifact_kind != "hf-16bit":
         raise ActuatorRefusal(
-            f"--against {ref_str!r} must be a 16-bit Hugging Face model directory, "
-            f"not {ref_traits.artifact_kind!r}. Nothing was written.",
+            (
+                f"--against {ref_str!r} must be a 16-bit Hugging Face model directory, not "
+                f"{ref_traits.artifact_kind!r}. Nothing was written."
+            ),
             code="compat_conflict",
             facts={"against": ref_str, "artifact_kind": ref_traits.artifact_kind},
         )
-
     report = compat.validate_block(
         "recover-eora",
         q_traits,
@@ -578,89 +455,73 @@ def recover_eora(
             "against": ref_str,
             "calibration_data": cal_str,
         },
-        has_reference_16bit=has_ref_16bit,
+        has_reference_16bit=True,
         calibration_data=cal_str,
         export_anyway=export_anyway,
     )
     report.raise_if_incompatible()
 
-    worker_py, worker_source = _resolve_worker_python()
-    vllm_cmd = _build_vllm_example(q_str, out_path)
-    plan: dict[str, Any] = {
-        "schema": EORA_SCHEMA,
-        "dry_run": bool(dry_run),
-        "method": norm_method,
-        "quantized": q_str,
-        "against": ref_str,
-        "out": str(out_path),
-        "rank": rank,
-        "tikhonov": float(tikhonov),
-        "max_samples": max_samples,
-        "max_seq_len": max_seq_len,
-        "calibration_data": cal_str,
-        "worker_available": worker_py is not None,
-        "worker_source": worker_source,
-        "compatibility": report.as_dict(),
-        "vllm_example": vllm_cmd,
-    }
+    worker_py, worker_src = _resolve_worker_python()
     if dry_run:
-        return plan
-
+        return {
+            "schema": EORA_SCHEMA,
+            "dry_run": dry_run,
+            "method": norm_method,
+            "quantized": q_str,
+            "against": ref_str,
+            "out": str(out_path),
+            "rank": rank,
+            "tikhonov": float(tikhonov),
+            "max_samples": max_samples,
+            "max_seq_len": max_seq_len,
+            "calibration_data": cal_str,
+            "worker_available": worker_py is not None,
+            "worker_source": worker_src,
+            "compatibility": report.as_dict(),
+            "vllm_example": _build_vllm_example(q_str, out_path),
+        }
     if out_path.exists() and (not out_path.is_dir() or any(out_path.iterdir())):
         raise ActuatorRefusal(
-            f"--out {out_path} already exists and is not an empty directory; pass a new --out. "
-            "Nothing was written.",
+            f"--out {out_path} already exists and is not an empty directory. Nothing was written.",
             code="refused",
             facts={"out": str(out_path)},
         )
-
-    if cal_str is None:
+    if cal_str is None or not (cal_path := Path(cal_str).expanduser()).is_file():
         raise ActuatorRefusal(
-            "EoRA recovery requires calibration data (--calibration-data FILE) to estimate "
-            "input activation eigenspaces. Nothing was written.",
+            "EoRA recovery requires an existing --calibration-data FILE. Nothing was written.",
             code="calibration_data_missing",
             facts={"block": "recover-eora"},
             remedies=({"choose": "data"},),
         )
-    cal_path = Path(cal_str).expanduser()
-    if not cal_path.is_file():
-        raise ActuatorRefusal(
-            f"--calibration-data file not found: {cal_path}. Nothing was written.",
-            code="calibration_data_missing",
-            facts={"calibration_data": str(cal_path)},
-        )
-
     if worker_py is None:
         from actuator.adapters.llmcompressor import python as vllm_export_python
 
-        expected_py = vllm_export_python()
         raise ActuatorRefusal(
-            "EoRA recovery requires compressed-tensors, torch, transformers, and safetensors "
-            f"(looked for isolated vLLM Quantization env at {expected_py}). Install vLLM "
-            f"Quantization from the app, or install with {installer_command('--with-llmcompressor')}. "
-            "Nothing was written.",
+            (
+                "EoRA recovery requires compressed-tensors, torch, transformers, and "
+                f"safetensors ({vllm_export_python()}). Install with "
+                f"{installer_command('--with-llmcompressor')}. Nothing was written."
+            ),
             code="export_tools_missing",
-            facts={"tool": "llm-compressor", "path": str(expected_py)},
+            facts={"tool": "llm-compressor"},
             remedies=(
                 {"addon": "vllm-export"},
                 {"command": installer_command("--with-llmcompressor")},
             ),
         )
 
-    q_resolved = quantize.resolve_model_source(q_str, export_anyway=export_anyway)
-    ref_resolved = quantize.resolve_model_source(ref_str, export_anyway=export_anyway)
-    q_digest = _digest_artifact_dir(q_resolved)
-    ref_digest = _digest_artifact_dir(ref_resolved)
-
+    q_res = quantize.resolve_model_source(q_str, export_anyway=export_anyway)
+    ref_res = quantize.resolve_model_source(ref_str, export_anyway=export_anyway)
     out_path.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(worker_py),
-        str(Path(__file__).resolve()),
+        "-m",
+        "actuator.compress.eora",
         "--worker",
         "--quantized",
-        str(q_resolved),
+        str(q_res),
         "--against",
-        str(ref_resolved),
+        str(ref_res),
         "--calibration-data",
         str(cal_path.resolve()),
         "--out",
@@ -675,56 +536,47 @@ def recover_eora(
         str(max_seq_len),
     ]
     print(
-        f"  recovering EoRA adapter (rank={rank}, tikhonov={tikhonov}) via {worker_source} env",
+        f"  recovering EoRA adapter (rank={rank}, tikhonov={tikhonov}) via {worker_src} env",
         file=sys.stderr,
         flush=True,
     )
-    proc = subprocess.run(cmd, check=False)
-    if proc.returncode == REFUSED_EXIT:
+    proc = subprocess.run(cmd, env=_worker_subprocess_env(), check=False)
+    if proc.returncode:
         raise ActuatorRefusal(
-            "EoRA recovery refused the model (see diagnostic output above). Nothing was written.",
-            code="compat_conflict",
-            facts={"quantized": str(q_resolved), "against": str(ref_resolved)},
+            "EoRA recovery refused the model (see diagnostic output above). Nothing was written."
+            if proc.returncode == REFUSED_EXIT
+            else f"EoRA recovery worker exited {proc.returncode}.",
+            code="compat_conflict" if proc.returncode == REFUSED_EXIT else "runtime_failed",
+            facts={"quantized": str(q_res), "against": str(ref_res)}
+            if proc.returncode == REFUSED_EXIT
+            else {"returncode": proc.returncode, "worker": str(worker_py)},
         )
-    if proc.returncode != 0:
-        raise ActuatorRefusal(
-            f"EoRA recovery worker exited {proc.returncode} (see output above).",
-            code="runtime_failed",
-            facts={"returncode": proc.returncode, "worker": str(worker_py)},
-        )
-
-    adapter_cfg = out_path / "adapter_config.json"
-    adapter_weights = out_path / "adapter_model.safetensors"
-    worker_meta_path = out_path / ".eora_worker_meta.json"
-    if not adapter_cfg.is_file() or not adapter_weights.is_file():
-        raise ActuatorRefusal(
-            f"EoRA worker finished without writing PEFT adapter files in {out_path}.",
-            code="runtime_failed",
-            facts={"out": str(out_path)},
-        )
-
+    for path in (out_path / "adapter_config.json", out_path / "adapter_model.safetensors"):
+        if not path.is_file():
+            raise ActuatorRefusal(
+                f"EoRA worker finished without writing PEFT adapter files in {out_path}.",
+                code="runtime_failed",
+            )
     worker_meta: dict[str, Any] = {}
-    if worker_meta_path.is_file():
+    mp = out_path / ".eora_worker_meta.json"
+    if mp.is_file():
         try:
-            loaded = json.loads(worker_meta_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                worker_meta = loaded
+            loaded = json.loads(mp.read_text(encoding="utf-8"))
+            worker_meta = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
-            worker_meta = {}
-        worker_meta_path.unlink(missing_ok=True)
-
-    adapter_digest = _digest_artifact_dir(out_path)
+            pass
+        mp.unlink(missing_ok=True)
     receipt: dict[str, Any] = {
         "schema": EORA_SCHEMA,
         "dry_run": False,
         "method": norm_method,
         "created_at": datetime.now(UTC).isoformat(),
-        "quantized_path": str(q_resolved),
-        "quantized_digest": q_digest,
-        "base_16bit_path": str(ref_resolved),
-        "base_16bit_digest": ref_digest,
+        "quantized_path": str(q_res),
+        "quantized_digest": _digest_artifact_dir(q_res),
+        "base_16bit_path": str(ref_res),
+        "base_16bit_digest": _digest_artifact_dir(ref_res),
         "adapter_path": str(out_path.resolve()),
-        "adapter_digest": adapter_digest,
+        "adapter_digest": _digest_artifact_dir(out_path),
         "rank": rank,
         "lora_alpha": rank,
         "tikhonov": float(tikhonov),
@@ -737,7 +589,7 @@ def recover_eora(
         "mean_fro_before": worker_meta.get("mean_fro_before"),
         "mean_fro_after": worker_meta.get("mean_fro_after"),
         "mean_error_reduction": worker_meta.get("mean_error_reduction"),
-        "vllm_example": _build_vllm_example(q_resolved, out_path.resolve()),
+        "vllm_example": _build_vllm_example(q_res, out_path.resolve()),
         "receipt_path": str((out_path / EORA_RECEIPT_FILE).resolve()),
     }
     write_with_digest(
@@ -747,227 +599,438 @@ def recover_eora(
     return receipt
 
 
+def _move_tree(obj: Any, device: Any) -> Any:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, (tuple, list)):
+        return type(obj)(_move_tree(x, device) for x in obj)
+    return {k: _move_tree(v, device) for k, v in obj.items()} if isinstance(obj, dict) else obj
+
+
+def _find_decoder_layers(model: Any) -> tuple[str, Any] | None:
+    import torch.nn as nn
+
+    for path in (
+        "model.layers",
+        "language_model.model.layers",
+        "transformer.h",
+        "model.decoder.layers",
+        "gpt_neox.layers",
+        "layers",
+    ):
+        cur = model
+        for part in path.split("."):
+            cur = getattr(cur, part, None)
+            if cur is None:
+                break
+        if isinstance(cur, nn.ModuleList) and len(cur) > 0:
+            return path, cur
+    return None
+
+
+def _accumulate_gram(grams: dict[str, Any], counts: dict[str, int], name: str, x: Any) -> None:
+    import torch
+
+    if x.ndim < 2:
+        return
+    x2d = x.detach().reshape(-1, x.shape[-1])
+    try:
+        if name in grams:
+            tgt = grams[name]
+            x_t = x2d.to(device=tgt.device, dtype=tgt.dtype)
+            tgt.addmm_(x_t.T, x_t)
+        else:
+            x_t = x2d.to(dtype=torch.float32 if x2d.device.type == "cuda" else torch.float64)
+            grams[name] = x_t.T @ x_t
+        del x_t
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        x_cpu = x2d.to(device="cpu", dtype=torch.float64)
+        tgt = grams[name].to(device="cpu", dtype=torch.float64) if name in grams else None
+        grams[name] = tgt.addmm_(x_cpu.T, x_cpu) if tgt is not None else (x_cpu.T @ x_cpu)
+        del x_cpu
+    counts[name] = counts.get(name, 0) + int(x2d.shape[0])
+
+
+def _solve_layer_modules(
+    layer_mods: Mapping[str, Any],
+    dequant_weights: dict[str, Any],
+    grams: dict[str, Any],
+    counts: dict[str, int],
+    *,
+    rank: int,
+    tikhonov: float,
+    device: Any,
+    stats: dict[str, Any],
+) -> None:
+    import torch
+
+    for mod_name, mod in layer_mods.items():
+        n_tok = counts.pop(mod_name, 0)
+        gram_sum = grams.pop(mod_name, None)
+        w_q = dequant_weights.pop(mod_name, None)
+        if n_tok <= 0 or gram_sum is None or w_q is None:
+            continue
+        delta_w = mod.weight.detach().to(device="cpu", dtype=torch.float32) - w_q.to(
+            dtype=torch.float32
+        )
+        del w_q
+        if float(torch.linalg.norm(delta_w).item()) == 0.0:
+            del delta_w, gram_sum
+            continue
+        gram_sum.div_(float(n_tok))
+        solved = _compute_eora_factors_torch(
+            delta_w, gram_sum, rank=rank, tikhonov=tikhonov, device=device
+        )
+        save_dtype = torch.float16 if mod.weight.dtype == torch.float16 else torch.bfloat16
+        stats["tensors"][f"base_model.model.{mod_name}.lora_A.weight"] = (
+            solved["lora_A"].to(dtype=save_dtype).contiguous().cpu()
+        )
+        stats["tensors"][f"base_model.model.{mod_name}.lora_B.weight"] = (
+            solved["lora_B"].to(dtype=save_dtype).contiguous().cpu()
+        )
+        stats["leaves"].add(mod_name.rsplit(".", 1)[-1])
+        stats["fro_before"].append(float(solved["fro_before"]))
+        stats["fro_after"].append(float(solved["fro_after"]))
+        stats["reductions"].append(float(solved["error_reduction"]))
+        del delta_w, gram_sum, solved
+
+
+def _stream_decoder_layers_eora(
+    ref_model: Any,
+    layers_prefix: str,
+    layers: Any,
+    encoded_batches: list[dict[str, Any]],
+    dequant_weights: dict[str, Any],
+    *,
+    device: Any,
+    rank: int,
+    tikhonov: float,
+    stats: dict[str, Any],
+) -> bool:
+    import torch
+    import torch.nn as nn
+
+    captured: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+
+    class _Caught(Exception):
+        pass
+
+    class _Catcher(nn.Module):
+        def __init__(self, wrapped: nn.Module) -> None:
+            super().__init__()
+            self.wrapped = wrapped
+
+        def forward(self, hidden: Any, *args: Any, **kwargs: Any) -> Any:
+            captured.append(
+                (hidden.detach().cpu(), _move_tree(args, "cpu"), _move_tree(kwargs, "cpu"))
+            )
+            raise _Caught()
+
+        def __getattr__(self, name: str) -> Any:
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(self.wrapped, name)
+
+    orig_first = layers[0]
+    layers[0] = _Catcher(orig_first)
+    caught_n = 0
+    try:
+        with torch.no_grad():
+            for batch in encoded_batches:
+                try:
+                    ref_model(**batch, use_cache=False)
+                except _Caught:
+                    caught_n += 1
+    finally:
+        layers[0] = orig_first
+
+    if caught_n != len(encoded_batches) or len(captured) != len(encoded_batches):
+        return False
+
+    for idx, layer in enumerate(layers):
+        prefix = f"{layers_prefix}.{idx}."
+        layer_mods = {
+            f"{prefix}{sub}": m
+            for sub, m in layer.named_modules()
+            if sub
+            and isinstance(m, nn.Linear)
+            and f"{prefix}{sub}" in dequant_weights
+            and tuple(m.weight.shape) == tuple(dequant_weights[f"{prefix}{sub}"].shape)
+        }
+        grams: dict[str, Any] = {}
+        counts: dict[str, int] = {}
+        hooks: list[Any] = []
+        layer.to(device)
+        try:
+            for full_name, mod in layer_mods.items():
+                hooks.append(
+                    mod.register_forward_pre_hook(
+                        lambda _m, inp, _n=full_name: (
+                            _accumulate_gram(grams, counts, _n, inp[0])
+                            if (inp and isinstance(inp[0], torch.Tensor))
+                            else None
+                        )
+                    )
+                )
+            with torch.no_grad():
+                for s_i, (h_cpu, a_cpu, kw_cpu) in enumerate(captured):
+                    h_dev = h_cpu.to(device)
+                    a_dev = _move_tree(a_cpu, device)
+                    kw_dev = _move_tree(kw_cpu, device)
+                    out = layer(h_dev, *a_dev, **kw_dev)
+                    next_h = (out[0] if isinstance(out, tuple) else out).detach().cpu()
+                    captured[s_i] = (next_h, a_cpu, kw_cpu)
+                    del h_dev, a_dev, kw_dev, out
+        finally:
+            for h in hooks:
+                h.remove()
+            layer.to("cpu")
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        _solve_layer_modules(
+            layer_mods,
+            dequant_weights,
+            grams,
+            counts,
+            rank=rank,
+            tikhonov=tikhonov,
+            device=device,
+            stats=stats,
+        )
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return True
+
+
+def _stream_modulewise_eora(
+    ref_model: Any,
+    encoded_batches: list[dict[str, Any]],
+    dequant_weights: dict[str, Any],
+    *,
+    device: Any,
+    rank: int,
+    tikhonov: float,
+    stats: dict[str, Any],
+) -> None:
+    import torch
+    import torch.nn as nn
+
+    matched = {
+        n: m
+        for n, m in ref_model.named_modules()
+        if n in dequant_weights
+        and isinstance(m, nn.Linear)
+        and tuple(m.weight.shape) == tuple(dequant_weights[n].shape)
+    }
+    grams: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    hooks = [
+        m.register_forward_pre_hook(
+            lambda _m, inp, _n=n: (
+                _accumulate_gram(grams, counts, _n, inp[0])
+                if (inp and isinstance(inp[0], torch.Tensor))
+                else None
+            )
+        )
+        for n, m in matched.items()
+    ]
+    try:
+        with torch.no_grad():
+            for batch in encoded_batches:
+                ref_model(**batch, use_cache=False)
+    finally:
+        for h in hooks:
+            h.remove()
+    _solve_layer_modules(
+        matched,
+        dequant_weights,
+        grams,
+        counts,
+        rank=rank,
+        tikhonov=tikhonov,
+        device=device,
+        stats=stats,
+    )
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
 def _run_worker(argv: Sequence[str]) -> int:
-    """Subprocess worker executing inside the ``vllm-export`` Python environment."""
+    """Subprocess worker executing inside ``vllm-export`` with layerwise GPU streaming."""
     parser = argparse.ArgumentParser(prog="actuator.compress.eora")
     parser.add_argument("--worker", action="store_true", required=True)
-    parser.add_argument("--quantized", required=True)
-    parser.add_argument("--against", required=True)
-    parser.add_argument("--calibration-data", required=True)
-    parser.add_argument("--out", required=True)
-    parser.add_argument("--rank", type=int, default=64)
-    parser.add_argument("--tikhonov", type=float, default=1e-4)
-    parser.add_argument("--max-samples", type=int, default=64)
-    parser.add_argument("--max-seq-len", type=int, default=1024)
+    for req in ("--quantized", "--against", "--calibration-data", "--out"):
+        parser.add_argument(req, required=True)
+    for flag, typ, default in (
+        ("--rank", int, 64),
+        ("--tikhonov", float, 1e-4),
+        ("--max-samples", int, 64),
+        ("--max-seq-len", int, 1024),
+    ):
+        parser.add_argument(flag, type=typ, default=default)
     ns = parser.parse_args(argv)
 
     import torch
     import torch.nn as nn
     from safetensors.torch import save_file
     from transformers import AutoModelForCausalLM, AutoTokenizer
+    from actuator.actuators._calibration import read_corpus_texts
 
     q_path = Path(ns.quantized)
     ref_path = Path(ns.against)
-    cal_path = Path(ns.calibration_data)
     out_dir = Path(ns.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    texts = _read_calibration_texts_worker(cal_path, max_samples=ns.max_samples)
+    texts = read_corpus_texts(
+        Path(ns.calibration_data), max_rows=ns.max_samples, fallback_to_anchors=False
+    )
     if not texts:
         print(
-            f"EoRA calibration file {cal_path} produced zero non-empty text samples.",
+            f"EoRA calibration file {ns.calibration_data} produced zero non-empty text samples.",
             file=sys.stderr,
         )
         return REFUSED_EXIT
 
-    # 1. Load & decompress quantized compressed-tensors model on CPU, gating out MoE modules.
+    # 1. Load & decompress quantized model on CPU, keeping native dtype.
     q_model = AutoModelForCausalLM.from_pretrained(
-        str(q_path),
-        dtype="auto",
-        device_map="cpu",
-        low_cpu_mem_usage=True,
+        str(q_path), dtype="auto", device_map="cpu", low_cpu_mem_usage=True
     )
     for mod_name, mod in q_model.named_modules():
         if mod_name and _is_moe_module(mod_name, mod):
             print(
-                f"EoRA recovery refuses Mixture-of-Experts module {mod_name!r} "
-                f"({type(mod).__name__}): only vLLM-verified dense LoRA+quant linear layers "
-                "are supported.",
+                f"EoRA refuses Mixture-of-Experts module {mod_name!r} ({type(mod).__name__}).",
                 file=sys.stderr,
             )
             return REFUSED_EXIT
-
     _decompress_quantized_model(q_model)
-    dequant_weights: dict[str, torch.Tensor] = {}
-    for mod_name, mod in q_model.named_modules():
-        if not mod_name or not _is_dense_target_linear(mod_name, mod, nn.Linear):
-            continue
-        weight = getattr(mod, "weight", None)
-        if isinstance(weight, torch.Tensor) and weight.ndim == 2:
-            dequant_weights[mod_name] = weight.detach().cpu().to(dtype=torch.float32)
-
-    del q_model
-    gc.collect()
-
-    if not dequant_weights:
+    dequant_weights = {
+        n: m.weight.detach().cpu()
+        for n, m in q_model.named_modules()
+        if n
+        and _is_dense_target_linear(n, m, nn.Linear)
+        and isinstance(getattr(m, "weight", None), torch.Tensor)
+        and m.weight.ndim == 2
+    }
+    if not (dequant_weights):
         print(
             f"No eligible dense linear projections found in quantized checkpoint {q_path}.",
             file=sys.stderr,
         )
         return REFUSED_EXIT
-
-    # 2. Load 16-bit reference model and collect per-layer input Gram matrices via forward hooks.
+    del q_model
+    gc.collect()
+    # 2. Load 16-bit reference on CPU and stream 1 decoder layer at a time through GPU.
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ref_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(str(ref_path))
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
-
+    encoded_batches = [
+        enc
+        for text in texts
+        if int(
+            (
+                enc := tokenizer(
+                    text, return_tensors="pt", truncation=True, max_length=ns.max_seq_len
+                )
+            )["input_ids"].shape[-1]
+        )
+        > 0
+    ]
     ref_model = AutoModelForCausalLM.from_pretrained(
         str(ref_path),
-        dtype=ref_dtype,
-        device_map=None,
+        dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+        device_map="cpu",
         low_cpu_mem_usage=True,
     )
-    ref_model.to(device)
     ref_model.eval()
-
-    matched_modules: dict[str, nn.Linear] = {}
-    for mod_name, mod in ref_model.named_modules():
-        if mod_name in dequant_weights and isinstance(mod, nn.Linear):
-            if tuple(mod.weight.shape) == tuple(dequant_weights[mod_name].shape):
-                matched_modules[mod_name] = mod
-
-    if not matched_modules:
+    if not any(
+        n in dequant_weights
+        and isinstance(m, nn.Linear)
+        and tuple(m.weight.shape) == tuple(dequant_weights[n].shape)
+        for n, m in ref_model.named_modules()
+    ):
         print(
-            "Zero dense linear layer names/shapes matched between quantized checkpoint and "
-            f"16-bit reference {ref_path}.",
+            f"Zero dense linear layer names/shapes matched between {q_path} and {ref_path}.",
             file=sys.stderr,
         )
         return REFUSED_EXIT
 
-    grams: dict[str, torch.Tensor] = {}
-    counts: dict[str, int] = {}
-    hooks: list[Any] = []
-
-    def _make_hook(layer_name: str) -> Any:
-        def _hook(_mod: nn.Module, inputs: tuple[Any, ...]) -> None:
-            if not inputs or not isinstance(inputs[0], torch.Tensor):
-                return
-            x = inputs[0].detach()
-            if x.ndim < 2:
-                return
-            x2d = x.reshape(-1, x.shape[-1]).to(dtype=torch.float64)
-            gram_batch = (x2d.T @ x2d).cpu()
-            if layer_name in grams:
-                grams[layer_name] += gram_batch
-                counts[layer_name] += int(x2d.shape[0])
-            else:
-                grams[layer_name] = gram_batch
-                counts[layer_name] = int(x2d.shape[0])
-
-        return _hook
-
-    for mod_name, mod in matched_modules.items():
-        hooks.append(mod.register_forward_pre_hook(_make_hook(mod_name)))
-
-    samples_used = 0
-    try:
-        with torch.no_grad():
-            for text in texts:
-                encoded = tokenizer(
-                    text,
-                    return_tensors="pt",
-                    truncation=True,
-                    max_length=ns.max_seq_len,
-                )
-                if int(encoded["input_ids"].shape[-1]) == 0:
-                    continue
-                encoded = {k: v.to(device) for k, v in encoded.items()}
-                ref_model(**encoded, use_cache=False)
-                samples_used += 1
-    finally:
-        for h in hooks:
-            h.remove()
-
-    # 3. Solve per-layer EoRA eigenspace SVD and build PEFT LoRA tensors.
-    adapter_tensors: dict[str, torch.Tensor] = {}
-    target_leaf_names: set[str] = set()
-    fro_befores: list[float] = []
-    fro_afters: list[float] = []
-    reductions: list[float] = []
-
-    for mod_name, mod in matched_modules.items():
-        n_tok = counts.get(mod_name, 0)
-        if n_tok <= 0 or mod_name not in grams:
-            continue
-        w_ref = mod.weight.detach().cpu().to(dtype=torch.float32)
-        w_q = dequant_weights[mod_name]
-        delta_w = w_ref - w_q
-        if float(torch.linalg.norm(delta_w).item()) == 0.0:
-            continue
-
-        gram_mean = grams[mod_name] / float(n_tok)
-        solved = _compute_eora_factors_torch(
-            delta_w,
-            gram_mean,
+    stats: dict[str, Any] = {
+        "tensors": {},
+        "leaves": set(),
+        "fro_before": [],
+        "fro_after": [],
+        "reductions": [],
+    }
+    found_layers = _find_decoder_layers(ref_model)
+    streamed = found_layers is not None and _stream_decoder_layers_eora(
+        ref_model,
+        found_layers[0],
+        found_layers[1],
+        encoded_batches,
+        dequant_weights,
+        device=device,
+        rank=ns.rank,
+        tikhonov=ns.tikhonov,
+        stats=stats,
+    )
+    if not streamed or dequant_weights:
+        _stream_modulewise_eora(
+            ref_model,
+            encoded_batches,
+            dequant_weights,
+            device=device,
             rank=ns.rank,
             tikhonov=ns.tikhonov,
+            stats=stats,
         )
-        save_dtype = torch.float16 if mod.weight.dtype == torch.float16 else torch.bfloat16
-        adapter_tensors[f"base_model.model.{mod_name}.lora_A.weight"] = (
-            solved["lora_A"].to(dtype=save_dtype).contiguous().cpu()
-        )
-        adapter_tensors[f"base_model.model.{mod_name}.lora_B.weight"] = (
-            solved["lora_B"].to(dtype=save_dtype).contiguous().cpu()
-        )
-        target_leaf_names.add(mod_name.rsplit(".", 1)[-1])
-        fro_befores.append(float(solved["fro_before"]))
-        fro_afters.append(float(solved["fro_after"]))
-        reductions.append(float(solved["error_reduction"]))
 
-    del ref_model
+    del ref_model, dequant_weights, encoded_batches
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    if not adapter_tensors:
+    if not stats["tensors"]:
         print(
-            "EoRA found zero layers with non-zero quantization error to recover.",
-            file=sys.stderr,
+            "EoRA found zero layers with non-zero quantization error to recover.", file=sys.stderr
         )
         return REFUSED_EXIT
 
-    adapter_config = {
-        "peft_type": "LORA",
-        "task_type": "CAUSAL_LM",
-        "base_model_name_or_path": str(q_path),
-        "r": ns.rank,
-        "lora_alpha": ns.rank,
-        "lora_dropout": 0.0,
-        "bias": "none",
-        "fan_in_fan_out": False,
-        "inference_mode": True,
-        "target_modules": sorted(target_leaf_names),
-        "modules_to_save": None,
-    }
-    (out_dir / "adapter_config.json").write_text(
-        json.dumps(adapter_config, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    atomic_write_json(
+        out_dir / "adapter_config.json",
+        {
+            "peft_type": "LORA",
+            "task_type": "CAUSAL_LM",
+            "base_model_name_or_path": str(q_path),
+            "r": ns.rank,
+            "lora_alpha": ns.rank,
+            "lora_dropout": 0.0,
+            "bias": "none",
+            "fan_in_fan_out": False,
+            "inference_mode": True,
+            "target_modules": sorted(stats["leaves"]),
+            "modules_to_save": None,
+        },
+        sort_keys=True,
     )
-    save_file(adapter_tensors, str(out_dir / "adapter_model.safetensors"))
-
-    worker_meta = {
-        "calibration_samples_used": samples_used,
-        "target_modules": sorted(target_leaf_names),
-        "layers_recovered": len(adapter_tensors) // 2,
-        "mean_fro_before": sum(fro_befores) / len(fro_befores),
-        "mean_fro_after": sum(fro_afters) / len(fro_afters),
-        "mean_error_reduction": sum(reductions) / len(reductions),
-    }
-    (out_dir / ".eora_worker_meta.json").write_text(
-        json.dumps(worker_meta, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    save_file(stats["tensors"], str(out_dir / "adapter_model.safetensors"))
+    atomic_write_json(
+        out_dir / ".eora_worker_meta.json",
+        {
+            "calibration_samples_used": len(texts),
+            "target_modules": sorted(stats["leaves"]),
+            "layers_recovered": len(stats["tensors"]) // 2,
+            "mean_fro_before": sum(stats["fro_before"]) / len(stats["fro_before"]),
+            "mean_fro_after": sum(stats["fro_after"]) / len(stats["fro_after"]),
+            "mean_error_reduction": sum(stats["reductions"]) / len(stats["reductions"]),
+        },
+        sort_keys=True,
     )
     return 0
 

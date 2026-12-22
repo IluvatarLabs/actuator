@@ -8,6 +8,13 @@
     "containerDiskInGb": 30,
     "volumeInGb": 50,
     "volumeMountPath": "/workspace",
+    "allowedCudaVersions": [
+      "13.0",
+      "12.9",
+      "12.8",
+      "12.7",
+      "12.6"
+    ],
     "ports": [
       "8765/http",
       "22/tcp"

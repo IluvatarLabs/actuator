@@ -48,26 +48,76 @@ __all__ = [
 ]
 
 BLOCKS = {
-    "f32": (1, 4), "f16": (1, 2), "bf16": (1, 2),
-    "q4_0": (32, 18), "q4_1": (32, 20), "q5_0": (32, 22), "q5_1": (32, 24), "q8_0": (32, 34),
-    "q2_k": (256, 84), "q3_k": (256, 110), "q4_k": (256, 144), "q5_k": (256, 176),
-    "q6_k": (256, 210), "iq2_xxs": (256, 66), "iq2_xs": (256, 74), "iq3_xxs": (256, 98),
-    "iq1_s": (256, 50), "iq4_nl": (32, 18), "iq3_s": (256, 110), "iq2_s": (256, 82),
-    "iq4_xs": (256, 136), "iq1_m": (256, 56), "tq1_0": (256, 54), "tq2_0": (256, 66),
-    "mxfp4": (32, 17), "q1_0": (128, 18), "q2_0": (64, 18),
+    "f32": (1, 4),
+    "f16": (1, 2),
+    "bf16": (1, 2),
+    "q4_0": (32, 18),
+    "q4_1": (32, 20),
+    "q5_0": (32, 22),
+    "q5_1": (32, 24),
+    "q8_0": (32, 34),
+    "q2_k": (256, 84),
+    "q3_k": (256, 110),
+    "q4_k": (256, 144),
+    "q5_k": (256, 176),
+    "q6_k": (256, 210),
+    "iq2_xxs": (256, 66),
+    "iq2_xs": (256, 74),
+    "iq3_xxs": (256, 98),
+    "iq1_s": (256, 50),
+    "iq4_nl": (32, 18),
+    "iq3_s": (256, 110),
+    "iq2_s": (256, 82),
+    "iq4_xs": (256, 136),
+    "iq1_m": (256, 56),
+    "tq1_0": (256, 54),
+    "tq2_0": (256, 66),
+    "mxfp4": (32, 17),
+    "q1_0": (128, 18),
+    "q2_0": (64, 18),
 }
 """Each ggml tensor type, in lower case: ``(weights per block, bytes per block)``, gguf-py's
 ``GGML_QUANT_SIZES`` at llama.cpp b11669 (``QK_K`` = 256)."""
 
 MOSTLY = {
-    "q1_0": "q1_0", "q2_0": "q2_0", "q4_0": "q4_0", "q4_1": "q4_1", "mxfp4_moe": "mxfp4",
-    "q5_0": "q5_0", "q5_1": "q5_1", "iq2_xxs": "iq2_xxs", "iq2_xs": "iq2_xs",
-    "iq2_s": "iq2_xs", "iq2_m": "iq2_s", "iq1_s": "iq1_s", "iq1_m": "iq1_m", "tq1_0": "tq1_0",
-    "tq2_0": "tq2_0", "q2_k": "q2_k", "q2_k_s": "q2_k", "iq3_xxs": "iq3_xxs", "iq3_s": "iq3_s",
-    "iq3_m": "iq3_s", "q3_k": "q3_k", "iq3_xs": "iq3_s", "q3_k_s": "q3_k", "q3_k_m": "q3_k",
-    "q3_k_l": "q3_k", "iq4_nl": "iq4_nl", "iq4_xs": "iq4_xs", "q4_k": "q4_k", "q4_k_s": "q4_k",
-    "q4_k_m": "q4_k", "q5_k": "q5_k", "q5_k_s": "q5_k", "q5_k_m": "q5_k", "q6_k": "q6_k",
-    "q8_0": "q8_0", "f16": "f16", "bf16": "bf16", "f32": "f32",
+    "q1_0": "q1_0",
+    "q2_0": "q2_0",
+    "q4_0": "q4_0",
+    "q4_1": "q4_1",
+    "mxfp4_moe": "mxfp4",
+    "q5_0": "q5_0",
+    "q5_1": "q5_1",
+    "iq2_xxs": "iq2_xxs",
+    "iq2_xs": "iq2_xs",
+    "iq2_s": "iq2_xs",
+    "iq2_m": "iq2_s",
+    "iq1_s": "iq1_s",
+    "iq1_m": "iq1_m",
+    "tq1_0": "tq1_0",
+    "tq2_0": "tq2_0",
+    "q2_k": "q2_k",
+    "q2_k_s": "q2_k",
+    "iq3_xxs": "iq3_xxs",
+    "iq3_s": "iq3_s",
+    "iq3_m": "iq3_s",
+    "q3_k": "q3_k",
+    "iq3_xs": "iq3_s",
+    "q3_k_s": "q3_k",
+    "q3_k_m": "q3_k",
+    "q3_k_l": "q3_k",
+    "iq4_nl": "iq4_nl",
+    "iq4_xs": "iq4_xs",
+    "q4_k": "q4_k",
+    "q4_k_s": "q4_k",
+    "q4_k_m": "q4_k",
+    "q5_k": "q5_k",
+    "q5_k_s": "q5_k",
+    "q5_k_m": "q5_k",
+    "q6_k": "q6_k",
+    "q8_0": "q8_0",
+    "f16": "f16",
+    "bf16": "bf16",
+    "f32": "f32",
 }
 """The type each of ``llama-quantize``'s types gives a tensor before its rules
 (``llama_ftype_get_default_type``); ``q3_k``, ``q4_k`` and ``q5_k`` are its names for the ``_m``
@@ -75,8 +125,18 @@ mixes (``quantize.GGUF_NOTES``)."""
 _ALIAS = {"q3_k": "q3_k_m", "q4_k": "q4_k_m", "q5_k": "q5_k_m"}
 
 SAFETENSORS_BITS = {
-    "F64": 64, "F32": 32, "F16": 16, "BF16": 16, "I64": 64, "I32": 32, "I16": 16, "I8": 8,
-    "U8": 8, "BOOL": 8, "F8_E4M3": 8, "F8_E5M2": 8,
+    "F64": 64,
+    "F32": 32,
+    "F16": 16,
+    "BF16": 16,
+    "I64": 64,
+    "I32": 32,
+    "I16": 16,
+    "I8": 8,
+    "U8": 8,
+    "BOOL": 8,
+    "F8_E4M3": 8,
+    "F8_E5M2": 8,
 }
 _ROLES = (
     ("output", r"(?:^|\.)(?:lm_head|embed_out)\.weight$"),
@@ -176,7 +236,10 @@ def _picked(kind: str, role: str, at: dict[str, Any]) -> str:
     width (``cols``), whether the embeddings are ``tied`` to the output layer, the model's
     ``gqa`` and ``experts``, and whether it is an expert's (``expert``)."""
     t = MOSTLY[kind]
-    i, n, gqa, experts = at["layer"], at["layers"], at["gqa"], at["experts"]
+    i = at["layer"]
+    n = at["layers"]
+    gqa = at["gqa"]
+    experts = at["experts"]
     if role == "output" or (at["tied"] and role == "token_embd"):
         if kind == "mxfp4_moe" or at["cols"] % BLOCKS[t][0]:
             t = "q8_0"
@@ -209,7 +272,8 @@ def _picked(kind: str, role: str, at: dict[str, Any]) -> str:
             elif kind in ("iq2_s", "iq2_m"):
                 t = "iq3_s"
     elif role in _ATTN_V:
-        v, vs = at["v"], at["vs"]
+        v = at["v"]
+        vs = at["vs"]
         if kind == "q2_k":
             t = "q4_k" if gqa >= 4 else "q3_k"
         elif kind == "q2_k_s" and gqa >= 4:
@@ -263,8 +327,19 @@ def _picked(kind: str, role: str, at: dict[str, Any]) -> str:
             t = "q5_k"
     elif role == "attn_output":
         if experts == 8:
-            if kind in ("q2_k", "iq3_xs", "iq3_xxs", "q3_k_s", "q3_k_m", "iq4_nl", "q4_k_s",
-                        "q4_k_m", "iq3_s", "iq3_m", "iq4_xs"):
+            if kind in (
+                "q2_k",
+                "iq3_xs",
+                "iq3_xxs",
+                "q3_k_s",
+                "q3_k_m",
+                "iq4_nl",
+                "q4_k_s",
+                "q4_k_m",
+                "iq3_s",
+                "iq3_m",
+                "iq4_xs",
+            ):
                 t = "q5_k"
         elif kind == "q2_k":
             t = "q3_k"
@@ -309,7 +384,12 @@ def _string(text: str) -> int:
     return 8 + len(text.encode("utf-8"))
 
 
-_METADATA_FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "tokenizer.model")
+_METADATA_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "tokenizer.model",
+)
 _metadata_kept: dict[tuple[Any, ...], int] = {}
 _metadata_lock = threading.Lock()
 
@@ -394,9 +474,7 @@ class ModelLayout:
     tensors: tuple[tuple[str, tuple[int, ...], str], ...]
     parameters: tuple[int, int] | None
 
-    def gguf_sizes(
-        self, kinds: Sequence[str], *, tokenizer: Path | None = None
-    ) -> dict[str, int]:
+    def gguf_sizes(self, kinds: Sequence[str], *, tokenizer: Path | None = None) -> dict[str, int]:
         """Byte sizes of the GGUF files for every type in ``kinds`` in a single pass: reads
         ``config.json`` once, classifies each tensor once, and reads/stats tokenizer metadata
         once."""
@@ -510,9 +588,7 @@ def gguf_sizes(
     return layout.gguf_sizes(kinds, tokenizer=tokenizer)
 
 
-def gguf_bytes(
-    weights: Path, kind: str, *, tokenizer: Path | None = None
-) -> int | None:
+def gguf_bytes(weights: Path, kind: str, *, tokenizer: Path | None = None) -> int | None:
     """The bytes of the GGUF file of ``kind`` (one of ``llama-quantize``'s types) for the model
     whose weights are in ``weights`` (its safetensors files and ``config.json``), with the
     tokenizer in ``tokenizer`` (a run's adapter folder holds the run's own) else in ``weights``;

@@ -129,9 +129,9 @@ In browser mode (`actuator ui`, Colab, SSH) or when connected to a remote machin
 
 Open **Shrink a Model** from the sidebar (or **New Run**) to compress any trained run, local folder, or Hugging Face model, or to audit an existing quantized file:
 
-- **Make a Smaller Copy:** Choose a model plus optional calibration (**Tune it on**) and evaluation (**Check it on**) data. Pick **Use a Recipe** (with **Change These Steps** to customize) or **Choose the Steps** to compose rotation, MoE pruning, GGUF/MLX/vLLM export, **Recover Quality (EoRA)**, **Speed Up Generation (Draft Head)**, and quantized evaluation. Live compatibility checks validate the pipeline before downloading.
+- **Make a Smaller Copy:** Choose a model plus optional calibration (**Tune it on**) and evaluation (**Check it on**) data. Pick **Use a Recipe** (with **Change These Steps** to customize) or **Choose the Steps** to compose rotation, MoE pruning, GGUF/MLX/vLLM export, **Recover Quality (EoRA)**, and quantized evaluation. Live compatibility checks validate the pipeline before downloading.
 - **Check One You Have:** Compare any `.gguf`, folder, or HF model against its 16-bit base to get next-token agreement, first-32-token match, KLD, sanity checks, size, speed, and optional long-context or agent scores.
-- **Resume and add-ons:** Interrupted multi-stage pipelines resume from the last completed stage. Studio detects missing add-ons such as **vLLM Quantization**, **vLLM**, or Linux CUDA **Speculative Draft Head** (`SpecForge`) and offers one-click install.
+- **Resume and add-ons:** Interrupted multi-stage pipelines resume from the last completed stage. Studio detects missing add-ons such as **vLLM Quantization** or **vLLM** and offers one-click install.
 
 ## 5. Train on Another Computer
 

@@ -6,7 +6,7 @@
 
 ## 1. The Outcome
 
-Compress an 8B chat or tool-calling model to fit inside an **8 GB or 12 GB VRAM + KV-cache budget** without silently breaking JSON tool calls, closing braces, or non-thinking replies — and let **Optuna Pareto search (`actuator compress search`)** find the best quality-vs-speed frontier automatically.
+Compress an 8B chat or tool-calling model to fit inside an **8 GB or 12 GB VRAM + KV-cache budget** without silently breaking JSON tool calls, closing braces, or non-thinking replies — and certify the result with **`--eval quantized,long-context,agent-env`**.
 
 ### Why Top-1 Accuracy Lies on Aggressive Quantization
 
@@ -19,7 +19,7 @@ Actuator solves both sides: **convex rate-distortion Dynamic GGUF** with `assist
 
 ### Reference Measurements
 
-*Measured across Actuator's Dynamic GGUF and Optuna Pareto search pipelines (see [Modular Compression](../../compress.md)):*
+*Measured across Actuator's Dynamic GGUF and Quantized Verdict pipelines (see [Modular Compression](../../compress.md)):*
 
 | Model & Method | Hardware | Mean KLD vs. 16-Bit | Preset Anchor KLD | Top-1 / Rollout / Speed Notes |
 | --- | --- | ---: | ---: | --- |
@@ -27,7 +27,6 @@ Actuator solves both sides: **convex rate-distortion Dynamic GGUF** with `assist
 | **`Qwen/Qwen3-4B` Dynamic GGUF (`q3_k_m` matched)** | RTX 3090 24 GB | **0.066** | 0.083 | Improved on `11/11` windows |
 | **`Qwen/Qwen3-4B` Dynamic GGUF (`q4_k_m` matched)** | RTX 3090 24 GB | **0.022** | 0.026 | Improved on `11/11` windows |
 | **`meta-llama/Llama-3.1-8B-Instruct` Dynamic GGUF (`q3_k_m` matched)** | RTX PRO 6000 96 GB | **0.04692** | 0.05102 | `11/11` windows (`p = 7.45e-7`); `--allocation` reapply byte-exact (`SHA256` identical) |
-| **`Qwen/Qwen3-0.6B` `compress search` (`1.5GB`, `2048` ctx, 2 trials)** | RTX 3090 24 GB | **0.001991** (`kv=f16`) vs. 1.790231 (`kv=q4_0`) | — | Winner `43.18 gen tok/s`, `936.35 prompt tok/s`, `417.7 s` total, 0 orphan servers |
 | **`Qwen/Qwen3-0.6B` `--eval quantized,long-context,agent-env`** | RTX 3090 24 GB | — | — | `4/4` passkey recall at `2048/4096` (`q8_0` KV), paired McNemar `agent_verdict` |
 
 ---
@@ -54,22 +53,23 @@ actuator run compress/local-agent-8gb \
 actuator explain runs/qwen3-8b-8gb --plain
 ```
 
-### Option B — Autonomous Optuna Pareto Search (`actuator compress search`)
+### Option B — Direct Dynamic GGUF Export + Full Workload Verdict (`actuator export` + `actuator eval`)
 
-Let Optuna sweep dynamic GGUF tiers, KV-cache quantization, and CPU-MoE offload inside your exact VRAM and context ceiling, then verify the winning artifact on long-context recall and paired agent tasks:
+Export directly with a strict VRAM and context ceiling, then verify the artifact on long-context recall and paired agent tasks:
 
 ```bash
-actuator compress search Qwen/Qwen3-8B \
+actuator export Qwen/Qwen3-8B \
+  --gguf \
   --target-vram 12GB \
   --context 32768 \
+  --kv-quant q8_0 \
+  --imatrix \
+  --calibration-mode assistant-dense \
   --data cal_chat.jsonl \
-  --eval-data eval_chat.jsonl \
-  --trials 8 \
-  --max-kld 0.05 \
-  --out runs/qwen3-8b-pareto
+  --out runs/qwen3-8b-12gb
 
-# Verify KV-matched long-context passkey recall + paired tool/schema accuracy on the winner
-actuator eval runs/qwen3-8b-pareto/best/model.gguf \
+# Verify KV-matched long-context passkey recall + paired tool/schema accuracy
+actuator eval runs/qwen3-8b-12gb/model.gguf \
   --against Qwen/Qwen3-8B \
   --eval quantized,long-context,agent-env \
   --data eval_chat.jsonl \
@@ -78,7 +78,7 @@ actuator eval runs/qwen3-8b-pareto/best/model.gguf \
   --context 32768 \
   --long-context-lengths 4096,8192,16384,32768 \
   --agent-envs json-schema,format-follow \
-  --out runs/qwen3-8b-pareto-verdict
+  --out runs/qwen3-8b-12gb-verdict
 ```
 
 ---

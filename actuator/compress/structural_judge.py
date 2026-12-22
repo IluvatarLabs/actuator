@@ -152,8 +152,7 @@ def _tools_bin(
         _gguf_tools.ensure_tools(need_quantize=True, need_converter=False)
     except OSError as exc:
         raise ActuatorRefusal(
-            f"{what} runs llama.cpp's own programs, and fetching them failed: "
-            f"{exc}. {nothing}.",
+            f"{what} runs llama.cpp's own programs, and fetching them failed: {exc}. {nothing}.",
             code="export_tools_missing",
         ) from None
     root = _gguf_tools.locate_tools(need_perplexity=True)
@@ -172,7 +171,9 @@ def _tools_bin(
 def _run_tool(cmd: list[str], cwd: Path, log: Path, nothing: str = _NOTHING) -> str:
     """Run one of llama.cpp's programs in the empty folder ``cwd``, append its command line and
     output to ``log``, and refuse in one sentence when it fails (ending ``nothing``)."""
-    done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", check=False)
+    done = subprocess.run(
+        cmd, cwd=cwd, capture_output=True, text=True, errors="replace", check=False
+    )
     with log.open("a", encoding="utf-8") as fh:
         fh.write(f"$ {' '.join(cmd)}\n{done.stdout}{done.stderr}")
     if done.returncode != 0:
@@ -216,8 +217,7 @@ def judge_text_from_file(path: str | Path) -> JudgeText:
             from actuator.data.jsonl import iter_jsonl_lines
 
             rows: list[Any] = [
-                json.loads(line)
-                for line in iter_jsonl_lines(src.read_text(encoding="utf-8"))
+                json.loads(line) for line in iter_jsonl_lines(src.read_text(encoding="utf-8"))
             ]
         else:
             loaded = json.loads(src.read_text(encoding="utf-8"))
@@ -228,11 +228,7 @@ def judge_text_from_file(path: str | Path) -> JudgeText:
             code="incompatible_block",
             facts={"path": str(src)},
         ) from None
-    texts = [
-        heldout.row_text(row)
-        for row in rows[: heldout.MAX_ROWS]
-        if isinstance(row, Mapping)
-    ]
+    texts = [heldout.row_text(row) for row in rows[: heldout.MAX_ROWS] if isinstance(row, Mapping)]
     texts = [text for text in texts if text.strip()]
     if not texts:
         raise ActuatorRefusal(
@@ -292,7 +288,8 @@ def measure_cut(
     the source per token),
     ``top_token_agreement`` (the share of tokens where the cut ranks the source's first token
     first) and its uncertainty, ``perplexity_source`` and ``perplexity_cut``."""
-    src, cut = Path(src_gguf).absolute(), Path(dst_gguf).absolute()
+    src = Path(src_gguf).absolute()
+    cut = Path(dst_gguf).absolute()
     speak = say or (lambda _line: None)
     if tools_dir is not None and Path(_exe(Path(tools_dir) / "bin", "llama-perplexity")).is_file():
         bin_dir = (Path(tools_dir) / "bin").absolute()
@@ -376,18 +373,18 @@ def measure_cut(
             code="export_tools_missing",
             facts={"path": str(cut)},
         )
-    kld, top = found["kld_mean"], found["top_token_agreement"]
+    kld = found["kld_mean"]
+    top = found["top_token_agreement"]
     assert kld is not None and top is not None
-    cut_ppl, source_ppl = found["perplexity_cut"], found["perplexity_source"]
+    cut_ppl = found["perplexity_cut"]
+    source_ppl = found["perplexity_source"]
     assert cut_ppl is not None and source_ppl is not None
     return {
         "source": "measured",
         "text": judged.source,
         "tool": f"llama.cpp {_tools_release()} llama-perplexity",
         "context": CONTEXT,
-        "scored_tokens": (
-            int(chunks.group(1)) * (CONTEXT - 1 - CONTEXT // 2) if chunks else None
-        ),
+        "scored_tokens": (int(chunks.group(1)) * (CONTEXT - 1 - CONTEXT // 2) if chunks else None),
         "kld_mean": float(kld.group(1)),
         "kld_uncertainty": float(kld.group(2)) if kld.group(2) is not None else None,
         "top_token_agreement": float(top.group(1)) / 100.0,
@@ -420,7 +417,8 @@ def describe_cut(measured: Mapping[str, Any]) -> str:
     kept, and the perplexities on the held-out text."""
     tokens = measured.get("scored_tokens")
     where = f"on {int(tokens):,} held-out tokens" if tokens else "on the held-out text"
-    source_ppl, cut_ppl = float(measured["perplexity_source"]), float(measured["perplexity_cut"])
+    source_ppl = float(measured["perplexity_source"])
+    cut_ppl = float(measured["perplexity_cut"])
     ratio = f"x{cut_ppl / source_ppl:.2f}" if source_ppl > 0 else "not comparable"
     return (
         f"divergence from the source {float(measured['kld_mean']):.3g} {where}, the source's "
@@ -440,7 +438,9 @@ def refuse_cut(
     """Build the refusal raised when a structural cut measures ``damaged`` or ``wrecked``."""
     summary = describe_cut(measured)
     kld = float(measured["kld_mean"])
-    im_hint = "" if has_imatrix else " pass --imatrix IMATRIX.gguf calibrated on representative text,"
+    im_hint = (
+        "" if has_imatrix else " pass --imatrix IMATRIX.gguf calibrated on representative text,"
+    )
     recorded = f" Numbers were recorded in {receipt_path}." if receipt_path is not None else ""
     if state == "wrecked":
         message = (

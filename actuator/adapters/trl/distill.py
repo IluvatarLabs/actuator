@@ -1,39 +1,22 @@
 """Knowledge distillation, on-policy multi-teacher distillation, SDPO, and MOPD trainers.
 
-Off-policy distillation (:class:`ActuatorDistillTrainer`) keeps TRL's supervised
-SFT loss while a frozen teacher supplies forward ``KL(teacher || student)`` over
-labelled tokens.
-
-On-policy builders expose TRL ``>=1.19`` distillation trainers:
-- :func:`build_on_policy_distill_trainer` — single or multi-teacher
-  ``trl.DistillationTrainer`` with matched dtype/load options, optional
-  ``Uni-MOPD`` task-vector LoRA warm-start, and optional clean-room ``TRSD``.
-- :func:`build_sdpo_trainer` — ``trl.experimental.sdpo.SDPOTrainer`` wired to
-  Actuator's reward/environment verifiers, student-only EMA adapter isolation
-  (:func:`actuator.adapters.trl.self_distill._keep_teacher_apart`), optional
-  ``SKALD`` abstract skill cards, and optional ``TRSD``.
-- :func:`build_mopd_trainer` — ``trl.experimental.async_distillation.AsyncDistillationTrainer``
-  with conversational prompt normalization, CUDA ``bfloat16`` default, optional
-  ``Uni-MOPD`` merge initialization, and optional packed-segment ``TRSD``.
-
-Imports stay lightweight at module load time so validation and metadata helpers
-run without importing ``torch`` or ``trl``.
+Imports stay lightweight at module load time so validation and metadata helpers run
+without importing ``torch`` or ``trl``.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import importlib.metadata
 import importlib.util
-import inspect
 import json
+import logging
 import math
 import os
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import torch
@@ -55,15 +38,15 @@ __all__ = [
     "validate_uni_mopd_adapters",
 ]
 
+logger = logging.getLogger(__name__)
 _ACTUATOR_DISTILL_TRAINER_CLS: type | None = None
 
 
 def resolve_teacher_source(teacher_source: str, model_source: str) -> str:
     """Resolve ``teacher_source``, mapping ``"self"`` to ``model_source``."""
-    text = str(teacher_source).strip()
-    if text.lower() == "self":
-        return str(model_source)
-    return str(teacher_source)
+    return (
+        str(model_source) if str(teacher_source).strip().lower() == "self" else str(teacher_source)
+    )
 
 
 def masked_kl(
@@ -75,29 +58,23 @@ def masked_kl(
     t_squared: bool = True,
     ignore_index: int = -100,
 ) -> torch.Tensor:
-    """Mean forward KL(teacher || student) over labelled next-token positions.
-
-    Computes log-probabilities in float32 for numerical stability across bf16/fp16
-    student/teacher models. Returns a zero tensor attached to ``student_logits``
-    if no active tokens exist in ``labels``.
-    """
+    """Mean forward KL(teacher || student) over labelled next-token positions in float32."""
     import torch.nn.functional as F
 
     if temperature <= 0.0 or not math.isfinite(temperature):
         raise ValueError(f"temperature must be finite and positive, got {temperature!r}")
     mask = labels != ignore_index
-    active = mask.sum()
-    if int(active.item()) == 0:
+    if int(mask.sum().item()) == 0:
         return student_logits.sum() * 0.0
-    t_flat = teacher_logits[mask].float() / temperature
-    s_flat = student_logits[mask].float() / temperature
-    t_log_probs = F.log_softmax(t_flat, dim=-1)
-    s_log_probs = F.log_softmax(s_flat, dim=-1)
-    kl_per_token = F.kl_div(s_log_probs, t_log_probs, log_target=True, reduction="none").sum(dim=-1)
-    mean_kl = kl_per_token.mean().to(dtype=student_logits.dtype)
-    if t_squared:
-        mean_kl = mean_kl * (temperature * temperature)
-    return mean_kl
+    t_log_probs = F.log_softmax(teacher_logits[mask].float() / temperature, dim=-1)
+    s_log_probs = F.log_softmax(student_logits[mask].float() / temperature, dim=-1)
+    mean_kl = (
+        F.kl_div(s_log_probs, t_log_probs, log_target=True, reduction="none")
+        .sum(dim=-1)
+        .mean()
+        .to(dtype=student_logits.dtype)
+    )
+    return mean_kl * (temperature * temperature) if t_squared else mean_kl
 
 
 @dataclass
@@ -120,22 +97,136 @@ class DistillationTier:
     non_finite: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "weight": self.weight,
-            "weight_in_force": self.weight_in_force,
-            "teacher_source": self.teacher_source,
-            "self_distill": self.self_distill,
-            "temperature": self.temperature,
-            "t_squared": self.t_squared,
-            "last_supervised_loss": self.last_supervised_loss,
-            "last_train_kl": self.last_train_kl,
-            "last_contribution": self.last_contribution,
-            "last_total_loss": self.last_total_loss,
-            "last_step": self.last_step,
-            "teacher_forwards": self.teacher_forwards,
-            "non_finite": self.non_finite,
-            "teacher_frozen": True,
-        }
+        out = dataclasses.asdict(self)
+        out.pop("start_weight", None)
+        out["teacher_frozen"] = True
+        return out
+
+
+def _rows_to_dataset(rows: Sequence[Mapping[str, Any]]) -> Any:
+    from datasets import Dataset
+
+    columns = dict.fromkeys(key for row in rows for key in row)
+    columnar = {key: [row.get(key) for row in rows] for key in columns}
+    try:
+        return Dataset.from_dict(columnar, on_mixed_types="use_json")
+    except TypeError:
+        return Dataset.from_dict(columnar)
+
+
+def _distill_compute_loss(
+    trainer: Any,
+    sft_base_cls: type,
+    model: Any,
+    inputs: Mapping[str, Any],
+    *,
+    return_outputs: bool = False,
+    num_items_in_batch: Any = None,
+) -> Any:
+    """Return supervised SFT loss plus weighted teacher KL in a single backward graph."""
+    import torch
+
+    labels = inputs.get("labels")
+    attention_mask = inputs.get("attention_mask")
+    input_ids = inputs.get("input_ids")
+    if labels is None or attention_mask is None or input_ids is None:
+        missing = [
+            name
+            for name, val in (
+                ("input_ids", input_ids),
+                ("attention_mask", attention_mask),
+                ("labels", labels),
+            )
+            if val is None
+        ]
+        raise ValueError(
+            f"distillation requires tokenized SFT inputs with {missing}; the "
+            "labels mask defines which next-token positions enter KL."
+        )
+    if not model.training and not return_outputs:
+        return sft_base_cls.compute_loss(
+            trainer, model, inputs, return_outputs=False, num_items_in_batch=num_items_in_batch
+        )
+
+    # Call HF Trainer.compute_loss directly so the single differentiable student forward
+    # yields both supervised NLL and full student logits (TRL SFTTrainer detaches logits).
+    fwd_inputs = dict(inputs)
+    fwd_inputs["use_cache"] = False
+    if getattr(trainer, "aux_loss_enabled", False):
+        fwd_inputs["output_router_logits"] = True
+    supervised, outputs = super(sft_base_cls, trainer).compute_loss(
+        model, fwd_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+    )
+    mode = "train" if model.training else "eval"
+    metrics_by_mode = getattr(trainer, "_metrics", None)
+    if isinstance(metrics_by_mode, Mapping) and mode in metrics_by_mode:
+        if mode == "train" and "attention_mask" in inputs:
+            batch_tokens = (
+                trainer.accelerator.gather_for_metrics(inputs["attention_mask"].sum()).sum().item()
+            )
+            trainer._total_train_tokens = getattr(trainer, "_total_train_tokens", 0) + (
+                batch_tokens // getattr(trainer, "_tp_size", 1)
+            )
+        metrics_by_mode[mode]["num_tokens"] = [getattr(trainer, "_total_train_tokens", 0)]
+    if not model.training:
+        return (supervised, outputs) if return_outputs else supervised
+
+    student_logits = getattr(outputs, "logits", None)
+    if outputs is None or student_logits is None:
+        raise RuntimeError(
+            "ActuatorDistillTrainer requires full student logits from forward(), "
+            f"got {type(outputs).__name__} without logits."
+        )
+    if torch.is_grad_enabled() and not student_logits.requires_grad:
+        raise RuntimeError(
+            "ActuatorDistillTrainer received detached student logits "
+            "(requires_grad=False); gradients would not flow through distillation KL."
+        )
+
+    state = trainer.actuator_distill
+    state.last_step = int(trainer.state.global_step)
+    state.weight_in_force = float(state.weight)
+    state.last_supervised_loss = float(supervised.detach())
+
+    contribution: Any = None
+    if state.weight_in_force != 0.0:
+        trainer.teacher_model.eval()
+        with torch.no_grad():
+            teacher_outputs = trainer.teacher_model(
+                input_ids=input_ids, attention_mask=attention_mask, use_cache=False
+            )
+        train_kl = masked_kl(
+            teacher_outputs.logits[..., :-1, :],
+            student_logits[..., :-1, :],
+            labels=labels[..., 1:],
+            temperature=state.temperature,
+            t_squared=True,
+        )
+        if num_items_in_batch is not None:
+            local_items = (labels[..., 1:] != -100).sum().to(train_kl.device)
+            denominator = torch.as_tensor(
+                num_items_in_batch, device=train_kl.device, dtype=train_kl.dtype
+            ).clamp_min(1)
+            train_kl = (
+                train_kl
+                * local_items.to(train_kl.dtype)
+                / denominator
+                * trainer._token_average_scale()
+            )
+        contribution = train_kl * state.weight_in_force
+        state.last_train_kl = float(train_kl.detach())
+        state.last_contribution = float(contribution.detach())
+        state.teacher_forwards += 1
+    else:
+        state.last_train_kl = float("nan")
+        state.last_contribution = 0.0
+
+    loss = supervised if contribution is None else supervised + contribution
+    state.last_total_loss = float(loss.detach())
+    state.non_finite = not all(
+        math.isfinite(v) for v in (state.last_supervised_loss, state.last_total_loss)
+    ) or (state.weight_in_force != 0.0 and not math.isfinite(state.last_train_kl))
+    return (loss, outputs) if return_outputs else loss
 
 
 def _build_actuator_distill_trainer_cls() -> type:
@@ -144,7 +235,6 @@ def _build_actuator_distill_trainer_cls() -> type:
     if _ACTUATOR_DISTILL_TRAINER_CLS is not None:
         return _ACTUATOR_DISTILL_TRAINER_CLS
 
-    import torch
     from trl import SFTTrainer
 
     class ActuatorDistillTrainer(SFTTrainer):
@@ -180,9 +270,7 @@ def _build_actuator_distill_trainer_cls() -> type:
                     "ActuatorDistillTrainer requires SFTConfig(loss_type='nll') so the "
                     "single student forward returns logits for masked KL."
                 )
-
             super().__init__(*args, **kwargs)
-
             teacher_model.requires_grad_(False)
             teacher_model.eval()
             if self.is_deepspeed_enabled:
@@ -195,7 +283,6 @@ def _build_actuator_distill_trainer_cls() -> type:
                 )
             self.teacher_model.requires_grad_(False)
             self.teacher_model.eval()
-
             self.actuator_distill = DistillationTier(
                 weight=weight,
                 start_weight=weight,
@@ -204,139 +291,28 @@ def _build_actuator_distill_trainer_cls() -> type:
                 self_distill=bool(self_distill),
             )
 
-        def compute_loss(  # type: ignore[override]
+        def compute_loss(
             self,
             model: Any,
             inputs: Mapping[str, Any],
             return_outputs: bool = False,
             num_items_in_batch: Any = None,
         ) -> Any:
-            """Return supervised SFT loss plus weighted teacher KL in a single backward graph."""
-            labels = inputs.get("labels")
-            attention_mask = inputs.get("attention_mask")
-            input_ids = inputs.get("input_ids")
-            if labels is None or attention_mask is None or input_ids is None:
-                missing = [
-                    name
-                    for name, value in (
-                        ("input_ids", input_ids),
-                        ("attention_mask", attention_mask),
-                        ("labels", labels),
-                    )
-                    if value is None
-                ]
-                raise ValueError(
-                    f"distillation requires tokenized SFT inputs with {missing}; the "
-                    "labels mask defines which next-token positions enter KL."
-                )
-
-            if not model.training and not return_outputs:
-                return super().compute_loss(
-                    model,
-                    inputs,
-                    return_outputs=False,
-                    num_items_in_batch=num_items_in_batch,
-                )
-
-            # Call base HF Trainer.compute_loss directly so the model runs a single
-            # differentiable forward pass (fused_lm_head=False) producing both the
-            # supervised NLL loss and full student logits. TRL 1.19's SFTTrainer.compute_loss
-            # recomputes logits inside torch.no_grad() when return_outputs=True, which would
-            # detach student logits and zero out distillation gradients.
-            fwd_inputs = dict(inputs)
-            fwd_inputs["use_cache"] = False
-            if getattr(self, "aux_loss_enabled", False):
-                fwd_inputs["output_router_logits"] = True
-            supervised, outputs = super(SFTTrainer, self).compute_loss(
+            return _distill_compute_loss(
+                self,
+                SFTTrainer,
                 model,
-                fwd_inputs,
-                return_outputs=True,
+                inputs,
+                return_outputs=return_outputs,
                 num_items_in_batch=num_items_in_batch,
             )
-            mode = "train" if model.training else "eval"
-            metrics_by_mode = getattr(self, "_metrics", None)
-            if isinstance(metrics_by_mode, Mapping) and mode in metrics_by_mode:
-                if mode == "train" and "attention_mask" in inputs:
-                    num_tokens_in_batch = (
-                        self.accelerator.gather_for_metrics(inputs["attention_mask"].sum())
-                        .sum()
-                        .item()
-                    )
-                    self._total_train_tokens = getattr(self, "_total_train_tokens", 0) + (
-                        num_tokens_in_batch // getattr(self, "_tp_size", 1)
-                    )
-                metrics_by_mode[mode]["num_tokens"] = [getattr(self, "_total_train_tokens", 0)]
-            if not model.training:
-                return (supervised, outputs) if return_outputs else supervised
-
-            student_logits = getattr(outputs, "logits", None)
-            if outputs is None or student_logits is None:
-                raise RuntimeError(
-                    "ActuatorDistillTrainer requires full student logits from forward(), "
-                    f"got {type(outputs).__name__} without logits."
-                )
-            if torch.is_grad_enabled() and not student_logits.requires_grad:
-                raise RuntimeError(
-                    "ActuatorDistillTrainer received detached student logits "
-                    "(requires_grad=False); gradients would not flow through distillation KL."
-                )
-
-            state = self.actuator_distill
-            state.last_step = int(self.state.global_step)
-            state.weight_in_force = float(state.weight)
-            state.last_supervised_loss = float(supervised.detach())
-
-            contribution: torch.Tensor | None = None
-            if state.weight_in_force != 0.0:
-                self.teacher_model.eval()
-                with torch.no_grad():
-                    teacher_outputs = self.teacher_model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        use_cache=False,
-                    )
-                train_kl = masked_kl(
-                    teacher_outputs.logits[..., :-1, :],
-                    student_logits[..., :-1, :],
-                    labels=labels[..., 1:],
-                    temperature=state.temperature,
-                    t_squared=True,
-                )
-                if num_items_in_batch is not None:
-                    local_items = (labels[..., 1:] != -100).sum().to(train_kl.device)
-                    denominator = torch.as_tensor(
-                        num_items_in_batch,
-                        device=train_kl.device,
-                        dtype=train_kl.dtype,
-                    ).clamp_min(1)
-                    train_kl = train_kl * local_items.to(train_kl.dtype) / denominator
-                    train_kl = train_kl * self._token_average_scale()
-                contribution = train_kl * state.weight_in_force
-                state.last_train_kl = float(train_kl.detach())
-                state.last_contribution = float(contribution.detach())
-                state.teacher_forwards += 1
-            else:
-                state.last_train_kl = float("nan")
-                state.last_contribution = 0.0
-
-            loss = supervised if contribution is None else supervised + contribution
-            state.last_total_loss = float(loss.detach())
-            state.non_finite = not all(
-                math.isfinite(value)
-                for value in (state.last_supervised_loss, state.last_total_loss)
-            ) or (
-                state.weight_in_force != 0.0 and not math.isfinite(state.last_train_kl)
-            )
-            return (loss, outputs) if return_outputs else loss
 
         def _token_average_scale(self) -> int:
             if not self.args.average_tokens_across_devices:
                 return 1
             scale = self.accelerator.num_processes
             parallelism = getattr(self.accelerator, "parallelism_config", None)
-            if parallelism is not None:
-                scale //= parallelism.tp_size
-            return scale
+            return scale // parallelism.tp_size if parallelism is not None else scale
 
         def _save(self, output_dir: str | None = None, state_dict: Any = None) -> None:
             from actuator.adapters.trl.vllm_shared import (
@@ -387,89 +363,6 @@ def __getattr__(name: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Runtime TRL 1.19 capability guards
-# ---------------------------------------------------------------------------
-
-
-def _installed_trl_version() -> str:
-    try:
-        return importlib.metadata.version("trl")
-    except importlib.metadata.PackageNotFoundError:
-        return "not installed"
-
-
-def _require_trl_119_feature(
-    feature_name: str,
-    check: Callable[[], bool] | bool,
-    *,
-    detail: str = "",
-) -> None:
-    """Refuse pre-spend with a clear upgrade hint if installed TRL lacks a ``trl>=1.19`` API."""
-    from actuator.errors import install_command
-    from actuator.recipes.pipeline import FlowError
-
-    try:
-        ok = bool(check()) if callable(check) else bool(check)
-    except Exception:  # noqa: BLE001
-        ok = False
-    if ok:
-        return
-    installed = _installed_trl_version()
-    suffix = f" ({detail})" if detail else ""
-    raise FlowError(
-        f"{feature_name} requires TRL >= 1.19 (trl>=1.19,<1.20), but this environment has "
-        f"trl=={installed}{suffix}. Upgrade with `{install_command('trl')}` (or "
-        "`uv pip install 'trl>=1.19,<1.20'`). Nothing was run.",
-        code="trl_version_unsupported",
-        facts={"feature": feature_name, "installed_trl": installed, "required": "trl>=1.19,<1.20"},
-    )
-
-
-def _trl_supports_multi_teacher_distill() -> bool:
-    try:
-        from trl import DistillationTrainer
-    except ImportError:
-        return False
-    try:
-        sig = inspect.signature(DistillationTrainer.__init__)
-    except (TypeError, ValueError):
-        return False
-    param = sig.parameters.get("teacher_model")
-    if param is None:
-        return False
-    ann = str(param.annotation)
-    if "dict" in ann.lower():
-        return True
-    try:
-        src = inspect.getsource(DistillationTrainer.__init__)
-    except (OSError, TypeError):
-        return False
-    return "_multi_teacher" in src or "isinstance(teacher_model, dict)" in src
-
-
-def _trl_supports_sdpo() -> bool:
-    try:
-        from trl.experimental.sdpo import SDPOConfig, SDPOTrainer  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-def _trl_supports_async_distill_lora_sync() -> bool:
-    try:
-        from trl.experimental.async_distillation import (  # noqa: F401
-            AsyncDistillationConfig,
-            AsyncDistillationTrainer,
-        )
-        from trl.experimental.async_distillation.async_distillation_trainer import (
-            select_adapter_sync,
-        )
-    except ImportError:
-        return False
-    return callable(select_adapter_sync)
-
-
-# ---------------------------------------------------------------------------
 # Uni-MOPD uniform task-vector LoRA initialization
 # ---------------------------------------------------------------------------
 
@@ -479,9 +372,7 @@ def _normalize_model_ref(value: str) -> str:
     if not text:
         return ""
     candidate = Path(text).expanduser()
-    if candidate.exists():
-        return str(candidate.resolve())
-    return text
+    return str(candidate.resolve()) if candidate.exists() else text
 
 
 def _read_adapter_receipt(adapter_dir: Path) -> dict[str, Any] | None:
@@ -533,16 +424,7 @@ def validate_uni_mopd_adapters(
     svd_rank: int | None = None,
     max_lora_rank: int | None = None,
 ) -> tuple[list[Any], list[str]]:
-    """Validate ``Uni-MOPD`` specialist LoRA adapters purely from JSON metadata (zero torch).
-
-    Checks:
-    1. ``>= 2`` adapters and full compatibility via
-       :func:`actuator.doors.adapters.validate_adapter_compatibility`.
-    2. Every adapter's ``base_model`` matches ``expected_base_model`` (and pinned
-       revision/SHA when present in the adapter's ``receipt.json``).
-    3. Every adapter's ``acl_scope`` is permitted into ``target_acl_scope``
-       without widening.
-    """
+    """Validate ``Uni-MOPD`` specialist LoRA adapters purely from JSON metadata (zero torch)."""
     from actuator.doors.adapters import (
         AdapterCompositionError,
         inspect_adapter,
@@ -568,21 +450,21 @@ def validate_uni_mopd_adapters(
         mode="lora_soup",
         target_acl_scope=target_acl_scope,
         max_lora_rank=max_lora_rank,
-        method=method,  # type: ignore[arg-type]
+        method=cast(Any, method),
         svd_rank=svd_rank,
     )
 
     expected_src, expected_rev = hub_source(str(expected_base_model))
-    norm_expected_full = _normalize_model_ref(str(expected_base_model))
-    norm_expected_src = _normalize_model_ref(expected_src)
+    expected_refs = {
+        _normalize_model_ref(str(expected_base_model)),
+        _normalize_model_ref(expected_src),
+    }
 
     for meta in metas:
         adapter_src, adapter_rev = hub_source(meta.base_model) if meta.base_model else ("", None)
-        norm_adapter_full = _normalize_model_ref(meta.base_model)
-        norm_adapter_src = _normalize_model_ref(adapter_src)
-        if norm_adapter_src not in (norm_expected_src, norm_expected_full) and norm_adapter_full not in (
-            norm_expected_src,
-            norm_expected_full,
+        if not (
+            {_normalize_model_ref(meta.base_model), _normalize_model_ref(adapter_src)}
+            & expected_refs
         ):
             errors.append(
                 f"Adapter {meta.path} was trained on base_model {meta.base_model!r}, which does "
@@ -592,13 +474,11 @@ def validate_uni_mopd_adapters(
         receipt_rev = adapter_rev
         if receipt is not None:
             rec_model, rec_rev = _extract_receipt_model_revision(receipt)
-            if rec_model is not None:
-                norm_rec = _normalize_model_ref(rec_model)
-                if norm_rec not in (norm_expected_src, norm_expected_full):
-                    errors.append(
-                        f"Adapter {meta.path} receipt records base model {rec_model!r}, which "
-                        f"does not match student recipe.model {expected_base_model!r}."
-                    )
+            if rec_model is not None and _normalize_model_ref(rec_model) not in expected_refs:
+                errors.append(
+                    f"Adapter {meta.path} receipt records base model {rec_model!r}, which "
+                    f"does not match student recipe.model {expected_base_model!r}."
+                )
             if rec_rev is not None:
                 receipt_rev = rec_rev
         if expected_rev is not None and receipt_rev is not None and receipt_rev != expected_rev:
@@ -630,16 +510,16 @@ def validate_uni_mopd_adapters(
 
 
 def prepare_uni_mopd_init_adapter(
-    recipe: Any,
-    output_dir: str | Path,
+    recipe: Any, output_dir: str | Path
 ) -> tuple[Path, dict[str, Any]]:
     """Build a uniform CPU task-vector merged LoRA warm-start adapter for ``Uni-MOPD``."""
     from actuator.doors.adapters import AdapterCompositionError, compose_lora_soup
     from actuator.recipes.pipeline import FlowError
 
     transform = recipe.transform
-    raw_adapters = getattr(transform, "uni_mopd_init_adapters", ()) or ()
-    adapter_paths = [Path(str(p)).expanduser() for p in raw_adapters]
+    adapter_paths = [
+        Path(str(p)).expanduser() for p in (getattr(transform, "uni_mopd_init_adapters", ()) or ())
+    ]
     method = str(getattr(transform, "uni_mopd_merge_method", "svd") or "svd").strip().lower()
     target_rank = getattr(transform, "uni_mopd_target_rank", None)
     if target_rank is None and getattr(recipe, "lora", None) is not None:
@@ -661,14 +541,14 @@ def prepare_uni_mopd_init_adapter(
             adapter_paths,
             weights=weights,
             out_dir=init_dir,
-            method=method,  # type: ignore[arg-type]
+            method=cast(Any, method),
             svd_rank=int(target_rank) if (method == "svd" and target_rank is not None) else None,
             target_acl_scope=target_acl_scope,
         )
     except AdapterCompositionError as exc:
         raise FlowError(f"Uni-MOPD composition failed: {exc} Nothing was trained.") from exc
 
-    metadata: dict[str, Any] = {
+    return init_dir, {
         "adapters": [str(p) for p in adapter_paths],
         "method": method,
         "weights": weights,
@@ -678,7 +558,6 @@ def prepare_uni_mopd_init_adapter(
         "init_dir": str(init_dir),
         "warnings": list(manifest.get("warnings", ())),
     }
-    return init_dir, metadata
 
 
 def load_uni_mopd_student_model(model: Any, init_dir: Path | str) -> Any:
@@ -686,6 +565,26 @@ def load_uni_mopd_student_model(model: Any, init_dir: Path | str) -> Any:
     from peft import PeftModel
 
     return PeftModel.from_pretrained(model, str(Path(init_dir)), is_trainable=True)
+
+
+def _maybe_apply_uni_mopd(
+    recipe: Any, model: Any, peft_config: Any, output_dir: str
+) -> tuple[Any, Any, dict[str, Any] | None]:
+    init_adapters = getattr(recipe.transform, "uni_mopd_init_adapters", ()) or ()
+    if not init_adapters:
+        return model, peft_config, None
+    init_dir, uni_mopd_meta = prepare_uni_mopd_init_adapter(recipe, output_dir)
+    model = load_uni_mopd_student_model(model, init_dir)
+    from actuator.adapters.trl.vllm_shared import (
+        check_shared_vllm_alias,
+        get_shared_vllm_handle,
+        validate_shared_vllm_peft_model,
+    )
+
+    if get_shared_vllm_handle(model) is not None:
+        check_shared_vllm_alias(model)
+        validate_shared_vllm_peft_model(model)
+    return model, None, uni_mopd_meta
 
 
 # ---------------------------------------------------------------------------
@@ -702,19 +601,23 @@ def _is_turn_list(value: Any) -> bool:
     )
 
 
+def _trim_turns_to_last_user(
+    turns: Sequence[Mapping[str, Any]], idx: int, label: str
+) -> list[dict[str, Any]]:
+    from actuator.recipes.pipeline import FlowError
+
+    user_idxs = [i for i, turn in enumerate(turns) if turn.get("role") == "user"]
+    if not user_idxs:
+        raise FlowError(f"MOPD row {idx} has {label} with no 'user' turn. Nothing was trained.")
+    return [dict(turn) for turn in turns[: user_idxs[-1] + 1]]
+
+
 def normalize_mopd_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
     teacher_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Normalize prompt rows into TRL ``AsyncDistillationTrainer`` conversational format.
-
-    TRL's ``AsyncRolloutWorker`` calls ``tokenizer.apply_chat_template(row["prompt"], ...)``
-    directly and crashes on plain-string prompts. Every row's ``prompt`` becomes a
-    non-empty ``[{"role": ..., "content": ...}]`` list ending at the last user turn,
-    while preserving ``teacher_id`` (and validating membership when multiple teachers
-    are configured) plus auxiliary metadata columns.
-    """
+    """Normalize prompt rows into TRL ``AsyncDistillationTrainer`` conversational format."""
     from actuator.recipes.pipeline import FlowError
 
     expected_teachers = tuple(str(t) for t in teacher_ids) if teacher_ids else ()
@@ -728,22 +631,11 @@ def normalize_mopd_rows(
             )
         prompt = raw.get("prompt")
         if _is_turn_list(prompt):
-            user_idxs = [i for i, turn in enumerate(prompt) if turn.get("role") == "user"]
-            if not user_idxs:
-                raise FlowError(
-                    f"MOPD row {idx} has a conversational prompt with no 'user' turn. Nothing was trained."
-                )
-            norm_prompt = [dict(turn) for turn in prompt[: user_idxs[-1] + 1]]
+            norm_prompt = _trim_turns_to_last_user(prompt, idx, "a conversational prompt")
         elif isinstance(prompt, str) and prompt.strip():
             norm_prompt = [{"role": "user", "content": prompt.strip()}]
         elif _is_turn_list(raw.get("messages")):
-            msgs = raw["messages"]
-            user_idxs = [i for i, turn in enumerate(msgs) if turn.get("role") == "user"]
-            if not user_idxs:
-                raise FlowError(
-                    f"MOPD row {idx} has messages with no 'user' turn. Nothing was trained."
-                )
-            norm_prompt = [dict(turn) for turn in msgs[: user_idxs[-1] + 1]]
+            norm_prompt = _trim_turns_to_last_user(raw["messages"], idx, "messages")
         elif isinstance(raw.get("question"), str) and raw["question"].strip():
             norm_prompt = [{"role": "user", "content": raw["question"].strip()}]
         else:
@@ -751,15 +643,11 @@ def normalize_mopd_rows(
                 f"MOPD row {idx} has no usable 'prompt', 'messages', or 'question' column. "
                 "Nothing was trained."
             )
-
-        if multi_teacher:
-            tid = raw.get("teacher_id")
-            if tid not in expected_teachers:
-                raise FlowError(
-                    f"MOPD row {idx} has teacher_id={tid!r}, which is not in configured "
-                    f"teacher_server_urls {list(expected_teachers)}. Nothing was trained."
-                )
-
+        if multi_teacher and raw.get("teacher_id") not in expected_teachers:
+            raise FlowError(
+                f"MOPD row {idx} has teacher_id={raw.get('teacher_id')!r}, which is not in configured "
+                f"teacher_server_urls {list(expected_teachers)}. Nothing was trained."
+            )
         row_out = {k: v for k, v in raw.items() if k != "messages"}
         row_out["prompt"] = norm_prompt
         out.append(row_out)
@@ -769,26 +657,39 @@ def normalize_mopd_rows(
     return out
 
 
-def normalize_mopd_dataset(
-    dataset: Any,
-    *,
-    teacher_ids: Sequence[str] | None = None,
-) -> Any:
+def normalize_mopd_dataset(dataset: Any, *, teacher_ids: Sequence[str] | None = None) -> Any:
     """Normalize an HF ``Dataset`` or sequence of rows for ``AsyncDistillationTrainer``."""
-    from datasets import Dataset
-
-    rows = normalize_mopd_rows(list(dataset), teacher_ids=teacher_ids)
-    columns = dict.fromkeys(key for row in rows for key in row)
-    columnar = {key: [row.get(key) for row in rows] for key in columns}
-    try:
-        return Dataset.from_dict(columnar, on_mixed_types="use_json")
-    except TypeError:
-        return Dataset.from_dict(columnar)
+    return _rows_to_dataset(normalize_mopd_rows(list(dataset), teacher_ids=teacher_ids))
 
 
 # ---------------------------------------------------------------------------
-# TRL 1.19 on-policy trainer builders
+# TRL on-policy trainer builders
 # ---------------------------------------------------------------------------
+
+
+def _validate_teacher_id_split(
+    ds: Any, split_label: str, teacher_models_map: Mapping[str, Any]
+) -> set[str]:
+    from actuator.recipes.pipeline import FlowError
+
+    cols = set(getattr(ds, "column_names", None) or ())
+    if len(teacher_models_map) > 1:
+        if "teacher_id" not in cols:
+            raise FlowError(
+                "Multi-teacher on-policy distillation (transform.teacher_models with "
+                f"{len(teacher_models_map)} teachers) requires a 'teacher_id' column in "
+                f"the {split_label} matching keys {list(teacher_models_map)}. Nothing was trained."
+            )
+        unknown_ids = sorted(
+            {str(tid) for tid in ds["teacher_id"] if tid not in teacher_models_map}
+        )
+        if unknown_ids:
+            raise FlowError(
+                f"{split_label.capitalize()} contains unknown teacher_id value(s) "
+                f"{unknown_ids}; expected keys from transform.teacher_models: "
+                f"{list(teacher_models_map)}. Nothing was trained."
+            )
+    return cols
 
 
 def build_on_policy_distill_trainer(
@@ -801,12 +702,18 @@ def build_on_policy_distill_trainer(
     common: Mapping[str, Any],
     peft_config: Any,
 ) -> Any:
-    """Build TRL ``DistillationTrainer`` (single or multi-teacher, optional Uni-MOPD & TRSD)."""
+    """Build TRL ``DistillationTrainer`` (single or multi-teacher, optional Uni-MOPD)."""
     from trl import DistillationConfig, DistillationTrainer
 
     from actuator.adapters.loading import loaders
     from actuator.adapters.trl.appliance import _model_options
     from actuator.adapters.trl.methods import _name_by_snapshot, _vllm_arguments
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+    from actuator.adapters.trl.vllm_shared import (
+        get_shared_vllm_handle,
+        intercept_shared_vllm_generation,
+        make_shared_vllm_trainer_cls,
+    )
     from actuator.recipes.pipeline import FlowError
     from actuator.recipes.schema import hub_source
 
@@ -818,51 +725,27 @@ def build_on_policy_distill_trainer(
     loader_cls = loaders("distill", None)[0]
 
     def _load_one_teacher(spec: str) -> Any:
-        resolved = resolve_teacher_source(str(spec), str(recipe.model))
-        src, rev = hub_source(resolved)
+        src, rev = hub_source(resolve_teacher_source(str(spec), str(recipe.model)))
         return loader_cls.from_pretrained(src, revision=rev, **load_opts)
 
     if teacher_models_map:
-        _require_trl_119_feature(
-            "Multi-teacher on-policy DistillationTrainer (transform.teacher_models)",
-            _trl_supports_multi_teacher_distill,
-        )
-
-        def _validate_teacher_id_split(ds: Any, split_label: str) -> set[str]:
-            cols = set(getattr(ds, "column_names", None) or ())
-            if len(teacher_models_map) > 1:
-                if "teacher_id" not in cols:
-                    raise FlowError(
-                        "Multi-teacher on-policy distillation (transform.teacher_models with "
-                        f"{len(teacher_models_map)} teachers) requires a 'teacher_id' column in "
-                        f"the {split_label} matching keys {list(teacher_models_map)}. "
-                        "Nothing was trained."
-                    )
-                unknown_ids = sorted(
-                    {str(tid) for tid in ds["teacher_id"] if tid not in teacher_models_map}
-                )
-                if unknown_ids:
-                    raise FlowError(
-                        f"{split_label.capitalize()} contains unknown teacher_id value(s) "
-                        f"{unknown_ids}; expected keys from transform.teacher_models: "
-                        f"{list(teacher_models_map)}. Nothing was trained."
-                    )
-            return cols
-
-        dataset_cols = _validate_teacher_id_split(dataset, "training dataset")
+        dataset_cols = _validate_teacher_id_split(dataset, "training dataset", teacher_models_map)
         if eval_dataset is not None:
             if isinstance(eval_dataset, Mapping):
                 for split_key, split_ds in eval_dataset.items():
-                    _validate_teacher_id_split(split_ds, f"evaluation dataset ({split_key})")
+                    _validate_teacher_id_split(
+                        split_ds, f"evaluation dataset ({split_key})", teacher_models_map
+                    )
             else:
-                _validate_teacher_id_split(eval_dataset, "evaluation dataset")
+                _validate_teacher_id_split(eval_dataset, "evaluation dataset", teacher_models_map)
         loaded_teachers = {
             str(tid): _load_one_teacher(tspec) for tid, tspec in teacher_models_map.items()
         }
-        if len(loaded_teachers) == 1 and "teacher_id" not in dataset_cols:
-            teacher_arg: Any = next(iter(loaded_teachers.values()))
-        else:
-            teacher_arg = loaded_teachers
+        teacher_arg: Any = (
+            next(iter(loaded_teachers.values()))
+            if len(loaded_teachers) == 1 and "teacher_id" not in dataset_cols
+            else loaded_teachers
+        )
     elif single_teacher:
         teacher_arg = _load_one_teacher(str(single_teacher))
     else:
@@ -871,23 +754,9 @@ def build_on_policy_distill_trainer(
             "Nothing was trained."
         )
 
-    uni_mopd_meta: dict[str, Any] | None = None
-    init_adapters = getattr(transform, "uni_mopd_init_adapters", ()) or ()
-    if init_adapters:
-        output_dir = str(common.get("output_dir") or ".")
-        init_dir, uni_mopd_meta = prepare_uni_mopd_init_adapter(recipe, output_dir)
-        model = load_uni_mopd_student_model(model, init_dir)
-        peft_config = None
-        from actuator.adapters.trl.vllm_shared import (
-            check_shared_vllm_alias,
-            get_shared_vllm_handle,
-            validate_shared_vllm_peft_model,
-        )
-
-        if get_shared_vllm_handle(model) is not None:
-            check_shared_vllm_alias(model)
-            validate_shared_vllm_peft_model(model)
-
+    model, peft_config, uni_mopd_meta = _maybe_apply_uni_mopd(
+        recipe, model, peft_config, str(common.get("output_dir") or ".")
+    )
     arguments: dict[str, Any] = {
         **common,
         "max_completion_length": settings.max_length,
@@ -896,58 +765,11 @@ def build_on_policy_distill_trainer(
     }
     if settings.beta is not None:
         arguments["beta"] = float(settings.beta)
-    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
-
     if is_colocated_vllm(settings.use_vllm, settings.vllm_mode):
         _name_by_snapshot(recipe, model)
 
-    trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
-    trsd_epsilon = getattr(transform, "trsd_epsilon", None)
-    trsd_divergence = str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl")
-    explicit_trsd_div = (
-        "trsd_divergence" in getattr(transform, "model_fields_set", ())
-        or "trsd_divergence" in recipe.trainer_args
-    )
-
     distill_args = DistillationConfig(**arguments)
     trainer_cls: type = DistillationTrainer
-    extra_kwargs: dict[str, Any] = {}
-    trsd_meta: dict[str, Any] | None = None
-    if trsd_enabled:
-        from actuator.adapters.trl.trsd import (
-            DEFAULT_TRSD_EPSILON,
-            make_trsd_distillation_trainer_cls,
-            resolve_chunked_trsd_divergence,
-        )
-
-        eff_eps = float(DEFAULT_TRSD_EPSILON if trsd_epsilon is None else trsd_epsilon)
-        try:
-            active_div = resolve_chunked_trsd_divergence(
-                trsd_divergence,
-                float(getattr(distill_args, "beta", 1.0)),
-                explicit=explicit_trsd_div,
-            )
-        except ValueError as exc:
-            raise FlowError(f"{exc} Nothing was trained.") from exc
-        trainer_cls = make_trsd_distillation_trainer_cls(DistillationTrainer)
-        extra_kwargs = {
-            "trsd_enabled": True,
-            "trsd_epsilon": eff_eps,
-            "trsd_divergence": trsd_divergence,
-            "trsd_divergence_explicit": explicit_trsd_div,
-        }
-        trsd_meta = {
-            "enabled": True,
-            "epsilon": eff_eps,
-            "divergence": active_div,
-        }
-
-    from actuator.adapters.trl.vllm_shared import (
-        get_shared_vllm_handle,
-        intercept_shared_vllm_generation,
-        make_shared_vllm_trainer_cls,
-    )
-
     shared_handle = get_shared_vllm_handle(model)
     if shared_handle is not None and not any(
         cls.__name__ == "ActuatorDistillTrainer" for cls in trainer_cls.__mro__
@@ -963,12 +785,9 @@ def build_on_policy_distill_trainer(
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
             peft_config=peft_config,
-            **extra_kwargs,
         )
     if uni_mopd_meta is not None:
         trainer.actuator_uni_mopd = uni_mopd_meta
-    if trsd_meta is not None:
-        trainer.actuator_trsd = trsd_meta
     return trainer
 
 
@@ -978,14 +797,9 @@ def _feedback_only_reward(completions: Sequence[Any], **_kwargs: Any) -> list[fl
 
 
 def _attach_skald_for_sdpo(
-    recipe: Any,
-    dataset: Any,
-    *,
-    eval_dataset: Any = None,
+    recipe: Any, dataset: Any, *, eval_dataset: Any = None
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Attach SKALD skill cards to SDPO rows while preserving all reward/grading columns."""
-    from datasets import Dataset
-
     from actuator.harness.skald import (
         attach_skald_privileged_context,
         load_and_validate_skill_cards,
@@ -1001,43 +815,116 @@ def _attach_skald_for_sdpo(
             "directory of Markdown skill cards. Nothing was trained."
         )
     max_chars = int(getattr(transform, "skald_max_chars", 2000) or 2000)
-    target_acl_scope = getattr(transform, "acl_scope", None)
     manifest = load_consolidation_manifest(cards_dir)
-    cards = load_and_validate_skill_cards(cards_dir, target_acl_scope=target_acl_scope)
-
-    def _to_dataset(rows_list: list[dict[str, Any]]) -> Any:
-        cols = dict.fromkeys(k for row in rows_list for k in row)
-        columnar = {k: [row.get(k) for row in rows_list] for k in cols}
-        try:
-            return Dataset.from_dict(columnar, on_mixed_types="use_json")
-        except TypeError:
-            return Dataset.from_dict(columnar)
+    cards = load_and_validate_skill_cards(
+        cards_dir, target_acl_scope=getattr(transform, "acl_scope", None)
+    )
 
     train_rows, summary = attach_skald_privileged_context(
         list(dataset), cards, max_chars=max_chars, manifest=manifest
     )
     matched_train = [row for row in train_rows if str(row.get("privileged_context") or "").strip()]
-    dropped_train = len(train_rows) - len(matched_train)
     if not matched_train:
         raise FlowError(
             "SKALD matched zero SDPO training rows with non-empty skill cards. Nothing was trained."
         )
-    train_ds = _to_dataset(matched_train)
     summary["matched_rows"] = len(matched_train)
-    summary["dropped_unmatched_rows"] = dropped_train
+    summary["dropped_unmatched_rows"] = len(train_rows) - len(matched_train)
 
     eval_ds = None
     if eval_dataset is not None:
         eval_rows, _ = attach_skald_privileged_context(
             list(eval_dataset), cards, max_chars=max_chars, manifest=manifest
         )
-        matched_eval = [row for row in eval_rows if str(row.get("privileged_context") or "").strip()]
+        matched_eval = [
+            row for row in eval_rows if str(row.get("privileged_context") or "").strip()
+        ]
         summary["eval_matched_rows"] = len(matched_eval)
         summary["eval_dropped_unmatched_rows"] = len(eval_rows) - len(matched_eval)
         if matched_eval:
-            eval_ds = _to_dataset(matched_eval)
+            eval_ds = _rows_to_dataset(matched_eval)
     summary["skill_cards_dir"] = str(Path(cards_dir).expanduser())
-    return train_ds, eval_ds, summary
+    return _rows_to_dataset(matched_train), eval_ds, summary
+
+
+def _prepare_sdpo_inputs(
+    recipe: Any,
+    tokenizer: Any,
+    dataset: Any,
+    eval_dataset: Any,
+    common: Mapping[str, Any],
+    skald_active: bool,
+) -> tuple[Any, Any, Any, list[Any], list[float] | None, dict[str, Any] | None]:
+    from actuator.adapters.trl.environments import (
+        resolve_environment,
+        trains_on_builtin_env,
+        trains_on_openenv,
+        trains_on_verifiers,
+        unscored_follows_environment,
+    )
+    from actuator.adapters.trl.methods import _env_dataset
+    from actuator.probes.reward import reward_functions
+    from actuator.recipes.pipeline import FlowError
+
+    settings = recipe.trainer_settings
+    transform = recipe.transform
+    rollout_env = None
+    funcs = []
+    reward_weights = None
+    skald_summary = None
+
+    if trains_on_builtin_env(recipe) or trains_on_verifiers(recipe) or trains_on_openenv(recipe):
+        rollout_env = resolve_environment(str(transform.environment))
+        bind_runtime = getattr(rollout_env, "bind_runtime", None)
+        if callable(bind_runtime):
+            bind_runtime(
+                tokenizer=getattr(tokenizer, "tokenizer", tokenizer),
+                disable_thinking=(settings.enable_thinking is False),
+            )
+        if dataset is None or len(dataset) == 0:
+            env_rows = rollout_env.dataset_rows()
+            raw_task_ids = getattr(transform, "task_ids", None)
+            if raw_task_ids:
+                allowed_ids = {str(t).strip() for t in raw_task_ids if str(t).strip()}
+                env_rows = [
+                    r for r in env_rows if str(r.get("task_id") or "").strip() in allowed_ids
+                ]
+                if not env_rows:
+                    raise FlowError(
+                        f"transform.task_ids matched zero tasks in {transform.environment!r}."
+                    )
+            dataset = _env_dataset(env_rows)
+        if skald_active:
+            dataset, eval_dataset, skald_summary = _attach_skald_for_sdpo(
+                recipe, dataset, eval_dataset=eval_dataset
+            )
+        funcs = [rollout_env.reward_func()]
+        if transform.reward:
+            extra_funcs, extra_weights = reward_functions(
+                str(transform.reward), dataset, training=True
+            )
+            funcs = unscored_follows_environment(funcs[0], extra_funcs)
+            if extra_weights is not None:
+                reward_weights = [1.0, *extra_weights]
+        return rollout_env, dataset, eval_dataset, funcs, reward_weights, skald_summary
+
+    if skald_active and dataset is not None:
+        dataset, eval_dataset, skald_summary = _attach_skald_for_sdpo(
+            recipe, dataset, eval_dataset=eval_dataset
+        )
+    if transform.reward:
+        funcs, reward_weights = reward_functions(str(transform.reward), dataset, training=True)
+    elif not (
+        skald_active
+        or bool(common.get("include_environment_feedback"))
+        or bool(getattr(transform, "include_environment_feedback", False))
+    ):
+        raise FlowError(
+            "transform.kind: sdpo requires transform.reward, transform.environment, or "
+            "include_environment_feedback=True (with SKALD or privileged_context rows). "
+            "Nothing was trained."
+        )
+    return rollout_env, dataset, eval_dataset, funcs, reward_weights, skald_summary
 
 
 def build_sdpo_trainer(
@@ -1050,21 +937,18 @@ def build_sdpo_trainer(
     common: Mapping[str, Any],
     peft_config: Any,
 ) -> Any:
-    """Build TRL ``SDPOTrainer`` with Actuator rewards, EMA isolation, optional SKALD & TRSD."""
-    _require_trl_119_feature("SDPOTrainer", _trl_supports_sdpo)
+    """Build TRL ``SDPOTrainer`` with Actuator rewards, EMA isolation, and optional SKALD."""
     from trl.experimental.sdpo import SDPOConfig, SDPOTrainer
 
     from actuator.adapters.trl import self_distill
-    from actuator.adapters.trl.environments import (
-        resolve_environment,
-        trains_on_builtin_env,
-        trains_on_harness,
-        trains_on_openenv,
-        trains_on_verifiers,
-        unscored_follows_environment,
+    from actuator.adapters.trl.environments import trains_on_harness
+    from actuator.adapters.trl.methods import _name_by_snapshot, _vllm_arguments
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
+    from actuator.adapters.trl.vllm_shared import (
+        get_shared_vllm_handle,
+        intercept_shared_vllm_generation,
+        make_shared_vllm_trainer_cls,
     )
-    from actuator.adapters.trl.methods import _env_dataset, _name_by_snapshot, _vllm_arguments
-    from actuator.probes.reward import reward_functions
     from actuator.recipes.pipeline import FlowError
 
     if trains_on_harness(recipe):
@@ -1081,89 +965,26 @@ def build_sdpo_trainer(
         getattr(transform, "skald_enabled", False)
         or getattr(transform, "skald_skill_cards_dir", None)
     )
-    skald_summary: dict[str, Any] | None = None
-
     rollout_env = None
-    funcs: list[Any] = []
-    reward_weights: list[float] | None = None
-
     try:
-        if (
-            trains_on_builtin_env(recipe)
-            or trains_on_verifiers(recipe)
-            or trains_on_openenv(recipe)
-        ):
-            rollout_env = resolve_environment(str(transform.environment))
-            bind_runtime = getattr(rollout_env, "bind_runtime", None)
-            if callable(bind_runtime):
-                bind_runtime(
-                    tokenizer=getattr(tokenizer, "tokenizer", tokenizer),
-                    disable_thinking=(settings.enable_thinking is False),
-                )
-            if dataset is None or len(dataset) == 0:
-                env_rows = rollout_env.dataset_rows()
-                raw_task_ids = getattr(transform, "task_ids", None)
-                if raw_task_ids:
-                    allowed_ids = {str(t).strip() for t in raw_task_ids if str(t).strip()}
-                    env_rows = [
-                        row for row in env_rows
-                        if str(row.get("task_id") or "").strip() in allowed_ids
-                    ]
-                    if not env_rows:
-                        raise FlowError(
-                            f"transform.task_ids matched zero tasks in {transform.environment!r}."
-                        )
-                dataset = _env_dataset(env_rows)
-            if skald_active:
-                dataset, eval_dataset, skald_summary = _attach_skald_for_sdpo(
-                    recipe, dataset, eval_dataset=eval_dataset
-                )
-            funcs = [rollout_env.reward_func()]
-            if transform.reward:
-                extra_funcs, extra_weights = reward_functions(
-                    str(transform.reward), dataset, training=True
-                )
-                funcs = unscored_follows_environment(funcs[0], extra_funcs)
-                if extra_weights is not None:
-                    reward_weights = [1.0, *extra_weights]
-        else:
-            if skald_active and dataset is not None:
-                dataset, eval_dataset, skald_summary = _attach_skald_for_sdpo(
-                    recipe, dataset, eval_dataset=eval_dataset
-                )
-            if transform.reward:
-                funcs, reward_weights = reward_functions(
-                    str(transform.reward), dataset, training=True
-                )
-            elif not (
-                skald_active
-                or bool(common.get("include_environment_feedback"))
-                or bool(getattr(transform, "include_environment_feedback", False))
-            ):
-                raise FlowError(
-                    "transform.kind: sdpo requires transform.reward, transform.environment, or "
-                    "include_environment_feedback=True (with SKALD or privileged_context rows). "
-                    "Nothing was trained."
-                )
-
+        rollout_env, dataset, eval_dataset, funcs, reward_weights, skald_summary = (
+            _prepare_sdpo_inputs(recipe, tokenizer, dataset, eval_dataset, common, skald_active)
+        )
         teacher_kind = getattr(transform, "teacher_model_kind", None) or "ema"
-        own_logging = "logging_steps" in recipe.trainer_args
         copied = recipe.lora is None and teacher_kind in ("base", "ema")
         arguments: dict[str, Any] = {
             "num_generations": 4,
             "distillation_weight": 1.0,
             "max_prompt_length": None,
             **common,
-            **({} if own_logging else {"logging_steps": 1}),
+            **({} if "logging_steps" in recipe.trainer_args else {"logging_steps": 1}),
             **({"model_init_kwargs": self_distill._copy_options(recipe, common)} if copied else {}),
             "teacher_model_kind": teacher_kind,
             "temperature": float(transform.temperature or 1.0),
             "max_completion_length": settings.max_length,
             **_vllm_arguments(recipe, model=model),
         }
-        # Never expose dead SDPOConfig.beta as an active KL lever.
-        arguments.pop("beta", None)
-
+        arguments.pop("beta", None)  # Never expose dead SDPOConfig.beta as an active KL lever.
         if skald_active:
             from actuator.harness.skald import SKALD_SDPO_FEEDBACK_TEMPLATE
 
@@ -1185,18 +1006,11 @@ def build_sdpo_trainer(
                 arguments[opt_key] = opt_val
         if reward_weights is not None:
             arguments["reward_weights"] = reward_weights
-
-        from actuator.adapters.trl.vllm_placement import is_colocated_vllm
-
         if is_colocated_vllm(settings.use_vllm, settings.vllm_mode):
             _name_by_snapshot(recipe, model)
 
-        trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
-        trsd_epsilon = getattr(transform, "trsd_epsilon", None)
-        trsd_divergence = str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl")
         skald_tilt_init = float(getattr(transform, "skald_tilt_init", 0.0) or 0.0)
         skald_adv_gate = bool(getattr(transform, "skald_advantage_gate", False))
-
         sdpo_args = SDPOConfig(**arguments)
         if not funcs:
             if abs(float(sdpo_args.distillation_weight) - 1.0) > 1e-9:
@@ -1208,17 +1022,6 @@ def build_sdpo_trainer(
                     "transform.environment. Nothing was trained."
                 )
             funcs = [_feedback_only_reward]
-        if (
-            trsd_enabled
-            and sdpo_args.distillation_mode == "sampled_token"
-            and trsd_divergence == "hellinger"
-        ):
-            raise FlowError(
-                "transform.trsd_divergence='hellinger' is not supported with SDPO "
-                "distillation_mode='sampled_token'; use 'reverse_kl' or set "
-                "trainer_args.distillation_mode to 'topk_logits' or 'full_logits'. "
-                "Nothing was trained."
-            )
         if skald_tilt_init > 0.0 and sdpo_args.distillation_mode == "sampled_token":
             raise FlowError(
                 "transform.skald_tilt_init > 0.0 is not supported with SDPO "
@@ -1229,40 +1032,19 @@ def build_sdpo_trainer(
 
         trainer_cls: type = SDPOTrainer
         extra_kwargs: dict[str, Any] = {}
-        trsd_meta: dict[str, Any] | None = None
-        if trsd_enabled or skald_tilt_init > 0.0 or skald_adv_gate:
-            from actuator.adapters.trl.trsd import (
-                DEFAULT_TRSD_EPSILON,
-                make_trsd_sdpo_trainer_cls,
-            )
+        if skald_tilt_init > 0.0 or skald_adv_gate:
+            from actuator.adapters.trl._skald_hooks import make_skald_sdpo_trainer_cls
 
-            eff_eps = float(DEFAULT_TRSD_EPSILON if trsd_epsilon is None else trsd_epsilon)
-            trainer_cls = make_trsd_sdpo_trainer_cls(SDPOTrainer)
+            trainer_cls = make_skald_sdpo_trainer_cls(SDPOTrainer)
             extra_kwargs = {
-                "trsd_enabled": trsd_enabled,
-                "trsd_epsilon": eff_eps,
-                "trsd_divergence": trsd_divergence,
                 "skald_tilt_init": skald_tilt_init,
                 "skald_advantage_gate": skald_adv_gate,
             }
-            trsd_meta = {
-                "enabled": trsd_enabled,
-                "epsilon": eff_eps,
-                "divergence": trsd_divergence,
-                "skald_tilt_init": skald_tilt_init,
-                "skald_advantage_gate": skald_adv_gate,
-            }
-
-        from actuator.adapters.trl.vllm_shared import (
-            get_shared_vllm_handle,
-            intercept_shared_vllm_generation,
-            make_shared_vllm_trainer_cls,
-        )
+            skald_summary = {**(skald_summary or {}), **extra_kwargs}
 
         shared_handle = get_shared_vllm_handle(model)
         if shared_handle is not None:
             trainer_cls = make_shared_vllm_trainer_cls(trainer_cls)
-
         with intercept_shared_vllm_generation(shared_handle):
             trainer = trainer_cls(
                 model=model,
@@ -1278,20 +1060,17 @@ def build_sdpo_trainer(
         if rollout_env is not None and callable(getattr(rollout_env, "close", None)):
             try:
                 rollout_env.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Ignoring rollout_env.close() failure during SDPO setup abort: %s", exc
+                )
         raise
 
     if rollout_env is not None and callable(getattr(rollout_env, "close", None)):
         weakref.finalize(trainer, rollout_env.close)
-
-    # Isolate the EMA teacher adapter so exports contain only the trained student adapter and
-    # teacher_ema.safetensors persists across checkpoints and resumes.
     self_distill._keep_teacher_apart(trainer, recipe)
     if skald_summary is not None:
         trainer.actuator_skald = skald_summary
-    if trsd_meta is not None:
-        trainer.actuator_trsd = trsd_meta
     return trainer
 
 
@@ -1299,13 +1078,18 @@ def _resolve_mopd_teacher_urls(recipe: Any, common: Mapping[str, Any]) -> dict[s
     """Resolve ``teacher_server_urls`` from recipe, ``trainer_args``, or launcher env."""
     from actuator.recipes.pipeline import FlowError
 
-    raw = getattr(recipe.transform, "teacher_server_urls", None) or common.get("teacher_server_urls")
+    raw = getattr(recipe.transform, "teacher_server_urls", None) or common.get(
+        "teacher_server_urls"
+    )
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise FlowError(
-                f"teacher_server_urls could not be parsed as JSON mapping: {exc}. Nothing was trained."
+                (
+                    f"teacher_server_urls could not be parsed as JSON mapping: {exc}. Nothing "
+                    "was trained."
+                )
             ) from exc
     if not raw:
         from actuator.cli.launch import TEACHER_SERVERS_ENV
@@ -1338,11 +1122,7 @@ def build_mopd_trainer(
     common: Mapping[str, Any],
     peft_config: Any,
 ) -> Any:
-    """Build TRL ``AsyncDistillationTrainer`` (MOPD) with optional ``Uni-MOPD`` & ``TRSD``."""
-    _require_trl_119_feature(
-        "AsyncDistillationTrainer (MOPD) with adapter-only vLLM sync",
-        _trl_supports_async_distill_lora_sync,
-    )
+    """Build TRL ``AsyncDistillationTrainer`` (MOPD) with optional ``Uni-MOPD``."""
     from actuator.errors import install_command
     from actuator.recipes.pipeline import FlowError
 
@@ -1352,7 +1132,6 @@ def build_mopd_trainer(
             f"which is not installed here. Install with `{install_command('rl')}` (or "
             "`uv pip install 'aiohttp>=3.9'`). Nothing was trained."
         )
-
     settings = recipe.trainer_settings
     transform = recipe.transform
     if settings.use_liger_kernel or bool(common.get("use_liger_kernel", False)):
@@ -1379,30 +1158,13 @@ def build_mopd_trainer(
         .strip()
         .rstrip("/")
     )
-
     norm_dataset = normalize_mopd_dataset(dataset, teacher_ids=list(teacher_urls))
-
-    uni_mopd_meta: dict[str, Any] | None = None
-    init_adapters = getattr(transform, "uni_mopd_init_adapters", ()) or ()
-    if init_adapters:
-        output_dir = str(common.get("output_dir") or ".")
-        init_dir, uni_mopd_meta = prepare_uni_mopd_init_adapter(recipe, output_dir)
-        model = load_uni_mopd_student_model(model, init_dir)
-        peft_config = None
-        from actuator.adapters.trl.vllm_shared import (
-            check_shared_vllm_alias,
-            get_shared_vllm_handle,
-            validate_shared_vllm_peft_model,
-        )
-
-        if get_shared_vllm_handle(model) is not None:
-            check_shared_vllm_alias(model)
-            validate_shared_vllm_peft_model(model)
+    model, peft_config, uni_mopd_meta = _maybe_apply_uni_mopd(
+        recipe, model, peft_config, str(common.get("output_dir") or ".")
+    )
 
     allowed_fields = {f.name for f in dataclasses.fields(AsyncDistillationConfig)}
     filtered_common = {k: v for k, v in common.items() if k in allowed_fields}
-
-    # Override TRL's float32 default to bfloat16 on CUDA unless user explicitly declared dtype.
     explicit_dtype = recipe.trainer_args.get("dtype") or settings.dtype
     if explicit_dtype is not None:
         resolved_dtype = str(explicit_dtype)
@@ -1429,57 +1191,13 @@ def build_mopd_trainer(
         if opt_val is not None and opt_key not in recipe.trainer_args:
             arguments[opt_key] = opt_val
 
-    trsd_enabled = bool(getattr(transform, "trsd_trust_region", False))
-    trsd_epsilon = getattr(transform, "trsd_epsilon", None)
-    trsd_divergence = str(getattr(transform, "trsd_divergence", "reverse_kl") or "reverse_kl")
-    explicit_trsd_div = (
-        "trsd_divergence" in getattr(transform, "model_fields_set", ())
-        or "trsd_divergence" in recipe.trainer_args
-    )
-
-    mopd_args = AsyncDistillationConfig(**arguments)
-    trainer_cls: type = AsyncDistillationTrainer
-    extra_kwargs: dict[str, Any] = {}
-    trsd_meta: dict[str, Any] | None = None
-    if trsd_enabled:
-        from actuator.adapters.trl.trsd import (
-            DEFAULT_TRSD_EPSILON,
-            make_trsd_async_distillation_trainer_cls,
-            resolve_chunked_trsd_divergence,
-        )
-
-        eff_eps = float(DEFAULT_TRSD_EPSILON if trsd_epsilon is None else trsd_epsilon)
-        try:
-            active_div = resolve_chunked_trsd_divergence(
-                trsd_divergence,
-                float(getattr(mopd_args, "beta", 0.0)),
-                explicit=explicit_trsd_div,
-            )
-        except ValueError as exc:
-            raise FlowError(f"{exc} Nothing was trained.") from exc
-        trainer_cls = make_trsd_async_distillation_trainer_cls(AsyncDistillationTrainer)
-        extra_kwargs = {
-            "trsd_enabled": True,
-            "trsd_epsilon": eff_eps,
-            "trsd_divergence": trsd_divergence,
-            "trsd_divergence_explicit": explicit_trsd_div,
-        }
-        trsd_meta = {
-            "enabled": True,
-            "epsilon": eff_eps,
-            "divergence": active_div,
-        }
-
-    trainer = trainer_cls(
+    trainer = AsyncDistillationTrainer(
         model=model,
-        args=mopd_args,
+        args=AsyncDistillationConfig(**arguments),
         train_dataset=norm_dataset,
         processing_class=tokenizer,
         peft_config=peft_config,
-        **extra_kwargs,
     )
     if uni_mopd_meta is not None:
         trainer.actuator_uni_mopd = uni_mopd_meta
-    if trsd_meta is not None:
-        trainer.actuator_trsd = trsd_meta
     return trainer

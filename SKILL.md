@@ -18,14 +18,14 @@ covers every command, flag, recipe key, reward and environment of the installed 
 
 ```bash
 uv venv --python 3.12 && source .venv/bin/activate
-uv pip install "actuator-train[cuda]"   # NVIDIA GPU on Linux or WSL 2 (driver 580 or newer)
-uv pip install "actuator-train[mlx]"    # Apple Silicon Mac
+uv pip install --torch-backend=auto "actuator-train[cuda]"  # NVIDIA GPU on Linux or WSL 2 (CUDA 12 or 13)
+uv pip install "actuator-train[mlx]"                        # Apple Silicon Mac
 actuator --version
 ```
 
 Add extras inside the brackets when needed: `app` (the web UI, `actuator ui`), `documents`
-(PDF and DOCX files as training data), `rl` (vLLM for reinforcement learning). For an older
-NVIDIA driver or another GPU, the installer picks the PyTorch build that fits the machine:
+(PDF and DOCX files as training data), `rl` (vLLM for reinforcement learning). For a locked
+environment with llama.cpp GGUF tools (or AMD ROCm / isolated Unsloth), use the installer:
 `git clone https://github.com/IluvatarLabs/actuator && cd actuator && sh scripts/install.sh --source .`,
 then run `actuator-env/bin/actuator`.
 
@@ -106,8 +106,8 @@ finished (its receipt is written) is refused by both (exit 2): train again with 
 instead. A run that ended early (Ctrl-C, out of memory, a crash) resumes from its newest whole
 checkpoint, where it saved one (else `resume` exits 2); after Ctrl-C or out of memory, its last
 lines (`Kept`, `Next`) give the exact command. `resume` starts as many GPUs as saved the
-checkpoint (`--gpus N` to change that), and a run trained with `--fsdp-offload` resumes only with
-it again (`actuator resume runs/my-run --fsdp-offload`). `stop` is for a run still training: on
+checkpoint (`--gpus N` to change that); FSDP checkpoints are auto-detected on 2+ GPUs (pass
+`--fsdp-offload` to force CPU parameter offload explicitly). `stop` is for a run still training: on
 a run that ended early it may still exit 0 (it cannot always tell one from a live run, and the
 stop it leaves there is never read), so its exit code does not say a run was training.
 

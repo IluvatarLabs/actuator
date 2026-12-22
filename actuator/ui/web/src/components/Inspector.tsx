@@ -3,6 +3,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../context";
+import { canTrainAgain } from "../exportHelpers";
 import { examplesName, keyFlag, SAMPLE_SPEC } from "../draft";
 import { readRun, runName } from "../run";
 import { formatSettingValue, groupOptions, groupTitle, isSetting, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
@@ -343,7 +344,7 @@ function RunSettings({ job }: { job: JobSummary }) {
           </dl>
         )}
       </section>
-      {["train", "recipe"].includes(job.kind) && readRun(job).phase === "ended" && (
+      {canTrainAgain(job, jobs) && readRun(job).phase === "ended" && (
         <button type="button" className="btn" onClick={() => trainAgain(job)}>
           Train Again with These Settings
         </button>

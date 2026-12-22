@@ -176,9 +176,7 @@ def lookup(key: str) -> ControlResult | None:
     score = _valid_score(record.get("score"))
     if score is None:
         return None
-    return ControlResult(
-        score=score, output_tail=str(record.get("output_tail") or ""), cached=True
-    )
+    return ControlResult(score=score, output_tail=str(record.get("output_tail") or ""), cached=True)
 
 
 def store(

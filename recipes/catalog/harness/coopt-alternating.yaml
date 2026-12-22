@@ -145,6 +145,7 @@ steps:
       harness: pi
       k_attempts: 3
       sandbox: docker
+      guard: true
       report_attribution: true
       effort_frontier: off
 

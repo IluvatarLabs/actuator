@@ -170,7 +170,11 @@ def _config_as_dict(config: Any) -> dict[str, Any]:
         raw = to_dict()
         if isinstance(raw, Mapping):
             return dict(raw)
-    return {k: v for k, v in vars(config).items() if not k.startswith("_")} if hasattr(config, "__dict__") else {}
+    return (
+        {k: v for k, v in vars(config).items() if not k.startswith("_")}
+        if hasattr(config, "__dict__")
+        else {}
+    )
 
 
 def _positive_int(value: Any) -> int:
@@ -203,7 +207,9 @@ def _config_is_dense_text_causal_lm(config: Any) -> bool:
     if isinstance(archs, Sequence) and not isinstance(archs, (str, bytes)):
         for arch in archs:
             low = str(arch).lower()
-            if any(tok in low for tok in ("vision", "vlfor", "multimodal", "conditionalgeneration")):
+            if any(
+                tok in low for tok in ("vision", "vlfor", "multimodal", "conditionalgeneration")
+            ):
                 # Gemma3ForConditionalGeneration / Qwen2VLForConditionalGeneration etc.
                 return False
 
@@ -226,7 +232,10 @@ def _config_is_dense_text_causal_lm(config: Any) -> bool:
         model_type = str(source.get("model_type") or "").strip().lower()
         if model_type in _HYBRID_OR_SSM_MODEL_TYPES:
             return False
-        if _positive_int(source.get("linear_conv_kernel_dim")) > 0 or _positive_int(source.get("state_size")) > 0:
+        if (
+            _positive_int(source.get("linear_conv_kernel_dim")) > 0
+            or _positive_int(source.get("state_size")) > 0
+        ):
             return False
         layer_types = source.get("layer_types")
         if isinstance(layer_types, Sequence) and not isinstance(layer_types, (str, bytes)):
@@ -271,9 +280,7 @@ def unsupported_shared_vllm_model_args(model_args: Any) -> list[str]:
     """Return sorted ``model_args`` keys that zero-copy shared vLLM does not forward identically."""
     if not isinstance(model_args, Mapping) or not model_args:
         return []
-    return sorted(
-        str(k) for k in model_args if str(k) not in SHARED_VLLM_SUPPORTED_MODEL_ARGS
-    )
+    return sorted(str(k) for k in model_args if str(k) not in SHARED_VLLM_SUPPORTED_MODEL_ARGS)
 
 
 def _extract_lora_mapping(lora: Any, lora_args: Any = None) -> dict[str, Any]:
@@ -341,13 +348,9 @@ def _validate_single_lora_dict(cfg: Mapping[str, Any], *, label: str = "lora") -
 
     raw_peft_type = cfg.get("peft_type")
     if raw_peft_type is not None:
-        peft_type_str = (
-            str(getattr(raw_peft_type, "value", raw_peft_type)).strip().upper()
-        )
+        peft_type_str = str(getattr(raw_peft_type, "value", raw_peft_type)).strip().upper()
         if peft_type_str and peft_type_str != "LORA":
-            reasons.append(
-                f"{label}.peft_type ({peft_type_str!r}) is not supported by vLLM LoRA"
-            )
+            reasons.append(f"{label}.peft_type ({peft_type_str!r}) is not supported by vLLM LoRA")
 
     raw_r = cfg.get("r")
     if raw_r is not None:
@@ -403,7 +406,10 @@ def _validate_single_lora_dict(cfg: Mapping[str, Any], *, label: str = "lora") -
         init_low = str(init_weights).strip().lower()
         if init_low not in ("gaussian", "kaiming"):
             reasons.append(
-                f"{label}.init_lora_weights ({init_weights!r}) may replace base weights and break vLLM weight aliasing"
+                (
+                    f"{label}.init_lora_weights ({init_weights!r}) may replace base weights "
+                    "and break vLLM weight aliasing"
+                )
             )
 
     for variant_bool_key in (
@@ -501,7 +507,10 @@ def _read_local_adapter_config(adapter_path: Any) -> tuple[dict[str, Any] | None
     if not cfg_path.is_file():
         return (
             None,
-            f"adapter_config.json could not be inspected locally at {adapter_path!r} before engine creation",
+            (
+                f"adapter_config.json could not be inspected locally at {adapter_path!r} "
+                "before engine creation"
+            ),
         )
     try:
         loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -543,12 +552,8 @@ def _cat_effective_rank(adapter_cfgs: Sequence[Mapping[str, Any]]) -> int:
         for base_r, rp in zip(base_ranks, patterns, strict=True):
             # Overrides covering all of `key` (exact or broader suffix) replace `base_r`;
             # narrower overrides only apply to a subset of layers, so remaining layers keep `base_r`.
-            covering = [
-                pv for pk, pv in rp.items() if key == pk or key.endswith("." + pk)
-            ]
-            narrower = [
-                pv for pk, pv in rp.items() if pk.endswith("." + key)
-            ]
+            covering = [pv for pk, pv in rp.items() if key == pk or key.endswith("." + pk)]
+            narrower = [pv for pk, pv in rp.items() if pk.endswith("." + key)]
             effective = max(covering) if covering else base_r
             if narrower:
                 effective = max(effective, max(narrower))
@@ -586,7 +591,10 @@ def resolve_effective_shared_lora_config(
 
     if _merge_aware_active(lora_merge_aware):
         reasons.append(
-            f"training.lora_merge_aware ({lora_merge_aware!r}) conflicts with vLLM adapter injection"
+            (
+                f"training.lora_merge_aware ({lora_merge_aware!r}) conflicts with vLLM "
+                "adapter injection"
+            )
         )
 
     if raw_uni:
@@ -655,11 +663,12 @@ def resolve_effective_shared_lora_config(
         for idx, c in enumerate(adapter_cfgs):
             if bool(c.get("use_dora")):
                 reasons.append(
-                    f"transform.uni_mopd_init_adapters[{idx}].use_dora is not supported by vLLM LoRA"
+                    (
+                        f"transform.uni_mopd_init_adapters[{idx}].use_dora is not supported "
+                        "by vLLM LoRA"
+                    )
                 )
-        reasons.extend(
-            _validate_single_lora_dict(composed_cfg, label="uni_mopd composed adapter")
-        )
+        reasons.extend(_validate_single_lora_dict(composed_cfg, label="uni_mopd composed adapter"))
         return composed_cfg, reasons
 
     if has_init:
@@ -775,7 +784,9 @@ def resolve_vllm_weight_sharing_auto(
 
     if unsupported_shared_vllm_model_args(model_args):
         return "none"
-    if (lora is not None or init_adapter_path or uni_mopd_adapters) and lora_colocated_vllm_ineligible_reasons(
+    if (
+        lora is not None or init_adapter_path or uni_mopd_adapters
+    ) and lora_colocated_vllm_ineligible_reasons(
         lora,
         lora_args=lora_args,
         init_adapter_path=init_adapter_path,
@@ -788,7 +799,9 @@ def resolve_vllm_weight_sharing_auto(
         return "sleep"
     if experts_in_4bit is True:
         return "sleep"
-    if (lora is not None or init_adapter_path or uni_mopd_adapters) and lora_shared_vllm_ineligible_reasons(
+    if (
+        lora is not None or init_adapter_path or uni_mopd_adapters
+    ) and lora_shared_vllm_ineligible_reasons(
         lora,
         lora_args=lora_args,
         lora_merge_aware=lora_merge_aware,

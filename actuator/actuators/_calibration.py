@@ -35,15 +35,19 @@ __all__ = [
     "CALIBRATION_MODES",
     "DEFAULT_CALIBRATION_LIMIT",
     "DEFAULT_CALIBRATION_MIX",
+    "DEFAULT_GENERAL_CALIBRATION_TEXTS",
     "DEFAULT_TOOL_MAX_CHARS",
     "CalibrationBundle",
     "assert_disjoint_files",
     "assistant_token_mask",
     "compact_row_for_assistant_dense",
     "compact_tool_text",
+    "extract_row_text",
     "load_calibration_rows",
     "map_hf_linear_to_gguf_name",
+    "prepare_calibration_rows",
     "prepare_calibration_texts",
+    "read_corpus_texts",
     "render_row_text",
     "row_content_hash",
     "write_imatrix_gguf",
@@ -66,64 +70,129 @@ _CONTENT_KEYS = ("text", "messages", "prompt", "completion", "chosen", "rejected
 # Diverse general-domain prompts and passages embedded in stdlib so calibration anchor mixing works
 # deterministically with zero network access.
 BUILTIN_GENERAL_ANCHORS: tuple[str, ...] = (
-    "Explain the difference between a process and a thread in an operating system, focusing on "
-    "memory isolation, context-switch cost, and failure modes.",
-    "Write a Python function that merges overlapping half-open integer intervals [start, end) "
-    "in O(n log n) time and returns them in sorted order.",
-    "Given a PostgreSQL table orders(id, customer_id, created_at, total_cents), write a query "
-    "returning the top 5 customers by spend over the last 30 days.",
-    "Summarize why floating-point addition is not associative in IEEE 754 arithmetic, and give "
-    "a concrete three-number example where (a + b) + c != a + (b + c).",
-    "Convert the following informal specification into a strict JSON Schema draft 2020-12 object "
-    "with required fields id (string), tags (array of unique strings), and priority (1 to 5).",
-    "Describe how TCP congestion control transitions between slow start, congestion avoidance, "
-    "and fast recovery when a duplicate acknowledgment threshold is reached.",
-    "Solve the system of linear equations: 3x + 2y = 16 and 5x - 4y = 12. Show each algebraic "
-    "elimination step clearly and verify the solution by substitution.",
-    "Compare B-trees and log-structured merge-trees for write-heavy workloads, covering write "
-    "amplification, read amplification, and compaction overhead.",
-    "Write a shell one-liner using standard POSIX tools to count the frequency of each HTTP "
-    "status code in column 9 of an access log and print the 10 most common codes.",
-    "Explain how hash tables handle collisions with open addressing versus separate chaining, "
-    "including how load factor affects probe length and cache locality.",
-    "A bakery sells loaves for $4 and rolls for $1.50. A customer buys 14 items for $33.50. "
-    "How many loaves and how many rolls did the customer buy?",
-    "Outline the key differences between symmetric authenticated encryption (AES-GCM) and "
-    "asymmetric key exchange (X25519) during a TLS handshake.",
-    "Refactor a recursive Fibonacci implementation into an iterative constant-space loop and "
-    "explain why memoization changes the time complexity from exponential to linear.",
-    "Explain what causes deadlocks in concurrent programs using the four Coffman conditions, "
-    "and describe how lock ordering breaks circular wait.",
-    "Describe the role of attention masks and positional encodings in decoder-only transformers "
-    "during both prefill and autoregressive token generation.",
-    "Write a concise incident postmortem template with sections for timeline, root cause, "
-    "customer impact, contributing factors, and concrete follow-up actions.",
-    "Explain why database indexes speed up selective range scans yet can slow down bulk inserts "
-    "and updates on wide tables.",
-    "Given an array of daily temperatures, return an array where each element states how many "
-    "days until a warmer temperature occurs, using a monotonic stack in linear time.",
-    "Compare REST and gRPC for internal microservice communication across payload serialization, "
-    "streaming semantics, schema evolution, and browser compatibility.",
-    "Explain Bayes' theorem with a medical screening example where disease prevalence is 1%, "
-    "sensitivity is 95%, and the false-positive rate is 5%.",
-    "Write a small state machine in Python for parsing quoted CSV fields that may contain "
-    "embedded commas and escaped double quotes.",
-    "Describe how garbage collection distinguishes generational copying collectors from "
-    "concurrent mark-and-sweep collectors and their pause-time trade-offs.",
-    "Explain the CAP theorem and why network partitions force distributed databases to trade "
-    "linearizability against availability during a split.",
-    "Draft a clear commit message and changelog note for a bug fix that prevents duplicate "
-    "webhook deliveries when an upstream retry races with an in-flight worker.",
+    (
+        "Explain the difference between a process and a thread in an operating system, "
+        "focusing on memory isolation, context-switch cost, and failure modes."
+    ),
+    (
+        "Write a Python function that merges overlapping half-open integer intervals [start, "
+        "end) in O(n log n) time and returns them in sorted order."
+    ),
+    (
+        "Given a PostgreSQL table orders(id, customer_id, created_at, total_cents), write a "
+        "query returning the top 5 customers by spend over the last 30 days."
+    ),
+    (
+        "Summarize why floating-point addition is not associative in IEEE 754 arithmetic, "
+        "and give a concrete three-number example where (a + b) + c != a + (b + c)."
+    ),
+    (
+        "Convert the following informal specification into a strict JSON Schema draft "
+        "2020-12 object with required fields id (string), tags (array of unique strings), "
+        "and priority (1 to 5)."
+    ),
+    (
+        "Describe how TCP congestion control transitions between slow start, congestion "
+        "avoidance, and fast recovery when a duplicate acknowledgment threshold is reached."
+    ),
+    (
+        "Solve the system of linear equations: 3x + 2y = 16 and 5x - 4y = 12. Show each "
+        "algebraic elimination step clearly and verify the solution by substitution."
+    ),
+    (
+        "Compare B-trees and log-structured merge-trees for write-heavy workloads, covering "
+        "write amplification, read amplification, and compaction overhead."
+    ),
+    (
+        "Write a shell one-liner using standard POSIX tools to count the frequency of each "
+        "HTTP status code in column 9 of an access log and print the 10 most common codes."
+    ),
+    (
+        "Explain how hash tables handle collisions with open addressing versus separate "
+        "chaining, including how load factor affects probe length and cache locality."
+    ),
+    (
+        "A bakery sells loaves for $4 and rolls for $1.50. A customer buys 14 items for "
+        "$33.50. How many loaves and how many rolls did the customer buy?"
+    ),
+    (
+        "Outline the key differences between symmetric authenticated encryption (AES-GCM) "
+        "and asymmetric key exchange (X25519) during a TLS handshake."
+    ),
+    (
+        "Refactor a recursive Fibonacci implementation into an iterative constant-space loop "
+        "and explain why memoization changes the time complexity from exponential to linear."
+    ),
+    (
+        "Explain what causes deadlocks in concurrent programs using the four Coffman "
+        "conditions, and describe how lock ordering breaks circular wait."
+    ),
+    (
+        "Describe the role of attention masks and positional encodings in decoder-only "
+        "transformers during both prefill and autoregressive token generation."
+    ),
+    (
+        "Write a concise incident postmortem template with sections for timeline, root "
+        "cause, customer impact, contributing factors, and concrete follow-up actions."
+    ),
+    (
+        "Explain why database indexes speed up selective range scans yet can slow down bulk "
+        "inserts and updates on wide tables."
+    ),
+    (
+        "Given an array of daily temperatures, return an array where each element states how "
+        "many days until a warmer temperature occurs, using a monotonic stack in linear time."
+    ),
+    (
+        "Compare REST and gRPC for internal microservice communication across payload "
+        "serialization, streaming semantics, schema evolution, and browser compatibility."
+    ),
+    (
+        "Explain Bayes' theorem with a medical screening example where disease prevalence is "
+        "1%, sensitivity is 95%, and the false-positive rate is 5%."
+    ),
+    (
+        "Write a small state machine in Python for parsing quoted CSV fields that may "
+        "contain embedded commas and escaped double quotes."
+    ),
+    (
+        "Describe how garbage collection distinguishes generational copying collectors from "
+        "concurrent mark-and-sweep collectors and their pause-time trade-offs."
+    ),
+    (
+        "Explain the CAP theorem and why network partitions force distributed databases to "
+        "trade linearizability against availability during a split."
+    ),
+    (
+        "Draft a clear commit message and changelog note for a bug fix that prevents "
+        "duplicate webhook deliveries when an upstream retry races with an in-flight worker."
+    ),
 )
 
-# GGUF v3 binary writer constants (exact values from gguf-py/gguf/constants.py).
-_GGUF_MAGIC = b"GGUF"
-_GGUF_VERSION = 3
-_GGUF_DEFAULT_ALIGNMENT = 32
-_GGUF_TYPE_UINT32 = 4
-_GGUF_TYPE_STRING = 8
-_GGUF_TYPE_ARRAY = 9
-_GGML_TYPE_FLOAT32 = 0
+DEFAULT_GENERAL_CALIBRATION_TEXTS: tuple[str, ...] = BUILTIN_GENERAL_ANCHORS
+
+_ASSISTANT_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"<\|im_start\|>\s*assistant\b[^\n]*\n(.*?)(?=<\|im_end\|>|<\|im_start\|>|\Z)",
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r"<\|start_header_id\|>\s*assistant\s*<\|end_header_id\|>\s*(.*?)(?=<\|eot_id\|>|<\|start_header_id\|>|\Z)",
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r"<start_of_turn>\s*model\b[^\n]*\n(.*?)(?=<end_of_turn>|<start_of_turn>|\Z)",
+        re.DOTALL | re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|\n)(?:###\s*)?Assistant:\s*(.*?)(?=\n(?:###\s*)?(?:User|Human|System|Tool):|\Z)",
+        re.DOTALL | re.IGNORECASE,
+    ),
+)
+_TOOL_RESPONSE_STRIP_RE = re.compile(
+    r"<tool_response>.*?</tool_response>|<\|im_start\|>\s*tool\b.*?(?=<\|im_end\|>|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -208,8 +277,7 @@ def _file_row_hashes(path: Path) -> set[str]:
 
 
 def assert_disjoint_files(
-    calibration_file: str | Path | None,
-    eval_file: str | Path | None,
+    calibration_file: str | Path | None, eval_file: str | Path | None
 ) -> None:
     """Refuse when calibration and evaluation data resolve to the same file or share exact rows."""
     if calibration_file is None or eval_file is None:
@@ -219,8 +287,8 @@ def assert_disjoint_files(
     if cal_path == eval_path:
         raise ActuatorRefusal(
             f"calibration data and evaluation data point to the same file ({cal_path}). "
-            f"Using the same examples to calibrate and judge quantization leaks the verdict; "
-            f"pass a separate --calibration-data or --eval-data file.",
+            "Using the same examples to calibrate and judge quantization leaks the verdict; "
+            "pass a separate --calibration-data or --eval-data file.",
             code="calibration_eval_overlap",
             facts={
                 "calibration_file": str(cal_path),
@@ -238,7 +306,7 @@ def assert_disjoint_files(
         raise ActuatorRefusal(
             f"calibration data ({cal_path}) and evaluation data ({eval_path}) share "
             f"{len(overlap)} identical row(s). Keep calibration and evaluation strictly disjoint "
-            f"so the quantized verdict stays honest.",
+            "so the quantized verdict stays honest.",
             code="calibration_eval_overlap",
             facts={
                 "calibration_file": str(cal_path),
@@ -252,17 +320,19 @@ def assert_disjoint_files(
         )
 
 
+def _trunc_marker(n: int, limit: int) -> str:
+    m = f"\n[... truncated {n} chars ...]\n"
+    return f"[... -{n}c ...]" if len(m) + 4 > limit else m
+
+
 def _plan_compaction(total_len: int, tool_max_chars: int) -> tuple[int, str, int, int]:
     """Compute ``(head_len, marker, tail_len, removed)`` fitting strictly within ``tool_max_chars``."""
-    est_removed = total_len
+    est = total_len
     head_len = 1
     tail_len = 1
     removed = total_len
     for _ in range(3):
-        marker = f"\n[... truncated {est_removed} chars ...]\n"
-        if len(marker) + 4 > tool_max_chars:
-            marker = f"[... -{est_removed}c ...]"
-        avail = max(2, tool_max_chars - len(marker))
+        avail = max(2, tool_max_chars - len(_trunc_marker(est, tool_max_chars)))
         head_len = max(1, int(avail * 0.7))
         tail_len = max(1, avail - head_len)
         if head_len + tail_len > avail:
@@ -271,34 +341,24 @@ def _plan_compaction(total_len: int, tool_max_chars: int) -> tuple[int, str, int
         removed = total_len - (head_len + tail_len)
         if removed <= 0:
             return total_len, "", 0, 0
-        if removed == est_removed:
+        if removed == est:
             break
-        est_removed = removed
-
-    marker = f"\n[... truncated {removed} chars ...]\n"
-    if len(marker) + 4 > tool_max_chars:
-        marker = f"[... -{removed}c ...]"
+        est = removed
+    marker = _trunc_marker(removed, tool_max_chars)
     while head_len + len(marker) + tail_len > tool_max_chars and (head_len > 1 or tail_len > 1):
         if head_len >= tail_len and head_len > 1:
             head_len -= 1
         elif tail_len > 1:
             tail_len -= 1
         removed = total_len - (head_len + tail_len)
-        marker = f"\n[... truncated {removed} chars ...]\n"
-        if len(marker) + 4 > tool_max_chars:
-            marker = f"[... -{removed}c ...]"
+        marker = _trunc_marker(removed, tool_max_chars)
     return head_len, marker, tail_len, removed
 
 
 def compact_tool_text(
-    text: str,
-    *,
-    tool_max_chars: int = DEFAULT_TOOL_MAX_CHARS,
+    text: str, *, tool_max_chars: int = DEFAULT_TOOL_MAX_CHARS
 ) -> tuple[str, int]:
-    """Compact an oversized tool output while preserving both leading and trailing context.
-
-    The returned string length (including the compaction marker) never exceeds ``tool_max_chars``.
-    """
+    """Compact an oversized tool output preserving head + tail within ``tool_max_chars``."""
     if tool_max_chars < 32:
         raise ActuatorRefusal(
             f"tool_max_chars must be at least 32, got {tool_max_chars}.",
@@ -308,135 +368,109 @@ def compact_tool_text(
     if len(text) <= tool_max_chars:
         return text, 0
     head_len, marker, tail_len, removed = _plan_compaction(len(text), tool_max_chars)
-    if removed <= 0:
-        return text, 0
-    return f"{text[:head_len]}{marker}{text[-tail_len:]}", removed
+    return (text, 0) if removed <= 0 else (f"{text[:head_len]}{marker}{text[-tail_len:]}", removed)
 
 
 def _compact_multipart_content(
-    content: Sequence[Any],
-    *,
-    tool_max_chars: int,
+    content: Sequence[Any], *, tool_max_chars: int
 ) -> tuple[list[Any], int]:
-    """Enforce a single turn-level ``tool_max_chars`` budget across all multipart text segments."""
+    """Enforce a single turn-level ``tool_max_chars`` budget across multipart text segments."""
     if tool_max_chars < 32:
         raise ActuatorRefusal(
             f"tool_max_chars must be at least 32, got {tool_max_chars}.",
             code="refused",
             facts={"tool_max_chars": tool_max_chars},
         )
-    text_entries: list[tuple[int, str]] = [
-        (idx, part["text"])
-        for idx, part in enumerate(content)
-        if isinstance(part, Mapping) and isinstance(part.get("text"), str)
+    entries = [
+        (i, p["text"])
+        for i, p in enumerate(content)
+        if isinstance(p, Mapping) and isinstance(p.get("text"), str)
     ]
-    total_len = sum(len(text) for _, text in text_entries)
+    total_len = sum(len(t) for _, t in entries)
     if total_len <= tool_max_chars:
         return list(content), 0
-
     head_rem, marker, tail_rem, removed = _plan_compaction(total_len, tool_max_chars)
     if removed <= 0:
         return list(content), 0
-
     head_pieces: dict[int, str] = {}
-    last_head_idx: int | None = None
-    for idx, text in text_entries:
+    last_head: int | None = None
+    for idx, text in entries:
         if head_rem <= 0:
             break
         take = min(len(text), head_rem)
-        if take > 0:
-            head_pieces[idx] = text[:take]
-            last_head_idx = idx
-            head_rem -= take
-
+        if take:
+            head_pieces[idx], last_head, head_rem = text[:take], idx, head_rem - take
     tail_pieces: dict[int, str] = {}
-    first_tail_idx: int | None = None
-    for idx, text in reversed(text_entries):
+    first_tail: int | None = None
+    for idx, text in reversed(entries):
         if tail_rem <= 0:
             break
         take = min(len(text), tail_rem)
-        if take > 0:
-            tail_pieces[idx] = text[-take:]
-            first_tail_idx = idx
-            tail_rem -= take
-
-    text_indices = {idx for idx, _ in text_entries}
-    new_parts: list[Any] = []
+        if take:
+            tail_pieces[idx], first_tail, tail_rem = text[-take:], idx, tail_rem - take
+    text_indices = {i for i, _ in entries}
+    new_parts = []
     for idx, part in enumerate(content):
         if idx not in text_indices:
             new_parts.append(part)
             continue
-        in_head = idx in head_pieces
-        in_tail = idx in tail_pieces
-        if not in_head and not in_tail:
+        in_h = idx in head_pieces
+        in_t = idx in tail_pieces
+        if not in_h and not in_t:
             continue
         updated = dict(part)
-        if in_head and in_tail:
+        if in_h and in_t:
             updated["text"] = f"{head_pieces[idx]}{marker}{tail_pieces[idx]}"
-        elif in_head:
-            suffix = marker if idx == last_head_idx else ""
-            updated["text"] = f"{head_pieces[idx]}{suffix}"
+        elif in_h:
+            updated["text"] = f"{head_pieces[idx]}{marker if idx == last_head else ''}"
         else:
-            prefix = marker if (last_head_idx is None and idx == first_tail_idx) else ""
-            updated["text"] = f"{prefix}{tail_pieces[idx]}"
+            updated["text"] = (
+                f"{marker if (last_head is None and idx == first_tail) else ''}{tail_pieces[idx]}"
+            )
         new_parts.append(updated)
     return new_parts, removed
 
 
 def _compact_turns(
-    turns: Sequence[Mapping[str, Any]],
-    *,
-    tool_max_chars: int,
+    turns: Sequence[Mapping[str, Any]], *, tool_max_chars: int
 ) -> tuple[list[dict[str, Any]], int, int]:
-    compacted: list[dict[str, Any]] = []
+    compacted = []
     count = 0
     removed_total = 0
     for turn in turns:
         copied = dict(turn)
-        role = str(copied.get("role") or "").strip().lower()
-        if role in _TOOL_ROLES:
+        if str(copied.get("role") or "").strip().lower() in _TOOL_ROLES:
             content = copied.get("content")
             if isinstance(content, str):
                 short, removed = compact_tool_text(content, tool_max_chars=tool_max_chars)
-                if removed > 0:
-                    copied["content"] = short
-                    count += 1
-                    removed_total += removed
             elif isinstance(content, list):
-                new_parts, removed = _compact_multipart_content(
-                    content, tool_max_chars=tool_max_chars
-                )
-                if removed > 0:
-                    copied["content"] = new_parts
-                    count += 1
-                    removed_total += removed
+                short, removed = _compact_multipart_content(content, tool_max_chars=tool_max_chars)
+            else:
+                short = content
+                removed = 0
+            if removed > 0:
+                copied["content"], count, removed_total = short, count + 1, removed_total + removed
         compacted.append(copied)
     return compacted, count, removed_total
 
 
 def compact_row_for_assistant_dense(
-    row: Mapping[str, Any],
-    shape: str,
-    *,
-    tool_max_chars: int = DEFAULT_TOOL_MAX_CHARS,
+    row: Mapping[str, Any], shape: str, *, tool_max_chars: int = DEFAULT_TOOL_MAX_CHARS
 ) -> tuple[dict[str, Any], int, int]:
     """Compact bloated tool turns inside a row while keeping system, user, and assistant intact."""
     updated = dict(row)
     total_count = 0
     total_removed = 0
-    if shape == "messages" and isinstance(updated.get("messages"), list):
-        turns, count, removed = _compact_turns(updated["messages"], tool_max_chars=tool_max_chars)
-        updated["messages"] = turns
-        total_count += count
-        total_removed += removed
-        return updated, total_count, total_removed
-    for key in ("prompt", "completion", "chosen", "rejected"):
+    keys = ("messages",) if shape == "messages" else ("prompt", "completion", "chosen", "rejected")
+    for key in keys:
         val = updated.get(key)
-        if isinstance(val, list) and val and isinstance(val[0], Mapping):
+        if isinstance(val, list) and (shape == "messages" or (val and isinstance(val[0], Mapping))):
             turns, count, removed = _compact_turns(val, tool_max_chars=tool_max_chars)
-            updated[key] = turns
-            total_count += count
-            total_removed += removed
+            updated[key], total_count, total_removed = (
+                turns,
+                total_count + count,
+                total_removed + removed,
+            )
     return updated, total_count, total_removed
 
 
@@ -451,14 +485,16 @@ def _load_tokenizer(model_dir: str | Path) -> Any | None:
     try:
         config, _ = model_config(str(folder))
         _, tokenizer_class = loaders(None, config)
-    except Exception:
+    except (OSError, ValueError, RuntimeError, ActuatorRefusal):
         return None
     if (folder / "tokenizer_config.json").is_file():
         return tokenizer_class.from_pretrained(folder)
     base_info = adapter_base(str(folder))
-    if base_info is not None:
-        return tokenizer_class.from_pretrained(base_info[0], revision=base_info[1])
-    return tokenizer_class.from_pretrained(folder)
+    return (
+        tokenizer_class.from_pretrained(base_info[0], revision=base_info[1])
+        if base_info is not None
+        else tokenizer_class.from_pretrained(folder)
+    )
 
 
 def _format_turn_plain(turn: Mapping[str, Any]) -> str:
@@ -503,7 +539,7 @@ def _infer_chat_framing(
         return False
     prefix = rendered.split(probe, 1)[0] if probe in rendered else ""
     bos = getattr(tokenizer, "bos_token", None) or ""
-    marker = prefix[len(bos):] if bos and prefix.startswith(bos) else prefix
+    marker = prefix[len(bos) :] if bos and prefix.startswith(bos) else prefix
     marker = marker.strip()
     if not marker:
         return True
@@ -553,7 +589,8 @@ def _interleave(primary: Sequence[str], secondary: Sequence[str]) -> list[str]:
     if not primary:
         return list(secondary)
     out: list[str] = []
-    n_p, n_s = len(primary), len(secondary)
+    n_p = len(primary)
+    n_s = len(secondary)
     p_idx = 0
     s_idx = 0
     total = n_p + n_s
@@ -659,13 +696,11 @@ def prepare_calibration_texts(
 
     desired_anchors = max(1, round(len(task_texts) * mix / (1.0 - mix)))
     if len(task_texts) + desired_anchors > limit:
-        max_anchors = max(1, round(limit * mix))
-        n_anchors = min(max_anchors, len(general_pool))
-        n_task = max(1, limit - n_anchors)
-        task_texts = task_texts[:n_task]
+        n_anchors = max(1, round(limit * mix)) if general_pool else 0
+        task_texts = task_texts[: max(1, limit - n_anchors)]
     else:
-        n_anchors = min(desired_anchors, len(general_pool))
-    selected_anchors = general_pool[:n_anchors]
+        n_anchors = desired_anchors if general_pool else 0
+    selected_anchors = [general_pool[i % len(general_pool)] for i in range(n_anchors)]
     combined = _interleave(task_texts, selected_anchors)
     return CalibrationBundle(
         mode=mode,
@@ -681,49 +716,256 @@ def prepare_calibration_texts(
 # Assistant-masked imatrix.gguf support (lazy PyTorch + bundled gguf-py)
 # ---------------------------------------------------------------------------
 
+_BLK = r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\."
 _HF_LAYER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Standard decoder architectures (Llama, Qwen, Mistral, Gemma, DeepSeek dense, etc.)
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.self_attn\.q_proj$"),
-     "blk.{0}.attn_q.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.self_attn\.k_proj$"),
-     "blk.{0}.attn_k.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.self_attn\.v_proj$"),
-     "blk.{0}.attn_v.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.self_attn\.o_proj$"),
-     "blk.{0}.attn_output.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.self_attn\.qkv_proj$"),
-     "blk.{0}.attn_qkv.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.gate_proj$"),
-     "blk.{0}.ffn_gate.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.up_proj$"),
-     "blk.{0}.ffn_up.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.down_proj$"),
-     "blk.{0}.ffn_down.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.gate_up_proj$"),
-     "blk.{0}.ffn_up.weight"),
-    # MoE routers and shared experts
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.(?:mlp|block_sparse_moe)\.gate$"),
-     "blk.{0}.ffn_gate_inp.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.shared_expert\.gate_proj$"),
-     "blk.{0}.ffn_gate_shexp.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.shared_expert\.up_proj$"),
-     "blk.{0}.ffn_up_shexp.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.mlp\.shared_expert\.down_proj$"),
-     "blk.{0}.ffn_down_shexp.weight"),
-    # Per-expert unfused projections
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(?:gate_proj|w1)$"),
-     "blk.{0}.ffn_gate.{1}.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(?:up_proj|w3)$"),
-     "blk.{0}.ffn_up.{1}.weight"),
-    (re.compile(r"^(?:model|transformer)\.(?:layers|h|blocks)\.(\d+)\.(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(?:down_proj|w2)$"),
-     "blk.{0}.ffn_down.{1}.weight"),
-    # Output head
+    (re.compile(_BLK + r"self_attn\.q_proj$"), "blk.{0}.attn_q.weight"),
+    (re.compile(_BLK + r"self_attn\.k_proj$"), "blk.{0}.attn_k.weight"),
+    (re.compile(_BLK + r"self_attn\.v_proj$"), "blk.{0}.attn_v.weight"),
+    (re.compile(_BLK + r"self_attn\.o_proj$"), "blk.{0}.attn_output.weight"),
+    (re.compile(_BLK + r"self_attn\.qkv_proj$"), "blk.{0}.attn_qkv.weight"),
+    (re.compile(_BLK + r"mlp\.gate_proj$"), "blk.{0}.ffn_gate.weight"),
+    (re.compile(_BLK + r"mlp\.up_proj$"), "blk.{0}.ffn_up.weight"),
+    (re.compile(_BLK + r"mlp\.down_proj$"), "blk.{0}.ffn_down.weight"),
+    (re.compile(_BLK + r"mlp\.gate_up_proj$"), "blk.{0}.ffn_gate_up.weight"),
+    (re.compile(_BLK + r"(?:mlp|block_sparse_moe)\.gate$"), "blk.{0}.ffn_gate_inp.weight"),
+    (re.compile(_BLK + r"mlp\.shared_expert\.gate_proj$"), "blk.{0}.ffn_gate_shexp.weight"),
+    (re.compile(_BLK + r"mlp\.shared_expert\.up_proj$"), "blk.{0}.ffn_up_shexp.weight"),
+    (re.compile(_BLK + r"mlp\.shared_expert\.down_proj$"), "blk.{0}.ffn_down_shexp.weight"),
+    (
+        re.compile(_BLK + r"(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(?:gate_proj|w1)$"),
+        "blk.{0}.ffn_gate.{1}.weight",
+    ),
+    (
+        re.compile(_BLK + r"(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(?:up_proj|w3)$"),
+        "blk.{0}.ffn_up.{1}.weight",
+    ),
+    (
+        re.compile(_BLK + r"(?:mlp|block_sparse_moe)\.experts\.(\d+)\.gate_up_proj$"),
+        "blk.{0}.ffn_gate_up.{1}.weight",
+    ),
+    (
+        re.compile(_BLK + r"(?:mlp|block_sparse_moe)\.experts\.(\d+)\.(?:down_proj|w2)$"),
+        "blk.{0}.ffn_down.{1}.weight",
+    ),
     (re.compile(r"^(?:lm_head|embed_out)$"), "output.weight"),
 )
 
 
+def _msg_plain_text(msg: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    content = msg.get("content")
+    if isinstance(content, str) and content.strip():
+        parts.append(content.strip())
+    elif isinstance(content, list):
+        bits = [
+            str(b.get("text", "")).strip()
+            for b in content
+            if isinstance(b, Mapping) and b.get("text")
+        ]
+        if bits:
+            parts.append("\n".join(bits))
+    for key in ("tool_calls", "function_call"):
+        if msg.get(key):
+            try:
+                encoded = json.dumps(msg[key], sort_keys=True, ensure_ascii=False)
+            except (TypeError, ValueError):
+                encoded = str(msg[key])
+            parts.append(f"<tool_call>{encoded}</tool_call>")
+    return "\n".join(parts).strip()
+
+
+def extract_row_text(row: Any, *, assistant_only: bool = False) -> str:
+    """Extract calibration text from a raw row (string, messages, prompt/completion, or dict)."""
+    if isinstance(row, str):
+        cleaned = _TOOL_RESPONSE_STRIP_RE.sub("", row) if assistant_only else row
+        if not assistant_only:
+            return cleaned.strip()
+        for pat in _ASSISTANT_TAG_PATTERNS:
+            found = [m.group(1).strip() for m in pat.finditer(cleaned) if m.group(1).strip()]
+            if found:
+                return "\n\n".join(found)
+        return cleaned.strip()
+    if not isinstance(row, Mapping):
+        return str(row).strip()
+    if isinstance(row.get("messages"), Sequence) and not isinstance(
+        row.get("messages"), (str, bytes)
+    ):
+        msgs = [m for m in row["messages"] if isinstance(m, Mapping)]
+        if assistant_only:
+            return "\n\n".join(
+                b
+                for m in msgs
+                if str(m.get("role", "")).strip().lower() in ("assistant", "model")
+                and (b := _msg_plain_text(m))
+            )
+        return "\n".join(
+            f"{r}: {b}" if (r := str(m.get("role", "")).strip()) else b
+            for m in msgs
+            if (b := _msg_plain_text(m))
+        ).strip()
+    if "prompt" in row and ("completion" in row or "chosen" in row):
+        reply = row["completion"] if "completion" in row else row["chosen"]
+        if isinstance(reply, Sequence) and not isinstance(reply, str):
+            r_msgs = [m for m in reply if isinstance(m, Mapping)]
+            reply_text = "\n\n".join(
+                _msg_plain_text(m)
+                for m in r_msgs
+                if not assistant_only
+                or str(m.get("role", "")).strip().lower() in ("assistant", "model")
+            )
+        else:
+            reply_text = str(reply or "").strip()
+        if assistant_only:
+            return reply_text.strip()
+        prompt = row["prompt"]
+        prompt_text = (
+            "\n".join(
+                f"{m.get('role', '')}: {b}".strip(": ")
+                for m in prompt
+                if isinstance(m, Mapping) and (b := _msg_plain_text(m))
+            )
+            if isinstance(prompt, Sequence) and not isinstance(prompt, str)
+            else str(prompt or "").strip()
+        )
+        return "\n".join(bit for bit in (prompt_text, reply_text) if bit).strip()
+    if "text" in row:
+        return extract_row_text(str(row["text"]), assistant_only=assistant_only)
+    if "output" in row:
+        out_t = str(row["output"] or "").strip()
+        return (
+            out_t
+            if assistant_only
+            else "\n".join(
+                b
+                for b in (
+                    str(row.get("instruction", "")).strip(),
+                    str(row.get("input", "")).strip(),
+                    out_t,
+                )
+                if b
+            ).strip()
+        )
+    pieces = [
+        str(row[k]).strip()
+        for k in (
+            "system",
+            "instruction",
+            "prompt",
+            "input",
+            "question",
+            "completion",
+            "output",
+            "response",
+            "answer",
+        )
+        if isinstance(row.get(k), str) and str(row[k]).strip()
+    ]
+    return (
+        "\n".join(pieces) if pieces else json.dumps(dict(row), sort_keys=True, ensure_ascii=False)
+    )
+
+
+def prepare_calibration_rows(
+    rows: Sequence[Any],
+    *,
+    mode: str = "full",
+    mix_ratio: float = 0.3,
+    general_texts: Sequence[str] | None = None,
+    max_rows: int = DEFAULT_CALIBRATION_LIMIT,
+) -> list[str]:
+    """Prepare plain-text calibration strings from in-memory rows (``full`` or ``assistant-only``)."""
+    mode_norm = mode.strip().lower()
+    if mode_norm not in ("full", "assistant-only"):
+        raise ActuatorRefusal(
+            f"Unsupported --calibration-mode {mode!r}; choose 'full' or 'assistant-only'.",
+            facts={"calibration_mode": mode},
+        )
+    if not (0.0 <= mix_ratio <= 1.0):
+        raise ActuatorRefusal(
+            f"--calibration-mix must be between 0.0 and 1.0, got {mix_ratio}.",
+            facts={"mix_ratio": mix_ratio},
+        )
+    if max_rows <= 0:
+        raise ActuatorRefusal(
+            f"max_rows must be positive, got {max_rows}.", facts={"max_rows": max_rows}
+        )
+    asst_only = mode_norm == "assistant-only"
+    task_texts = [t for row in rows if (t := extract_row_text(row, assistant_only=asst_only))][
+        :max_rows
+    ]
+    if not (mix_ratio > 0.0 and (asst_only or general_texts is not None)):
+        return task_texts
+    pool = [
+        str(t).strip()
+        for t in (general_texts if general_texts is not None else BUILTIN_GENERAL_ANCHORS)
+        if str(t).strip()
+    ]
+    if not pool:
+        return task_texts
+    if not task_texts or mix_ratio >= 1.0:
+        return pool[:max_rows]
+    desired = min(
+        max_rows,
+        max(
+            min(max_rows, len(task_texts) + 1), round(len(task_texts) / max(1.0 - mix_ratio, 1e-6))
+        ),
+    )
+    n_gen = min(max(1, round(desired * mix_ratio)), max(1, desired - 1) if desired > 1 else desired)
+    n_task = min(len(task_texts), desired - n_gen)
+    return _interleave(task_texts[:n_task], [pool[i % len(pool)] for i in range(n_gen)])[:max_rows]
+
+
+def _collect_turn_texts(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        if value.strip():
+            out.append(value)
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            if k != "role":
+                _collect_turn_texts(v, out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_turn_texts(item, out)
+
+
+def read_corpus_texts(
+    data_path: str | Path | None,
+    *,
+    include_turns: bool = False,
+    max_rows: int = 4096,
+    fallback_to_anchors: bool = True,
+) -> list[str]:
+    """Read raw calibration/corpus texts from JSONL, JSON, or plain text."""
+    if data_path is None:
+        return list(BUILTIN_GENERAL_ANCHORS) if fallback_to_anchors else []
+    path = Path(data_path).expanduser()
+    if not path.is_file():
+        raise ActuatorRefusal(f"--data file not found: {path}.")
+    raw = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix == ".jsonl":
+        from actuator.data.jsonl import iter_jsonl_lines
+
+        rows: list[Any] = [json.loads(line.strip()) for line in iter_jsonl_lines(raw)]
+    elif suffix == ".json":
+        parsed = json.loads(raw)
+        rows = parsed if isinstance(parsed, list) else [parsed]
+    else:
+        rows = [line for line in raw.splitlines() if line.strip()]
+    sliced = rows[:max_rows]
+    texts = [t for row in sliced if (t := extract_row_text(row, assistant_only=False))]
+    if not texts:
+        return list(BUILTIN_GENERAL_ANCHORS) if fallback_to_anchors else []
+    if not include_turns:
+        return texts
+    turns: list[str] = []
+    for row in sliced:
+        _collect_turn_texts(row, turns)
+    return texts + turns
+
+
 def _import_gguf_py(tools_dir: str | Path | None = None) -> Any | None:
-    """Import bundled gguf-py from llama.cpp tools without requiring a separate pip install."""
+    """Import bundled gguf-py from llama.cpp tools for tensor-name mapping when available."""
     candidates: list[Path] = []
     if tools_dir is not None:
         candidates.append(Path(tools_dir) / "convert" / "gguf-py")
@@ -732,8 +974,8 @@ def _import_gguf_py(tools_dir: str | Path | None = None) -> Any | None:
             from actuator.actuators._gguf_tools import locate_tools
 
             candidates.append(locate_tools() / "convert" / "gguf-py")
-        except Exception:
-            pass
+        except (OSError, ActuatorRefusal):
+            return None
     for path in candidates:
         if path.is_dir():
             text = str(path)
@@ -741,10 +983,10 @@ def _import_gguf_py(tools_dir: str | Path | None = None) -> Any | None:
                 sys.path.insert(0, text)
             break
     try:
-        import gguf  # type: ignore[import-not-found]
+        import gguf  # noqa: PLC0415
 
         return gguf
-    except Exception:
+    except ImportError:
         return None
 
 
@@ -755,22 +997,16 @@ def map_hf_linear_to_gguf_name(
     gguf_tensor_names: Collection[str] | None = None,
     tools_dir: str | Path | None = None,
 ) -> str | None:
-    """Map a Hugging Face ``nn.Linear`` module name to its GGUF weight tensor name.
-
-    Consults bundled ``gguf-py``'s official ``get_tensor_name_map`` first when available, then
-    standard decoder patterns. Returns ``None`` when no verified mapping exists so callers refuse
-    loudly rather than writing an imatrix with ignored tensor names.
-    """
+    """Map a Hugging Face ``nn.Linear`` module name to its GGUF weight tensor name."""
     mapped: str | None = None
     gguf_mod = _import_gguf_py(tools_dir)
     if gguf_mod is not None and arch:
         try:
             arch_enum = gguf_mod.MODEL_ARCH[arch.upper()]
-            name_map = gguf_mod.get_tensor_name_map(arch_enum, 1024)
-            base = name_map.get_name(hf_name)
+            base = gguf_mod.get_tensor_name_map(arch_enum, 1024).get_name(hf_name)
             if base:
-                mapped = f"{base}.weight" if not base.endswith(".weight") else base
-        except Exception:
+                mapped = base if base.endswith(".weight") else f"{base}.weight"
+        except (KeyError, AttributeError, ValueError, TypeError):
             mapped = None
     if mapped is None:
         for pattern, template in _HF_LAYER_PATTERNS:
@@ -778,80 +1014,19 @@ def map_hf_linear_to_gguf_name(
             if match:
                 mapped = template.format(*match.groups())
                 break
-    if mapped is not None and gguf_tensor_names is not None and mapped not in gguf_tensor_names:
-        return None
-    return mapped
-
-
-def _pack_gguf_string(value: str) -> bytes:
-    encoded = value.encode("utf-8")
-    return struct.pack("<Q", len(encoded)) + encoded
-
-
-def _pad_to(offset: int, alignment: int = _GGUF_DEFAULT_ALIGNMENT) -> int:
-    rem = offset % alignment
-    return 0 if rem == 0 else alignment - rem
-
-
-def _write_imatrix_gguf_stdlib(
-    out_path: Path,
-    entries: list[tuple[str, list[float], float, list[float] | None]],
-    *,
-    chunk_count: int,
-    chunk_size: int,
-    datasets: Sequence[str],
-) -> None:
-    """Pure-stdlib GGUF v3 writer matching llama.cpp's ``common/imatrix-loader.cpp`` schema."""
-    kv_buf = bytearray()
-    # 1. imatrix.datasets (array of strings)
-    kv_buf += _pack_gguf_string("imatrix.datasets")
-    kv_buf += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_STRING, len(datasets))
-    for ds in datasets:
-        kv_buf += _pack_gguf_string(str(ds))
-    # 2. imatrix.chunk_count (uint32)
-    kv_buf += _pack_gguf_string("imatrix.chunk_count")
-    kv_buf += struct.pack("<II", _GGUF_TYPE_UINT32, max(1, int(chunk_count)))
-    # 3. imatrix.chunk_size (uint32)
-    kv_buf += _pack_gguf_string("imatrix.chunk_size")
-    kv_buf += struct.pack("<II", _GGUF_TYPE_UINT32, max(1, int(chunk_size)))
-    kv_count = 3
-
-    tensors: list[tuple[str, list[float]]] = []
-    for name, sum2, count, in_sum in entries:
-        tensors.append((f"{name}.in_sum2", list(sum2)))
-        tensors.append((f"{name}.counts", [float(count)]))
-        if in_sum is not None:
-            tensors.append((f"{name}.in_sum", list(in_sum)))
-
-    tensor_info_buf = bytearray()
-    payload_chunks: list[bytes] = []
-    rel_offset = 0
-    for tensor_name, values in tensors:
-        raw = struct.pack(f"<{len(values)}f", *values)
-        tensor_info_buf += _pack_gguf_string(tensor_name)
-        tensor_info_buf += struct.pack("<IQ", 1, len(values))
-        tensor_info_buf += struct.pack("<IQ", _GGML_TYPE_FLOAT32, rel_offset)
-        pad = _pad_to(len(raw))
-        payload_chunks.append(raw + (b"\x00" * pad))
-        rel_offset += len(raw) + pad
-
-    header = struct.pack("<4sIQQ", _GGUF_MAGIC, _GGUF_VERSION, len(tensors), kv_count)
-    prefix = header + bytes(kv_buf) + bytes(tensor_info_buf)
-    header_pad = b"\x00" * _pad_to(len(prefix))
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("wb") as stream:
-        stream.write(prefix)
-        stream.write(header_pad)
-        for chunk in payload_chunks:
-            stream.write(chunk)
+    return (
+        None
+        if (
+            mapped is not None and gguf_tensor_names is not None and mapped not in gguf_tensor_names
+        )
+        else mapped
+    )
 
 
 def write_imatrix_gguf(
     out_path: str | Path,
     stats: Mapping[
-        str,
-        tuple[Sequence[float], float] | tuple[Sequence[float], float, Sequence[float]],
+        str, tuple[Sequence[float], float] | tuple[Sequence[float], float, Sequence[float]]
     ],
     *,
     chunk_count: int,
@@ -859,25 +1034,30 @@ def write_imatrix_gguf(
     datasets: Sequence[str] = ("assistant-masked",),
     tools_dir: str | Path | None = None,
 ) -> Path:
-    """Write a ``llama.cpp``-compatible ``imatrix.gguf`` file.
+    """Write a ``llama.cpp``-compatible ``imatrix.gguf`` atomically via ``actuator.compress._gguf_io``."""
+    from actuator.compress._gguf_io import (
+        GGML_TYPE_BY_NAME,
+        GGUF_VALUE_ARRAY,
+        GGUF_VALUE_STRING,
+        GGUF_VALUE_UNSIGNED_32,
+        GGUFKVEntry,
+        encode_kv_value,
+        write_gguf_atomic,
+    )
 
-    Matches ``common/imatrix-loader.cpp`` in pinned ``llama.cpp``:
-    required metadata keys ``imatrix.datasets`` (string array), ``imatrix.chunk_count`` (uint32),
-    ``imatrix.chunk_size`` (uint32), plus per-tensor float32 tensors ``<name>.in_sum2``,
-    ``<name>.counts``, and optional ``<name>.in_sum``.
-    """
     if not stats:
         raise ActuatorRefusal(
             "cannot write an empty importance matrix: no mapped layer statistics were collected.",
             code="refused",
         )
-    target = Path(out_path)
-    normalized: list[tuple[str, list[float], float, list[float] | None]] = []
+    f32_type = GGML_TYPE_BY_NAME["f32"].type_id
+    tensors: list[tuple[str, Sequence[int], int, bytes]] = []
     for name in sorted(stats):
         entry = stats[name]
         if len(entry) == 2:
-            sum2_seq, count_val = entry
-            in_sum_seq: Sequence[float] | None = None
+            sum2_seq = entry[0]
+            count_val = entry[1]
+            in_sum_seq = None
         elif len(entry) == 3:
             sum2_seq, count_val, in_sum_seq = entry
         else:
@@ -890,53 +1070,49 @@ def write_imatrix_gguf(
             raise ActuatorRefusal(f"imatrix entry for {name} has zero elements.", code="refused")
         if in_sum_seq is not None and len(in_sum_seq) != len(sum2_list):
             raise ActuatorRefusal(
-                f"imatrix in_sum length ({len(in_sum_seq)}) does not match in_sum2 "
-                f"({len(sum2_list)}) for {name}.",
+                (
+                    f"imatrix in_sum length ({len(in_sum_seq)}) does not match in_sum2 ("
+                    f"{len(sum2_list)}) for {name}."
+                ),
                 code="refused",
             )
-        normalized.append(
+        tensors.append(
             (
-                name,
-                sum2_list,
-                float(count_val),
-                [float(v) for v in in_sum_seq] if in_sum_seq is not None else None,
+                f"{name}.in_sum2",
+                (len(sum2_list),),
+                f32_type,
+                struct.pack(f"<{len(sum2_list)}f", *sum2_list),
             )
         )
-
-    gguf_mod = _import_gguf_py(tools_dir)
-    if gguf_mod is not None:
-        try:
-            import numpy as np  # type: ignore[import-not-found]
-
-            target.parent.mkdir(parents=True, exist_ok=True)
-            writer = gguf_mod.GGUFWriter(str(target), arch="imatrix")
-            writer.kv_data[0].pop("general.architecture", None)
-            writer.add_array("imatrix.datasets", [str(d) for d in datasets])
-            writer.add_uint32("imatrix.chunk_count", max(1, int(chunk_count)))
-            writer.add_uint32("imatrix.chunk_size", max(1, int(chunk_size)))
-            for name, sum2, count, in_sum in normalized:
-                writer.add_tensor(f"{name}.in_sum2", np.asarray(sum2, dtype=np.float32))
-                writer.add_tensor(f"{name}.counts", np.asarray([count], dtype=np.float32))
-                if in_sum is not None:
-                    writer.add_tensor(f"{name}.in_sum", np.asarray(in_sum, dtype=np.float32))
-            writer.write_header_to_file()
-            writer.write_kv_data_to_file()
-            writer.write_tensors_to_file()
-            writer.close()
-            return target
-        except Exception:
-            # Fall back to the pure-stdlib GGUF v3 writer if gguf-py requires numpy or rejects
-            # arch=None in a future bump.
-            pass
-
-    _write_imatrix_gguf_stdlib(
-        target,
-        normalized,
-        chunk_count=chunk_count,
-        chunk_size=chunk_size,
-        datasets=datasets,
+        tensors.append((f"{name}.counts", (1,), f32_type, struct.pack("<f", float(count_val))))
+        if in_sum_seq is not None:
+            in_sum_list = [float(v) for v in in_sum_seq]
+            tensors.append(
+                (
+                    f"{name}.in_sum",
+                    (len(in_sum_list),),
+                    f32_type,
+                    struct.pack(f"<{len(in_sum_list)}f", *in_sum_list),
+                )
+            )
+    kv_entries = (
+        GGUFKVEntry(
+            "imatrix.datasets",
+            GGUF_VALUE_ARRAY,
+            encode_kv_value(GGUF_VALUE_ARRAY, (GGUF_VALUE_STRING, [str(d) for d in datasets])),
+        ),
+        GGUFKVEntry(
+            "imatrix.chunk_count",
+            GGUF_VALUE_UNSIGNED_32,
+            encode_kv_value(GGUF_VALUE_UNSIGNED_32, max(1, int(chunk_count))),
+        ),
+        GGUFKVEntry(
+            "imatrix.chunk_size",
+            GGUF_VALUE_UNSIGNED_32,
+            encode_kv_value(GGUF_VALUE_UNSIGNED_32, max(1, int(chunk_size))),
+        ),
     )
-    return target
+    return write_gguf_atomic(out_path, version=3, kv_entries=kv_entries, tensors=tensors)
 
 
 def assistant_token_mask(
@@ -1006,6 +1182,58 @@ def assistant_token_mask(
     return full_ids, mask
 
 
+_MOE_EXPERT_RE = re.compile(r"^(.+\.(?:mlp|block_sparse_moe))\.experts\.(\d+)\.[^.]+$")
+
+
+def _resolve_routed_mask(
+    flat_x: Any,
+    flat_m: Any,
+    hf_name: str,
+    moe_inputs: dict[str, Any],
+    expert_masks: dict[str, Any],
+) -> Any | None:
+    """Resolve the boolean assistant mask for a routed MoE expert's subset of tokens."""
+    match = _MOE_EXPERT_RE.match(hf_name)
+    if not match:
+        return None
+    block_name = match.group(1)
+    expert_key = f"{match.group(1)}.experts.{match.group(2)}"
+    cached = expert_masks.get(expert_key)
+    if cached is not None and cached.shape[0] == flat_x.shape[0]:
+        return cached
+    parent_x = moe_inputs.get(block_name)
+    if (
+        parent_x is None
+        or parent_x.shape[-1] != flat_x.shape[-1]
+        or parent_x.shape[0] != flat_m.shape[0]
+    ):
+        return None
+    ref = parent_x.to(device=flat_x.device, dtype=flat_x.dtype)
+    k = min(16, flat_x.shape[-1])
+    cand = (flat_x[:, None, :k] == ref[None, :, :k]).all(dim=-1)
+    exact = cand & (flat_x[:, None, :] == ref[None, :, :]).all(dim=-1)
+    if not exact.any(dim=-1).all():
+        return None
+    token_idx = exact.long().argmax(dim=-1)
+    mask = flat_m[token_idx]
+    expert_masks[expert_key] = mask
+    return mask
+
+
+def _make_moe_block_hook(
+    block_name: str, moe_inputs: dict[str, Any], expert_masks: dict[str, Any], torch_mod: Any
+) -> Any:
+    prefix = f"{block_name}.experts."
+
+    def _moe_pre_hook(_mod: Any, inputs: tuple[Any, ...]) -> None:
+        if inputs and isinstance(inputs[0], torch_mod.Tensor) and inputs[0].ndim >= 2:
+            moe_inputs[block_name] = inputs[0].detach().reshape(-1, inputs[0].shape[-1])
+            for key in [k for k in expert_masks if k.startswith(prefix)]:
+                del expert_masks[key]
+
+    return _moe_pre_hook
+
+
 def write_masked_imatrix(
     model_dir: str | Path,
     rows: Sequence[Mapping[str, Any]] | str | Path,
@@ -1057,11 +1285,13 @@ def write_masked_imatrix(
     sum_acc: dict[str, Any] = {}
     counts_acc: dict[str, int] = {}
     active_mask: list[Any] = [None]
+    moe_inputs: dict[str, Any] = {}
+    expert_masks: dict[str, Any] = {}
     handles: list[Any] = []
     rows_used = 0
     total_asst_tokens = 0
 
-    def _make_hook(gguf_name: str) -> Any:
+    def _make_hook(hf_name: str, gguf_name: str) -> Any:
         def _pre_hook(_mod: Any, inputs: tuple[Any, ...]) -> None:
             mask_tensor = active_mask[0]
             if not inputs or mask_tensor is None:
@@ -1072,16 +1302,20 @@ def write_masked_imatrix(
             flat_x = x.detach().reshape(-1, x.shape[-1])
             flat_m = mask_tensor.to(device=flat_x.device).reshape(-1)
             if flat_m.shape[0] != flat_x.shape[0]:
-                return
+                flat_m = _resolve_routed_mask(flat_x, flat_m, hf_name, moe_inputs, expert_masks)
+                if flat_m is None:
+                    return
             selected = flat_x[flat_m].float()
             if selected.shape[0] == 0:
                 return
             s2 = (selected * selected).sum(dim=0).cpu()
             s1 = selected.sum(dim=0).cpu()
             if gguf_name not in sum2_acc:
-                sum2_acc[gguf_name] = s2
-                sum_acc[gguf_name] = s1
-                counts_acc[gguf_name] = int(selected.shape[0])
+                sum2_acc[gguf_name], sum_acc[gguf_name], counts_acc[gguf_name] = (
+                    s2,
+                    s1,
+                    int(selected.shape[0]),
+                )
             else:
                 sum2_acc[gguf_name] = sum2_acc[gguf_name] + s2
                 sum_acc[gguf_name] = sum_acc[gguf_name] + s1
@@ -1127,13 +1361,22 @@ def write_masked_imatrix(
                 },
             )
 
-        for _, gguf_name, module in mapped_layers:
-            handles.append(module.register_forward_pre_hook(_make_hook(gguf_name)))
+        moe_blocks = {
+            m.group(1) for hf_name, _, _ in mapped_layers if (m := _MOE_EXPERT_RE.match(hf_name))
+        }
+        if moe_blocks:
+            for mod_name, mod in model.named_modules():
+                if mod_name in moe_blocks:
+                    handles.append(
+                        mod.register_forward_pre_hook(
+                            _make_moe_block_hook(mod_name, moe_inputs, expert_masks, torch)
+                        )
+                    )
+        for hf_name, gguf_name, module in mapped_layers:
+            handles.append(module.register_forward_pre_hook(_make_hook(hf_name, gguf_name)))
 
         effective_chat = (
-            _infer_chat_framing(row_list, resolved_shape, tokenizer)
-            if chat is None
-            else bool(chat)
+            _infer_chat_framing(row_list, resolved_shape, tokenizer) if chat is None else bool(chat)
         )
         device = next(model.parameters()).device
         with torch.no_grad():
@@ -1154,8 +1397,8 @@ def write_masked_imatrix(
         for handle in handles:
             try:
                 handle.remove()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError):
+                continue
         handles.clear()
         mapped_layers.clear()
         if model is not None:

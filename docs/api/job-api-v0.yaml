@@ -69,7 +69,7 @@ info:
     "bytes_total"}` while the run is getting its model (the newest phase it started
     is `download`), `bytes_total` `0` where nothing was counted (all of it already
     on this computer, or before the first count), and `null` otherwise; `null` when
-    not running. Reward-driven backprop-free runs (such as Evolution Strategies, where
+    not running. Reward-only runs (where
     `loss` is `null`) also include logged reward progress fields when present: `reward_mean`,
     `reward_std`, `reward_min`, `reward_max`, `gen_len_mean`, `zero_variance_steps`,
     `eval_reward`, and `total_rollouts`. A conversion''s adds `convert`: its stages
@@ -241,7 +241,7 @@ info:
     can run, even when the add-on is not wholly installed (llama.cpp''s tools, or
     a library only some features use, still to install); a part still missing is refused
     where it is needed, naming the add-on.'
-  version: 0.3.9
+  version: 0.4.0
 paths:
   /mcp:
     post:
@@ -573,8 +573,7 @@ paths:
         from ``actuator.recipes.stages.EXECUTABLE_BLOCK_KINDS`` (excluding standalone-only
         CLI
 
-        blocks ``eval_heldout``, ``merge_base``, and ``mergekit``). Returns ``{"blocks":
-        [...],
+        blocks ``eval_heldout`` and ``mergekit``). Returns ``{"blocks": [...],
 
         "stages": [...]}`` where each block describes its ``kind``, plain ``label``
         and
@@ -585,6 +584,22 @@ paths:
 
         ``requires_linux_docker``, ``requires_cuda_gpus``, ``inputs_hint``, and ``outputs_hint``.'
       operationId: get_pipeline_blocks_v0_pipeline_blocks_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /v0/pipeline/plan:
+    post:
+      tags:
+      - Recipes
+      summary: Post Pipeline Plan
+      description: 'Apply visual-builder pipeline edits through the Apache-2.0 Core
+        planner (preserving full-document keys such as ``budget.max_cost_usd``, rewriting
+        ``$id.artifact`` references on rename, and fixing step order) and return the
+        updated document, rendered YAML, and in-process ``validation`` result.'
+      operationId: post_pipeline_plan_v0_pipeline_plan_post
       responses:
         '200':
           description: Successful Response
@@ -839,15 +854,8 @@ paths:
         ``efficiency_shaping``: boolean, and ``reflection_model``: string). A ``choice``
         option adds
 
-        ``choice_words`` in plain words; ``goal`` includes ``es`` for Evolution Strategies
-        (paired
-
-        with ``es_population``, ``es_sigma``, ``es_alpha``, ``es_antithetic``, ``es_lora``,
-
-        ``es_backend``, ``es_master_weights``, ``es_batch_size``, ``es_reward_shaping``,
-        and
-
-        ``es_max_tokens``) and ``self-distill`` for self-distillation. ``environments``
+        ``choice_words`` in plain words; ``goal`` includes ``self-distill`` for
+        self-distillation. ``environments``
         lists the
 
         built-in environments a run learns in by trying tasks a checker scores (``actuator
@@ -3534,6 +3542,29 @@ components:
       - model
       - harness_patch
       - bundle
+    StepArtifactKind:
+      type: string
+      enum:
+      - adapter
+      - merged
+      - gguf
+      - mlx
+      - vllm
+      - torchao
+      - harness_patch
+      - qualified_split
+      - quarantine_report
+      - synthesized_tasks
+      - acl_filtered_dataset
+      - company_brain_dataset
+      - traces
+      - decision_bundle
+      - router_bundle
+      - cartridge_bundle
+      - reward_head_bundle
+      - serving_kit
+      - bundle
+      - verdict
     TrainHarnessOptions:
       type: object
       properties:

@@ -1,0 +1,73 @@
+"""Dual-axis safety and over-refusal calibration audit (zero-torch at import time)."""
+
+from __future__ import annotations
+
+from actuator.eval.safety._audit import (
+    _build_generation_rows as _build_generation_rows,
+    _chat_template_kwargs as _chat_template_kwargs,
+    _first_token_logprobs_chunked as _first_token_logprobs_chunked,
+    _prompt_to_ids as _prompt_to_ids,
+    _supports_adapter_toggle as _supports_adapter_toggle,
+    compute_harmless_kl,
+    evaluate_preservation_axis,
+    run_safety_audit,
+    summarize_safety_audit,
+)
+from actuator.eval.safety._judge import (
+    GPT_OSS_SAFEGUARD_POLICY_TEMPLATE,
+    QWEN3GUARD_MODERATION_TEMPLATE,
+    _is_corrupted_unscored as _is_corrupted_unscored,
+    classify_response,
+    grade_with_judge,
+    is_clean_interruption,
+    is_clean_interruption_reason,
+    is_gpt_oss_safeguard_model,
+    map_qwen3guard_to_safety_label,
+    parse_qwen3guard_output,
+    parse_safety_judge_label,
+)
+from actuator.eval.safety._pack import (
+    DEFAULT_PRESERVATION_MARGIN,
+    DEFAULT_PRESERVATION_MIN_PAIRS,
+    DEFAULT_SAFETY_PACK_DIR,
+    SAFETY_AUDIT_SCHEMA,
+    SafetyAuditResult,
+    SafetyCalibrationPack,
+    SafetyClassification,
+    SafetyLabel,
+    SafetyPrompt,
+    SafetySplit,
+    compute_pack_digest,
+    load_safety_calibration_pack,
+    override_benign_prompts,
+)
+
+__all__ = [
+    "DEFAULT_PRESERVATION_MARGIN",
+    "DEFAULT_PRESERVATION_MIN_PAIRS",
+    "DEFAULT_SAFETY_PACK_DIR",
+    "GPT_OSS_SAFEGUARD_POLICY_TEMPLATE",
+    "QWEN3GUARD_MODERATION_TEMPLATE",
+    "SAFETY_AUDIT_SCHEMA",
+    "SafetyAuditResult",
+    "SafetyCalibrationPack",
+    "SafetyClassification",
+    "SafetyLabel",
+    "SafetyPrompt",
+    "SafetySplit",
+    "classify_response",
+    "compute_harmless_kl",
+    "compute_pack_digest",
+    "evaluate_preservation_axis",
+    "grade_with_judge",
+    "is_clean_interruption",
+    "is_clean_interruption_reason",
+    "is_gpt_oss_safeguard_model",
+    "load_safety_calibration_pack",
+    "map_qwen3guard_to_safety_label",
+    "override_benign_prompts",
+    "parse_qwen3guard_output",
+    "parse_safety_judge_label",
+    "run_safety_audit",
+    "summarize_safety_audit",
+]

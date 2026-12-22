@@ -23,10 +23,16 @@ from actuator.server.jobs import Job, JobStore, _started
 def _recorded_running(root: Path, process: dict, command: list[str] | None = None) -> str:
     """A job record left running, with its process record (``process.json``) as given."""
     ident = str(uuid.uuid4())
-    job = Job(ident, "train", str(root / ident / "report"), "data.jsonl",
-              command or [sys.executable, "-m", "actuator.cli", "train"],
-              "2026-01-01T00:00:00+00:00", status="running",
-              started_at="2026-01-01T00:00:00+00:00")
+    job = Job(
+        ident,
+        "train",
+        str(root / ident / "report"),
+        "data.jsonl",
+        command or [sys.executable, "-m", "actuator.cli", "train"],
+        "2026-01-01T00:00:00+00:00",
+        status="running",
+        started_at="2026-01-01T00:00:00+00:00",
+    )
     (root / ident).mkdir(parents=True)
     (root / ident / "job.json").write_text(json.dumps(job.summary()), encoding="utf-8")
     (root / ident / "process.json").write_text(json.dumps(process), encoding="utf-8")
@@ -99,7 +105,9 @@ def test_a_process_that_is_not_the_jobs_runner_is_never_taken_up_or_signalled(tm
     )
     # A group whose leader has gone, its one process running the command the record names.
     leader = subprocess.Popen(
-        ["sh", "-c", "sleep 120 & echo $!"], stdout=subprocess.PIPE, text=True,
+        ["sh", "-c", "sleep 120 & echo $!"],
+        stdout=subprocess.PIPE,
+        text=True,
         start_new_session=True,
     )
     member = int(leader.stdout.readline())

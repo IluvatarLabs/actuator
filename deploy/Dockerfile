@@ -1,16 +1,16 @@
 # Lean NVIDIA GPU image for Actuator Studio and the `actuator` CLI.
 #
-# Build from the repository root:
+# Build from the repository root (default cu126 runs on both CUDA 12 and CUDA 13 drivers):
 #   docker build -f deploy/Dockerfile -t actuator:latest .
 #
-# For hosts with a CUDA 12 NVIDIA driver (older than version 580), override the PyTorch backend:
-#   docker build -f deploy/Dockerfile --build-arg UV_TORCH_BACKEND=cu126 -t actuator:cu126 .
+# For Blackwell GPUs (NVIDIA driver R580 or newer) or vLLM, override the PyTorch backend:
+#   docker build -f deploy/Dockerfile --build-arg UV_TORCH_BACKEND=cu130 -t actuator:cu130 .
 
 FROM python:3.12-slim
 
 ARG ACTUATOR_SPEC="actuator-train"
 ARG ACTUATOR_EXTRAS="cuda,app,documents"
-ARG UV_TORCH_BACKEND="cu130"
+ARG UV_TORCH_BACKEND="cu126"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_VISIBLE_DEVICES=all \

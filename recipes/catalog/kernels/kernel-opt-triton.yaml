@@ -7,20 +7,30 @@
 #   actuator run recipes/catalog/kernels/kernel-opt-triton.yaml --out runs/kernel-opt-triton
 #
 # After measuring full-model prompt parity on your target model, package a SHA-256 sealed vLLM serving-kit:
-#   actuator export runs/kernel-opt-triton/01-kernel_opt --kernel-kit \
+#   actuator export runs/kernel-opt-triton/steps/kernel_opt --kernel-kit \
 #     --parity-receipt parity.json --out runs/kernel-opt-triton/export
+
+run:
+  id: kernel-opt-triton
+  seed: 42
 
 name: kernel-opt-triton
 model: Qwen/Qwen3-8B
-stages:
-  - kind: kernel_opt
-    backend: auto
-    candidate: builtin:auto
-    target_families:
-      - rmsnorm
-      - silu_mul
-      - softmax
-      - gemv
-      - dequantize_g64
-    roofline:
-      measure_d2d: true
+
+steps:
+  - id: kernel_opt
+    kind: kernel_opt
+    config:
+      backend: auto
+      candidate: builtin:auto
+      target_families:
+        - rmsnorm
+        - silu_mul
+        - softmax
+        - gemv
+        - dequantize_g64
+      roofline:
+        measure_d2d: true
+
+deliver: kernel_opt
+report: runs/kernel-opt-triton/

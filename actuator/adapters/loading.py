@@ -87,17 +87,18 @@ def trains(config: Any, kind: str | None) -> bool | None:
         return None
     try:
         from transformers.models.auto import modeling_auto
+
+        named, _ = loader_names(kind)
+        if named in (config.get("auto_map") or {}):
+            return True
+        mapping = (
+            modeling_auto.MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
+            if named == "AutoModelForSequenceClassification"
+            else modeling_auto.MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+        )
+        return model_type in mapping
     except ImportError:
         return None
-    named, _ = loader_names(kind)
-    if named in (config.get("auto_map") or {}):
-        return True
-    mapping = (
-        modeling_auto.MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
-        if named == "AutoModelForSequenceClassification"
-        else modeling_auto.MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
-    )
-    return model_type in mapping
 
 
 def loaders(
@@ -250,9 +251,10 @@ def _hub_kernels_where_asked() -> None:
 
     try:
         from transformers import PreTrainedModel
+
+        original = getattr(PreTrainedModel.__dict__.get("from_pretrained"), "__func__", None)
     except ImportError:
         return
-    original = getattr(PreTrainedModel.__dict__.get("from_pretrained"), "__func__", None)
     if original is None or getattr(original, "_actuator_patched", False):
         return
 
@@ -299,14 +301,12 @@ def _run_without_failed_hub_kernels() -> None:
 
     try:
         from transformers import PreTrainedModel
+
+        original = getattr(PreTrainedModel, "set_use_kernels", None)
+        has_reset = hasattr(PreTrainedModel, "reset_kernels")
     except ImportError:
         return
-    original = getattr(PreTrainedModel, "set_use_kernels", None)
-    if (
-        original is None
-        or getattr(original, "_actuator_patched", False)
-        or not hasattr(PreTrainedModel, "reset_kernels")
-    ):
+    if original is None or getattr(original, "_actuator_patched", False) or not has_reset:
         return
 
     @functools.wraps(original)
@@ -346,7 +346,8 @@ def _say_hub_kernels_skipped(why: BaseException) -> None:
 
 def _kernel_uses_package(fn: Any, package: str) -> bool:
     """Return True if *fn* (or a wrapper/closure it delegates to) invokes *package*."""
-    stack, seen = [fn], set()
+    stack = [fn]
+    seen = set()
     while stack:
         cur = stack.pop()
         if cur is None or id(cur) in seen:
@@ -379,14 +380,10 @@ def _make_kernel_wrapper(original: Any, impl: Any) -> Any:
 
     sig = inspect.signature(impl)
     param_names = list(sig.parameters)
-    accepts_var_kw = any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     applicable_params = frozenset(param_names)
     pos4_is_seq_idx = (
-        len(param_names) >= 4
-        and param_names[3] == "seq_idx"
-        and "activation" in applicable_params
+        len(param_names) >= 4 and param_names[3] == "seq_idx" and "activation" in applicable_params
     )
 
     @functools.wraps(original)
@@ -425,8 +422,7 @@ def _model_uses_cuda(model: Any) -> bool:
     device_map = getattr(model, "hf_device_map", None)
     if isinstance(device_map, dict) and device_map:
         return any(
-            isinstance(dev, int) or str(dev).startswith("cuda")
-            for dev in device_map.values()
+            isinstance(dev, int) or str(dev).startswith("cuda") for dev in device_map.values()
         )
     params_fn = getattr(model, "parameters", None)
     if callable(params_fn):
@@ -583,7 +579,9 @@ def _bind_hybrid_modules(
                                 wrapped_fwd = _make_kernel_wrapper(cur_fwd, impl)
 
                                 def _make_method(fn: Any) -> Any:
-                                    def _bound_forward(_self: Any, *args: Any, **kwargs: Any) -> Any:
+                                    def _bound_forward(
+                                        _self: Any, *args: Any, **kwargs: Any
+                                    ) -> Any:
                                         return fn(*args, **kwargs)
 
                                     _bound_forward._actuator_kernel_bound = True  # type: ignore[attr-defined]
@@ -736,7 +734,12 @@ def _build_packed_mxfp4() -> type:
 
     class PackedMxfp4(torch.nn.Parameter):
         def __new__(cls, data: Any, requires_grad: bool = False, scales: Any = None, **_: Any):
-            if scales is None or data.dtype != torch.uint8 or data.dim() != 4 or data.shape[-1] != 16:
+            if (
+                scales is None
+                or data.dtype != torch.uint8
+                or data.dim() != 4
+                or data.shape[-1] != 16
+            ):
                 raise ValueError("an MXFP4 expert stack is uint8 blocks (E, N, G, 16) and scales")
             param = torch.Tensor._make_subclass(cls, data, False)
             param.scales = scales
@@ -807,7 +810,8 @@ def packed_mxfp4() -> Any:
     original = getattr(mxfp4, "dequantize_convertops", None)
     if original is None or tuple(inspect.signature(original).parameters) != ("blocks", "scales"):
         return None
-    packed, warmup = _build_packed_mxfp4(), modeling.caching_allocator_warmup
+    packed = _build_packed_mxfp4()
+    warmup = modeling.caching_allocator_warmup
 
     def kept(blocks: Any, scales: Any) -> Any:
         if blocks.dtype == mxfp4.torch.uint8 and blocks.dim() == 4 and blocks.shape[-1] == 16:
@@ -819,11 +823,13 @@ def packed_mxfp4() -> Any:
 
     @contextlib.contextmanager
     def loading() -> Any:
-        mxfp4.dequantize_convertops, modeling.caching_allocator_warmup = kept, warm
+        mxfp4.dequantize_convertops = kept
+        modeling.caching_allocator_warmup = warm
         try:
             yield
         finally:
-            mxfp4.dequantize_convertops, modeling.caching_allocator_warmup = original, warmup
+            mxfp4.dequantize_convertops = original
+            modeling.caching_allocator_warmup = warmup
 
     return loading()
 
@@ -860,7 +866,9 @@ def full_precision(model: Any) -> Any:
     16-bit checkpoint quantized as it loaded (``quantization: nf4``) is returned unchanged: its
     16-bit weights are its checkpoint's."""
     quantizer = getattr(model, "hf_quantizer", None)
-    if not getattr(model, "is_loaded_in_4bit", False) or not getattr(quantizer, "pre_quantized", False):
+    if not getattr(model, "is_loaded_in_4bit", False) or not getattr(
+        quantizer, "pre_quantized", False
+    ):
         return model
     return unquantized(model.dequantize())
 

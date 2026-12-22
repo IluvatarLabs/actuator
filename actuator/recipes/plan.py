@@ -59,7 +59,6 @@ DEFAULT_EFFECTIVE_BATCH: dict[str, int] = {
     "embed": 16,
     "rerank": 16,
     "circuit_breaker": 4,
-    "es": 1,
 }
 """Per-method default effective batch size (``per_device_batch * grad_accum`` from
 :func:`actuator.recipes.schema.training_defaults`) at which :data:`CALIBRATED_LR` is anchored."""
@@ -118,7 +117,6 @@ CALIBRATED_LR: dict[str, float] = {
     "rerank_lora": 1.0e-4,
     "rerank_full": 2.0e-5,
     "circuit_breaker": 1.0e-4,
-    "es": 5.0e-4,
 }
 
 
@@ -180,7 +178,12 @@ def compute_auto_lr(
     )
     if isinstance(ref_batch, bool) or not isinstance(ref_batch, int) or ref_batch < 1:
         raise ValueError(f"reference_batch must be an integer >= 1, got {reference_batch!r}")
-    if isinstance(min_lr, bool) or not isinstance(min_lr, (int, float)) or not math.isfinite(float(min_lr)) or float(min_lr) < 0.0:
+    if (
+        isinstance(min_lr, bool)
+        or not isinstance(min_lr, (int, float))
+        or not math.isfinite(float(min_lr))
+        or float(min_lr) < 0.0
+    ):
         raise ValueError(f"min_lr must be a non-negative finite number, got {min_lr!r}")
 
     if base_lr is not None:
@@ -201,7 +204,9 @@ def compute_auto_lr(
         lookup_keys.append(kind)
         calibrated = next(
             (CALIBRATED_LR[k] for k in lookup_keys if k in CALIBRATED_LR),
-            float(training_defaults(kind, lora=lora, on_policy=on_policy)["training.learning_rate"][0]),
+            float(
+                training_defaults(kind, lora=lora, on_policy=on_policy)["training.learning_rate"][0]
+            ),
         )
 
     scaled = max(float(min_lr), calibrated * math.sqrt(float(batch_size) / float(ref_batch)))
@@ -293,7 +298,9 @@ class RunPlan:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
 
 
-def _load_recipe(recipe_or_doc: ApplianceRecipe | Mapping[str, Any] | str | Path) -> ApplianceRecipe:
+def _load_recipe(
+    recipe_or_doc: ApplianceRecipe | Mapping[str, Any] | str | Path,
+) -> ApplianceRecipe:
     if isinstance(recipe_or_doc, ApplianceRecipe):
         return recipe_or_doc
     if isinstance(recipe_or_doc, Mapping):
@@ -363,13 +370,17 @@ def plan_recipe(
         or not math.isfinite(float(seconds_per_step))
         or float(seconds_per_step) <= 0.0
     ):
-        raise ValueError(f"seconds_per_step must be a positive finite number, got {seconds_per_step!r}")
+        raise ValueError(
+            f"seconds_per_step must be a positive finite number, got {seconds_per_step!r}"
+        )
     if gpu_hourly_usd is not None and (
         isinstance(gpu_hourly_usd, bool)
         or not math.isfinite(float(gpu_hourly_usd))
         or float(gpu_hourly_usd) < 0.0
     ):
-        raise ValueError(f"gpu_hourly_usd must be a non-negative finite number, got {gpu_hourly_usd!r}")
+        raise ValueError(
+            f"gpu_hourly_usd must be a non-negative finite number, got {gpu_hourly_usd!r}"
+        )
     if max_cost_usd is not None and (
         isinstance(max_cost_usd, bool)
         or not math.isfinite(float(max_cost_usd))
@@ -582,7 +593,10 @@ def plan_recipe(
         ok = False
         refusal_reason = "planned_cost_exceeds_max_cost_usd"
         cost_notes.append(
-            f"Planned cost ${estimated_total_usd:.6f} exceeds --max-cost-usd=${float(max_cost_usd):.6f}."
+            (
+                f"Planned cost ${estimated_total_usd:.6f} exceeds --max-cost-usd=$"
+                f"{float(max_cost_usd):.6f}."
+            )
         )
 
     probe_result: dict[str, Any] | None = None

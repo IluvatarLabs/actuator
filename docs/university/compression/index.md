@@ -12,7 +12,7 @@ Every block in this track runs directly on Actuator today, validates hardware an
 
 | # | Tutorial | Outcome You Build & Prove | Primary Commands & Recipes |
 | --- | --- | --- | --- |
-| 1 | [Shrink Without Breaking Tool Calling](c1-dynamic-gguf-tool-calling.md) | Why Top-1 accuracy hides tool-call collapse; chat-calibrated Dynamic GGUF (`assistant-dense`) + `divergence_at_32` + loop sanity + Optuna `compress search` | `compress/local-agent-8gb`, `actuator compress search`, `--eval quantized,long-context,agent-env` |
+| 1 | [Shrink Without Breaking Tool Calling](c1-dynamic-gguf-tool-calling.md) | Why Top-1 accuracy hides tool-call collapse; chat-calibrated Dynamic GGUF (`assistant-dense`) + `divergence_at_32` + loop sanity + full workload Verdict | `compress/local-agent-8gb`, `actuator export --gguf`, `--eval quantized,long-context,agent-env` |
 | 2 | [Apple Silicon MLX DWQ & Memory Diagnostics](c2-apple-silicon-mlx-dwq.md) | Disk-cached MLX `mixed_4_6` DWQ compression + Native MLX Quantized Verdict + diagnosing macOS wired-memory throughput cliffs | `compress/mac-apple-silicon-dwq`, `actuator export --mlx` |
 | 3 | [Prune + Recover vs. Train Smaller](c3-prune-recover-vs-train-smaller.md) | REAP / pure-GGUF MoE pruning + EoRA / LoRA recovery `PipelineRecipe` vs. starting from a smaller model, plus Blackwell `NVFP4`/FP8 notes | `compress/moe-long-context-12gb`, `actuator compress prune`, `actuator compress recover` |
 | 4 | [Train 35B–244B Models on 8–16 GB GPUs](c4-packed-gguf-lora-8gb.md) | Native Packed-GGUF LoRA + 3-tier VRAM/RAM/SSD layer streaming + SSD-mmapped Engram offload + zero-merge `lora-gguf` export for `llama-server --lora` | `sft/qwen4-35b-gguf-8gb`, `sft/deepseek-v4.1-flash-gguf-16gb`, `--export lora-gguf` |

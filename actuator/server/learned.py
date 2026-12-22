@@ -73,7 +73,9 @@ class Learned:
     ) -> None:
         self._learn = learn
         self._changed = changed
-        self._wait, self._retry, self._fresh = wait, retry, fresh
+        self._wait = wait
+        self._retry = retry
+        self._fresh = fresh
         self._stop = stop
         self._retry_if = retry_if or (lambda value: value is None)
         self._lock = threading.Lock()

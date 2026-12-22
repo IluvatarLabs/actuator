@@ -4,20 +4,44 @@
 # a CUDA GPU first and export the converted checkpoint to MLX on your Mac):
 #   actuator run recipes/catalog/compress/convert-hybrid-mlx.yaml \
 #     --eval-data eval.jsonl --out runs/convert-hybrid-mlx
+
+run:
+  id: convert-hybrid-mlx
+  seed: 42
+
 name: convert-hybrid-mlx
 model: Qwen/Qwen3-1.7B
 calibration_data: null
 eval_data: null
-stages:
-  - kind: convert
-    preset: standard
-    full_attn_ratio: 0.25
-  - kind: export
-    runtime: mlx
-    mlx_method: convert
-    q_bits: 4
-    q_mode: affine
-  - kind: eval
-    eval: quantized
-    runtime: mlx
-    context: 2048
+
+steps:
+  - id: convert
+    kind: convert
+    config:
+      preset: standard
+      full_attn_ratio: 0.25
+
+  - id: quantize
+    kind: quantize
+    inputs:
+      merged:
+        from_step: convert
+        artifact: merged
+    config:
+      format: mlx
+      mlx_method: convert
+      q_bits: 4
+      q_mode: affine
+
+  - id: eval_quantized
+    kind: eval_quantized
+    inputs:
+      mlx:
+        from_step: quantize
+        artifact: mlx
+    config:
+      runtime: mlx
+      context: 2048
+
+deliver: "$quantize.model"
+report: runs/convert-hybrid-mlx/

@@ -8,18 +8,28 @@
 #   actuator run recipes/catalog/science/assay-variant-reward.yaml \
 #     --data my-assay-pairs.jsonl --out runs/assay-variant-reward
 
+run:
+  id: assay-variant-reward
+  seed: 42
+
 name: assay-variant-reward
 model: Qwen/Qwen3-4B
-stages:
-  - kind: train
-    method: reward
-    dataset: null
-    quantization: nf4
-    lora:
-      r: 16
-      alpha: 16
-      dropout: 0.0
-      targets: all-linear
-    epochs: 1
-    export_mode: adapter
-    eval_mode: fast
+
+steps:
+  - id: train
+    kind: reward
+    config:
+      dataset: null
+      quantization: nf4
+      epochs: 1
+      export_mode: adapter
+      eval_mode: fast
+    recipe:
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+
+deliver: "$train.adapter"
+report: runs/assay-variant-reward/

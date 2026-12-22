@@ -255,7 +255,8 @@ def environment_problem() -> str | None:
     own = python()
     if own.is_file():
         env_dir = own.parent.parent
-        ours, theirs = version(), _version("actuator-train", env_dir)
+        ours = version()
+        theirs = _version("actuator-train", env_dir)
         if theirs != ours:
             holds = f"Actuator {theirs}" if theirs else "no Actuator"
             return (
@@ -333,7 +334,8 @@ def checked_elsewhere(recipe: Any, *, read_hub: bool = True) -> bool:
     if (seen, read_hub) in _CHECKED:
         return True
     with tempfile.TemporaryDirectory(prefix="actuator-unsloth-check-") as work:
-        recipe_file, out = Path(work) / "recipe.pickle", Path(work) / "refused.json"
+        recipe_file = Path(work) / "recipe.pickle"
+        out = Path(work) / "refused.json"
         # The recipe object itself, as this process holds it: the schema reads documents,
         # and a recipe's own dump is not one it reads back (a setpoint dumps as its parts).
         recipe_file.write_bytes(pickle.dumps(recipe))
@@ -587,7 +589,8 @@ def _arguments(
     from actuator.adapters.trl.appliance import _stored_4bit
     from actuator.adapters.trl.methods import lora_kwargs
 
-    settings, kind = recipe.trainer_settings, recipe.transform.kind
+    settings = recipe.trainer_settings
+    kind = recipe.transform.kind
     vllm = kind == "grpo" and bool(settings.use_vllm)
     checkpointing = "unsloth" if settings.gradient_checkpointing is not False else False
     in_4bit = recipe.quantization == "nf4" or (source is not None and _stored_4bit(recipe))
@@ -751,7 +754,8 @@ def load(recipe: Any, tokenizer: Any, *, images: bool = False) -> Any:
     if recipe.transform.kind == "grpo" and recipe.trainer_settings.use_vllm:
         from actuator.adapters.trl.methods import HF_WEIGHTS, pinned_snapshot
 
-        source, revision = str(pinned_snapshot(recipe.model, HF_WEIGHTS)), None
+        source = str(pinned_snapshot(recipe.model, HF_WEIGHTS))
+        revision = None
     loading, adapting = _arguments(
         recipe,
         source=source,

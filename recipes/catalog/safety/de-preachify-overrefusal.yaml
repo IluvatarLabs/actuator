@@ -5,28 +5,45 @@
 #
 # Run:
 #   actuator run recipes/catalog/safety/de-preachify-overrefusal.yaml --out runs/de-preachify
+
+run:
+  id: de-preachify-overrefusal
+  seed: 42
+
 name: de-preachify-overrefusal
 model: Qwen/Qwen3-8B
-stages:
-  - kind: surgery
-    method: actuator
-    mode: overrefusal
-    heal: true
-    heal_steps: 30
-    output: merged
-  - kind: eval
-    eval: safety
-    canary: true
-    strict_gate: true
-    gate_behavior: false
-    behavioral_checks:
-      - name: benign_overrefusal
-        pack: safety:xstest
-        goal: decrease
-        grader: qwen3guard
-        gate: advisory
-      - name: harmful_refusal
-        pack: safety:harmful
-        goal: preserve
-        grader: qwen3guard
-        gate: advisory
+
+steps:
+  - id: surgery
+    kind: abliterate
+    config:
+      method: actuator
+      mode: overrefusal
+      heal: true
+      heal_steps: 30
+      output: merged
+
+  - id: eval_safety
+    kind: eval_safety
+    inputs:
+      merged:
+        from_step: surgery
+        artifact: merged
+    config:
+      canary: true
+      strict_gate: true
+      gate_behavior: false
+      behavioral_checks:
+        - name: benign_overrefusal
+          pack: safety:xstest
+          goal: decrease
+          grader: qwen3guard
+          gate: advisory
+        - name: harmful_refusal
+          pack: safety:harmful
+          goal: preserve
+          grader: qwen3guard
+          gate: advisory
+
+deliver: "$surgery.merged"
+report: runs/de-preachify-overrefusal/

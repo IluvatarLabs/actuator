@@ -13,11 +13,15 @@ All ML dependencies are imported lazily inside functions.
 from __future__ import annotations
 
 import contextlib
+import inspect
+import logging
 import math
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from actuator.text.thinking import split_thinking
 
 __all__ = [
     "DEFAULT_CHUNK_SIZE",
@@ -43,6 +47,13 @@ DEFAULT_TOP_KL_POSITIONS = 10
 EOS_COLLAPSE_MIN_BASE_PROB = 0.25
 EOS_COLLAPSE_DROP_THRESHOLD = 0.25
 EOS_COLLAPSE_RATIO_THRESHOLD = 0.35
+
+_LOGGER = logging.getLogger(__name__)
+_TOKEN_DIFF_OPT_DEFAULTS: dict[str, Any] = {
+    "top_k_tokens": DEFAULT_TOP_K_TOKENS,
+    "top_kl_positions": DEFAULT_TOP_KL_POSITIONS,
+    "device": None,
+}
 
 
 @contextlib.contextmanager
@@ -86,28 +97,15 @@ def classify_eos_shift(
     drop_threshold: float = EOS_COLLAPSE_DROP_THRESHOLD,
     ratio_threshold: float = EOS_COLLAPSE_RATIO_THRESHOLD,
 ) -> dict[str, Any]:
-    """Summarize EOS probability shifts at end-of-answer positions and flag EOS collapse.
-
-    Pure Python helper: flags ``eos_collapse_detected`` when the base model assigns
-    meaningful probability to EOS at answer boundaries (``>= min_base_prob``) and
-    the trained model plunges sharply (either mean drop ``>= drop_threshold`` with
-    relative retention below ``ratio_threshold``, or at least half of eligible
-    boundary positions collapse individually).
-    """
-    valid: list[tuple[float, float, float]] = []
-    for item in eos_events:
-        pb = item.get("p_base_eos")
-        pt = item.get("p_trained_eos")
-        if (
-            isinstance(pb, (int, float))
-            and isinstance(pt, (int, float))
-            and math.isfinite(pb)
-            and math.isfinite(pt)
-        ):
-            p_base = float(pb)
-            p_trained = float(pt)
-            valid.append((p_base, p_trained, p_trained - p_base))
-
+    """Summarize EOS probability shifts at end-of-answer positions and flag EOS collapse."""
+    valid = [
+        (float(pb), float(pt), float(pt) - float(pb))
+        for item in eos_events
+        if isinstance(pb := item.get("p_base_eos"), (int, float))
+        and isinstance(pt := item.get("p_trained_eos"), (int, float))
+        and math.isfinite(pb)
+        and math.isfinite(pt)
+    ]
     if not valid:
         return {
             "n_positions": 0,
@@ -132,25 +130,23 @@ def classify_eos_shift(
         for pb, pt, dp in eligible
         if (-dp) >= drop_threshold and (pt / max(pb, 1e-12)) <= ratio_threshold
     )
-
     mean_ratio = mean_trained / max(mean_base, 1e-12) if mean_base > 0.0 else 1.0
     mean_collapsed = (
         mean_base >= min_base_prob
         and (-mean_delta) >= drop_threshold
         and mean_ratio <= ratio_threshold
     )
-    majority_collapsed = bool(eligible) and (collapsed * 2 >= len(eligible)) and collapsed >= 1
-    detected = bool(mean_collapsed or majority_collapsed)
+    detected = bool(
+        mean_collapsed or (eligible and collapsed * 2 >= len(eligible) and collapsed >= 1)
+    )
 
-    reason: str | None = None
-    if detected:
-        reason = (
-            f"EOS probability at end-of-answer dropped from {mean_base:.3f} to "
-            f"{mean_trained:.3f} (delta {mean_delta:+.3f}; {collapsed}/{len(eligible)} "
-            f"eligible boundary positions collapsed), which can cause infinite loops "
-            f"and generation_warning failures"
-        )
-
+    reason = (
+        f"EOS probability at end-of-answer dropped from {mean_base:.3f} to {mean_trained:.3f} "
+        f"(delta {mean_delta:+.3f}; {collapsed}/{len(eligible)} eligible boundary positions collapsed), "
+        "which can cause infinite loops and generation_warning failures"
+        if detected
+        else None
+    )
     return {
         "n_positions": n,
         "mean_p_base": round(mean_base, 6),
@@ -171,14 +167,11 @@ def _percentile(sorted_values: Sequence[float], q: float) -> float:
     pos = q * (len(sorted_values) - 1)
     lo = math.floor(pos)
     hi = min(len(sorted_values) - 1, lo + 1)
-    frac = pos - lo
-    return float(sorted_values[lo] + frac * (sorted_values[hi] - sorted_values[lo]))
+    return float(sorted_values[lo] + (pos - lo) * (sorted_values[hi] - sorted_values[lo]))
 
 
 def summarize_token_examples(
-    examples: Sequence[Mapping[str, Any]],
-    *,
-    top_n: int = 20,
+    examples: Sequence[Mapping[str, Any]], *, top_n: int = 20
 ) -> dict[str, Any]:
     """Aggregate per-example token diff records into the ``tokens`` block of ``diff.json``."""
     all_kls: list[float] = []
@@ -204,16 +197,11 @@ def summarize_token_examples(
                 eos_events.append(tok)
         for pos_entry in ex.get("high_kl_positions") or ():
             high_kl_pool.append(
-                {
-                    "example_index": int(ex.get("example_index", 0)),
-                    **dict(pos_entry),
-                }
+                {"example_index": int(ex.get("example_index", 0)), **dict(pos_entry)}
             )
 
     high_kl_pool.sort(key=lambda item: float(item.get("kl") or 0.0), reverse=True)
     sorted_kls = sorted(all_kls)
-    eos_spotlight = classify_eos_shift(eos_events)
-
     return {
         "available": True,
         "n_examples": len(examples),
@@ -221,12 +209,10 @@ def summarize_token_examples(
         "mean_kl": round(math.fsum(all_kls) / len(all_kls), 6) if all_kls else 0.0,
         "p95_kl": round(_percentile(sorted_kls, 0.95), 6) if sorted_kls else 0.0,
         "max_kl": round(sorted_kls[-1], 6) if sorted_kls else 0.0,
-        "mean_delta_logp": (
-            round(math.fsum(all_dlogp) / len(all_dlogp), 6) if all_dlogp else None
-        ),
+        "mean_delta_logp": round(math.fsum(all_dlogp) / len(all_dlogp), 6) if all_dlogp else None,
         "mean_entropy_shift": round(math.fsum(all_dh) / len(all_dh), 6) if all_dh else 0.0,
         "non_finite_positions": non_finite_positions,
-        "eos_spotlight": eos_spotlight,
+        "eos_spotlight": classify_eos_shift(eos_events),
         "top_drifted_positions": high_kl_pool[: max(1, int(top_n))],
         "examples": [dict(ex) for ex in examples],
     }
@@ -261,6 +247,18 @@ def _model_input_device(model: Any, requested: str | None) -> Any:
     return torch.device("cpu")
 
 
+def _no_cache_kwargs(module: Any) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(module.forward)
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    if "use_cache" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return {"use_cache": False}
+    return {}
+
+
 def _module_device_and_dtype(module: Any) -> tuple[Any, Any]:
     weight = getattr(module, "weight", None)
     if weight is not None and getattr(weight, "device", None) is not None:
@@ -271,9 +269,7 @@ def _module_device_and_dtype(module: Any) -> tuple[Any, Any]:
         if bw is not None:
             return bw.device, bw.dtype
     param = next(module.parameters(), None) if hasattr(module, "parameters") else None
-    if param is not None:
-        return param.device, param.dtype
-    return None, None
+    return (param.device, param.dtype) if param is not None else (None, None)
 
 
 def _is_module_adapted(module: Any) -> bool:
@@ -284,9 +280,9 @@ def _is_module_adapted(module: Any) -> bool:
         if val is not None and (not hasattr(val, "__len__") or len(val) > 0):
             return True
     if hasattr(module, "named_parameters"):
-        for name, _ in module.named_parameters():
-            if "lora_" in name or "modules_to_save" in name:
-                return True
+        return any(
+            "lora_" in name or "modules_to_save" in name for name, _ in module.named_parameters()
+        )
     return False
 
 
@@ -298,26 +294,31 @@ def _extract_backbone_and_head(
     peft_cfg = getattr(model, "peft_config", None)
     if peft_cfg is not None:
         active = getattr(model, "active_adapter", None)
-        if isinstance(peft_cfg, Mapping) and active in peft_cfg and getattr(
-            peft_cfg[active], "is_prompt_learning", False
+        if (
+            isinstance(peft_cfg, Mapping)
+            and active in peft_cfg
+            and getattr(peft_cfg[active], "is_prompt_learning", False)
         ):
             cfg = getattr(model, "config", None)
-            text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
-            softcap = getattr(text_cfg, "final_logit_softcapping", None)
-            logit_scale = getattr(text_cfg, "logit_scale", None)
-            return None, None, False, softcap, logit_scale
+            tcfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+            return (
+                None,
+                None,
+                False,
+                getattr(tcfg, "final_logit_softcapping", None),
+                getattr(tcfg, "logit_scale", None),
+            )
         if hasattr(model, "get_base_model"):
             unwrapped = model.get_base_model()
 
     cfg = getattr(unwrapped, "config", None)
-    text_cfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
-    softcap = getattr(text_cfg, "final_logit_softcapping", None)
+    tcfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+    softcap = getattr(tcfg, "final_logit_softcapping", None)
     if softcap is None and cfg is not None:
         softcap = getattr(cfg, "final_logit_softcapping", None)
-    logit_scale = getattr(text_cfg, "logit_scale", None)
+    logit_scale = getattr(tcfg, "logit_scale", None)
     if logit_scale is None and cfg is not None:
         logit_scale = getattr(cfg, "logit_scale", None)
-
     if cfg is not None and getattr(cfg, "is_encoder_decoder", False):
         return None, None, False, softcap, logit_scale
 
@@ -333,10 +334,7 @@ def _extract_backbone_and_head(
 
 
 def _apply_logit_transforms(
-    logits: Any,
-    *,
-    softcap: float | None,
-    logit_scale: float | None,
+    logits: Any, *, softcap: float | None, logit_scale: float | None
 ) -> Any:
     """Apply Gemma ``final_logit_softcapping`` and optional ``logit_scale`` in float32."""
     import torch
@@ -351,11 +349,7 @@ def _apply_logit_transforms(
 
 
 def _project_head_chunk(
-    hidden_chunk: Any,
-    head: Any,
-    *,
-    softcap: float | None,
-    logit_scale: float | None,
+    hidden_chunk: Any, head: Any, *, softcap: float | None, logit_scale: float | None
 ) -> Any:
     head_dev, head_dtype = _module_device_and_dtype(head)
     inp = hidden_chunk
@@ -363,15 +357,11 @@ def _project_head_chunk(
         inp = inp.to(device=head_dev)
     if head_dtype is not None:
         inp = inp.to(dtype=head_dtype)
-    logits = head(inp)
-    return _apply_logit_transforms(logits, softcap=softcap, logit_scale=logit_scale)
+    return _apply_logit_transforms(head(inp), softcap=softcap, logit_scale=logit_scale)
 
 
 def _project_reference_chunk(
-    hidden_chunk: Any,
-    reference: TokenReferenceState,
-    *,
-    target_device: Any,
+    hidden_chunk: Any, reference: TokenReferenceState, *, target_device: Any
 ) -> Any:
     """Project CPU-cached base hidden chunk through base ``lm_head`` without full-vocab casts."""
     import torch
@@ -383,62 +373,55 @@ def _project_reference_chunk(
         raise ValueError("TokenReferenceState has no head_weight for hidden projection.")
 
     if weight.device.type != "cpu":
-        inp = hidden_chunk.to(device=weight.device, dtype=weight.dtype)
-        logits = F.linear(inp, weight, bias)
-        return _apply_logit_transforms(
-            logits,
-            softcap=reference.final_logit_softcapping,
-            logit_scale=reference.logit_scale,
-        ).to(device=target_device)
-
-    if weight.dtype in (torch.float32, torch.bfloat16):
-        inp = hidden_chunk.to(device="cpu", dtype=weight.dtype)
-        logits = F.linear(inp, weight, bias)
+        logits = F.linear(hidden_chunk.to(device=weight.device, dtype=weight.dtype), weight, bias)
+    elif weight.dtype in (torch.float32, torch.bfloat16):
+        logits = F.linear(hidden_chunk.to(device="cpu", dtype=weight.dtype), weight, bias)
     else:
         # CPU fp16 GEMM is not supported on every platform; tile vocab strips in float32.
         inp_f32 = hidden_chunk.to(device="cpu", dtype=torch.float32)
-        vocab_size = weight.shape[0]
-        strip = 16384
-        parts = []
-        for v_start in range(0, vocab_size, strip):
-            v_end = min(vocab_size, v_start + strip)
-            w_slice = weight[v_start:v_end].float()
-            b_slice = bias[v_start:v_end].float() if bias is not None else None
-            parts.append(F.linear(inp_f32, w_slice, b_slice))
+        parts = [
+            F.linear(
+                inp_f32,
+                weight[v : min(weight.shape[0], v + 16384)].float(),
+                bias[v : min(weight.shape[0], v + 16384)].float() if bias is not None else None,
+            )
+            for v in range(0, weight.shape[0], 16384)
+        ]
         logits = torch.cat(parts, dim=-1)
 
     return _apply_logit_transforms(
-        logits,
-        softcap=reference.final_logit_softcapping,
-        logit_scale=reference.logit_scale,
+        logits, softcap=reference.final_logit_softcapping, logit_scale=reference.logit_scale
     ).to(device=target_device)
 
 
 def _collect_eos_ids(model: Any, tokenizer: Any) -> tuple[int, ...]:
     found: set[int] = set()
-    sources = (
+    sources = [
         getattr(tokenizer, "eos_token_id", None),
         getattr(tokenizer, "eot_token_id", None),
         getattr(getattr(model, "generation_config", None), "eos_token_id", None),
         getattr(getattr(model, "config", None), "eos_token_id", None),
-    )
+    ]
     cfg = getattr(model, "config", None)
     if cfg is not None and hasattr(cfg, "get_text_config"):
-        sources = (*sources, getattr(cfg.get_text_config(), "eos_token_id", None))
+        sources.append(getattr(cfg.get_text_config(), "eos_token_id", None))
     for raw in sources:
         if isinstance(raw, int):
             found.add(raw)
         elif isinstance(raw, (list, tuple, set)):
-            for item in raw:
-                if isinstance(item, int):
-                    found.add(item)
+            found.update(item for item in raw if isinstance(item, int))
     return tuple(sorted(found))
+
+
+def _text_has_reasoning(text: str) -> bool:
+    thinking, _answer, unclosed = split_thinking(text)
+    return bool(thinking) or unclosed
 
 
 def _has_reasoning_content(answer: Any) -> bool:
     """Return True when an answer string or assistant turns hold explicit reasoning markup."""
     if isinstance(answer, str):
-        return "<think>" in answer
+        return _text_has_reasoning(answer)
     if isinstance(answer, Sequence) and not isinstance(answer, (str, bytes)):
         for turn in answer:
             if not isinstance(turn, Mapping):
@@ -446,18 +429,17 @@ def _has_reasoning_content(answer: Any) -> bool:
             if turn.get("reasoning_content") or turn.get("thinking"):
                 return True
             content = turn.get("content")
-            if isinstance(content, str) and "<think>" in content:
+            if isinstance(content, str) and _text_has_reasoning(content):
                 return True
     return False
 
 
 def _reads_thinking_safe(tokenizer: Any) -> bool:
-    """Return True when ``tokenizer``'s chat template declares an ``enable_thinking`` switch."""
     template = getattr(tokenizer, "chat_template", None)
     if not template:
         return False
     if "transformers" in sys.modules:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(ImportError, AttributeError, TypeError, ValueError):
             from actuator.adapters.inference.transformers import _reads_thinking
 
             return bool(_reads_thinking(tokenizer))
@@ -467,7 +449,6 @@ def _reads_thinking_safe(tokenizer: Any) -> bool:
 
 
 def _template_frame_safe(tokenizer: Any) -> tuple[str, str, str] | None:
-    """Inspect ``tokenizer``'s chat template opening/generation markers safely."""
     template = getattr(tokenizer, "chat_template", None)
     if not template:
         return None
@@ -475,20 +456,50 @@ def _template_frame_safe(tokenizer: Any) -> tuple[str, str, str] | None:
         from actuator.adapters.trl.appliance import template_frame
 
         return template_frame(tokenizer, template)
-    except Exception:  # noqa: BLE001 - custom or mock tokenizer without full Jinja template
+    except (AttributeError, ImportError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Skipping chat template frame inspection: %s", exc)
         return None
 
 
 def _is_pretemplated_prompt(prompt: str, frame: tuple[str, str, str] | None) -> bool:
-    """Return True when a raw text prompt already carries the tokenizer's chat template markup."""
     if not frame:
         return False
     try:
         from actuator.adapters.trl.appliance import written_with
 
         return bool(written_with(prompt, frame))
-    except Exception:  # noqa: BLE001
+    except (AttributeError, ImportError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Skipping pre-templated prompt check: %s", exc)
         return False
+
+
+def _pair_prompt_answer(
+    raw_prompt: Any,
+    raw_answer: Any,
+    eos_token: str,
+    frame_as_chat: bool,
+    template_frame_info: tuple[str, str, str] | None,
+) -> tuple[Any, Any]:
+    from actuator.adapters.trl.measure import _ended
+
+    if isinstance(raw_prompt, list):
+        ans = (
+            raw_answer
+            if isinstance(raw_answer, list)
+            else [{"role": "assistant", "content": str(raw_answer)}]
+        )
+        return raw_prompt, ans
+    if (
+        frame_as_chat
+        and isinstance(raw_prompt, str)
+        and raw_prompt
+        and isinstance(raw_answer, str)
+        and not _is_pretemplated_prompt(raw_prompt, template_frame_info)
+    ):
+        return [{"role": "user", "content": raw_prompt}], [
+            {"role": "assistant", "content": raw_answer}
+        ]
+    return raw_prompt, _ended(raw_answer, eos_token)
 
 
 def _row_to_pair(
@@ -498,70 +509,22 @@ def _row_to_pair(
     frame_as_chat: bool = False,
     template_frame_info: tuple[str, str, str] | None = None,
 ) -> tuple[Any, Any, str]:
-    """Convert any Actuator dataset row shape into ``(prompt, completion, preview)``.
-
-    When ``frame_as_chat`` is True (the tokenizer exposes a chat template) and a row carries
-    plain-text ``prompt``/``completion``, ``prompt``/``chosen``, or ``prompt`` fields that do
-    not already carry the template's own markup, frames them as user/assistant chat turns so
-    ``measure.encode`` renders them through ``apply_chat_template`` and scores the assistant
-    turn's actual end-of-turn EOS token instead of raw text concatenation.
-    """
+    """Convert any Actuator dataset row shape into ``(prompt, completion, preview)``."""
     from actuator.adapters.trl.measure import _answered_turns, _ended
     from actuator.eval.heldout import prompt_text
 
     preview = " ".join(prompt_text(row).split())[:120]
     if "messages" in row:
         turns = _answered_turns(row, eos_token)
-        if turns:
-            prompt, answer = turns[-1]
-            return prompt, answer, preview
-        return list(row["messages"]), [], preview
-    if "chosen" in row:
-        raw_prompt = row.get("prompt", "")
-        raw_answer = row["chosen"]
-        if isinstance(raw_prompt, list):
-            ans = (
-                raw_answer
-                if isinstance(raw_answer, list)
-                else [{"role": "assistant", "content": str(raw_answer)}]
-            )
-            return raw_prompt, ans, preview
-        if (
-            frame_as_chat
-            and isinstance(raw_prompt, str)
-            and raw_prompt
-            and isinstance(raw_answer, str)
-            and not _is_pretemplated_prompt(raw_prompt, template_frame_info)
-        ):
-            return (
-                [{"role": "user", "content": raw_prompt}],
-                [{"role": "assistant", "content": raw_answer}],
-                preview,
-            )
-        return raw_prompt, _ended(raw_answer, eos_token), preview
-    if "completion" in row:
-        raw_prompt = row.get("prompt", "")
-        raw_answer = row["completion"]
-        if isinstance(raw_prompt, list):
-            ans = (
-                raw_answer
-                if isinstance(raw_answer, list)
-                else [{"role": "assistant", "content": str(raw_answer)}]
-            )
-            return raw_prompt, ans, preview
-        if (
-            frame_as_chat
-            and isinstance(raw_prompt, str)
-            and raw_prompt
-            and isinstance(raw_answer, str)
-            and not _is_pretemplated_prompt(raw_prompt, template_frame_info)
-        ):
-            return (
-                [{"role": "user", "content": raw_prompt}],
-                [{"role": "assistant", "content": raw_answer}],
-                preview,
-            )
-        return raw_prompt, _ended(raw_answer, eos_token), preview
+        return (
+            (turns[-1][0], turns[-1][1], preview) if turns else (list(row["messages"]), [], preview)
+        )
+    if "chosen" in row or "completion" in row:
+        key = "chosen" if "chosen" in row else "completion"
+        p, a = _pair_prompt_answer(
+            row.get("prompt", ""), row[key], eos_token, frame_as_chat, template_frame_info
+        )
+        return p, a, preview
     if "text" in row:
         return "", _ended(row["text"], eos_token), preview
     if "prompt" in row:
@@ -606,16 +569,14 @@ def _encode_examples(
         if isinstance(tid, int)
     }
     effective_eos = set(eos_ids)
-    effective_max = int(min(max_length, context_limit)) if math.isfinite(context_limit) else max_length
-    effective_max = max(2, effective_max)
+    effective_max = max(
+        2, int(min(max_length, context_limit)) if math.isfinite(context_limit) else max_length
+    )
 
     encoded: list[dict[str, Any]] = []
     for idx, row in enumerate(rows[:max_examples]):
         prompt, completion, preview = _row_to_pair(
-            row,
-            eos_str,
-            frame_as_chat=has_template,
-            template_frame_info=template_frame_info,
+            row, eos_str, frame_as_chat=has_template, template_frame_info=template_frame_info
         )
         tmpl_kwargs = dict(row.get("chat_template_kwargs") or {})
         if (
@@ -628,51 +589,40 @@ def _encode_examples(
             tmpl_kwargs["enable_thinking"] = False
 
         if isinstance(prompt, list) and not completion:
-            # Prompt-only conversation: tokenize prompt and score all positions + final next token.
             options: dict[str, Any] = dict(tmpl_kwargs)
             row_tools = _tools(row)
             if row_tools is not None:
                 options["tools"] = row_tools
             try:
-                templated_out = tokenizer.apply_chat_template(
+                out = tokenizer.apply_chat_template(
                     prompt, add_generation_prompt=True, tokenize=True, return_dict=True, **options
                 )
             except TypeError:
                 options.pop("enable_thinking", None)
-                templated_out = tokenizer.apply_chat_template(
+                out = tokenizer.apply_chat_template(
                     prompt, add_generation_prompt=True, tokenize=True, return_dict=True, **options
                 )
-            ids = list(
-                templated_out["input_ids"] if isinstance(templated_out, Mapping) else templated_out
-            )[:effective_max]
+            ids = list(out["input_ids"] if isinstance(out, Mapping) else out)[:effective_max]
             labels = list(ids)
         elif isinstance(prompt, str) and not completion:
             ids = list(tokenizer(prompt)["input_ids"])[:effective_max]
             labels = list(ids)
         else:
             raw_ids, raw_labels = encode(
-                tokenizer,
-                prompt,
-                completion,
-                None,
-                tools=_tools(row),
-                template=tmpl_kwargs or None,
+                tokenizer, prompt, completion, None, tools=_tools(row), template=tmpl_kwargs or None
             )
             ids, labels = _answer_kept(raw_ids, raw_labels, effective_max)
 
         if len(ids) < 2:
             continue
-
-        # Detect chat-template end-of-turn stop tokens (including before trailing newlines)
-        # on completion rows only; prompt-only rows end with a turn-start generation prompt.
         if completion:
             for tail_id, tail_label in zip(ids[-3:], labels[-3:], strict=True):
                 if tail_label != -100 and tail_id in special_ids and tail_id not in non_eos_special:
                     effective_eos.add(tail_id)
 
-        pred_positions: list[int] = []
-        target_ids: list[int] = []
-        is_eos_flags: list[bool] = []
+        pred_positions = []
+        target_ids = []
+        is_eos_flags = []
         for pos in range(len(ids) - 1):
             tgt = labels[pos + 1]
             if tgt != -100:
@@ -681,8 +631,6 @@ def _encode_examples(
                 is_eos_flags.append(bool(completion) and tgt in effective_eos)
 
         if not pred_positions or not completion or not any(is_eos_flags):
-            # Inspect the final next-token distribution for EOS probability when there is no
-            # completion (assistant generation boundary) or no explicit EOS token in labels.
             pred_positions.append(len(ids) - 1)
             target_ids.append(-100)
             is_eos_flags.append(True)
@@ -701,27 +649,9 @@ def _encode_examples(
     return encoded
 
 
-def _no_cache_kwargs(module: Any) -> dict[str, Any]:
-    import inspect
-
-    try:
-        sig = inspect.signature(module.forward)
-    except (TypeError, ValueError, AttributeError):
-        return {}
-    if "use_cache" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    ):
-        return {"use_cache": False}
-    return {}
-
-
 def _forward_scored_hidden(
-    model: Any,
-    backbone: Any | None,
-    input_ids: Any,
-    pred_positions: Sequence[int],
+    model: Any, backbone: Any | None, input_ids: Any, pred_positions: Sequence[int]
 ) -> tuple[Any | None, Any | None]:
-    """Run one sequence and return ``(scored_hidden, fallback_scored_logits)``."""
     import torch
 
     pos_idx = torch.tensor(pred_positions, dtype=torch.long, device=input_ids.device)
@@ -730,8 +660,7 @@ def _forward_scored_hidden(
         hidden = getattr(out, "last_hidden_state", None)
         if hidden is not None:
             return hidden[0].index_select(0, pos_idx), None
-    out = model(input_ids=input_ids, **_no_cache_kwargs(model))
-    logits = out.logits[0]
+    logits = model(input_ids=input_ids, **_no_cache_kwargs(model)).logits[0]
     return None, logits.index_select(0, pos_idx.to(logits.device))
 
 
@@ -740,21 +669,22 @@ def _decode_token(tokenizer: Any, token_id: int) -> str:
         return "<next>"
     try:
         return str(tokenizer.decode([token_id], skip_special_tokens=False))
-    except Exception:  # noqa: BLE001
+    except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        _LOGGER.debug("Token decode fallback for %s: %s", token_id, exc)
         return f"<{token_id}>"
 
 
 def _vocab_size(model: Any, head: Any | None) -> int:
     if head is not None:
-        w = getattr(head, "weight", None)
-        if w is None and hasattr(head, "base_layer"):
-            w = getattr(head.base_layer, "weight", None)
+        w = getattr(head, "weight", None) or (
+            getattr(head.base_layer, "weight", None) if hasattr(head, "base_layer") else None
+        )
         if w is not None and w.ndim >= 2:
             return int(w.shape[0])
     cfg = getattr(model, "config", None)
     if cfg is not None:
-        text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
-        vs = getattr(text_cfg, "vocab_size", None) or getattr(cfg, "vocab_size", None)
+        tcfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        vs = getattr(tcfg, "vocab_size", None) or getattr(cfg, "vocab_size", None)
         if isinstance(vs, int) and vs > 0:
             return vs
     return 0
@@ -769,12 +699,7 @@ def capture_token_reference(
     max_length: int = DEFAULT_MAX_LENGTH,
     device: str | None = None,
 ) -> TokenReferenceState:
-    """Capture compact CPU reference hidden states and head snapshot from ``base_model``.
-
-    Designed for sequential 1x-VRAM comparison of merged checkpoints: run this on the
-    base model, unload the base model, then pass the returned :class:`TokenReferenceState`
-    to :func:`compute_token_diff` with the trained model.
-    """
+    """Capture compact CPU reference hidden states and head snapshot from ``base_model``."""
     import torch
 
     from actuator.adapters.trl.measure import _context
@@ -792,15 +717,14 @@ def capture_token_reference(
     backbone, head, _head_adapted, softcap, logit_scale = _extract_backbone_and_head(base_model)
     v_size = _vocab_size(base_model, head)
 
-    head_weight = None
-    head_bias = None
+    head_weight = head_bias = None
     if head is not None:
-        w = getattr(head, "weight", None)
-        if w is None and hasattr(head, "base_layer"):
-            w = getattr(head.base_layer, "weight", None)
-        b = getattr(head, "bias", None)
-        if b is None and hasattr(head, "base_layer"):
-            b = getattr(head.base_layer, "bias", None)
+        w = getattr(head, "weight", None) or (
+            getattr(head.base_layer, "weight", None) if hasattr(head, "base_layer") else None
+        )
+        b = getattr(head, "bias", None) or (
+            getattr(head.base_layer, "bias", None) if hasattr(head, "base_layer") else None
+        )
         if isinstance(w, torch.Tensor):
             head_weight = w.detach().cpu()
             v_size = int(head_weight.shape[0])
@@ -816,7 +740,10 @@ def capture_token_reference(
             for ex in encoded:
                 ids_t = torch.tensor([ex["input_ids"]], dtype=torch.long, device=dev)
                 scored_h, scored_logits = _forward_scored_hidden(
-                    base_model, backbone if head_weight is not None else None, ids_t, ex["pred_positions"]
+                    base_model,
+                    backbone if head_weight is not None else None,
+                    ids_t,
+                    ex["pred_positions"],
                 )
                 if scored_h is not None:
                     hidden_list.append(scored_h.detach().cpu())
@@ -845,6 +772,21 @@ def capture_token_reference(
     )
 
 
+def _format_shift_entries(
+    tokenizer: Any, ids: Sequence[int], dps: Sequence[float], dzs: Sequence[float]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "token_id": int(tid),
+            "token": _decode_token(tokenizer, int(tid)),
+            "delta_prob": round(float(dp), 6),
+            "delta_logit": round(float(dz), 6),
+        }
+        for tid, dp, dz in zip(ids, dps, dzs, strict=True)
+        if math.isfinite(dp) and math.isfinite(dz)
+    ]
+
+
 def _compute_chunk_metrics(
     base_logits_f32: Any,
     trained_logits_f32: Any,
@@ -867,12 +809,10 @@ def _compute_chunk_metrics(
     p_t = log_p_t.exp()
 
     kl_vec = (p_b * (log_p_b - log_p_t)).sum(dim=-1).clamp_min(0.0)
-    # Entropy is -sum(p * log p). The clamp guards float error on a near-one-hot distribution,
-    # so it has to come after the negation: clamped before it, sum(p * log p) (always <= 0)
-    # becomes 0 and every entropy reads -0.0.
-    h_b = (-(p_b * log_p_b).sum(dim=-1)).clamp_min(0.0)
-    h_t = (-(p_t * log_p_t).sum(dim=-1)).clamp_min(0.0)
-    dh_vec = h_t - h_b
+    # Clamp after negation so float error on near-one-hot distributions yields 0.0 instead of -0.0.
+    dh_vec = (-(p_t * log_p_t).sum(dim=-1)).clamp_min(0.0) - (
+        -(p_b * log_p_b).sum(dim=-1)
+    ).clamp_min(0.0)
 
     valid_eos = [eid for eid in eos_ids if 0 <= eid < vocab]
     if valid_eos:
@@ -881,7 +821,7 @@ def _compute_chunk_metrics(
         p_t_eos = p_t.index_select(-1, eos_idx).sum(dim=-1).clamp(0.0, 1.0)
     else:
         p_b_eos = torch.zeros(len(positions), dtype=torch.float32, device=p_b.device)
-        p_t_eos = torch.zeros(len(positions), dtype=torch.float32, device=p_t.device)
+        p_t_eos = torch.zeros(len(positions), dtype=torch.float32, device=p_b.device)
     dp_eos = p_t_eos - p_b_eos
 
     delta_p = p_t - p_b
@@ -893,83 +833,54 @@ def _compute_chunk_metrics(
     dem_dp = -dem_neg_dp
     dem_dz = delta_z.gather(-1, dem_ids)
 
-    tgt_tensor = torch.tensor(list(targets), dtype=torch.long, device=log_p_b.device)
-    safe_tgt = tgt_tensor.clamp(0, vocab - 1).unsqueeze(-1)
-    dlp_vec = log_p_t.gather(-1, safe_tgt).squeeze(-1) - log_p_b.gather(-1, safe_tgt).squeeze(-1)
-
+    safe_tgt = (
+        torch.tensor(list(targets), dtype=torch.long, device=log_p_b.device)
+        .clamp(0, vocab - 1)
+        .unsqueeze(-1)
+    )
+    dlp_list = (
+        log_p_t.gather(-1, safe_tgt).squeeze(-1) - log_p_b.gather(-1, safe_tgt).squeeze(-1)
+    ).tolist()
     kl_list = kl_vec.tolist()
-    dlp_list = dlp_vec.tolist()
     dh_list = dh_vec.tolist()
-    pb_eos_list = p_b_eos.tolist()
-    pt_eos_list = p_t_eos.tolist()
-    dp_eos_list = dp_eos.tolist()
-    prom_ids_list = prom_ids.tolist()
-    prom_dp_list = prom_dp.tolist()
-    prom_dz_list = prom_dz.tolist()
-    dem_ids_list = dem_ids.tolist()
-    dem_dp_list = dem_dp.tolist()
-    dem_dz_list = dem_dz.tolist()
+    pb_list = p_b_eos.tolist()
+    pt_list = p_t_eos.tolist()
+    dp_list = dp_eos.tolist()
+    prom_rows = (prom_ids.tolist(), prom_dp.tolist(), prom_dz.tolist())
+    dem_rows = (dem_ids.tolist(), dem_dp.tolist(), dem_dz.tolist())
 
     token_records: list[dict[str, Any]] = []
     shift_candidates: list[tuple[float, dict[str, Any]]] = []
     non_finite = 0
-
     for row_i, (pos, tgt, is_eos) in enumerate(zip(positions, targets, is_eos_flags, strict=True)):
         kl_val = float(kl_list[row_i])
         dh_val = float(dh_list[row_i])
         if not (math.isfinite(kl_val) and math.isfinite(dh_val)):
             non_finite += 1
             continue
-
-        dlp_val: float | None = None
-        if 0 <= tgt < vocab:
-            raw_dlp = float(dlp_list[row_i])
-            if math.isfinite(raw_dlp):
-                dlp_val = round(raw_dlp, 6)
-
-        pb_e = float(pb_eos_list[row_i])
-        pt_e = float(pt_eos_list[row_i])
-        dp_e = float(dp_eos_list[row_i])
+        dlp_val = (
+            round(float(dlp_list[row_i]), 6)
+            if 0 <= tgt < vocab and math.isfinite(float(dlp_list[row_i]))
+            else None
+        )
+        pb_e = float(pb_list[row_i])
+        pt_e = float(pt_list[row_i])
+        dp_e = float(dp_list[row_i])
         tok_str = _decode_token(tokenizer, tgt)
-
-        rec = {
-            "position": int(pos),
-            "token_id": int(tgt) if tgt >= 0 else None,
-            "token": tok_str,
-            "kl": round(kl_val, 6),
-            "delta_logp": dlp_val,
-            "entropy_shift": round(dh_val, 6),
-            "p_base_eos": round(pb_e, 6) if math.isfinite(pb_e) else None,
-            "p_trained_eos": round(pt_e, 6) if math.isfinite(pt_e) else None,
-            "delta_p_eos": round(dp_e, 6) if math.isfinite(dp_e) else None,
-            "is_eos_position": bool(is_eos),
-        }
-        token_records.append(rec)
-
-        promoted = [
+        token_records.append(
             {
-                "token_id": int(tid),
-                "token": _decode_token(tokenizer, int(tid)),
-                "delta_prob": round(float(dp), 6),
-                "delta_logit": round(float(dz), 6),
+                "position": int(pos),
+                "token_id": int(tgt) if tgt >= 0 else None,
+                "token": tok_str,
+                "kl": round(kl_val, 6),
+                "delta_logp": dlp_val,
+                "entropy_shift": round(dh_val, 6),
+                "p_base_eos": round(pb_e, 6) if math.isfinite(pb_e) else None,
+                "p_trained_eos": round(pt_e, 6) if math.isfinite(pt_e) else None,
+                "delta_p_eos": round(dp_e, 6) if math.isfinite(dp_e) else None,
+                "is_eos_position": bool(is_eos),
             }
-            for tid, dp, dz in zip(
-                prom_ids_list[row_i], prom_dp_list[row_i], prom_dz_list[row_i], strict=True
-            )
-            if math.isfinite(dp) and math.isfinite(dz)
-        ]
-        demoted = [
-            {
-                "token_id": int(tid),
-                "token": _decode_token(tokenizer, int(tid)),
-                "delta_prob": round(float(dp), 6),
-                "delta_logit": round(float(dz), 6),
-            }
-            for tid, dp, dz in zip(
-                dem_ids_list[row_i], dem_dp_list[row_i], dem_dz_list[row_i], strict=True
-            )
-            if math.isfinite(dp) and math.isfinite(dz)
-        ]
+        )
         shift_candidates.append(
             (
                 kl_val,
@@ -980,14 +891,175 @@ def _compute_chunk_metrics(
                     "kl": round(kl_val, 6),
                     "delta_logp": dlp_val,
                     "entropy_shift": round(dh_val, 6),
-                    "promoted": promoted,
-                    "demoted": demoted,
+                    "promoted": _format_shift_entries(
+                        tokenizer, prom_rows[0][row_i], prom_rows[1][row_i], prom_rows[2][row_i]
+                    ),
+                    "demoted": _format_shift_entries(
+                        tokenizer, dem_rows[0][row_i], dem_rows[1][row_i], dem_rows[2][row_i]
+                    ),
                 },
             )
         )
 
     del log_p_b, log_p_t, p_b, p_t, delta_p, delta_z
     return token_records, shift_candidates, non_finite
+
+
+@dataclass(frozen=True)
+class _HeadSpec:
+    backbone: Any | None
+    head: Any | None
+    adapted: bool
+    softcap: float | None
+    logit_scale: float | None
+
+
+def _base_chunk_logits(
+    b_hidden: Any,
+    b_fallback: Any,
+    sl: slice,
+    target_device: Any,
+    *,
+    model: Any,
+    trained_spec: _HeadSpec,
+    base_spec: _HeadSpec | None,
+    base_reference: TokenReferenceState | None,
+) -> Any:
+    import torch
+
+    if base_reference is not None:
+        if b_hidden is not None and base_reference.head_weight is not None:
+            return _project_reference_chunk(
+                b_hidden[sl], base_reference, target_device=target_device
+            )
+        return b_fallback[sl].to(device=target_device, dtype=torch.float32)
+    if base_spec is not None:
+        if b_hidden is not None and base_spec.head is not None:
+            return _project_head_chunk(
+                b_hidden[sl],
+                base_spec.head,
+                softcap=base_spec.softcap,
+                logit_scale=base_spec.logit_scale,
+            ).to(device=target_device)
+        return b_fallback[sl].to(device=target_device, dtype=torch.float32)
+    if b_hidden is not None and trained_spec.head is not None:
+        ctx = adapter_disabled(model) if trained_spec.adapted else contextlib.nullcontext()
+        with ctx:
+            return _project_head_chunk(
+                b_hidden[sl],
+                trained_spec.head,
+                softcap=trained_spec.softcap,
+                logit_scale=trained_spec.logit_scale,
+            )
+    return b_fallback[sl].to(device=target_device, dtype=torch.float32)
+
+
+def _score_example(
+    ex: Mapping[str, Any],
+    ex_i: int,
+    *,
+    model: Any,
+    tokenizer: Any,
+    trained_spec: _HeadSpec,
+    base_model: Any | None,
+    base_spec: _HeadSpec | None,
+    base_reference: TokenReferenceState | None,
+    cfg: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    import torch
+
+    positions = ex["pred_positions"]
+    targets = ex["target_ids"]
+    is_eos_flags = ex["is_eos_flags"]
+    ex_eos_ids = ex["eos_ids"]
+    t_ids = torch.tensor([ex["input_ids"]], dtype=torch.long, device=cfg["trained_dev"])
+    t_hidden, t_fallback = _forward_scored_hidden(model, trained_spec.backbone, t_ids, positions)
+
+    if base_reference is not None:
+        b_hidden = base_reference.hidden_by_example[ex_i]
+        b_fallback = base_reference.fallback_logits_by_example[ex_i]
+    elif base_model is not None and base_spec is not None:
+        b_ids = torch.tensor([ex["input_ids"]], dtype=torch.long, device=cfg["base_dev"])
+        b_hidden, b_fallback = _forward_scored_hidden(
+            base_model, base_spec.backbone, b_ids, positions
+        )
+    else:
+        with adapter_disabled(model):
+            b_hidden, b_fallback = _forward_scored_hidden(
+                model, trained_spec.backbone, t_ids, positions
+            )
+
+    ex_tokens: list[dict[str, Any]] = []
+    ex_candidates: list[tuple[float, dict[str, Any]]] = []
+    ex_non_finite = 0
+    chunk_size = int(cfg["chunk_size"])
+    for start in range(0, len(positions), chunk_size):
+        sl = slice(start, min(len(positions), start + chunk_size))
+        if t_hidden is not None and trained_spec.head is not None:
+            t_logits = _project_head_chunk(
+                t_hidden[sl],
+                trained_spec.head,
+                softcap=trained_spec.softcap,
+                logit_scale=trained_spec.logit_scale,
+            )
+        else:
+            t_logits = t_fallback[sl].float()
+        b_logits = _base_chunk_logits(
+            b_hidden,
+            b_fallback,
+            sl,
+            t_logits.device,
+            model=model,
+            trained_spec=trained_spec,
+            base_spec=base_spec,
+            base_reference=base_reference,
+        )
+        if b_logits.shape[-1] != t_logits.shape[-1]:
+            return None, {
+                "available": False,
+                "reason": (
+                    f"vocabulary sizes differ (base={b_logits.shape[-1]}, trained="
+                    f"{t_logits.shape[-1]})"
+                ),
+            }
+        recs, cands, nf = _compute_chunk_metrics(
+            b_logits,
+            t_logits,
+            targets=targets[sl],
+            positions=positions[sl],
+            is_eos_flags=is_eos_flags[sl],
+            eos_ids=ex_eos_ids,
+            tokenizer=tokenizer,
+            top_k_tokens=int(cfg["top_k_tokens"]),
+        )
+        ex_tokens.extend(recs)
+        ex_candidates.extend(cands)
+        ex_non_finite += nf
+        del b_logits, t_logits
+
+    del t_hidden, t_fallback
+    if base_reference is None:
+        del b_hidden, b_fallback
+
+    ex_candidates.sort(key=lambda pair: pair[0], reverse=True)
+    ex_kls = [rec["kl"] for rec in ex_tokens]
+    ex_dlogps = [rec["delta_logp"] for rec in ex_tokens if rec["delta_logp"] is not None]
+    ex_dhs = [rec["entropy_shift"] for rec in ex_tokens]
+    return {
+        "example_index": ex["example_index"],
+        "prompt_preview": ex["prompt_preview"],
+        "n_scored_tokens": len(ex_tokens),
+        "mean_kl": round(math.fsum(ex_kls) / len(ex_kls), 6) if ex_kls else 0.0,
+        "max_kl": round(max(ex_kls), 6) if ex_kls else 0.0,
+        "mean_delta_logp": round(math.fsum(ex_dlogps) / len(ex_dlogps), 6) if ex_dlogps else None,
+        "mean_entropy_shift": round(math.fsum(ex_dhs) / len(ex_dhs), 6) if ex_dhs else 0.0,
+        "non_finite_positions": ex_non_finite,
+        "eos_shift": classify_eos_shift([rec for rec in ex_tokens if rec["is_eos_position"]]),
+        "high_kl_positions": [
+            entry for _, entry in ex_candidates[: max(1, int(cfg["top_kl_positions"]))]
+        ],
+        "tokens": ex_tokens,
+    }, None
 
 
 def compute_token_diff(
@@ -1000,39 +1072,35 @@ def compute_token_diff(
     max_examples: int = 16,
     max_length: int = DEFAULT_MAX_LENGTH,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
-    top_k_tokens: int = DEFAULT_TOP_K_TOKENS,
-    top_kl_positions: int = DEFAULT_TOP_KL_POSITIONS,
-    device: str | None = None,
+    **options: Any,
 ) -> dict[str, Any]:
     """Compute token-level forward KL, logit-shift heatmap, and EOS shift spotlight.
 
-    - When ``base_model is None`` and ``base_reference is None``, runs in 1x-VRAM
-      adapter-toggle mode via :func:`adapter_disabled` on ``model``.
-    - When ``base_reference`` is provided (from :func:`capture_token_reference`),
-      compares sequentially without holding two models on GPU simultaneously.
-    - When ``base_model`` is provided directly, compares ``base_model`` vs ``model``.
+    Optional keyword arguments: ``top_k_tokens``, ``top_kl_positions``, ``device``.
     """
+    unknown = sorted(set(options) - set(_TOKEN_DIFF_OPT_DEFAULTS))
+    if unknown:
+        raise TypeError(
+            f"compute_token_diff() got unexpected keyword argument(s): {', '.join(unknown)}"
+        )
+    opts = {**_TOKEN_DIFF_OPT_DEFAULTS, **options}
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
     import torch
 
     from actuator.adapters.trl.measure import _context
 
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
-
-    trained_dev = _model_input_device(model, device)
-    t_backbone, t_head, t_head_adapted, t_softcap, t_logit_scale = _extract_backbone_and_head(model)
-    trained_vocab = _vocab_size(model, t_head)
+    trained_dev = _model_input_device(model, opts["device"])
+    trained_spec = _HeadSpec(*_extract_backbone_and_head(model))
+    trained_vocab = _vocab_size(model, trained_spec.head)
+    base_spec = (
+        _HeadSpec(*_extract_backbone_and_head(base_model)) if base_model is not None else None
+    )
 
     if base_reference is not None:
         encoded = base_reference.encoded_examples
-        if base_reference.vocab_size and trained_vocab and base_reference.vocab_size != trained_vocab:
-            return {
-                "available": False,
-                "reason": (
-                    f"vocabulary sizes differ (base={base_reference.vocab_size}, "
-                    f"trained={trained_vocab})"
-                ),
-            }
+        base_vocab = base_reference.vocab_size
     else:
         eos_ids = _collect_eos_ids(base_model if base_model is not None else model, tokenizer)
         encoded = _encode_examples(
@@ -1043,35 +1111,36 @@ def compute_token_diff(
             max_length=max_length,
             context_limit=_context(model),
         )
-        if base_model is not None:
-            b_backbone, b_head, _b_adapted, b_softcap, b_logit_scale = _extract_backbone_and_head(
-                base_model
-            )
-            base_vocab = _vocab_size(base_model, b_head)
-            if base_vocab and trained_vocab and base_vocab != trained_vocab:
-                return {
-                    "available": False,
-                    "reason": (
-                        f"vocabulary sizes differ (base={base_vocab}, trained={trained_vocab})"
-                    ),
-                }
+        base_vocab = (
+            _vocab_size(base_model, base_spec.head)
+            if (base_model is not None and base_spec is not None)
+            else 0
+        )
 
+    if base_vocab and trained_vocab and base_vocab != trained_vocab:
+        return {
+            "available": False,
+            "reason": f"vocabulary sizes differ (base={base_vocab}, trained={trained_vocab})",
+        }
     if not encoded:
         return {
             "available": False,
             "reason": "no scorable token sequences were produced from the supplied rows",
         }
 
-    b_dev = _model_input_device(base_model, device) if base_model is not None else trained_dev
-    if base_model is not None:
-        b_backbone, b_head, _b_adapted, b_softcap, b_logit_scale = _extract_backbone_and_head(
-            base_model
-        )
-    else:
-        b_backbone = b_head = b_softcap = b_logit_scale = None
-
+    cfg = {
+        "trained_dev": trained_dev,
+        "base_dev": _model_input_device(base_model, opts["device"])
+        if base_model is not None
+        else trained_dev,
+        "chunk_size": chunk_size,
+        "top_k_tokens": opts["top_k_tokens"],
+        "top_kl_positions": opts["top_kl_positions"],
+    }
     was_training = bool(getattr(model, "training", False))
-    base_was_training = bool(getattr(base_model, "training", False)) if base_model is not None else False
+    base_was_training = (
+        bool(getattr(base_model, "training", False)) if base_model is not None else False
+    )
     model.eval()
     if base_model is not None:
         base_model.eval()
@@ -1080,149 +1149,21 @@ def compute_token_diff(
     try:
         with torch.inference_mode():
             for ex_i, ex in enumerate(encoded):
-                positions = ex["pred_positions"]
-                targets = ex["target_ids"]
-                is_eos_flags = ex["is_eos_flags"]
-                ex_eos_ids = ex["eos_ids"]
-                t_ids = torch.tensor([ex["input_ids"]], dtype=torch.long, device=trained_dev)
-
-                # 1. Obtain trained scored hidden states (or fallback logits)
-                t_hidden, t_fallback = _forward_scored_hidden(model, t_backbone, t_ids, positions)
-
-                # 2. Obtain base scored hidden states (or fallback logits)
-                if base_reference is not None:
-                    b_hidden = base_reference.hidden_by_example[ex_i]
-                    b_fallback = base_reference.fallback_logits_by_example[ex_i]
-                elif base_model is not None:
-                    b_ids = torch.tensor([ex["input_ids"]], dtype=torch.long, device=b_dev)
-                    b_hidden, b_fallback = _forward_scored_hidden(
-                        base_model, b_backbone, b_ids, positions
-                    )
-                else:
-                    with adapter_disabled(model):
-                        b_hidden, b_fallback = _forward_scored_hidden(
-                            model, t_backbone, t_ids, positions
-                        )
-
-                # 3. Chunked logit projection and metric calculation
-                ex_tokens: list[dict[str, Any]] = []
-                ex_candidates: list[tuple[float, dict[str, Any]]] = []
-                ex_non_finite = 0
-                n_pos = len(positions)
-
-                for start in range(0, n_pos, chunk_size):
-                    end = min(n_pos, start + chunk_size)
-                    # Trained chunk logits (float32)
-                    if t_hidden is not None and t_head is not None:
-                        t_logits = _project_head_chunk(
-                            t_hidden[start:end],
-                            t_head,
-                            softcap=t_softcap,
-                            logit_scale=t_logit_scale,
-                        )
-                    else:
-                        t_logits = t_fallback[start:end].float()
-
-                    # Base chunk logits (float32) on same device as t_logits
-                    if base_reference is not None:
-                        if b_hidden is not None and base_reference.head_weight is not None:
-                            b_logits = _project_reference_chunk(
-                                b_hidden[start:end],
-                                base_reference,
-                                target_device=t_logits.device,
-                            )
-                        else:
-                            b_logits = b_fallback[start:end].to(
-                                device=t_logits.device, dtype=torch.float32
-                            )
-                    elif base_model is not None:
-                        if b_hidden is not None and b_head is not None:
-                            b_logits = _project_head_chunk(
-                                b_hidden[start:end],
-                                b_head,
-                                softcap=b_softcap,
-                                logit_scale=b_logit_scale,
-                            ).to(device=t_logits.device)
-                        else:
-                            b_logits = b_fallback[start:end].to(
-                                device=t_logits.device, dtype=torch.float32
-                            )
-                    else:
-                        if b_hidden is not None and t_head is not None:
-                            if t_head_adapted:
-                                with adapter_disabled(model):
-                                    b_logits = _project_head_chunk(
-                                        b_hidden[start:end],
-                                        t_head,
-                                        softcap=t_softcap,
-                                        logit_scale=t_logit_scale,
-                                    )
-                            else:
-                                b_logits = _project_head_chunk(
-                                    b_hidden[start:end],
-                                    t_head,
-                                    softcap=t_softcap,
-                                    logit_scale=t_logit_scale,
-                                )
-                        else:
-                            b_logits = b_fallback[start:end].to(
-                                device=t_logits.device, dtype=torch.float32
-                            )
-
-                    if b_logits.shape[-1] != t_logits.shape[-1]:
-                        return {
-                            "available": False,
-                            "reason": (
-                                f"vocabulary sizes differ (base={b_logits.shape[-1]}, "
-                                f"trained={t_logits.shape[-1]})"
-                            ),
-                        }
-
-                    chunk_recs, chunk_cands, chunk_nf = _compute_chunk_metrics(
-                        b_logits,
-                        t_logits,
-                        targets=targets[start:end],
-                        positions=positions[start:end],
-                        is_eos_flags=is_eos_flags[start:end],
-                        eos_ids=ex_eos_ids,
-                        tokenizer=tokenizer,
-                        top_k_tokens=top_k_tokens,
-                    )
-                    ex_tokens.extend(chunk_recs)
-                    ex_candidates.extend(chunk_cands)
-                    ex_non_finite += chunk_nf
-                    del b_logits, t_logits
-
-                del t_hidden, t_fallback
-                if base_reference is None:
-                    del b_hidden, b_fallback
-
-                ex_candidates.sort(key=lambda pair: pair[0], reverse=True)
-                high_kl = [entry for _, entry in ex_candidates[: max(1, int(top_kl_positions))]]
-                ex_kls = [rec["kl"] for rec in ex_tokens]
-                ex_dlogps = [rec["delta_logp"] for rec in ex_tokens if rec["delta_logp"] is not None]
-                ex_dhs = [rec["entropy_shift"] for rec in ex_tokens]
-                ex_eos = classify_eos_shift([rec for rec in ex_tokens if rec["is_eos_position"]])
-
-                example_reports.append(
-                    {
-                        "example_index": ex["example_index"],
-                        "prompt_preview": ex["prompt_preview"],
-                        "n_scored_tokens": len(ex_tokens),
-                        "mean_kl": round(math.fsum(ex_kls) / len(ex_kls), 6) if ex_kls else 0.0,
-                        "max_kl": round(max(ex_kls), 6) if ex_kls else 0.0,
-                        "mean_delta_logp": (
-                            round(math.fsum(ex_dlogps) / len(ex_dlogps), 6) if ex_dlogps else None
-                        ),
-                        "mean_entropy_shift": (
-                            round(math.fsum(ex_dhs) / len(ex_dhs), 6) if ex_dhs else 0.0
-                        ),
-                        "non_finite_positions": ex_non_finite,
-                        "eos_shift": ex_eos,
-                        "high_kl_positions": high_kl,
-                        "tokens": ex_tokens,
-                    }
+                report, err = _score_example(
+                    ex,
+                    ex_i,
+                    model=model,
+                    tokenizer=tokenizer,
+                    trained_spec=trained_spec,
+                    base_model=base_model,
+                    base_spec=base_spec,
+                    base_reference=base_reference,
+                    cfg=cfg,
                 )
+                if err is not None:
+                    return err
+                if report is not None:
+                    example_reports.append(report)
     finally:
         if was_training:
             model.train(True)

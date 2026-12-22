@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { ApiError } from "../api";
 import { useApp } from "../context";
 import { draftFromJob, keyFlag, withRemedy } from "../draft";
+import { canTrainAgain } from "../exportHelpers";
 import { BIND, optionForFlag, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, stripPaths } from "../strings";
 import type { AddonInfo, CompatFinding, JobSummary, RefusalRecord, RemedyItem, TrainOption, ValidateResponse } from "../types";
@@ -305,8 +306,8 @@ const TEXT_SOURCES = new Set(["search", "merge", "pipeline"]);
 /** What tries a refused or stopped job again: Train Again (its setup, from the run) for a training
  * run or a recipe file's run; for any other job, the same request again. */
 export function useTryAgain(job: JobSummary): { label: string; run: () => void } {
-  const { client, trainAgain, upsertJob, go, fail } = useApp();
-  if (job.kind === "train" || job.kind === "recipe") return { label: "Train Again", run: () => trainAgain(job) };
+  const { client, jobs, trainAgain, upsertJob, go, fail } = useApp();
+  if (canTrainAgain(job, jobs)) return { label: "Train Again", run: () => trainAgain(job) };
   return {
     label: "Try Again",
     run: () => {

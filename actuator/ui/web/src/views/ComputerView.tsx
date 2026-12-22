@@ -26,11 +26,10 @@ const INSTALLED_BY: Record<string, string> = {
   unsloth: "unsloth",
   heretic: "heretic",
   "llm-compressor": "vllm-export",
-  specforge: "speculative",
 };
 
-/** Where installing helps: MLX trains only on an Apple Silicon Mac, Unsloth and SpecForge only on an NVIDIA GPU. */
-const ONLY_ON: Record<string, string> = { mlx: "mps", unsloth: "cuda", specforge: "cuda" };
+/** Where installing helps: MLX trains only on an Apple Silicon Mac, Unsloth only on an NVIDIA GPU. */
+const ONLY_ON: Record<string, string> = { mlx: "mps", unsloth: "cuda" };
 
 interface Part {
   name: string;

@@ -2,20 +2,37 @@
 # Run with disjoint calibration and held-out evaluation files:
 #   actuator run recipes/catalog/compress/local-agent-8gb.yaml \
 #     --data cal.jsonl --eval-data eval.jsonl --out runs/local-agent-8gb
+
+run:
+  id: local-agent-8gb
+  seed: 42
+
 name: local-agent-8gb
 model: Qwen/Qwen3-8B
 calibration_data: null
 eval_data: null
-stages:
-  - kind: export
-    runtime: gguf
-    target_vram: 8GB
-    context: 8192
-    kv_quant: q8_0
-    imatrix: true
-    calibration_mode: assistant-dense
-  - kind: eval
-    eval: quantized
-    runtime: gguf
-    kv_quant: q8_0
-    context: 8192
+
+steps:
+  - id: quantize
+    kind: quantize
+    config:
+      format: gguf
+      target_vram: 8GB
+      context: 8192
+      kv_quant: q8_0
+      imatrix: true
+      calibration_mode: assistant-dense
+
+  - id: eval_quantized
+    kind: eval_quantized
+    inputs:
+      gguf:
+        from_step: quantize
+        artifact: gguf
+    config:
+      runtime: gguf
+      kv_quant: q8_0
+      context: 8192
+
+deliver: "$quantize.model"
+report: runs/local-agent-8gb/

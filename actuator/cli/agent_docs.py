@@ -16,7 +16,8 @@ __all__ = ["COMMAND", "HELP", "add_arguments", "agent_docs_data", "render_agent_
 COMMAND = "agent-docs"
 HELP = "print a compact CLI, YAML recipe, RL, and Python SDK reference for coding agents"
 
-_DOCS_MARKDOWN = """\
+_DOCS_SECTIONS: tuple[str, ...] = (
+    """\
 # Actuator Reference (Coding Agents)
 
 Model-agnostic post-training framework for SFT, Vision SFT, DPO, KTO, ORPO, GRPO/RL,
@@ -27,7 +28,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator ui [--host 127.0.0.1 --port 8765]` — Launch FastAPI + SSE server and open Web UI.
 - `actuator train DATA [flags]` — Auto-fit hardware, build recipe, train, and compute Verdict.
 - `actuator run RECIPE.yaml [flags]` — Run a YAML recipe end-to-end (`--dry-run` is read-only).
-- `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--memory PATH] [--memory-window N] [--kv-cache int4|int3] [--json]`
+- `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--kv-cache int4|int3] [--json]`
 - `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--target-vram SIZE | --max-kld FLOAT | --allocation MASK.json] [--alloc-mode {imatrix,kl-surrogate}] [--calibration-mode {full,assistant-dense,assistant-masked,assistant-only}] [--calibration-mix FLOAT] [--context INT] [--kv-quant {f16,q8_0,q4_0}] [--prune-experts K] [--trim-vocab VAL] [--allow-unverified] [--allow-custom-runtime] [--ollama NAME [--replace]] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
 - `actuator eval MODEL --eval SPEC [--data FILE] [--against BASE --out DIR] [--strict-gate]`
 - `actuator push ARTIFACT --repo OWNER/NAME [--public] [--export-anyway]`
@@ -38,14 +39,14 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 ## More Commands
 
 - `actuator abliterate MODEL --out DIR [--data FILE]` — Directional refusal removal with Verdict.
-- `actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab|recover|draft-head|search} MODEL --out PATH [flags]` — Weight rotation (SpinQuant), REAP MoE pruning (16-bit HF), pure-GGUF structural compression (`prune-gguf --experts K`, `slice-mlp --width W`, `trim-vocab --vocab K|auto`), EoRA recovery (`recover`), EAGLE-3/MTP draft heads (`draft-head`), and Pareto quant search (`search`).
+- `actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab|recover} MODEL --out PATH [flags]` — Weight rotation (SpinQuant), REAP MoE pruning (16-bit HF), pure-GGUF structural compression (`prune-gguf --experts K`, `slice-mlp --width W`, `trim-vocab --vocab K|auto`), and EoRA recovery (`recover`).
 - `actuator convert MODEL --out DIR [--preset standard|thorough] [--data FILE] [--dry-run]` — Rebuild a dense model with linear-attention layers (a 4x smaller conversation cache), then check its chat, long-text recall and Verdict; nothing is exported unless every check passes.
 - `actuator data {validate|split|generate|filter|plan|preview|build|distill-prompt|traces|push|search}` — Schema/quality validation, deduplication, document Q&A, RL prompt pass-rate filtering (`actuator data filter --min-pass 0.1 --max-pass 0.9 --env ENV`), concept-to-dataset (`plan -> preview -> build`), prompt distillation, agent trace import, and Hub dataset push/search (`--json` supported).
 - `actuator env check ENV [--data FILE] [--eval-data FILE] [--probes|--no-probes] [--max-tasks 8] [--json]` — Checks that the environment scores correct answers in full, gives nothing for empty or cheating answers, and (with both files) that no held-back row copies a training row; `--data` rows are the tasks checked. Prints Passed / Partly checked (exit `0`) or Can be gamed / Broken (exit `2`).
 - `actuator serve [--host 127.0.0.1 --port 8765] [--mcp]` — Headless FastAPI + SSE HTTP server (with optional allowlisted Model Context Protocol tools via `--mcp`).
 - `actuator mcp` — Restart-proof stdio MCP bridge connecting local AI coding assistants to the running Actuator server.
 - `actuator stop RUN` — Stop training gracefully at end of current step and keep model.
-- `actuator resume RUN [--out DIR] [--fsdp-offload]` — Continue from the latest rolling checkpoint saved whole (a newer one a save left torn is skipped, and named); give `--fsdp-offload` again for a run trained with it.
+- `actuator resume RUN [--out DIR] [--fsdp-offload]` — Continue from the latest rolling checkpoint saved whole (a newer one a save left torn is skipped, and named); FSDP checkpoints are auto-detected on 2+ GPUs.
 - `actuator explain RUN [--plain|--md|--json]` — Deterministic Verdict and receipt rendering.
 - `actuator validate RECIPE.yaml [--json]` — Validate recipe without loading models or GPU; `--json` prints `{ok, valid, errors, warnings, summary, refused}` (the shape of `POST /v0/validate`), a refusal included (exit `2`).
 - `actuator search SPEC.yaml --out DIR` — Hyperparameter search with Optuna.
@@ -161,6 +162,8 @@ engine_args: {}                    # direct fastpath toggles (fused_lora, fast_a
 # Long-context MoE toggles on training: experts_in_4bit, moe_chunk_size, ple_cpu_offload
 report: runs/my-run/
 ```
+""",
+    """\
 
 ## Python SDK (Lazy, Zero-Torch on `import actuator`)
 
@@ -182,7 +185,9 @@ run = actuator.train(
 print(run.verdict.status, run.verdict.summary)
 reply = run.chat("Hello")
 exported = run.export(gguf="q4_k_m", imatrix=True, ollama="my-bot", out="runs/my-run-gguf")
-
+```
+""",
+    """\
 run2 = actuator.run("recipes/catalog/sft/qwen3-4b-qlora.yaml", overwrite=True)
 verdict = actuator.evaluate("runs/my-run/export-adapter", data="heldout.jsonl", against="Qwen/Qwen3-4B")
 ```
@@ -203,7 +208,8 @@ session = attach_control(trainer, ControlConfig.from_dict({"safety": {}, "preser
 - `GET /v0/jobs/{id}/explain` — Structured Verdict and receipt JSON.
 - `POST /v0/chat/stream` / `POST /v0/chat/compare/stream` — Streaming chat and warm adapter-toggled Compare Chat.
 - `GET /v0/doctor` / `POST /v0/addons/{name}/install` — Hardware fit and 1-click extras installer.
-"""
+""",
+)
 
 
 def agent_docs_data() -> dict[str, Any]:
@@ -236,7 +242,12 @@ def agent_docs_data() -> dict[str, Any]:
             "validate",
             "search",
         ],
-        "exit_codes": {"0": "success", "2": "refused_or_blocked", "3": "internal_error", "4": "indeterminate"},
+        "exit_codes": {
+            "0": "success",
+            "2": "refused_or_blocked",
+            "3": "internal_error",
+            "4": "indeterminate",
+        },
         "eval_modes": ["fast", "strict", "none", "judge:<model>"],
         "export_modes": ["adapter", "merged"],
         "engines": ["actuator", "unsloth", "trl", "mlx"],
@@ -303,11 +314,6 @@ def agent_docs_data() -> dict[str, Any]:
             "actuator.convert",
             "actuator.ControlConfig",
             "actuator.attach_control",
-            "actuator.LongContextClient",
-            "actuator.LongContextConfig",
-            "actuator.EpisodicMemory",
-            "actuator.EpisodicChatSession",
-            "actuator.MemoryRecord",
             "actuator.CompressedKVCache",
             "actuator.patch_chunked_moe_mlp",
             "actuator.unpatch_chunked_moe_mlp",
@@ -316,14 +322,12 @@ def agent_docs_data() -> dict[str, Any]:
 
 
 def render_agent_docs() -> str:
-    """Return the deterministic compact Markdown reference for coding agents, its install line
-    the one Actuator prints everywhere (``errors.install_command``)."""
+    """Return the deterministic compact Markdown reference for coding agents."""
     from actuator.errors import install_command
 
-    return (
-        _DOCS_MARKDOWN.replace("HARBOR_INSTALL", install_command("harbor")).replace(
-            "OPENENV_INSTALL", install_command("openenv")
-        )
+    raw = "".join(_DOCS_SECTIONS).replace("```\nrun2 =", "\nrun2 =")
+    return raw.replace("HARBOR_INSTALL", install_command("harbor")).replace(
+        "OPENENV_INSTALL", install_command("openenv")
     )
 
 

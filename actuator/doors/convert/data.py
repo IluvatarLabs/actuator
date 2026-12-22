@@ -1,36 +1,16 @@
-"""The distillation corpus: streamed rows, rendered through the source model's chat template,
-mixed by token share, packed into blocks, and resumable to the row.
-
-- **Sources.** ``hf:<repo>[:<subset>][:<split>]`` streams from the Hugging Face Hub (nothing is
-  downloaded up front; ``datasets``' ``IterableDataset.state_dict`` records the position); a
-  local ``.jsonl``/``.json``/``.csv``/``.parquet``/``.txt`` file is read whole. The first rows
-  of each source are held out, never trained on: they give the validation blocks and the chat
-  check's prompts.
-- **Rendering.** A row with ``messages`` or ``conversations`` (or a prompt/answer pair) is a
-  conversation and goes through the tokenizer's own chat template; where the template has a
-  thinking switch, conversations alternate between thinking on (the reply's reasoning kept)
-  and thinking off (the reply alone), so both modes the model is used in are distilled (MambaInLlama
-  distils instruct teachers on chat-template data only, ``llama3.2_3B/*.yaml``: ``chat_template``,
-  ``kl_weight: 1.0``). Any other row is plain text.
-- **Separators.** Each document is encoded without special tokens and followed by the
-  tokenizer's document separator, ``<|endoftext|>`` for Qwen, never the chat turn's end token
-  (RADLADS ``make_data_hf.py:145`` appends its Qwen tokenizer's ``eos_token``, ``<|endoftext|>``).
-- **Mixing.** The chat share of tokens is held at ``share`` (RADLADS section 6: 90% DCLM, 10%
-  OpenThoughts) by drawing the next document from whichever source is behind its share.
-- **Completion-only blocks** for the closing chat stage: whole conversations packed without
-  straddling a block boundary, with a mask over the reply tokens and the end token ("Stuck on
-  A", arXiv 2608.02689, Eq. 5 and section 5; GenDistill, arXiv 2603.26556, Table 8 Stage 3b).
-"""
+"""The distillation corpus: streamed rows, chat-template rendering, mixing, packing, and resume."""
 
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorRefusal
+from actuator.text.thinking import THINK_CLOSE_MARKERS, THINK_OPEN_MARKERS, split_thinking
 
 __all__ = [
     "ChatBlocks",
@@ -42,12 +22,11 @@ __all__ = [
     "parse_source",
 ]
 
-WEB_RESERVE = 256
-"""Leading rows of the general-text source held out for validation blocks."""
-CHAT_RESERVE = 128
-"""Leading rows of the chat source held out: the chat check's prompts first, then validation."""
+_LOG = logging.getLogger(__name__)
 
-_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+WEB_RESERVE = 256
+CHAT_RESERVE = 128
+
 _ANSWER_RE = re.compile(r"</?answer>")
 _SEPARATORS = ("<|endoftext|>", "<|end_of_text|>", "</s>", "<eos>")
 _LOCAL_BUILDERS = {
@@ -58,10 +37,19 @@ _LOCAL_BUILDERS = {
     ".txt": "text",
     ".md": "text",
 }
+_ROLE_MAP = {
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "model": "assistant",
+    "system": "system",
+    "bot": "assistant",
+}
 
 
 def parse_source(spec: str) -> dict[str, Any]:
-    """``hf:<repo>[:<subset>][:<split>]`` or a local file, refused before anything loads."""
+    """Parse ``hf:<repo>[:<subset>][:<split>]`` or a local file path, failing fast."""
     if spec.startswith("hf:"):
         parts = spec[3:].split(":", 2)
         if not parts[0]:
@@ -89,15 +77,14 @@ def describe_source(spec: str) -> str:
 
 
 class RowStream:
-    """Rows of one source, its first ``reserve`` rows held out, the rest yielded in order and
-    again from the start when they run out (``epoch`` counts the passes)."""
+    """Rows of one source with its leading ``reserve`` rows held out and resumable iteration."""
 
     def __init__(self, spec: str, *, reserve: int) -> None:
         self.spec = spec
         self.source = parse_source(spec)
         self.reserve = reserve
         self.epoch = 0
-        self.rows = 0  # training rows yielded in this epoch
+        self.rows = 0
         self._iter: Iterator[dict[str, Any]] | None = None
         self._hf: Any = None
         self._pending_hf: dict[str, Any] | None = None
@@ -111,15 +98,11 @@ class RowStream:
                 self.source["builder"], data_files=self.source["path"], split="train", **kwargs
             )
             n = len(self._local)
-            # A small local file keeps nine tenths of its rows for training.
             self.reserve = min(reserve, n // 10)
             if n - self.reserve < 1:
                 raise ActuatorRefusal(f"convert: {spec!r} holds {n} rows; it needs at least 2.")
 
     def _open_hf(self, *, fresh: bool = False) -> Any:
-        """The streaming dataset; listing a large repository's files takes minutes (DCLM:
-        about two), so one object serves the held-out read and the first pass, and only a new
-        pass over the data opens another."""
         if self._ds is not None and not fresh:
             return self._ds
         from datasets import load_dataset
@@ -128,14 +111,14 @@ class RowStream:
         try:
             self._ds = load_dataset(src["repo"], src["subset"], split=src["split"], streaming=True)
             return self._ds
-        except Exception as exc:  # noqa: BLE001 - any load failure is the user's to act on
+        except Exception as exc:
             raise ActuatorRefusal(
                 f"convert: could not stream the Hugging Face dataset {self.spec!r}: "
                 f"{type(exc).__name__}: {exc}"
             ) from exc
 
     def heldout(self) -> list[dict[str, Any]]:
-        """The held-out rows, read fresh each time (never the training position)."""
+        """The held-out rows, read fresh each time without advancing training state."""
         if self._local is not None:
             return [self._local[i] for i in range(self.reserve)]
         out = []
@@ -200,21 +183,21 @@ class RowStream:
             raise ActuatorRefusal(
                 f"convert: the checkpoint read {state.get('spec')!r}, this run reads {self.spec!r}."
             )
-        self.epoch, self.rows = int(state["epoch"]), int(state["rows"])
+        self.epoch = int(state["epoch"])
+        self.rows = int(state["rows"])
         if self._local is None:
             if "hf" in state:
                 self._start_epoch(state["hf"])
             else:
-                self._iter = None  # nothing was read yet
-                self._hf = None
-                self._pending_hf = None
+                self._iter = self._hf = self._pending_hf = None
 
 
 class ListStream:
-    """The same interface over a fixed list of rows (the held-out rows), read once."""
+    """Single-pass stream over a fixed list of held-out rows."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self._rows, self._i = rows, 0
+        self._rows = rows
+        self._i = 0
 
     def next(self) -> dict[str, Any] | None:
         if self._i >= len(self._rows):
@@ -224,30 +207,19 @@ class ListStream:
 
 
 def _messages(row: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """A row as chat messages (``role``/``content``, the reply's reasoning split out as
-    ``reasoning``), or ``None`` for a plain-text row."""
+    """Convert a chat row into role/content/reasoning dicts, or None for plain text."""
     raw = row.get("messages") or row.get("conversations")
     out: list[dict[str, Any]] = []
     if isinstance(raw, list) and raw:
-        roles = {
-            "human": "user",
-            "user": "user",
-            "gpt": "assistant",
-            "assistant": "assistant",
-            "model": "assistant",
-            "system": "system",
-            "bot": "assistant",
-        }
         for turn in raw:
             if not isinstance(turn, dict):
                 return None
-            role = roles.get(str(turn.get("role") or turn.get("from") or "").lower())
+            role = _ROLE_MAP.get(str(turn.get("role") or turn.get("from") or "").lower())
             content = turn.get("content", turn.get("value"))
             if role is None or not isinstance(content, str):
                 return None
             out.append({"role": role, "content": content})
         system = row.get("system")
-        # A system prompt that only states the <think>/<answer> tag format goes with the tags.
         if isinstance(system, str) and system.strip() and "<answer>" not in system:
             out.insert(0, {"role": "system", "content": system})
     else:
@@ -262,13 +234,9 @@ def _messages(row: dict[str, Any]) -> list[dict[str, Any]] | None:
         out = [{"role": "user", "content": prompt}, {"role": "assistant", "content": reply}]
     for msg in out:
         if msg["role"] == "assistant":
-            text = msg["content"]
-            found = _THINK_RE.search(text)
-            reasoning = found.group(1).strip() if found else ""
-            answer = _THINK_RE.sub("", text) if found else text
+            reasoning, answer, _ = split_thinking(msg["content"])
             msg["content"] = _ANSWER_RE.sub("", answer).strip()
             msg["reasoning"] = reasoning
-    # The first exchange: system (if any), user turns, up to and including the first reply.
     for i, msg in enumerate(out):
         if msg["role"] == "assistant":
             first = out[: i + 1]
@@ -285,8 +253,7 @@ def _text(row: dict[str, Any]) -> str:
 
 
 class Renderer:
-    """Rows to token ids for one tokenizer: its chat template, thinking switch, document
-    separator and beginning-of-sequence rule."""
+    """Rows to token ids for one tokenizer: chat template, thinking switch, and document separator."""
 
     def __init__(self, tokenizer: Any) -> None:
         self.tok = tokenizer
@@ -295,12 +262,11 @@ class Renderer:
         vocab = tokenizer.get_vocab()
         name = next((s for s in _SEPARATORS if s in vocab), None)
         if name is not None:
-            self.separator, self.separator_id = name, int(vocab[name])
+            self.separator = name
+            self.separator_id = int(vocab[name])
         elif tokenizer.eos_token_id is not None:
-            self.separator, self.separator_id = (
-                str(tokenizer.eos_token),
-                int(tokenizer.eos_token_id),
-            )
+            self.separator = str(tokenizer.eos_token)
+            self.separator_id = int(tokenizer.eos_token_id)
         else:
             raise ActuatorRefusal("convert: the tokenizer names no end-of-document token.")
 
@@ -312,7 +278,8 @@ class Renderer:
         try:
             on = self._render(probe, add_generation_prompt=True, enable_thinking=True)
             off = self._render(probe, add_generation_prompt=True, enable_thinking=False)
-        except Exception:  # noqa: BLE001 - a template without the switch
+        except Exception as exc:
+            _LOG.debug("chat template has no enable_thinking switch: %s", exc)
             return False
         return on != off
 
@@ -327,9 +294,7 @@ class Renderer:
             out.append(item)
         return out
 
-    def _render_think(
-        self, messages: list[dict[str, Any]], think: bool, **kwargs: Any
-    ) -> str:
+    def _render_think(self, messages: list[dict[str, Any]], think: bool, **kwargs: Any) -> str:
         if not self.thinking:
             return self._render(messages, **kwargs)
         try:
@@ -346,11 +311,12 @@ class Renderer:
             (m.get("reasoning_content") for m in msgs if m.get("reasoning_content")), ""
         )
         if reasoning and reasoning[:64] not in text:
-            # The template ignores `reasoning_content`: give it the reasoning inside the reply.
+            open_tag = THINK_OPEN_MARKERS[0]
+            close_tag = THINK_CLOSE_MARKERS[0]
             for m in msgs:
                 if m.get("reasoning_content"):
                     m["content"] = (
-                        f"<think>\n{m.pop('reasoning_content')}\n</think>\n\n{m['content']}"
+                        f"{open_tag}\n{m.pop('reasoning_content')}\n{close_tag}\n\n{m['content']}"
                     )
             text = self._render_think(msgs, think)
         return text
@@ -366,7 +332,7 @@ class Renderer:
         return [*self.tok.encode(text, add_special_tokens=False), self.separator_id]
 
     def chat_ids(self, messages: list[dict[str, Any]], think: bool) -> list[int]:
-        add = not self.has_template  # a template writes its own beginning-of-sequence token
+        add = not self.has_template
         return [
             *self.tok.encode(self.chat_text(messages, think), add_special_tokens=add),
             self.separator_id,
@@ -375,9 +341,7 @@ class Renderer:
     def chat_ids_masked(
         self, messages: list[dict[str, Any]], think: bool
     ) -> tuple[list[int], list[int]] | None:
-        """``(ids, mask)``: the mask is 1 on the reply and the end token (``Stuck on A`` Eq. 5:
-        ``m_t = 1[t in completion or EOS]``), 0 on the prompt; ``None`` when the prompt's
-        tokens are not a prefix of the whole conversation's."""
+        """Return ``(ids, mask)`` with 1 on completion+EOS and 0 on prompt, or None if not a prefix."""
         add = not self.has_template
         prompt = self.tok.encode(self.prompt_text(messages, think), add_special_tokens=add)
         full = self.tok.encode(self.chat_text(messages, think), add_special_tokens=add)
@@ -386,7 +350,6 @@ class Renderer:
         return full, [0] * len(prompt) + [1] * (len(full) - len(prompt))
 
     def row_ids(self, row: dict[str, Any], think: bool) -> tuple[list[int], bool]:
-        """A row's ids for the mixed corpus, and whether it was a conversation."""
         messages = _messages(row)
         if messages is not None:
             return self.chat_ids(messages, think), True
@@ -395,13 +358,14 @@ class Renderer:
 
 
 class Mixture:
-    """Documents from the general-text and chat streams, the chat stream's share of tokens
-    held at ``share`` (RADLADS section 6). Either stream may be absent."""
+    """Documents from web and chat streams held at ``share`` chat token proportion."""
 
     def __init__(self, renderer: Renderer, web: Any, chat: Any, *, share: float) -> None:
         if web is None and chat is None:
             raise ActuatorRefusal("convert: no distillation data source.")
-        self.r, self.web, self.chat = renderer, web, chat
+        self.r = renderer
+        self.web = web
+        self.chat = chat
         self.share = (
             share if (web is not None and chat is not None) else (1.0 if web is None else 0.0)
         )
@@ -415,17 +379,14 @@ class Mixture:
             use_chat = self.chat is not None and (
                 self.web is None or self.tokens["chat"] < self.share * max(1, total)
             )
-            stream = self.chat if use_chat else self.web
-            row = stream.next()
-            if row is None:  # a held-out list ran out
+            row = (self.chat if use_chat else self.web).next()
+            if row is None:
                 return None
             think = self.r.thinking and self.chat_rows % 2 == 0
             ids, was_chat = self.r.row_ids(row, think)
             if was_chat:
                 self.chat_rows += 1
             elif use_chat:
-                # A row of the chat source that is no conversation is not trained as plain text
-                # under the chat share: the share stays conversations, as the run says it is.
                 self.skipped += 1
                 continue
             if len(ids) < 2:
@@ -446,7 +407,8 @@ class Mixture:
 
     def restore(self, state: dict[str, Any]) -> None:
         self.tokens = dict(state["tokens"])
-        self.chat_rows, self.skipped = int(state["chat_rows"]), int(state["skipped"])
+        self.chat_rows = int(state["chat_rows"])
+        self.skipped = int(state["skipped"])
         if state.get("web") is not None and isinstance(self.web, RowStream):
             self.web.restore(state["web"])
         if state.get("chat") is not None and isinstance(self.chat, RowStream):
@@ -454,11 +416,11 @@ class Mixture:
 
 
 class Packer:
-    """Fixed-length blocks cut from the document stream; documents run across block edges, as
-    RADLADS packs its binidx data (``src/dataset.py``)."""
+    """Fixed-length token blocks cut continuously from a document stream."""
 
     def __init__(self, next_doc: Callable[[], list[int] | None], seq_len: int) -> None:
-        self.next_doc, self.seq_len = next_doc, seq_len
+        self.next_doc = next_doc
+        self.seq_len = seq_len
         self.buf: list[int] = []
 
     def block(self) -> list[int] | None:
@@ -467,7 +429,8 @@ class Packer:
             if doc is None:
                 return None
             self.buf.extend(doc)
-        out, self.buf = self.buf[: self.seq_len], self.buf[self.seq_len :]
+        out = self.buf[: self.seq_len]
+        self.buf = self.buf[self.seq_len :]
         return out
 
     def state(self) -> dict[str, Any]:
@@ -478,12 +441,12 @@ class Packer:
 
 
 class ChatBlocks:
-    """Completion-masked blocks of whole conversations, none straddling a block edge ("Stuck on
-    A" section 5: "no question straddles a pack boundary"); the rest of a block is the document
-    separator, masked out. A conversation longer than a block is cut to it."""
+    """Completion-masked blocks of whole conversations padded with separator tokens."""
 
     def __init__(self, renderer: Renderer, stream: Any, seq_len: int) -> None:
-        self.r, self.stream, self.seq_len = renderer, stream, seq_len
+        self.r = renderer
+        self.stream = stream
+        self.seq_len = seq_len
         self.pending: tuple[list[int], list[int]] | None = None
         self.rows = 0
         self.skipped = 0
@@ -500,8 +463,8 @@ class ChatBlocks:
             if got is None:
                 self.skipped += 1
                 continue
-            ids, mask = got
-            ids, mask = ids[: self.seq_len], mask[: self.seq_len]
+            ids = got[0][: self.seq_len]
+            mask = got[1][: self.seq_len]
             if sum(mask) == 0:
                 self.skipped += 1
                 continue
@@ -536,13 +499,14 @@ class ChatBlocks:
     def restore(self, state: dict[str, Any]) -> None:
         pending = state.get("pending")
         self.pending = (list(pending[0]), list(pending[1])) if pending else None
-        self.rows, self.skipped = int(state["rows"]), int(state["skipped"])
+        self.rows = int(state["rows"])
+        self.skipped = int(state["skipped"])
 
 
 def gate_prompts(
     renderer: Renderer, rows: list[dict[str, Any]], count: int
 ) -> list[list[dict[str, Any]]]:
-    """The first ``count`` held-out conversations, each as its messages (reply last)."""
+    """The first ``count`` held-out conversations as message lists."""
     out = []
     for row in rows:
         messages = _messages(row)
@@ -556,6 +520,6 @@ def gate_prompts(
 def heldout_chat_rows(
     rows: list[dict[str, Any]], count: int
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Held-out chat rows split into the chat check's rows and the validation rows."""
+    """Split held-out chat rows into chat-check rows and validation rows."""
     usable = [row for row in rows if _messages(row) is not None]
     return usable[:count], usable[count:]

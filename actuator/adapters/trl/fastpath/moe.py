@@ -45,9 +45,7 @@ def _is_sparse_moe_mlp(module: Any) -> bool:
     if not isinstance(children, dict):
         return False
     has_experts = "experts" in children and children["experts"] is not None
-    has_router = any(
-        key in children and children[key] is not None for key in ("gate", "router")
-    )
+    has_router = any(key in children and children[key] is not None for key in ("gate", "router"))
     return has_experts and has_router
 
 
@@ -133,9 +131,7 @@ def patch_chunked_moe_mlp(model: Any, *, chunk_size: int = 16384) -> dict[str, A
                             and batch_size > 1
                             and all(v.shape[0] % batch_size == 0 for v in slot_vals)
                         ):
-                            reshaped = [
-                                v.reshape(batch_size, -1, v.shape[-1]) for v in slot_vals
-                            ]
+                            reshaped = [v.reshape(batch_size, -1, v.shape[-1]) for v in slot_vals]
                             merged.append(
                                 torch.cat(reshaped, dim=1).reshape(-1, slot_vals[0].shape[-1])
                             )
@@ -312,9 +308,7 @@ def build_ple_cpu_load_kwargs(
         else getattr(config, "text_config", config)
     )
     ple_layer_ids = (
-        getattr(text_cfg, "ple_layer_ids", None)
-        or getattr(config, "ple_layer_ids", None)
-        or []
+        getattr(text_cfg, "ple_layer_ids", None) or getattr(config, "ple_layer_ids", None) or []
     )
     engram_layer_ids = (
         getattr(text_cfg, "engram_layer_ids", None)
@@ -415,9 +409,7 @@ def ensure_ple_on_cpu(model: Any, *, execution_device: Any = None) -> list[str]:
                 for b, _ in mod.named_buffers(recurse=False)
             )
             if has_direct_ple:
-                _materialize_from_hook(
-                    mod, hook, torch.device("cpu"), only_ple_prefix=mod_name
-                )
+                _materialize_from_hook(mod, hook, torch.device("cpu"), only_ple_prefix=mod_name)
             hook_offloads = bool(getattr(hook, "offload", False))
             non_ple_params = [
                 p

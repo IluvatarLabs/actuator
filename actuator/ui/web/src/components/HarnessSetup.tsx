@@ -11,7 +11,7 @@ import { useApp } from "../context";
 import { canInvoke, chooseFolder } from "../desktop";
 import { EXAMPLE_ONLY_VALUES, HARNESS_VALUES, swapAside } from "../draft";
 import { BIND, optionMap } from "../settings";
-import { serializePipelineDocument } from "../pipelineYaml";
+import { dumpStepsYaml } from "../exportHelpers";
 import { stripPaths } from "../strings";
 import type { CatalogRecipe, CompatFinding, CompatReport, DoctorReport, HarnessPreset, PipelineDocument, PipelineStepDraft, ReadinessItem, SetupDraft } from "../types";
 import { installLabel } from "./AddonSheet";
@@ -253,7 +253,7 @@ function synthesizeAgentPipelineYaml(draft: SetupDraft): string {
     acl_scope: "org",
     steps,
   };
-  return serializePipelineDocument(doc);
+  return dumpStepsYaml(doc);
 }
 
 /** Agent Tasks: the source's own panel. */

@@ -1,8 +1,7 @@
 """Custom GPU kernel profiling, anti-cheat verification, synthesis, and serving-kit export.
 
 Pure stdlib at import time: importing ``actuator.kernels`` never imports ``torch``
-or ``triton``. GPU measurement and CUDA worker execution import PyTorch lazily
-only inside runtime evaluation methods or isolated child workers.
+or ``mlx``. GPU/Metal measurement and child workers load them lazily at runtime.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ from actuator.kernels.profiler import (
     classify_amdahl_tier,
     infer_op_family,
     profile_callable,
+    profile_model,
 )
 from actuator.kernels.proposer import (
     DEFAULT_KNOB_SPECS,
@@ -40,6 +40,7 @@ from actuator.kernels.proposer import (
     ForgeTrajectoryRecord,
     RunLocalBoard,
     SynthesisReport,
+    build_proposal_generator,
     merkle_ast_hash,
 )
 from actuator.kernels.roofline import (
@@ -137,6 +138,7 @@ __all__ = [
     "aggregate_profile_events",
     "amdahl_upper_bound",
     "build_docker_run_cmd",
+    "build_proposal_generator",
     "build_serving_kit",
     "build_synthetic_roofline",
     "capture_proxy_traffic_shapes",
@@ -155,6 +157,7 @@ __all__ = [
     "normalize_vllm_dtype",
     "preflight_serving_mode",
     "profile_callable",
+    "profile_model",
     "query_nvidia_smi_clocks",
     "resolve_isolation_mode",
     "run_kernel_opt_cli",
@@ -169,9 +172,9 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily expose MLX/Metal kernel verification and roofline helpers without top-level mlx import."""
+    """Lazily expose MLX/Metal helpers without top-level mlx import."""
     if name in ("verify_mlx_kernel", "measure_metal_roofline"):
-        from actuator.kernels import mlx_backend
+        from actuator.kernels import mlx_backend  # noqa: PLC0415
 
         return getattr(mlx_backend, name)
     raise AttributeError(f"module 'actuator.kernels' has no attribute {name!r}")

@@ -17,22 +17,22 @@ const known = new Map<string, ExportQuality>();
 export function useQuality(job: JobSummary | null): ExportQuality | null {
   const { client } = useApp();
   const done = job !== null && job.status === "finished" && (job.ended === "completed" || job.ended === "stopped");
+  const jobId = done && job ? job.id : null;
   const key = done && job ? `${job.id}:${job.finished_at}` : null;
   const [quality, setQuality] = useState<ExportQuality | null>(key ? known.get(key) ?? null : null);
   useEffect(() => {
-    if (!key || !job) {
+    if (!key || !jobId) {
       setQuality(null);
       return;
     }
     setQuality(known.get(key) ?? null);
     let live = true;
-    client.exportQuality(job.id).then(
+    client.exportQuality(jobId).then(
       (q) => {
         known.set(key, q);
         if (live) setQuality(q);
       },
       () => {
-        // Not answered now: nothing is said rather than an answer that may be out of date.
         known.delete(key);
         if (live) setQuality(null);
       },
@@ -40,7 +40,7 @@ export function useQuality(job: JobSummary | null): ExportQuality | null {
     return () => {
       live = false;
     };
-  }, [client, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [client, jobId, key]);
   return quality;
 }
 

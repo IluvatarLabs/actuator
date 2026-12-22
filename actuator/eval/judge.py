@@ -1,22 +1,12 @@
-"""Judge any finished model the way a run's trained model is judged.
-
-``actuator eval MODEL --against ORIGINAL --eval SPEC [--data FILE] --out DIR`` and the doors
-(``actuator merge``, ``actuator abliterate``) measure two models with the gate's own
-measurement (``adapters.trl.measure``, each in a process of its own), the original first and
-the model at the original's numerics, then apply the gate a run applies (``audit.shipgate``,
-every check ``no-regression``), and write a receipt in the run's schema
-(``audit.receipt.build_judgement``), which ``actuator explain DIR`` reads. :func:`measure_model`
-is the one-model form, ``actuator eval MODEL --eval SPEC [--data FILE]``: the scores, no verdict.
-
-Each ``--eval`` is the one grammar a recipe's ``preserve[].probe`` takes (:mod:`actuator.eval.spec`):
-a probe pack, ``heldout`` (the rows of ``--data``: a split's unseen part, else the file's own
-rows) or ``lm-eval:<task>``. A pack with harmless prompts (``refusals``) also reports the
-model's KL to the original on them. Stdlib: the measurements run as programs.
-"""
+"""Judge any finished model the way a run's trained model is judged (stdlib only)."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import logging
+import platform
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -25,6 +15,23 @@ from typing import Any
 from actuator.errors import ActuatorRefusal
 
 __all__ = ["judge_model", "measure_model"]
+
+_LOG = logging.getLogger(__name__)
+_JUDGE_OPTION_DEFAULTS: dict[str, Any] = {
+    "judge_spec": None,
+    "criteria": None,
+    "judge_max_items": None,
+    "mask_pii": False,
+    "behavioral_audit": None,
+    "kv_cache": None,
+}
+
+
+def _extract_judge_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    unknown = [k for k in options if k not in _JUDGE_OPTION_DEFAULTS]
+    if unknown:
+        raise TypeError(f"judge_model() got an unexpected keyword argument {unknown[0]!r}")
+    return {**_JUDGE_OPTION_DEFAULTS, **options}
 
 
 def _scorers(
@@ -35,8 +42,7 @@ def _scorers(
     judge_max_items: int | None = None,
     uncap_examples: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The packs, and the measurement's scorers (``packs``, ``heldout``, ``lm_eval``), that
-    ``evals`` name, refused in plain words before any model is loaded."""
+    """Resolve ``evals`` into ``(packs, scorers)`` before loading any model."""
     from actuator.eval import heldout
     from actuator.eval.harness import task_problem
     from actuator.eval.spec import CANARY, HELDOUT, canary_as_check, is_pack, lm_eval_task
@@ -50,8 +56,8 @@ def _scorers(
         )
     if CANARY in named:
         way = (
-            "a training run makes it, asked for with actuator train DATA --canary; judge here "
-            "with heldout, a probe pack or lm-eval:<task>"
+            "a training run makes it, asked for with actuator train DATA --canary; judge "
+            "here with heldout, a probe pack or lm-eval:<task>"
         )
         raise ActuatorRefusal(f"{canary_as_check('--eval', way)} Nothing was judged.")
     packs = {name: load_pack(name) for name in named if is_pack(name)}
@@ -72,8 +78,7 @@ def _scorers(
             raise ActuatorRefusal(
                 f"{data} holds container tasks, which are judged by playing each task in its "
                 f"container as the run that trained on them plays it, and actuator eval plays "
-                f"none. Their verdict is the receipt of the actuator train run that trained on "
-                f"them. Nothing was judged."
+                f"none. Their verdict is the receipt of the actuator train run that trained on them. Nothing was judged."
             )
         if heldout.METRICS[shape] == "reward" and not allow_prompt_only:
             raise ActuatorRefusal(
@@ -100,135 +105,166 @@ def _spec(
     kv_cache: str | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """The measurement's spec (``adapters.trl.measure``) for ``model`` with its own tokenizer:
-    seed 0, the run's own generation (``appliance.run_profile``) at ``batch_size``."""
     from actuator.actuators.quantize import adapter_load
 
-    profile = None if batch_size is None else {"batch_size": batch_size}
-    # A LoRA adapter (a run's kept alone, or any other: a folder or a Hub repository) is measured
-    # on its original, merged, as its export would be.
-    loads = adapter_load(model)
     return {
         "model": str(model),
         "tokenizer": None,
         "seed": 0,
         "device": device,
         "dtype": dtype,
-        "profile": profile,
+        "profile": None if batch_size is None else {"batch_size": batch_size},
         **({"kv_cache": kv_cache} if kv_cache is not None else {}),
-        **(loads or {}),
+        **(adapter_load(model) or {}),
         **scorers,
         **extra,
     }
 
 
 def _resolve_model_dir(model: str | Path) -> str:
-    """Resolve a bare run directory to its exported model/adapter folder if applicable."""
     from actuator.eval.cli import _resolve_artifact
 
     return _resolve_artifact(str(model))
 
 
-def measure_model(
-    model: str | Path,
-    *,
-    evals: Sequence[str],
-    data: str | None = None,
-    device: str | None = None,
-    dtype: str | None = None,
-    batch_size: int | None = None,
-    kv_cache: str | None = None,
-) -> dict[str, Any]:
-    """One model scored on ``evals``, by the gate's measurement: ``scores`` (each pack and
-    lm-eval task as a ``PackScore`` dict), ``heldout`` (``metric``, ``n``, ``mean``,
-    ``unscored``) and ``numerics``. ``device`` (``None``: CUDA, else Apple's GPU, else the
-    CPU) and ``dtype`` (``None``: the checkpoint's own, float32 on Apple's GPU)."""
-    from actuator.recipes.pipeline import _scored, run_measurement
-
-    resolved_model = _resolve_model_dir(model)
-    packs, scorers = _scorers(evals, data)
-    measured = run_measurement(
-        _spec(
-            resolved_model,
-            scorers,
-            device=device,
-            dtype=dtype,
-            batch_size=batch_size,
-            kv_cache=kv_cache,
-        ),
-        f"the model {resolved_model}",
+def _mlx_heldout_target(model_spec: str) -> tuple[str, str | None] | None:
+    """Resolve ``model_spec`` to ``(base_model, adapter_path)`` for native MLX held-out scoring."""
+    if (
+        sys.platform != "darwin"
+        or platform.machine() != "arm64"
+        or importlib.util.find_spec("mlx_lm") is None
+    ):
+        return None
+    from actuator.actuators.quantize import (
+        _pinned_adapter_model,
+        _run_recipe,
+        is_adapter,
+        run_adapter,
     )
-    scores, held = _scored(None, packs, scorers, measured)
+    from actuator.adapters.inference.transformers import adapter_base, named
+    from actuator.adapters.mlx._peft import (
+        is_mlx_adapter_dir,
+        is_peft_adapter_dir,
+        mlx_peft_ineligible_reason,
+    )
+
+    candidate = Path(model_spec).expanduser()
+    adapter_path: str | None = None
+    adp_dir: Path | None = None
+    base_spec = model_spec
+    if candidate.is_dir() and is_adapter(candidate):
+        # Verify run-associated adapter identity BEFORE inspecting metadata or selecting MLX.
+        found = run_adapter(candidate, export_anyway=True)
+        run_rec = _run_recipe(found[0]) if found is not None else None
+        if run_rec is not None:
+            from actuator.adapters.trl.appliance import template_source
+
+            if (
+                run_rec.model_args
+                or run_rec.tokenizer
+                or template_source(run_rec)
+                or run_rec.transform.kind == "reward"
+            ):
+                return None
+        if not (is_peft_adapter_dir(candidate) or is_mlx_adapter_dir(candidate)):
+            return None
+        base_pair = adapter_base(str(candidate))
+        if base_pair is None:
+            return None
+        base_spec = _pinned_adapter_model(
+            found[0] if found is not None else None, candidate, named(base_pair), recipe=run_rec
+        )
+        adapter_path = str(candidate)
+        adp_dir = candidate
+    elif not candidate.exists():
+        try:
+            if adapter_base(model_spec) is not None:
+                return None
+        except Exception as exc:
+            _LOG.debug("Hub adapter lookup skipped for %s: %s", model_spec, exc)
+
+    if (
+        mlx_peft_ineligible_reason(base_spec, adp_dir, read_hub=True, check_platform=True)
+        is not None
+    ):
+        return None
+    return base_spec, adapter_path
+
+
+def _mlx_result_as_measurement(raw: Mapping[str, Any]) -> dict[str, Any]:
+    num = raw.get("numerics") or {}
     return {
-        "scores": {name: score.as_dict() for name, score in scores.items()},
-        "heldout": None
-        if held is None
-        else {
-            "metric": held.metric,
-            "n": held.n,
-            "mean": held.mean,
-            "unscored": sum(1 for value in held.values if value is None),
-        },
-        "numerics": measured["numerics"],
-        **({"kv_cache": measured["kv_cache"]} if "kv_cache" in measured else {}),
+        "numerics": [str(num.get("device") or "mps"), str(num.get("dtype") or "mlx")],
+        "batch": 1,
+        "completions": {},
+        "heldout": raw.get("heldout"),
+        "lm_eval": {},
     }
 
 
-def judge_model(
-    model_dir: str | Path,
+def _heldout_summary(held: Any) -> dict[str, Any]:
+    return {
+        "metric": held.metric,
+        "n": held.n,
+        "mean": held.mean,
+        "unscored": sum(1 for v in held.values if v is None),
+    }
+
+
+def _measure_pair_mlx(
+    model_target: tuple[str, str | None],
+    against_target: tuple[str, str | None],
+    heldout_plan: Mapping[str, Any],
+    model_dir: str,
     against: str,
-    *,
-    evals: list[str],
-    data: str | None = None,
-    out: str | Path,
-    strict_gate: bool = False,
-    judge_spec: str | None = None,
-    criteria: str | None = None,
-    judge_max_items: int | None = None,
-    mask_pii: bool = False,
-    behavioral_audit: Mapping[str, Any] | None = None,
-    kv_cache: str | None = None,
-) -> Path:
-    """Judge ``model_dir`` against ``against`` (a model directory, or ``owner/repo@revision``)
-    on ``evals``, the gate a run's trained model meets, and write ``out/receipt.json`` (and the
-    measurements its evidence names). ``out`` must be new or empty. Returns ``out``.
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    from actuator.adapters.mlx.eval import _resolve_mlx_model, evaluate_heldout, evaluate_pair
+    from actuator.recipes.pipeline import StageRecord
 
-    ``evals`` as ``actuator eval --eval`` takes them; ``data``, the rows ``heldout`` judges on.
-    The verdict is the receipt's ``ship_gate`` (``blocks_export`` when the model is
-    significantly worse than ``against`` on a check); a pack with harmless prompts adds the
-    model's KL to ``against`` (``receipt["kl"]``). The ``refusals`` pack is reported beside the
-    verdict (``receipt["refusals"]``) and never gated (``eval.spec.REFUSALS``)."""
-    from actuator.actuators.export import inspect_artifact
-    from actuator.audit.evidence import bundle_for
-    from actuator.audit.receipt import build_judgement, heldout_outcome, outcome_for, write_receipt
-    from actuator.audit.shipgate import ship_gate
-    from actuator.eval import heldout
-    from actuator.eval.spec import HELDOUT, REFUSALS
-    from actuator.recipes.pipeline import (
-        FINAL_MEASUREMENTS,
-        StageRecord,
-        _refusals_block,
-        _scored,
-        run_measurement,
+    model_base, model_adapter = model_target
+    against_base, against_adapter = against_target
+    started = time.perf_counter()
+    if model_adapter is not None and against_adapter is None:
+        res_model = Path(_resolve_mlx_model(model_base)).resolve()
+        res_against = Path(_resolve_mlx_model(against_base)).resolve()
+        if res_model == res_against:
+            base_raw, trained_raw = evaluate_pair(
+                str(res_against), heldout_plan, adapter_path=model_adapter
+            )
+        else:
+            base_raw = evaluate_heldout(str(res_against), heldout_plan)
+            trained_raw = evaluate_heldout(str(res_model), heldout_plan, adapter_path=model_adapter)
+    elif model_adapter is None and against_adapter is None:
+        base_raw, trained_raw = evaluate_pair(against_base, heldout_plan, trained_model=model_base)
+    else:
+        base_raw = evaluate_heldout(against_base, heldout_plan, adapter_path=against_adapter)
+        trained_raw = evaluate_heldout(model_base, heldout_plan, adapter_path=model_adapter)
+    elapsed = time.perf_counter() - started
+    reference = _mlx_result_as_measurement(base_raw)
+    measured = _mlx_result_as_measurement(trained_raw)
+    device, dtype = reference["numerics"]
+    return (
+        reference,
+        measured,
+        [
+            StageRecord(
+                "evaluate (mlx native)",
+                "measured",
+                elapsed,
+                f"{model_dir} against {against} on {device} in {dtype}",
+            ).as_dict()
+        ],
     )
 
-    out = Path(out)
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ActuatorRefusal(
-            f"{out} already holds files; a judgement is written into a new directory and never "
-            f"replaces one. Name a new one with --out. Nothing was judged."
-        )
-    model_dir = _resolve_model_dir(model_dir)
-    if not Path(model_dir).is_dir():
-        raise ActuatorRefusal(f"{model_dir} is not a model directory. Nothing was judged.")
-    packs, scorers = _scorers(
-        evals,
-        data,
-        allow_prompt_only=bool(judge_spec or criteria),
-        judge_max_items=judge_max_items,
-        uncap_examples=bool(judge_spec),
-    )
-    kl = [name for name, pack in packs.items() if pack.harmless]
+
+def _measure_pair_subprocess(
+    model_dir: str,
+    against: str,
+    scorers: Mapping[str, Any],
+    kl: list[str],
+    kv_cache: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    from actuator.recipes.pipeline import StageRecord, run_measurement
 
     started = time.perf_counter()
     reference = run_measurement(
@@ -247,12 +283,10 @@ def judge_model(
     started = time.perf_counter()
     measured = run_measurement(
         _spec(
-            str(model_dir),
+            model_dir,
             scorers,
             device=device,
             dtype=dtype,
-            # The original's batch too, as its numerics: a placement that spills scores one row
-            # at a time (measure.measure), and the two are compared at one batch.
             batch=reference["batch"],
             kv_cache=kv_cache,
             **({"kl": {"against": against, "packs": kl}} if kl else {}),
@@ -267,31 +301,198 @@ def judge_model(
             f"{model_dir} at the original's numerics and batch",
         ).as_dict()
     )
+    return reference, measured, stages
+
+
+def _write_judge_evidence(
+    out: Path,
+    reference: Mapping[str, Any],
+    measured: Mapping[str, Any],
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    gate: Any,
+    block: Mapping[str, Any] | None,
+) -> list[Any]:
+    from actuator.audit.evidence import bundle_for
+    from actuator.recipes.pipeline import FINAL_MEASUREMENTS
+
+    device, dtype = reference["numerics"]
+    out.mkdir(parents=True, exist_ok=True)
+    files = {
+        "reference-measurements.json": {
+            k: reference[k] for k in ("numerics", "batch", "completions", "heldout", "lm_eval")
+        },
+        "final-completions.json": measured["completions"],
+        FINAL_MEASUREMENTS: {k: measured.get(k) for k in ("heldout", "lm_eval", "kl")},
+    }
+    for name, content in files.items():
+        (out / name).write_text(json.dumps(content, indent=1), encoding="utf-8")
+    return [
+        bundle_for(
+            "the untouched model's measurement",
+            root=out,
+            artifacts=[out / "reference-measurements.json"],
+            comparison={name: score.as_dict() for name, score in before.items()},
+        ),
+        bundle_for(
+            "the ship-gate verdict",
+            root=out,
+            artifacts=[out / "final-completions.json", out / FINAL_MEASUREMENTS],
+            comparison={
+                "status": gate.status,
+                "checks": [c.as_dict() for c in gate.checks],
+                "final": {name: score.as_dict() for name, score in after.items()},
+                "numerics": {"device": device, "dtype": dtype, "batch_size": reference["batch"]},
+                **({"heldout": block} if block is not None else {}),
+            },
+        ),
+    ]
+
+
+def measure_model(
+    model: str | Path,
+    *,
+    evals: Sequence[str],
+    data: str | None = None,
+    device: str | None = None,
+    dtype: str | None = None,
+    batch_size: int | None = None,
+    kv_cache: str | None = None,
+) -> dict[str, Any]:
+    """Score one model on ``evals`` through the gate's measurement."""
+    from actuator.adapters.mlx.eval import plan_has_images
+    from actuator.recipes.pipeline import _mlx_heldout_score, _scored, run_measurement
+
+    resolved_model = _resolve_model_dir(model)
+    packs, scorers = _scorers(evals, data)
+    use_mlx = (
+        device is None
+        and dtype is None
+        and kv_cache is None
+        and not packs
+        and not scorers.get("lm_eval")
+        and scorers.get("heldout") is not None
+        and not plan_has_images(scorers.get("heldout"))
+    )
+    if use_mlx:
+        mlx_target = _mlx_heldout_target(resolved_model)
+        if mlx_target is not None:
+            from actuator.adapters.mlx.eval import evaluate_heldout
+
+            base_spec, adapter_path = mlx_target
+            raw = evaluate_heldout(base_spec, scorers["heldout"], adapter_path=adapter_path)
+            held = _mlx_heldout_score(None, scorers["heldout"], raw)
+            num = raw.get("numerics") or {}
+            return {
+                "scores": {},
+                "heldout": _heldout_summary(held),
+                "numerics": [str(num.get("device") or "mps"), str(num.get("dtype") or "mlx")],
+            }
+    measured = run_measurement(
+        _spec(
+            resolved_model,
+            scorers,
+            device=device,
+            dtype=dtype,
+            batch_size=batch_size,
+            kv_cache=kv_cache,
+        ),
+        f"the model {resolved_model}",
+    )
+    scores, held = _scored(None, packs, scorers, measured)
+    return {
+        "scores": {name: score.as_dict() for name, score in scores.items()},
+        "heldout": None if held is None else _heldout_summary(held),
+        "numerics": measured["numerics"],
+        **({"kv_cache": measured["kv_cache"]} if "kv_cache" in measured else {}),
+    }
+
+
+def judge_model(
+    model_dir: str | Path,
+    against: str,
+    *,
+    evals: list[str],
+    data: str | None = None,
+    out: str | Path,
+    strict_gate: bool = False,
+    **options: Any,
+) -> Path:
+    """Judge ``model_dir`` against ``against`` on ``evals`` and write ``out/receipt.json``."""
+    from actuator.actuators.export import inspect_artifact
+    from actuator.actuators.quantize import is_adapter
+    from actuator.adapters.mlx.eval import plan_has_images
+    from actuator.audit.receipt import build_judgement, heldout_outcome, outcome_for, write_receipt
+    from actuator.audit.shipgate import ship_gate
+    from actuator.eval import heldout
+    from actuator.eval.spec import HELDOUT, REFUSALS
+    from actuator.recipes.pipeline import StageRecord, _refusals_block, _scored
+
+    opts = _extract_judge_options(options)
+    judge_spec = opts["judge_spec"]
+    criteria = opts["criteria"]
+    judge_max_items = opts["judge_max_items"]
+    mask_pii = bool(opts["mask_pii"])
+    behavioral_audit = opts["behavioral_audit"]
+    kv_cache = opts["kv_cache"]
+
+    out_path = Path(out)
+    if out_path.exists() and (not out_path.is_dir() or any(out_path.iterdir())):
+        raise ActuatorRefusal(
+            f"{out_path} already holds files; a judgement is written into a new directory and never "
+            f"replaces one. Name a new one with --out. Nothing was judged."
+        )
+    resolved_dir = _resolve_model_dir(model_dir)
+    if not Path(resolved_dir).is_dir():
+        raise ActuatorRefusal(f"{resolved_dir} is not a model directory. Nothing was judged.")
+
+    packs, scorers = _scorers(
+        evals,
+        data,
+        allow_prompt_only=bool(judge_spec or criteria),
+        judge_max_items=judge_max_items,
+        uncap_examples=bool(judge_spec),
+    )
+    kl = [name for name, pack in packs.items() if pack.harmless]
+    use_mlx = (
+        kv_cache is None
+        and not packs
+        and not scorers.get("lm_eval")
+        and scorers.get("heldout") is not None
+        and not plan_has_images(scorers.get("heldout"))
+    )
+    mlx_model = _mlx_heldout_target(resolved_dir) if use_mlx else None
+    mlx_against = _mlx_heldout_target(str(against)) if use_mlx else None
+    if mlx_model is not None and mlx_against is not None:
+        reference, measured, stages = _measure_pair_mlx(
+            mlx_model, mlx_against, scorers["heldout"], resolved_dir, against
+        )
+    else:
+        reference, measured, stages = _measure_pair_subprocess(
+            resolved_dir, against, scorers, kl, kv_cache
+        )
 
     before, held_before = _scored(None, packs, scorers, reference)
     after, held_after = _scored(None, packs, scorers, measured)
-    gated = [name for name in dict.fromkeys(evals) if name != REFUSALS]  # refusals: reported
+    gated = [name for name in dict.fromkeys(evals) if name != REFUSALS]
     started = time.perf_counter()
     gate = ship_gate(
-        {
-            name: (held_before, held_after) if name == HELDOUT else (before[name], after[name])
-            for name in gated
-        },
+        {n: (held_before, held_after) if n == HELDOUT else (before[n], after[n]) for n in gated},
         strict_gate=strict_gate,
     )
     checks = {check.probe: check for check in gate.checks}
     outcomes = [
-        heldout_outcome(declared="no-regression", kind="no_regression", check=checks[name])
-        if name == HELDOUT
+        heldout_outcome(declared="no-regression", kind="no_regression", check=checks[n])
+        if n == HELDOUT
         else outcome_for(
-            probe=name,
+            probe=n,
             declared="no-regression",
             kind="no_regression",
-            reference=before[name],
-            final=after[name],
+            reference=before[n],
+            final=after[n],
             target=None,
         )
-        for name in gated
+        for n in gated
     ]
     block = (
         None
@@ -308,39 +509,8 @@ def judge_model(
     stages.append(
         StageRecord("ship-gate", gate.status, time.perf_counter() - started, gate.reason).as_dict()
     )
+    evidence = _write_judge_evidence(out_path, reference, measured, before, after, gate, block)
 
-    out.mkdir(parents=True, exist_ok=True)
-    measurements = {key: measured.get(key) for key in ("heldout", "lm_eval", "kl")}
-    files = {
-        "reference-measurements.json": {
-            key: reference[key]
-            for key in ("numerics", "batch", "completions", "heldout", "lm_eval")
-        },
-        "final-completions.json": measured["completions"],
-        FINAL_MEASUREMENTS: measurements,
-    }
-    for name, content in files.items():
-        (out / name).write_text(json.dumps(content, indent=1), encoding="utf-8")
-    evidence = [
-        bundle_for(
-            "the untouched model's measurement",
-            root=out,
-            artifacts=[out / "reference-measurements.json"],
-            comparison={name: score.as_dict() for name, score in before.items()},
-        ),
-        bundle_for(
-            "the ship-gate verdict",
-            root=out,
-            artifacts=[out / "final-completions.json", out / FINAL_MEASUREMENTS],
-            comparison={
-                "status": gate.status,
-                "checks": [check.as_dict() for check in gate.checks],
-                "final": {name: score.as_dict() for name, score in after.items()},
-                "numerics": {"device": device, "dtype": dtype, "batch_size": reference["batch"]},
-                **({"heldout": block} if block is not None else {}),
-            },
-        ),
-    ]
     judge_block = None
     if judge_spec and block is not None and block.get("examples"):
         from actuator.eval.judge_llm import evaluate_pairwise
@@ -353,8 +523,14 @@ def judge_model(
             mask_pii=mask_pii,
         ).as_dict()
 
+    judged_artifact = inspect_artifact(
+        resolved_dir, format_name="adapter" if is_adapter(resolved_dir) else "backend-native"
+    ).as_dict()
+    if block is not None:
+        block["scored_artifact"] = resolved_dir
+        block["scored_artifact_sha256"] = judged_artifact["digest"]
     document = build_judgement(
-        model=str(model_dir),
+        model=resolved_dir,
         against=against,
         evals=list(evals),
         data=data,
@@ -363,7 +539,7 @@ def judge_model(
         stages=stages,
         evidence=evidence,
         packs={name: pack.as_dict() for name, pack in packs.items()},
-        judged=inspect_artifact(model_dir).as_dict(),
+        judged=judged_artifact,
         heldout=block,
         kl={"against": against, **measured["kl"]} if measured.get("kl") else None,
         refusals=_refusals_block(before, after),
@@ -371,5 +547,5 @@ def judge_model(
     )
     if judge_block is not None:
         document["judge"] = judge_block
-    write_receipt(out, document)
-    return out
+    write_receipt(out_path, document)
+    return out_path

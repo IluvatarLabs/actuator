@@ -63,8 +63,6 @@ actuator run recipes/catalog/distill/sdpo-verifiable-math-1gpu.yaml \
 actuator explain runs/sdpo-math-4b --plain
 ```
 
-> **Stabilizing harder reasoning runs with TRSD:** Enable `transform.trsd_trust_region: true` (and optional `trsd_epsilon: 0.5`) inside the YAML recipe to cap per-sample divergence so noisy rollouts never trigger gradient blow-ups.
-
 ---
 
 ## Workflow 3: Consolidate Multiple Specialists with Uni-MOPD & Async MOPD

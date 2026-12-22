@@ -156,7 +156,7 @@ Run Actuator on a free 15 GB Colab GPU with no local setup. See [notebooks/READM
 | **GRPO Math Reasoning** (GSM8K) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/07-grpo-reasoning-gsm8k.ipynb) |
 | **PDFs and Docs to Ollama** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/09-own-documents-to-model.ipynb) |
 | **Qwen4-35B-A3B MoE in 8 GB VRAM** (Packed-GGUF) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/qwen4-35b-gguf-8gb-t4.ipynb) |
-| **DPO Preference Alignment** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/06-dpo-alignment.ipynb) |
+| **On-Policy Self-Distillation (SDFT)** | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/15-on-policy-distill-and-cspd.ipynb) |
 
 ## Documentation
 
@@ -173,7 +173,7 @@ Full docs are hosted at [iluvatarlabs.com/actuator](https://iluvatarlabs.com/act
 | [Embeddings & Company Brain](docs/embed.md) | Bi-encoder / cross-encoder training and [Company Brain](docs/company-brain.md) |
 | [Actuator University](docs/university/index.md) | Tutorials covering post-training, life sciences, safety, and compression |
 | [Cloud GPUs & Docker](docs/cloud.md) | Docker, RunPod, Modal, Hugging Face Jobs, Colab, and SSH GPU hosts |
-| [CLI & SDK Reference](docs/usage.md) | Command index, [Python SDK](docs/python-sdk.md), [Examples](examples/README.md), and [Changelog](CHANGELOG.md) |
+| [CLI & SDK Reference](docs/usage.md) | Command index, [Python SDK](docs/python-sdk.md), [Research References](docs/references.md), [Examples](examples/README.md), and [Changelog](CHANGELOG.md) |
 
 ## Contributing
 
@@ -181,7 +181,9 @@ Bug reports, feature requests, and pull requests are welcome. Open an issue at [
 
 ## Acknowledgements
 
-Actuator builds on and integrates with open-source work from Hugging Face (`transformers`, `trl`, `peft`, `datasets`), `vLLM`, `llama.cpp`, Apple (`mlx`, `mlx-lm`), PyTorch, `bitsandbytes`, `mergekit`, and `llm-compressor`.
+Actuator builds on and integrates with open-source libraries and tools from Hugging Face (`transformers`, `trl`, `peft`, `datasets`, `accelerate`, `kernels`, `math-verify`, `trackio`), PyTorch (`torch`, `torchao`), `liger-kernel`, `bitsandbytes`, `flash-linear-attention`, `sentence-transformers`, `vLLM`, `llama.cpp`, `llm-compressor`, `mergekit`, `heretic`, Apple (`mlx`, `mlx-lm`) and `mlx-lm-lora`, EleutherAI (`lm-evaluation-harness`), `optuna`, `markitdown`, `datasketch`, scientific verifiers (`sympy`, `pint`, `rdkit`, `scipy`), and agentic harness tooling (`harbor`, `openenv`, `atif-scan`, `gepa`, `skillopt`).
+
+For academic papers and method citations behind the algorithms implemented in Actuator, see [Research & Method References](docs/references.md).
 
 ## Citation
 

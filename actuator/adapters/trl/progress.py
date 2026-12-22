@@ -94,7 +94,8 @@ class _Appender:
 
     def check(self) -> None:
         if self.error is not None:
-            error, self.error = self.error, None
+            error = self.error
+            self.error = None
             raise error
 
     def _write(self) -> None:
@@ -166,7 +167,8 @@ class ProgressCallback(RowsCallback):
         logs = logs or {}
         now = time.monotonic()
         elapsed = now - (now if self.started is None else self.started)
-        step, total = state.global_step, state.max_steps
+        step = state.global_step
+        total = state.max_steps
         row = {
             "step": step,
             "max_steps": total or None,
@@ -287,7 +289,9 @@ class ShortcutsCallback(TrainerCallback):
         scores = dict(buffer.get("rewards", {}))
         names = list(getattr(self.trainer, "reward_func_names", None) or scores)
         weights = getattr(self.trainer, "reward_weights", None)
-        weights = [float(w) for w in weights.tolist()] if weights is not None else [1.0] * len(names)
+        weights = (
+            [float(w) for w in weights.tolist()] if weights is not None else [1.0] * len(names)
+        )
         columns = [(list(scores.get(name) or ()), weight) for name, weight in zip(names, weights)]
         rewards: list[float | None] = []
         for i in range(len(completions)):
@@ -318,7 +322,8 @@ class StopFileCallback(TrainerCallback):
         self.path = None if path is None else Path(path)
         self.accelerator = accelerator
         self.stopped_at: int | None = None
-        self.asked, self.ended = threading.Event(), threading.Event()
+        self.asked = threading.Event()
+        self.ended = threading.Event()
         self.watcher: threading.Thread | None = None
         self.failed: OSError | None = None
 

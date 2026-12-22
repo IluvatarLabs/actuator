@@ -116,7 +116,8 @@ def merge_onto(
     tokenizer's length (``mergekit/tokenizer/embed.py:46-51``). With the trained tokenizer, the
     blend also takes the trained model's generation settings (:func:`_generation_settings`)."""
     MergeConfiguration, MergeOptions, run_merge = _mergekit()
-    original, trained = _reference(original_dir), _reference(trained_dir)
+    original = _reference(original_dir)
+    trained = _reference(trained_dir)
     parameters: dict[str, Any] | None = None
     if method == "linear":
         models = [

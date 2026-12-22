@@ -38,20 +38,6 @@ export const BIND = {
   reflectionBase: "reflection_api_base",
 } as const;
 
-/** Evolution Strategies option names bound in Advanced settings. */
-export const ES_BIND = {
-  population: "es_population",
-  sigma: "es_sigma",
-  alpha: "es_alpha",
-  antithetic: "es_antithetic",
-  lora: "es_lora",
-  backend: "es_backend",
-  masterWeights: "es_master_weights",
-  batchSize: "es_batch_size",
-  rewardShaping: "es_reward_shaping",
-  maxTokens: "es_max_tokens",
-} as const;
-
 /** The Advanced grid: the settings people change most, in the order the approved layout draws. */
 export const ADVANCED_NAMES = [
   "learning_rate",
@@ -113,16 +99,6 @@ const WORDS: Record<string, string> = {
   lora_gguf: "GGUF LoRA adapter",
   lora_dtype: "LoRA GGUF precision",
   base_gguf: "Base GGUF file",
-  es_population: "Population size",
-  es_sigma: "Noise scale (σ)",
-  es_alpha: "Step size (α)",
-  es_antithetic: "Antithetic mirrored pairs",
-  es_lora: "LoRA adapter",
-  es_backend: "Rollout backend",
-  es_master_weights: "Master weight precision",
-  es_batch_size: "Rollout batch size",
-  es_reward_shaping: "Reward shaping",
-  es_max_tokens: "Max rollout tokens",
   moe_router: "Expert routing",
   lora_merge_aware: "Match the merged model",
   teacher_weight: "How much the teacher counts",
@@ -131,6 +107,9 @@ const WORDS: Record<string, string> = {
   rubric_mode: "What a judge's rubric can do",
   reward_normalization: "How rewards are balanced",
   vllm_mode: "Where answers are written",
+  stop_after_round: "Stop after round",
+  sequential_judge_model: "Sequential judge model",
+  sequential_judge_reasoning_effort: "Sequential judge reasoning effort",
   vllm_weight_sharing: "Share weights with fast rollout engine (1 GPU)",
   optim: "Optimizer",
   actgra_rank: "Gradient projection rank",
@@ -291,7 +270,10 @@ const HELP: Record<string, string> = {
   allow_high_lr: "Runs anyway where the learning-rate safety checks refuse: a 4-bit run that learns by trying at a learning rate above the limit Actuator sets for it, where training often collapses, or a very small Adam epsilon with an 8-bit optimizer. Use with care.",
   rubric_mode: "With a judge's rubric and an exact checker together: whether the judge can only take points away from what the checker gave (so a wrong answer never earns points from the judge), or adds its score to the checker's.",
   reward_normalization: "Learning by trying with several rewards: how their scores are put on one scale. Each reward balanced on its own keeps a reward with large numbers from drowning out the others.",
-  vllm_mode: "Learning by trying: where vLLM writes the answers it learns from. Sharing the training graphics card, on another one, or on another one while training carries on without waiting.",
+  vllm_mode: "Learning by trying: where vLLM writes the answers it learns from. Sharing the training graphics card, on another card, on another card while training carries on, or taking turns on this card (stop-and-swap for large models or judges).",
+  stop_after_round: "In sequential vLLM mode, stop cleanly after this 1-indexed round and write an atomic resumable checkpoint.",
+  sequential_judge_model: "Optional non-same-family judge served on the same GPU between sequential vLLM rollout shutdown and trainer resume.",
+  sequential_judge_reasoning_effort: "Optional reasoning effort forwarded to the sequential vLLM judge model (for example low).",
   vllm_weight_sharing: "Shares one copy of the model's weights between training and vLLM rollouts on a single NVIDIA GPU: Off (default), Automatic, Zero-copy shared (full-weight dense models), or Sleep between steps (LoRA and 4-bit models).",
   optim: "The optimizer used to update model weights (for example adamw_torch_fused, paged_adamw_8bit, or actgra for low-memory full-weight training on NVIDIA GPUs).",
   actgra_rank: "Low-rank gradient projection rank for the ActGRA full-weight optimizer (default 128). Higher uses slightly more memory and keeps more gradient directions.",
@@ -310,16 +292,6 @@ const HELP: Record<string, string> = {
   lora_gguf: "Exports a PEFT LoRA adapter directly to a llama.cpp --lora GGUF file without needing a 16-bit base model or llama.cpp download.",
   lora_dtype: "Tensor precision for the exported GGUF LoRA adapter (default q8_0; tensors whose inner dimension is not divisible by 32 fall back to f16).",
   base_gguf: "Optional base .gguf file used to derive architecture and verify tensor shapes when exporting an adapter without a saved GGUF manifest.",
-  es_population: "How many perturbed weight candidates are scored each iteration. Default 30.",
-  es_sigma: "Standard deviation of the random Gaussian weight perturbations. Default 0.001.",
-  es_alpha: "Update step size applied along the estimated reward direction. Left empty, defaults to σ/2.",
-  es_antithetic: "Evaluates each perturbation with its mirror (−ε) to lower gradient variance. On by default.",
-  es_lora: "Perturbs a LoRA adapter instead of full model weights. Off by default (full weights).",
-  es_backend: "Inference engine used to generate candidate answers during Evolution Strategies.",
-  es_master_weights: "Numerical precision kept for master weights between Evolution Strategies updates.",
-  es_batch_size: "How many prompts are scored per rollout batch.",
-  es_reward_shaping: "How candidate rewards are normalized across the population before updating weights.",
-  es_max_tokens: "Maximum tokens generated per candidate answer during Evolution Strategies.",
   harness: "The agent program that works through each task, running its commands and tools (for example Pi, OpenCode, Hermes or Codex).",
   coopt: "Alternating: improves the harness and trains the model in turns, and also trains the model alone on the same number of tries (one more training run), then scores them all on held-back tasks.",
   harness_opt: "Rewrites the agent's instructions (GEPA), or teaches it reusable skills (SkillOpt). Either keeps a change only if it scores better.",
@@ -373,14 +345,11 @@ export function optionHelp(opt: TrainOption, kind = "train"): string {
   return KIND_HELP[kind]?.[opt.name] ?? entry(HELP, opt, kind) ?? opt.help;
 }
 
-/** A choice of a choice setting in plain words (ES/goal/engine labels or server `choice_words`). */
+/** A choice of a choice setting in plain words (goal/engine labels or server `choice_words`). */
 export function choiceLabel(opt: TrainOption, choice: unknown): string {
   const value = String(choice);
   if (opt.name === BIND.engine) return productName(value);
   if (opt.name === BIND.goal) return goalWords(opt, value);
-  if (opt.name === "es_master_weights") return ES_MASTER_WEIGHT_LABELS[value] ?? value;
-  if (opt.name === "es_backend") return ES_BACKEND_LABELS[value] ?? productName(value);
-  if (opt.name === "es_reward_shaping") return ES_REWARD_SHAPING_LABELS[value] ?? words(value);
   const said = opt.choice_words?.[value];
   return said ? said[0].toUpperCase() + said.slice(1) : value;
 }
@@ -485,28 +454,8 @@ export function groupOptions(options: TrainOption[]): [string, TrainOption[]][] 
   return Array.from(groups.entries());
 }
 
-/** Plain-English labels for Evolution Strategies enum settings shown in Inspector & Setup. */
-const ES_MASTER_WEIGHT_LABELS: Record<string, string> = {
-  fp32_cpu: "FP32 in RAM (zero drift)",
-  bf16_cpu_sr: "BF16 in RAM (stochastic rounding)",
-  native_inplace: "In-place GPU (fast, lowest RAM)",
-};
-
-const ES_BACKEND_LABELS: Record<string, string> = {
-  auto: "Auto",
-  vllm: "vLLM",
-  torch: "PyTorch",
-  mlx: "MLX",
-};
-
-const ES_REWARD_SHAPING_LABELS: Record<string, string> = {
-  z_score: "Z-score",
-  centered_rank: "Centered rank",
-};
-
 /** A goal in the server's own words (its option's `choice_words`), first letter capital. */
 export function goalWords(goal: TrainOption | undefined, value: string): string {
-  if (value === "es") return "Evolution Strategies (ES)";
   if (value === "simpo") return "SimPO (reference-free preference)";
   if (value === "embed") return "Embeddings (semantic search & retrieval)";
   if (value === "rerank") return "Reranker (cross-encoder relevance)";
@@ -520,9 +469,6 @@ export function goalWords(goal: TrainOption | undefined, value: string): string 
 export function formatSettingValue(name: string, value: unknown, opt?: TrainOption): string {
   if (typeof value === "string") {
     if (name === BIND.goal) return goalWords(opt, value);
-    if (name === ES_BIND.masterWeights) return ES_MASTER_WEIGHT_LABELS[value] ?? value;
-    if (name === ES_BIND.backend) return ES_BACKEND_LABELS[value] ?? productName(value);
-    if (name === ES_BIND.rewardShaping) return ES_REWARD_SHAPING_LABELS[value] ?? words(value);
     if (name === BIND.engine) return productName(value);
   }
   return showValue(value);
@@ -533,8 +479,6 @@ const GROUP_WORDS: Record<string, string> = {
   options: "The run",
   "evaluation & export": "Judging and saving",
   "optional ML-native control (omitted when not passed; zero calibration passes)": "Steering training",
-  "evolution strategies": "Evolution Strategies",
-  "evolution strategies (--goal es / --method es)": "Evolution Strategies",
   "agent harness & co-optimization": "Agent tasks and harness",
   "agent harness & co-optimization (opt-in; requires GRPO or Harbor task environment)": "Agent tasks and harness",
   "embeddings & rerankers (--goal embed / --goal rerank)": "Embeddings and rerankers",
@@ -545,7 +489,7 @@ export function groupTitle(group: string): string {
   if (GROUP_WORDS[group]) return GROUP_WORDS[group];
   const lower = group.trim().toLowerCase();
   if (GROUP_WORDS[lower]) return GROUP_WORDS[lower];
-  // Strip parenthetical CLI flag annotations (e.g. "(--goal es / --method es)") before humanizing.
+  // Strip parenthetical CLI flag annotations before humanizing.
   const text = group.replace(/\s*\([^)]*--[^)]*\)/g, "").replace(/[_-]+/g, " ").trim();
   return text ? text[0].toUpperCase() + text.slice(1) : "Other";
 }

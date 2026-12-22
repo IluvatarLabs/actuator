@@ -31,11 +31,13 @@ def catalog_root() -> Path:
         candidates.extend([override_path, override_path / "recipes" / "catalog"])
 
     package_root = Path(__file__).resolve().parents[2]
-    candidates.extend([
-        package_root / "recipes" / "catalog",
-        Path(__file__).resolve().parent / "catalog_data",
-        Path.cwd() / "recipes" / "catalog",
-    ])
+    candidates.extend(
+        [
+            package_root / "recipes" / "catalog",
+            Path(__file__).resolve().parent / "catalog_data",
+            Path.cwd() / "recipes" / "catalog",
+        ]
+    )
     for parent in Path.cwd().resolve().parents:
         candidates.append(parent / "recipes" / "catalog")
 
@@ -54,7 +56,9 @@ def _load_index() -> tuple[Path, list[dict[str, Any]]]:
     try:
         payload = json.loads(index_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ActuatorRefusal(f"recipe catalog index {index_path} could not be read: {exc}") from exc
+        raise ActuatorRefusal(
+            f"recipe catalog index {index_path} could not be read: {exc}"
+        ) from exc
     recipes = payload.get("recipes") if isinstance(payload, dict) else None
     if not isinstance(recipes, list):
         raise ActuatorRefusal(f"recipe catalog index {index_path} is missing a 'recipes' list.")
@@ -67,7 +71,9 @@ def _resolve_entry_path(root: Path, entry: dict[str, Any]) -> Path:
     rel = Path(raw_path)
     trimmed = raw_path.removeprefix("recipes/catalog/")
     # Index paths are stored relative to repo root ("recipes/catalog/..."), or relative to root.
-    repo_root = root.parent.parent if root.name == "catalog" and root.parent.name == "recipes" else root
+    repo_root = (
+        root.parent.parent if root.name == "catalog" and root.parent.name == "recipes" else root
+    )
     for candidate in (
         repo_root / rel,
         root / rel,
@@ -94,7 +100,9 @@ def list_catalog(category: str | None = None) -> list[dict[str, Any]]:
     wanted = category.strip().lower()
     if not wanted:
         return entries
-    known = sorted({str(entry.get("category", "")).lower() for entry in entries if entry.get("category")})
+    known = sorted(
+        {str(entry.get("category", "")).lower() for entry in entries if entry.get("category")}
+    )
     if wanted not in known:
         raise ActuatorRefusal(
             f"Unknown catalog category {category!r}; available categories: {', '.join(known)}."
@@ -129,9 +137,7 @@ def fetch_catalog(recipe_id: str, dest: Path | None = None) -> Path:
         # Match unique basename / stem across categories.
         stem = query.rsplit("/", 1)[-1].lower()
         stem_matches = [
-            item
-            for rid, item in by_id.items()
-            if rid.rsplit("/", 1)[-1].lower() == stem
+            item for rid, item in by_id.items() if rid.rsplit("/", 1)[-1].lower() == stem
         ]
         if len(stem_matches) == 1:
             entry = stem_matches[0]

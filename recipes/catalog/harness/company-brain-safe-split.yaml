@@ -1,19 +1,12 @@
 # Two-Layer Company Brain: Safe Brightendata Split
-# Ingests mixed-ACL organization documents into an ACL-pre-filtered SQLite retrieval store
-# and consolidates ONLY explicitly cleared, weight-eligible workflows and procedures matching
-# target_acl_scope into skill cards and TRL-ready training rows — keeping volatile and
-# restricted facts strictly in retrieval (never baked into shared model weights).
+# Ingests mixed-ACL organization documents (JSONL, JSON, Markdown, text, DOCX, or PDF) into an
+# ACL-pre-filtered SQLite retrieval store and consolidates ONLY explicitly cleared,
+# weight-eligible workflows and procedures matching target_acl_scope into skill cards and
+# TRL-ready training rows — keeping volatile and restricted facts strictly in retrieval (never
+# baked into shared model weights).
 #
 # Runs out of the box on macOS, Linux, or Windows against the bundled sample documents
 # (./examples/company_brain/sample-docs.jsonl) with zero GPU and zero Docker required.
-#
-# Modes:
-#   - brightendata (default): safe split — volatile/restricted/tenant-scoped facts stay in
-#                  ACL-pre-filtered retrieval; only cleared weight_eligible workflows and
-#                  procedures consolidate into consolidation_rows.jsonl and skill_cards/.
-#   - vtr          (opt-in Route-to-Remember): factual consolidation with upfront ~100M-token
-#                  write-cost accounting, per-principal ACL pre-filtering, isolated KV prefix
-#                  keys, untrusted-context framing, and revoke(doc_sha) rebuild tracking.
 #
 # Chain consolidated rows into a downstream SFT or distillation step by setting:
 #   dataset: "$company_brain"

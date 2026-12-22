@@ -222,7 +222,9 @@ def is_runner_argv(
     return _matches_exit_arg(argv[3], job_id, exit_file)
 
 
-def _split_first_arg(rest: str, job_id: str, exit_file: str | Path | None) -> tuple[str, str] | None:
+def _split_first_arg(
+    rest: str, job_id: str, exit_file: str | Path | None
+) -> tuple[str, str] | None:
     """Extract the first argument (the runner's ``EXIT_FILE``) from the text following
     ``-m actuator.server.runner ``, handling quoted paths and unquoted paths with spaces."""
     text = rest.lstrip()
@@ -365,7 +367,8 @@ def _ends_with_this_process() -> Callable[[], None] | None:
 
 
 def main(argv: list[str]) -> int:
-    exit_file, command = Path(argv[0]), argv[1:]
+    exit_file = Path(argv[0])
+    command = argv[1:]
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
         number = getattr(signal, name, None)
         if number is not None:

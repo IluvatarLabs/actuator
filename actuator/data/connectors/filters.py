@@ -148,10 +148,18 @@ class TraceFilters:
         if isinstance(val, Mapping):
             out: dict[str, float] = {}
             for k, v in val.items():
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                if (
+                    isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                ):
                     out[str(k)] = float(v)
             return out or None
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(float(val))
+        ):
             return float(val)
         try:
             parsed = float(val)

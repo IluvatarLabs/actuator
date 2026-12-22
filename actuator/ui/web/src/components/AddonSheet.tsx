@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApp } from "../context";
 import { errorText, formatBytes, stripPaths } from "../strings";
 import type { AddonInfo } from "../types";
@@ -41,7 +41,7 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
   const logRef = useRef<HTMLPreElement | null>(null);
   const engine = addon.name === "engine";
 
-  const follow = async () => {
+  const follow = useCallback(async () => {
     ctrl.current?.abort();
     const c = new AbortController();
     ctrl.current = c;
@@ -67,13 +67,13 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
       setState("failed");
       setError(errorText(err));
     }
-  };
+  }, [addon.name, client, refreshAddons]);
 
+  const initialInstalling = useRef(addon.status === "installing");
   useEffect(() => {
-    if (addon.status === "installing") void follow();
+    if (initialInstalling.current) void follow();
     return () => ctrl.current?.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [follow]);
 
   useEffect(() => {
     const el = logRef.current;

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import math
 from typing import Any
 
 import torch
@@ -115,6 +116,7 @@ def recompute_weight_cache():
 # Lazily built Triton kernels (CUDA only; never imported on CPU/Mac)
 # ---------------------------------------------------------------------------
 
+
 def _get_triton_kernels() -> dict[str, Any]:
     """Compile and cache Triton GGUF dequantization & Regime-A GEMV kernels on first CUDA use."""
     global _TRITON_KERNELS
@@ -136,12 +138,22 @@ def _get_triton_kernels() -> dict[str, Any]:
         hi_b = tl.load(src_ptr + base + 1, mask=mask, other=0).to(tl.uint16)
         d = ((hi_b << 8) | lo_b).to(tl.float16, bitcast=True).to(tl.float32)
         j = tl.arange(0, 16)
-        qs = tl.load(src_ptr + base[:, None] + 2 + j[None, :], mask=mask[:, None], other=0).to(tl.int32)
+        qs = tl.load(src_ptr + base[:, None] + 2 + j[None, :], mask=mask[:, None], other=0).to(
+            tl.int32
+        )
         v_lo = ((qs & 0x0F) - 8).to(tl.float32) * d[:, None]
         v_hi = ((qs >> 4) - 8).to(tl.float32) * d[:, None]
         out_base = b_idx.to(tl.int64) * 32
-        tl.store(dst_ptr + out_base[:, None] + j[None, :], v_lo.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
-        tl.store(dst_ptr + out_base[:, None] + 16 + j[None, :], v_hi.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
+        tl.store(
+            dst_ptr + out_base[:, None] + j[None, :],
+            v_lo.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
+        tl.store(
+            dst_ptr + out_base[:, None] + 16 + j[None, :],
+            v_hi.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
 
     @triton.jit
     def dequant_q4_1_kernel(src_ptr, dst_ptr, n_blocks, BLOCK_N: tl.constexpr):
@@ -158,12 +170,22 @@ def _get_triton_kernels() -> dict[str, Any]:
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
         m = m_bits.to(tl.float16, bitcast=True).to(tl.float32)
         j = tl.arange(0, 16)
-        qs = tl.load(src_ptr + base[:, None] + 4 + j[None, :], mask=mask[:, None], other=0).to(tl.int32)
+        qs = tl.load(src_ptr + base[:, None] + 4 + j[None, :], mask=mask[:, None], other=0).to(
+            tl.int32
+        )
         v_lo = (qs & 0x0F).to(tl.float32) * d[:, None] + m[:, None]
         v_hi = (qs >> 4).to(tl.float32) * d[:, None] + m[:, None]
         out_base = b_idx.to(tl.int64) * 32
-        tl.store(dst_ptr + out_base[:, None] + j[None, :], v_lo.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
-        tl.store(dst_ptr + out_base[:, None] + 16 + j[None, :], v_hi.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
+        tl.store(
+            dst_ptr + out_base[:, None] + j[None, :],
+            v_lo.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
+        tl.store(
+            dst_ptr + out_base[:, None] + 16 + j[None, :],
+            v_hi.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
 
     @triton.jit
     def dequant_q8_0_kernel(src_ptr, dst_ptr, n_blocks, BLOCK_N: tl.constexpr):
@@ -180,7 +202,11 @@ def _get_triton_kernels() -> dict[str, Any]:
         qs = raw.to(tl.int8, bitcast=True).to(tl.float32)
         vals = qs * d[:, None]
         out_base = b_idx.to(tl.int64) * 32
-        tl.store(dst_ptr + out_base[:, None] + j[None, :], vals.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
+        tl.store(
+            dst_ptr + out_base[:, None] + j[None, :],
+            vals.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
 
     @triton.jit
     def dequant_iq4_nl_kernel(src_ptr, lut_ptr, dst_ptr, n_blocks, BLOCK_N: tl.constexpr):
@@ -193,12 +219,22 @@ def _get_triton_kernels() -> dict[str, Any]:
         )
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
         j = tl.arange(0, 16)
-        qs = tl.load(src_ptr + base[:, None] + 2 + j[None, :], mask=mask[:, None], other=0).to(tl.int32)
+        qs = tl.load(src_ptr + base[:, None] + 2 + j[None, :], mask=mask[:, None], other=0).to(
+            tl.int32
+        )
         v_lo = tl.load(lut_ptr + (qs & 0x0F)) * d[:, None]
         v_hi = tl.load(lut_ptr + (qs >> 4)) * d[:, None]
         out_base = b_idx.to(tl.int64) * 32
-        tl.store(dst_ptr + out_base[:, None] + j[None, :], v_lo.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
-        tl.store(dst_ptr + out_base[:, None] + 16 + j[None, :], v_hi.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
+        tl.store(
+            dst_ptr + out_base[:, None] + j[None, :],
+            v_lo.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
+        tl.store(
+            dst_ptr + out_base[:, None] + 16 + j[None, :],
+            v_hi.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
 
     @triton.jit
     def dequant_mxfp4_kernel(src_ptr, lut_ptr, dst_ptr, n_blocks, BLOCK_N: tl.constexpr):
@@ -211,12 +247,22 @@ def _get_triton_kernels() -> dict[str, Any]:
         bits = tl.where(e == 255, 0x7FC00000, bits)
         d = bits.to(tl.float32, bitcast=True)
         j = tl.arange(0, 16)
-        qs = tl.load(src_ptr + base[:, None] + 1 + j[None, :], mask=mask[:, None], other=0).to(tl.int32)
+        qs = tl.load(src_ptr + base[:, None] + 1 + j[None, :], mask=mask[:, None], other=0).to(
+            tl.int32
+        )
         v_lo = tl.load(lut_ptr + (qs & 0x0F)) * d[:, None]
         v_hi = tl.load(lut_ptr + (qs >> 4)) * d[:, None]
         out_base = b_idx.to(tl.int64) * 32
-        tl.store(dst_ptr + out_base[:, None] + j[None, :], v_lo.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
-        tl.store(dst_ptr + out_base[:, None] + 16 + j[None, :], v_hi.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
+        tl.store(
+            dst_ptr + out_base[:, None] + j[None, :],
+            v_lo.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
+        tl.store(
+            dst_ptr + out_base[:, None] + 16 + j[None, :],
+            v_hi.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
 
     @triton.jit
     def dequant_f8_e4m3_b32_kernel(src_ptr, lut_ptr, dst_ptr, n_blocks, BLOCK_N: tl.constexpr):
@@ -228,10 +274,16 @@ def _get_triton_kernels() -> dict[str, Any]:
         bits = tl.where(e == 0, 0x00400000, tl.where(e == 255, 0x7FC00000, e << 23))
         d = bits.to(tl.float32, bitcast=True)
         j = tl.arange(0, 32)
-        codes = tl.load(src_ptr + base[:, None] + 1 + j[None, :], mask=mask[:, None], other=0).to(tl.int32)
+        codes = tl.load(src_ptr + base[:, None] + 1 + j[None, :], mask=mask[:, None], other=0).to(
+            tl.int32
+        )
         vals = tl.load(lut_ptr + codes) * d[:, None]
         out_base = b_idx.to(tl.int64) * 32
-        tl.store(dst_ptr + out_base[:, None] + j[None, :], vals.to(dst_ptr.dtype.element_ty), mask=mask[:, None])
+        tl.store(
+            dst_ptr + out_base[:, None] + j[None, :],
+            vals.to(dst_ptr.dtype.element_ty),
+            mask=mask[:, None],
+        )
 
     @triton.jit
     def dequant_q4_k_kernel(src_ptr, dst_ptr, n_blocks):
@@ -240,8 +292,12 @@ def _get_triton_kernels() -> dict[str, Any]:
         if bid >= n_blocks:
             return
         base = bid * 144
-        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (tl.load(src_ptr + base + 1).to(tl.uint16) << 8)
-        dm_bits = tl.load(src_ptr + base + 2).to(tl.uint16) | (tl.load(src_ptr + base + 3).to(tl.uint16) << 8)
+        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (
+            tl.load(src_ptr + base + 1).to(tl.uint16) << 8
+        )
+        dm_bits = tl.load(src_ptr + base + 2).to(tl.uint16) | (
+            tl.load(src_ptr + base + 3).to(tl.uint16) << 8
+        )
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
         dmin = dm_bits.to(tl.float16, bitcast=True).to(tl.float32)
 
@@ -268,8 +324,12 @@ def _get_triton_kernels() -> dict[str, Any]:
                 b1_1 = tl.load(src_ptr + base + 8 + k1).to(tl.int32)
                 sc_b = (b2_1 & 0x0F) | ((b0_1 >> 2) & 0x30)
                 mn_b = (b2_1 >> 4) | ((b1_1 >> 2) & 0x30)
-            v_lo = d * sc_a.to(tl.float32) * (q_bytes & 0x0F).to(tl.float32) - dmin * mn_a.to(tl.float32)
-            v_hi = d * sc_b.to(tl.float32) * (q_bytes >> 4).to(tl.float32) - dmin * mn_b.to(tl.float32)
+            v_lo = d * sc_a.to(tl.float32) * (q_bytes & 0x0F).to(tl.float32) - dmin * mn_a.to(
+                tl.float32
+            )
+            v_hi = d * sc_b.to(tl.float32) * (q_bytes >> 4).to(tl.float32) - dmin * mn_b.to(
+                tl.float32
+            )
             tl.store(dst_ptr + out_base + g * 64 + j32, v_lo.to(dst_ptr.dtype.element_ty))
             tl.store(dst_ptr + out_base + g * 64 + 32 + j32, v_hi.to(dst_ptr.dtype.element_ty))
 
@@ -280,8 +340,12 @@ def _get_triton_kernels() -> dict[str, Any]:
         if bid >= n_blocks:
             return
         base = bid * 176
-        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (tl.load(src_ptr + base + 1).to(tl.uint16) << 8)
-        dm_bits = tl.load(src_ptr + base + 2).to(tl.uint16) | (tl.load(src_ptr + base + 3).to(tl.uint16) << 8)
+        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (
+            tl.load(src_ptr + base + 1).to(tl.uint16) << 8
+        )
+        dm_bits = tl.load(src_ptr + base + 2).to(tl.uint16) | (
+            tl.load(src_ptr + base + 3).to(tl.uint16) << 8
+        )
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
         dmin = dm_bits.to(tl.float16, bitcast=True).to(tl.float32)
 
@@ -341,15 +405,21 @@ def _get_triton_kernels() -> dict[str, Any]:
                 else:
                     l_lo = (tl.load(src_ptr + base + 96 + (s_lo - 8)).to(tl.int32) >> 4) & 0x0F
                     l_hi = (tl.load(src_ptr + base + 96 + (s_hi - 8)).to(tl.int32) >> 4) & 0x0F
-                h_lo = (tl.load(src_ptr + base + 104 + (s_lo % 4)).to(tl.int32) >> (2 * (s_lo // 4))) & 0x03
-                h_hi = (tl.load(src_ptr + base + 104 + (s_hi % 4)).to(tl.int32) >> (2 * (s_hi // 4))) & 0x03
+                h_lo = (
+                    tl.load(src_ptr + base + 104 + (s_lo % 4)).to(tl.int32) >> (2 * (s_lo // 4))
+                ) & 0x03
+                h_hi = (
+                    tl.load(src_ptr + base + 104 + (s_hi % 4)).to(tl.int32) >> (2 * (s_hi // 4))
+                ) & 0x03
                 sc_lo = ((l_lo | (h_lo << 4)) - 32).to(tl.float32)
                 sc_hi = ((l_hi | (h_hi << 4)) - 32).to(tl.float32)
                 sc = tl.where(j32 < 16, sc_lo, sc_hi)
                 ql = (qs >> (2 * m)) & 3
                 qh = ((hmask >> sb) & 1) ^ 1
                 q = (ql - (qh << 2)).to(tl.float32)
-                tl.store(dst_ptr + out_base + sb * 32 + j32, (d * sc * q).to(dst_ptr.dtype.element_ty))
+                tl.store(
+                    dst_ptr + out_base + sb * 32 + j32, (d * sc * q).to(dst_ptr.dtype.element_ty)
+                )
 
     @triton.jit
     def dequant_iq1_m_kernel(src_ptr, grid_ptr, dst_ptr, n_blocks):
@@ -358,16 +428,19 @@ def _get_triton_kernels() -> dict[str, Any]:
         if bid >= n_blocks:
             return
         base = bid * 56
-        s0 = tl.load(src_ptr + base + 48).to(tl.int32) | (tl.load(src_ptr + base + 49).to(tl.int32) << 8)
-        s1 = tl.load(src_ptr + base + 50).to(tl.int32) | (tl.load(src_ptr + base + 51).to(tl.int32) << 8)
-        s2 = tl.load(src_ptr + base + 52).to(tl.int32) | (tl.load(src_ptr + base + 53).to(tl.int32) << 8)
-        s3 = tl.load(src_ptr + base + 54).to(tl.int32) | (tl.load(src_ptr + base + 55).to(tl.int32) << 8)
-        d_bits = (
-            ((s0 & 0xF000) >> 12)
-            | ((s1 & 0xF000) >> 8)
-            | ((s2 & 0xF000) >> 4)
-            | (s3 & 0xF000)
+        s0 = tl.load(src_ptr + base + 48).to(tl.int32) | (
+            tl.load(src_ptr + base + 49).to(tl.int32) << 8
         )
+        s1 = tl.load(src_ptr + base + 50).to(tl.int32) | (
+            tl.load(src_ptr + base + 51).to(tl.int32) << 8
+        )
+        s2 = tl.load(src_ptr + base + 52).to(tl.int32) | (
+            tl.load(src_ptr + base + 53).to(tl.int32) << 8
+        )
+        s3 = tl.load(src_ptr + base + 54).to(tl.int32) | (
+            tl.load(src_ptr + base + 55).to(tl.int32) << 8
+        )
+        d_bits = ((s0 & 0xF000) >> 12) | ((s1 & 0xF000) >> 8) | ((s2 & 0xF000) >> 4) | (s3 & 0xF000)
         d = d_bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
         out_base = bid * 256
         j8 = tl.arange(0, 8)
@@ -395,7 +468,9 @@ def _get_triton_kernels() -> dict[str, Any]:
         if bid >= n_blocks:
             return
         base = bid * 74
-        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (tl.load(src_ptr + base + 1).to(tl.uint16) << 8)
+        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (
+            tl.load(src_ptr + base + 1).to(tl.uint16) << 8
+        )
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
         out_base = bid * 256
         j8 = tl.arange(0, 8)
@@ -414,7 +489,9 @@ def _get_triton_kernels() -> dict[str, Any]:
                 signs = tl.where(((s_byte >> j8) & 1) == 0, 1.0, -1.0)
                 g_vals = tl.load(grid_ptr + g_idx.to(tl.int64) * 8 + j8)
                 vals = db * g_vals * signs
-                tl.store(dst_ptr + out_base + ib * 16 + l_idx * 8 + j8, vals.to(dst_ptr.dtype.element_ty))
+                tl.store(
+                    dst_ptr + out_base + ib * 16 + l_idx * 8 + j8, vals.to(dst_ptr.dtype.element_ty)
+                )
 
     @triton.jit
     def dequant_q6_k_kernel(src_ptr, dst_ptr, n_blocks):
@@ -450,9 +527,15 @@ def _get_triton_kernels() -> dict[str, Any]:
 
             hb = out_base + half * 128
             tl.store(dst_ptr + hb + j32, (d * sc1 * q1.to(tl.float32)).to(dst_ptr.dtype.element_ty))
-            tl.store(dst_ptr + hb + 32 + j32, (d * sc2 * q2.to(tl.float32)).to(dst_ptr.dtype.element_ty))
-            tl.store(dst_ptr + hb + 64 + j32, (d * sc3 * q3.to(tl.float32)).to(dst_ptr.dtype.element_ty))
-            tl.store(dst_ptr + hb + 96 + j32, (d * sc4 * q4.to(tl.float32)).to(dst_ptr.dtype.element_ty))
+            tl.store(
+                dst_ptr + hb + 32 + j32, (d * sc2 * q2.to(tl.float32)).to(dst_ptr.dtype.element_ty)
+            )
+            tl.store(
+                dst_ptr + hb + 64 + j32, (d * sc3 * q3.to(tl.float32)).to(dst_ptr.dtype.element_ty)
+            )
+            tl.store(
+                dst_ptr + hb + 96 + j32, (d * sc4 * q4.to(tl.float32)).to(dst_ptr.dtype.element_ty)
+            )
 
     @triton.jit
     def dequant_iq4_xs_kernel(src_ptr, lut_ptr, dst_ptr, n_blocks):
@@ -461,9 +544,13 @@ def _get_triton_kernels() -> dict[str, Any]:
         if bid >= n_blocks:
             return
         base = bid * 136
-        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (tl.load(src_ptr + base + 1).to(tl.uint16) << 8)
+        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (
+            tl.load(src_ptr + base + 1).to(tl.uint16) << 8
+        )
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
-        scales_h = tl.load(src_ptr + base + 2).to(tl.int32) | (tl.load(src_ptr + base + 3).to(tl.int32) << 8)
+        scales_h = tl.load(src_ptr + base + 2).to(tl.int32) | (
+            tl.load(src_ptr + base + 3).to(tl.int32) << 8
+        )
         out_base = bid * 256
         j16 = tl.arange(0, 16)
         for ib in tl.static_range(0, 8):
@@ -484,7 +571,9 @@ def _get_triton_kernels() -> dict[str, Any]:
         if bid >= n_blocks:
             return
         base = bid * 50
-        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (tl.load(src_ptr + base + 1).to(tl.uint16) << 8)
+        d_bits = tl.load(src_ptr + base).to(tl.uint16) | (
+            tl.load(src_ptr + base + 1).to(tl.uint16) << 8
+        )
         d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
         out_base = bid * 256
         j8 = tl.arange(0, 8)
@@ -499,15 +588,22 @@ def _get_triton_kernels() -> dict[str, Any]:
                 g_idx = qs_b | (((qh >> (3 * l_idx)) & 7) << 8)
                 g_vals = tl.load(grid_ptr + g_idx.to(tl.int64) * 8 + j8)
                 vals = dl * (g_vals + delta)
-                tl.store(dst_ptr + out_base + ib * 32 + l_idx * 8 + j8, vals.to(dst_ptr.dtype.element_ty))
+                tl.store(
+                    dst_ptr + out_base + ib * 32 + l_idx * 8 + j8, vals.to(dst_ptr.dtype.element_ty)
+                )
 
     # ---- Regime A: Fused decode GEMV kernels (M <= 8, zero scratch) ----
 
     @triton.jit
     def gemv_q4_0_kernel(
-        x_ptr, w_ptr, out_ptr,
-        M, N, K,
-        stride_xm, stride_om,
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        M,
+        N,
+        K,
+        stride_xm,
+        stride_om,
         BLOCK_M: tl.constexpr,
     ):
         # One program computes one output row n for all M rows (M <= 8)
@@ -522,22 +618,37 @@ def _get_triton_kernels() -> dict[str, Any]:
         j16 = tl.arange(0, 16)
         for kb in range(n_blocks_k):
             b_off = row_base + kb * 18
-            d_bits = tl.load(w_ptr + b_off).to(tl.uint16) | (tl.load(w_ptr + b_off + 1).to(tl.uint16) << 8)
+            d_bits = tl.load(w_ptr + b_off).to(tl.uint16) | (
+                tl.load(w_ptr + b_off + 1).to(tl.uint16) << 8
+            )
             d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
             qs = tl.load(w_ptr + b_off + 2 + j16).to(tl.int32)
             w_lo = ((qs & 0x0F) - 8).to(tl.float32) * d
             w_hi = ((qs >> 4) - 8).to(tl.float32) * d
             x_base = m_idx.to(tl.int64)[:, None] * stride_xm + kb * 32
-            x_lo = tl.load(x_ptr + x_base + j16[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
-            x_hi = tl.load(x_ptr + x_base + 16 + j16[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+            x_lo = tl.load(x_ptr + x_base + j16[None, :], mask=mask_m[:, None], other=0.0).to(
+                tl.float32
+            )
+            x_hi = tl.load(x_ptr + x_base + 16 + j16[None, :], mask=mask_m[:, None], other=0.0).to(
+                tl.float32
+            )
             acc += tl.sum(x_lo * w_lo[None, :] + x_hi * w_hi[None, :], axis=1)
-        tl.store(out_ptr + m_idx.to(tl.int64) * stride_om + n, acc.to(out_ptr.dtype.element_ty), mask=mask_m)
+        tl.store(
+            out_ptr + m_idx.to(tl.int64) * stride_om + n,
+            acc.to(out_ptr.dtype.element_ty),
+            mask=mask_m,
+        )
 
     @triton.jit
     def gemv_q8_0_kernel(
-        x_ptr, w_ptr, out_ptr,
-        M, N, K,
-        stride_xm, stride_om,
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        M,
+        N,
+        K,
+        stride_xm,
+        stride_om,
         BLOCK_M: tl.constexpr,
     ):
         n = tl.program_id(0).to(tl.int64)
@@ -551,13 +662,21 @@ def _get_triton_kernels() -> dict[str, Any]:
         j32 = tl.arange(0, 32)
         for kb in range(n_blocks_k):
             b_off = row_base + kb * 34
-            d_bits = tl.load(w_ptr + b_off).to(tl.uint16) | (tl.load(w_ptr + b_off + 1).to(tl.uint16) << 8)
+            d_bits = tl.load(w_ptr + b_off).to(tl.uint16) | (
+                tl.load(w_ptr + b_off + 1).to(tl.uint16) << 8
+            )
             d = d_bits.to(tl.float16, bitcast=True).to(tl.float32)
             w_val = tl.load(w_ptr + b_off + 2 + j32).to(tl.int8, bitcast=True).to(tl.float32) * d
             x_base = m_idx.to(tl.int64)[:, None] * stride_xm + kb * 32
-            x_val = tl.load(x_ptr + x_base + j32[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+            x_val = tl.load(x_ptr + x_base + j32[None, :], mask=mask_m[:, None], other=0.0).to(
+                tl.float32
+            )
             acc += tl.sum(x_val * w_val[None, :], axis=1)
-        tl.store(out_ptr + m_idx.to(tl.int64) * stride_om + n, acc.to(out_ptr.dtype.element_ty), mask=mask_m)
+        tl.store(
+            out_ptr + m_idx.to(tl.int64) * stride_om + n,
+            acc.to(out_ptr.dtype.element_ty),
+            mask=mask_m,
+        )
 
     _TRITON_KERNELS = {
         "dequant_q4_0": dequant_q4_0_kernel,
@@ -580,6 +699,25 @@ def _get_triton_kernels() -> dict[str, Any]:
     return _TRITON_KERNELS
 
 
+# tid -> (kernel_key, block_n_or_None, lut_keys, num_warps)
+_TRITON_DEQUANT_SPECS: dict[int, tuple[str, int | None, tuple[str, ...], int]] = {
+    2: ("dequant_q4_0", 32, (), 4),
+    3: ("dequant_q4_1", 32, (), 4),
+    8: ("dequant_q8_0", 16, (), 4),
+    20: ("dequant_iq4_nl", 32, ("iq4_nl_kvalues",), 4),
+    39: ("dequant_mxfp4", 32, ("mxfp4_kvalues",), 4),
+    GGML_TYPE_F8_E4M3_B32: ("dequant_f8_e4m3_b32", 16, ("e4m3_lut",), 4),
+    11: ("dequant_q3_k", None, (), 2),
+    12: ("dequant_q4_k", None, (), 2),
+    13: ("dequant_q5_k", None, (), 2),
+    14: ("dequant_q6_k", None, (), 2),
+    17: ("dequant_iq2_xs", None, ("iq2_xs_grid", "ksigns_iq2xs"), 2),
+    23: ("dequant_iq4_xs", None, ("iq4_nl_kvalues",), 2),
+    19: ("dequant_iq1_s", None, ("iq1_s_grid",), 2),
+    29: ("dequant_iq1_m", None, ("iq1_s_grid",), 2),
+}
+
+
 def dequantize_gguf_triton(
     packed: torch.Tensor,
     ggml_type: int | str,
@@ -588,16 +726,10 @@ def dequantize_gguf_triton(
     dtype: torch.dtype = torch.bfloat16,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Dequantize packed GGML ``uint8`` tensor using Triton on CUDA, or PyTorch fallback.
-
-    When ``out`` is provided, writes directly into ``out`` (enabling single-scratch-buffer
-    reuse in Regime B/C).
-    """
+    """Dequantize packed GGML ``uint8`` tensor using Triton on CUDA, or PyTorch fallback."""
     spec = get_ggml_format(ggml_type)
     tid = spec.type_id
-    numel = 1
-    for d in logical_shape:
-        numel *= int(d)
+    numel = math.prod(int(d) for d in logical_shape)
     if numel == 0:
         return (
             out.reshape(logical_shape)
@@ -607,82 +739,26 @@ def dequantize_gguf_triton(
 
     raw = packed.contiguous().view(torch.uint8).reshape(-1)
     n_blocks = numel // spec.block_size
+    triton_spec = _TRITON_DEQUANT_SPECS.get(tid)
 
-    if packed.device.type == "cuda" and _has_triton() and tid in (
-        2, 3, 8, 11, 12, 13, 14, 17, 19, 20, 23, 29, 39, GGML_TYPE_F8_E4M3_B32
-    ):
+    if packed.device.type == "cuda" and _has_triton() and triton_spec is not None:
         dst = (
             out.reshape(-1)
             if out is not None
             else torch.empty((numel,), dtype=dtype, device=packed.device)
         )
-        kernels = _get_triton_kernels()
+        kname, block_n, lut_keys, warps = triton_spec
+        kernel = _get_triton_kernels()[kname]
+        luts = tuple(get_iq_lut(k, packed.device) for k in lut_keys)
         with torch.cuda.device(packed.device):
-            if tid == 2:
-                block_n = 32
-                kernels["dequant_q4_0"][((n_blocks + block_n - 1) // block_n,)](
-                    raw, dst, n_blocks, BLOCK_N=block_n, num_warps=4
+            if block_n is not None:
+                kernel[((n_blocks + block_n - 1) // block_n,)](
+                    raw, *luts, dst, n_blocks, BLOCK_N=block_n, num_warps=warps
                 )
-            elif tid == 3:
-                block_n = 32
-                kernels["dequant_q4_1"][((n_blocks + block_n - 1) // block_n,)](
-                    raw, dst, n_blocks, BLOCK_N=block_n, num_warps=4
-                )
-            elif tid == 8:
-                block_n = 16
-                kernels["dequant_q8_0"][((n_blocks + block_n - 1) // block_n,)](
-                    raw, dst, n_blocks, BLOCK_N=block_n, num_warps=4
-                )
-            elif tid == 20:
-                block_n = 32
-                lut = get_iq_lut("iq4_nl_kvalues", packed.device)
-                kernels["dequant_iq4_nl"][((n_blocks + block_n - 1) // block_n,)](
-                    raw, lut, dst, n_blocks, BLOCK_N=block_n, num_warps=4
-                )
-            elif tid == 39:
-                block_n = 32
-                lut = get_iq_lut("mxfp4_kvalues", packed.device)
-                kernels["dequant_mxfp4"][((n_blocks + block_n - 1) // block_n,)](
-                    raw, lut, dst, n_blocks, BLOCK_N=block_n, num_warps=4
-                )
-            elif tid == GGML_TYPE_F8_E4M3_B32:
-                block_n = 16
-                lut = get_iq_lut("e4m3_lut", packed.device)
-                kernels["dequant_f8_e4m3_b32"][((n_blocks + block_n - 1) // block_n,)](
-                    raw, lut, dst, n_blocks, BLOCK_N=block_n, num_warps=4
-                )
-            elif tid == 11:
-                kernels["dequant_q3_k"][(n_blocks,)](raw, dst, n_blocks, num_warps=2)
-            elif tid == 12:
-                kernels["dequant_q4_k"][(n_blocks,)](raw, dst, n_blocks, num_warps=2)
-            elif tid == 13:
-                kernels["dequant_q5_k"][(n_blocks,)](raw, dst, n_blocks, num_warps=2)
-            elif tid == 14:
-                kernels["dequant_q6_k"][(n_blocks,)](raw, dst, n_blocks, num_warps=2)
-            elif tid == 17:
-                kernels["dequant_iq2_xs"][(n_blocks,)](
-                    raw,
-                    get_iq_lut("iq2_xs_grid", packed.device),
-                    get_iq_lut("ksigns_iq2xs", packed.device),
-                    dst,
-                    n_blocks,
-                    num_warps=2,
-                )
-            elif tid == 23:
-                kernels["dequant_iq4_xs"][(n_blocks,)](
-                    raw, get_iq_lut("iq4_nl_kvalues", packed.device), dst, n_blocks, num_warps=2
-                )
-            elif tid == 19:
-                kernels["dequant_iq1_s"][(n_blocks,)](
-                    raw, get_iq_lut("iq1_s_grid", packed.device), dst, n_blocks, num_warps=2
-                )
-            elif tid == 29:
-                kernels["dequant_iq1_m"][(n_blocks,)](
-                    raw, get_iq_lut("iq1_s_grid", packed.device), dst, n_blocks, num_warps=2
-                )
+            else:
+                kernel[(n_blocks,)](raw, *luts, dst, n_blocks, num_warps=warps)
         return dst.reshape(logical_shape)
 
-    # Pure-PyTorch fallback (exact across all 31+ types on CPU, MPS, and CUDA)
     decoded = dequantize_blocks_torch(raw.reshape(n_blocks, spec.block_bytes), tid, dtype=dtype)
     if out is not None:
         out.reshape(-1).copy_(decoded.reshape(-1))
@@ -700,9 +776,7 @@ def dequantize_gguf(
     weight_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dequantize packed GGML tensor into ``dtype``, optionally using the per-device scratch."""
-    numel = 1
-    for d in logical_shape:
-        numel *= int(d)
+    numel = math.prod(int(d) for d in logical_shape)
     out = _get_scratch_buffer(packed.device, numel, dtype) if use_scratch else None
     w = dequantize_gguf_triton(packed, ggml_type, logical_shape, dtype=dtype, out=out)
     if weight_scale is not None:
@@ -882,25 +956,74 @@ def _try_regime_a_gemv(
     x_c = x_2d.contiguous()
     out = torch.empty((m, eff_rows), dtype=x_c.dtype, device=x_c.device)
     block_m = 1 if m == 1 else (4 if m <= 4 else 8)
-    kernels = _get_triton_kernels()
+    kname = "gemv_q4_0" if ggml_type == 2 else "gemv_q8_0"
     with torch.cuda.device(x_c.device):
-        if ggml_type == 2:
-            kernels["gemv_q4_0"][(eff_rows,)](
-                x_c, sliced, out, m, eff_rows, in_features, x_c.stride(0), out.stride(0), BLOCK_M=block_m, num_warps=2
-            )
-        elif ggml_type == 8:
-            kernels["gemv_q8_0"][(eff_rows,)](
-                x_c, sliced, out, m, eff_rows, in_features, x_c.stride(0), out.stride(0), BLOCK_M=block_m, num_warps=2
-            )
+        _get_triton_kernels()[kname][(eff_rows,)](
+            x_c,
+            sliced,
+            out,
+            m,
+            eff_rows,
+            in_features,
+            x_c.stride(0),
+            out.stride(0),
+            BLOCK_M=block_m,
+            num_warps=2,
+        )
     return out
 
 
-class _GGUFLinearFn(torch.autograd.Function):
-    """Autograd ``X @ W^T + b`` over frozen packed GGML ``uint8`` weights.
+def _linear_fwd_impl(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    ggml_type: int,
+    shape: tuple[int, int],
+    compute_dtype: torch.dtype,
+    row_slice: tuple[int, int | None],
+    weight_scale: torch.Tensor | None,
+    *,
+    allow_regime_a: bool = True,
+) -> torch.Tensor:
+    out_features, in_features = shape
+    row_offset, row_count = row_slice
+    orig_shape = x.shape
+    x_2d = (x.to(compute_dtype) if x.dtype != compute_dtype else x).reshape(-1, in_features)
+    eff_rows = out_features if row_count is None else row_count
+    y_2d = (
+        _try_regime_a_gemv(
+            x_2d,
+            packed_weight,
+            ggml_type,
+            out_features,
+            in_features,
+            row_offset=row_offset,
+            row_count=row_count,
+            weight_scale=weight_scale,
+        )
+        if allow_regime_a
+        else None
+    )
+    if y_2d is None:
+        w = _decode_for_linear(
+            packed_weight,
+            ggml_type,
+            out_features,
+            in_features,
+            compute_dtype,
+            row_offset=row_offset,
+            row_count=row_count,
+            weight_scale=weight_scale,
+            consume_recompute=False,
+        )
+        y_2d = torch.mm(x_2d, w.t())
+    if bias is not None:
+        y_2d = y_2d + bias.to(device=y_2d.device, dtype=y_2d.dtype)
+    return y_2d.reshape(*orig_shape[:-1], eff_rows)
 
-    Stores ONLY a Python reference to the packed ``uint8`` tensor on ``ctx`` (never
-    saving dequantized weights across layers).
-    """
+
+class _GGUFLinearFn(torch.autograd.Function):
+    """Autograd ``X @ W^T + b`` over frozen packed GGML ``uint8`` weights."""
 
     @staticmethod
     def forward(
@@ -916,11 +1039,6 @@ class _GGUFLinearFn(torch.autograd.Function):
         row_count: int | None,
         weight_scale: torch.Tensor | None,
     ) -> torch.Tensor:
-        orig_shape = x.shape
-        x_in = x.to(compute_dtype) if x.dtype != compute_dtype else x
-        x_2d = x_in.reshape(-1, in_features)
-        eff_rows = out_features if row_count is None else row_count
-
         ctx.packed_weight = packed_weight
         ctx.ggml_type = ggml_type
         ctx.out_features = out_features
@@ -932,39 +1050,17 @@ class _GGUFLinearFn(torch.autograd.Function):
         ctx.weight_scale = weight_scale
         ctx.has_bias = bias is not None
         ctx.bias_requires_grad = bias is not None and bias.requires_grad
-
-        # Regime A: small-M fused decode GEMV (only when not caching for checkpoint backward)
-        y_2d = None
-        if _RECOMPUTE_DEPTH == 0:
-            y_2d = _try_regime_a_gemv(
-                x_2d,
-                packed_weight,
-                ggml_type,
-                out_features,
-                in_features,
-                row_offset=row_offset,
-                row_count=row_count,
-                weight_scale=weight_scale,
-            )
-
-        # Regime B: dequant into single reusable scratch + cuBLAS mm
-        if y_2d is None:
-            w = _decode_for_linear(
-                packed_weight,
-                ggml_type,
-                out_features,
-                in_features,
-                compute_dtype,
-                row_offset=row_offset,
-                row_count=row_count,
-                weight_scale=weight_scale,
-                consume_recompute=False,
-            )
-            y_2d = torch.mm(x_2d, w.t())
-
-        if bias is not None:
-            y_2d = y_2d + bias.to(device=y_2d.device, dtype=y_2d.dtype)
-        return y_2d.reshape(*orig_shape[:-1], eff_rows)
+        return _linear_fwd_impl(
+            x,
+            packed_weight,
+            bias,
+            ggml_type,
+            (out_features, in_features),
+            compute_dtype,
+            (row_offset, row_count),
+            weight_scale,
+            allow_regime_a=(_RECOMPUTE_DEPTH == 0),
+        )
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[Any, ...]:
@@ -1008,7 +1104,8 @@ def gguf_linear(
 ) -> torch.Tensor:
     """Compute ``x @ W^T + bias`` where ``W`` is stored as packed GGML ``uint8`` bytes."""
     spec = get_ggml_format(ggml_type)
-    out_features, in_features = int(logical_shape[0]), int(logical_shape[1])
+    out_features = int(logical_shape[0])
+    in_features = int(logical_shape[1])
     cdtype = compute_dtype or (x.dtype if x.is_floating_point() else torch.bfloat16)
 
     if torch.is_grad_enabled() and (x.requires_grad or (bias is not None and bias.requires_grad)):
@@ -1024,37 +1121,17 @@ def gguf_linear(
             row_count,
             weight_scale,
         )
-
-    orig_shape = x.shape
-    x_in = x.to(cdtype) if x.dtype != cdtype else x
-    x_2d = x_in.reshape(-1, in_features)
-    eff_rows = out_features if row_count is None else row_count
-    y_2d = _try_regime_a_gemv(
-        x_2d,
+    return _linear_fwd_impl(
+        x,
         packed_weight,
+        bias,
         spec.type_id,
-        out_features,
-        in_features,
-        row_offset=row_offset,
-        row_count=row_count,
-        weight_scale=weight_scale,
+        (out_features, in_features),
+        cdtype,
+        (int(row_offset), row_count),
+        weight_scale,
+        allow_regime_a=True,
     )
-    if y_2d is None:
-        w = _decode_for_linear(
-            packed_weight,
-            spec.type_id,
-            out_features,
-            in_features,
-            cdtype,
-            row_offset=row_offset,
-            row_count=row_count,
-            weight_scale=weight_scale,
-            consume_recompute=False,
-        )
-        y_2d = torch.mm(x_2d, w.t())
-    if bias is not None:
-        y_2d = y_2d + bias.to(device=y_2d.device, dtype=y_2d.dtype)
-    return y_2d.reshape(*orig_shape[:-1], eff_rows)
 
 
 # ---------------------------------------------------------------------------
@@ -1107,7 +1184,9 @@ def _grouped_mm_impl(
     When ``transpose_weight=True`` (forward): computes ``x_e @ W_e^T`` with ``W_e: (out, in)``.
     When ``transpose_weight=False`` (backward): computes ``x_e @ W_e`` with ``W_e: (out, in)``.
     """
-    num_experts, out_dim, in_dim = int(logical_shape[0]), int(logical_shape[1]), int(logical_shape[2])
+    num_experts = int(logical_shape[0])
+    out_dim = int(logical_shape[1])
+    in_dim = int(logical_shape[2])
     out_cols = out_dim if transpose_weight else in_dim
     total_rows = x.shape[0]
     out = torch.empty((total_rows, out_cols), dtype=compute_dtype, device=x.device)

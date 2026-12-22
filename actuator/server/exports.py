@@ -81,6 +81,8 @@ def _dynamic_vram_target() -> str:
         if smallest >= 4:
             return f"{smallest}GB"
     return "8GB"
+
+
 def parameters(model: Path) -> tuple[int, int] | None:
     """``(parameters, bytes)`` of the weights in ``model``'s safetensors files, read from their
     headers (``gguf_size.tensors``); ``None`` where there are none or one cannot be read."""
@@ -417,7 +419,10 @@ def _base_folder(adapter: Path) -> Path | None:
     except ImportError:
         return None
     try:
-        cached = try_to_load_from_cache(name, "config.json")
+        rev = base.get("revision")
+        cached = try_to_load_from_cache(
+            name, "config.json", revision=str(rev) if isinstance(rev, str) and rev else None
+        )
     except Exception:  # noqa: BLE001 - a name the cache cannot read has no size here
         return None
     return Path(cached).parent if isinstance(cached, str) else None
@@ -495,7 +500,9 @@ def export_options(
         if job.get("report")
         else (kept[0].parent if kept is not None else Path())
     )
-    state, reason, model = "ready", None, None
+    state = "ready"
+    reason = None
+    model = None
     artifact_kind: str | None = None
     harness_artifact: dict[str, Any] | None = None
     ended = job.get("ended")
@@ -536,9 +543,7 @@ def export_options(
             if kept is not None and (kept[0].parent / "receipt.json").is_file()
             else report / "receipt.json"
         )
-        receipt_unverified = receipt_path.is_file() and (
-            verified is None or not verified.get("ok")
-        )
+        receipt_unverified = receipt_path.is_file() and (verified is None or not verified.get("ok"))
         h_info = harness_artifact_info(
             report,
             verified_ok=False if receipt_unverified else (verified.get("ok") if verified else None),
@@ -546,13 +551,15 @@ def export_options(
             receipt_artifact_kind=job.get("artifact_kind"),
         )
         if receipt_unverified:
-            state, model = "unverified", None
+            state = "unverified"
+            model = None
             reason = (
                 "This run's record does not verify: files it rests on changed after the run "
                 "wrote them, so it is not exported."
             )
         elif h_info is not None and h_info.get("verified") is False:
-            state, model = "unverified", None
+            state = "unverified"
+            model = None
             artifact_kind = h_info["kind"]
             harness_artifact = _public_harness_artifact(h_info)
             reason = (
@@ -582,7 +589,8 @@ def export_options(
                     else "This run produced a verified harness bundle ready to inspect or copy."
                 )
         elif kept is None:
-            state, reason = "no_model", "This run kept no model to export."
+            state = "no_model"
+            reason = "This run kept no model to export."
         else:
             model, held = kept
             if h_info is not None:
@@ -594,7 +602,10 @@ def export_options(
                 from actuator.audit.narrate import plain_gate_reason
 
                 state = "held"
-                reason = "This run's check held its export back; Export Anyway exports the model it scored."
+                reason = (
+                    "This run's check held its export back; Export Anyway exports the model "
+                    "it scored."
+                )
                 with contextlib.suppress(OSError, ValueError, AttributeError):
                     # What the check found and what it means for exporting, in plain words.
                     reason = plain_gate_reason(json.loads(receipt_path.read_text(encoding="utf-8")))
@@ -666,16 +677,37 @@ def export_options(
             )
             small = gguf_sizes_map.get(GGUF_DEFAULT)
             # Adding to Ollama is offered only where Ollama is installed (the reason says so).
+            main += (
+                [
+                    entry(
+                        "ollama",
+                        "Add to Ollama",
+                        small,
+                        gguf=True,
+                        quant=GGUF_DEFAULT,
+                        ollama=_ollama_name(
+                            job.get("project"), job.get("run_number"), job["id"], listed["names"]
+                        ),
+                    ),
+                ]
+                if ollama
+                else []
+            )
             main += [
-                entry("ollama", "Add to Ollama", small, gguf=True, quant=GGUF_DEFAULT,
-                      ollama=_ollama_name(job.get("project"), job.get("run_number"), job["id"],
-                                          listed["names"])),
-            ] if ollama else []
-            main += [
-                entry(f"gguf-{GGUF_DEFAULT}", "Save the File, small", small, gguf=True,
-                      quant=GGUF_DEFAULT),
-                entry(f"gguf-{GGUF_DIRECT}", "Save the File, full",
-                      gguf_sizes_map.get(GGUF_DIRECT), gguf=True, quant=GGUF_DIRECT),
+                entry(
+                    f"gguf-{GGUF_DEFAULT}",
+                    "Save the File, small",
+                    small,
+                    gguf=True,
+                    quant=GGUF_DEFAULT,
+                ),
+                entry(
+                    f"gguf-{GGUF_DIRECT}",
+                    "Save the File, full",
+                    gguf_sizes_map.get(GGUF_DIRECT),
+                    gguf=True,
+                    quant=GGUF_DIRECT,
+                ),
             ]
             target_vram = _dynamic_vram_target()
             more.append(
@@ -690,8 +722,13 @@ def export_options(
                 )
             )
             more += [
-                entry(f"gguf-{kind}", f"GGUF {kind.upper()}", gguf_sizes_map.get(kind), gguf=True,
-                      quant=kind)
+                entry(
+                    f"gguf-{kind}",
+                    f"GGUF {kind.upper()}",
+                    gguf_sizes_map.get(kind),
+                    gguf=True,
+                    quant=kind,
+                )
                 for kind in other_kinds
             ]
         mlx_here = mergeable and platform.system() == "Darwin" and platform.machine() == "arm64"
@@ -704,10 +741,12 @@ def export_options(
         elif mlx_here:
             more += [
                 entry("mlx", "MLX", weights, mlx=True),
-                entry("mlx-4bit", "MLX, 4-bit", _bytes(count, 4 + _MLX_GROUP_BITS), mlx=True,
-                      q_bits=4),
-                entry("mlx-8bit", "MLX, 8-bit", _bytes(count, 8 + _MLX_GROUP_BITS), mlx=True,
-                      q_bits=8),
+                entry(
+                    "mlx-4bit", "MLX, 4-bit", _bytes(count, 4 + _MLX_GROUP_BITS), mlx=True, q_bits=4
+                ),
+                entry(
+                    "mlx-8bit", "MLX, 8-bit", _bytes(count, 8 + _MLX_GROUP_BITS), mlx=True, q_bits=8
+                ),
             ]
             if find_spec("mlx_lm") is not None:
                 more += [

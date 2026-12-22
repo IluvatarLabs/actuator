@@ -35,7 +35,11 @@ def _minor_of(version: str) -> tuple[int, int] | None:
 
 LOAD_HOOKS = (
     ("core_model_loading", "set_param_for_module", ("model", "target_name", "param_value")),
-    ("modeling_utils", "caching_allocator_warmup", ("model", "expanded_device_map", "hf_quantizer")),
+    (
+        "modeling_utils",
+        "caching_allocator_warmup",
+        ("model", "expanded_device_map", "hf_quantizer"),
+    ),
 )
 """``(transformers module, function, its leading parameters)`` for 4-bit MoE expert loading."""
 
