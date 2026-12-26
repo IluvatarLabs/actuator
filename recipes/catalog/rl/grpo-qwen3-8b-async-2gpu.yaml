@@ -58,7 +58,7 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
   adaptive_kl:
     target: 0.05

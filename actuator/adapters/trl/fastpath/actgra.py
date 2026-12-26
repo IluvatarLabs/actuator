@@ -1,986 +1,758 @@
-"""Clean-room Apache-2.0 ActGRA low-memory full-weight optimizer and TRL trainer mixin."""
+"""ActGRA: train every weight in bfloat16, with Adam on a projection of each gradient.
+
+A linear's gradient is kept only along ``rank`` directions its inputs span, and what rounding the
+update to bfloat16 would lose is carried in a few bits per weight.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import replace
-import inspect
+import functools
 import math
-import types
+import os
+import random
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
+from torch._utils import _flatten_dense_tensors, _take_tensors, _unflatten_dense_tensors
+from torch.nn.utils import clip_grads_with_norm_, get_total_norm
+from torch.optim.adamw import adamw
 
-from actuator.adapters.trl.fastpath._actgra_core import (
-    ACTGRA_DEFAULT_BETAS,
-    ACTGRA_DEFAULT_CHUNK_ROWS,
-    ACTGRA_DEFAULT_EPS,
-    ACTGRA_DEFAULT_MIN_SKETCH_TOKENS,
-    ACTGRA_DEFAULT_RANK,
-    ACTGRA_DEFAULT_REFRESH,
-    ACTGRA_DEFAULT_REMAINDER_BITS,
-    _ACTGRA_PREPARED_ATTR,
-    _ACTGRA_STATE_ATTR,
-    _ACTGRA_UNINSTALL_ATTR,
-    _SEED_MASK,
-    _SPLITMIX_GAMMA,
-    _SPLITMIX_MUL_A,
-    _UINT_MASK,
-    ActGRAConfig,
-    RoundingRemainder,
-    _ActivationSketch,
-    _CalibrationHandle,
-    _PreparedActGRA,
-    _ProjectedLinear,
-    _actgra_linear_forward,
-    _dist_rank,
-    _dist_world_size,
-    _embed_anchor_hook,
-    _splitmix_hash,
-    _supports_reduce_avg,
-    _unwrap_model,
-    prepare_actgra_model,
-    uninstall_actgra,
-)
+from actuator.adapters.trl.fastpath._patch import Patches
+from actuator.adapters.trl.rl_stability import _discover_moe_routers
+from actuator.control.safety import _unwrap_model
 from actuator.errors import ActuatorRefusal
+from actuator.modeling.probes import _in_tower, discover_decoder_layers
 
-__all__ = [
-    "ACTGRA_DEFAULT_BETAS",
-    "ACTGRA_DEFAULT_CHUNK_ROWS",
-    "ACTGRA_DEFAULT_EPS",
-    "ACTGRA_DEFAULT_MIN_SKETCH_TOKENS",
-    "ACTGRA_DEFAULT_RANK",
-    "ACTGRA_DEFAULT_REFRESH",
-    "ACTGRA_DEFAULT_REMAINDER_BITS",
-    "ActGRAConfig",
-    "ActGRAOptimizer",
-    "RoundingRemainder",
-    "make_actgra_trainer_class",
-    "prepare_actgra_model",
-    "uninstall_actgra",
-    "unwrap_actgra_optimizer",
-]
-
-_ACTGRA_TRAINER_CLASSES: dict[type, type] = {}
+_PREPARED = "_actuator_actgra_prepared"
+_UNINSTALL = "_actuator_actgra_uninstall"
+_BUCKET_BYTES = 32 * 1024 * 1024
+_GOLDEN = 0x9E3779B1 - 2**32
+_SMALLEST_HALF_ULP = 2.0**-23
+_CHUNK_ROWS = 1024  # even, so that a chunk of 4-bit codes ends on a byte
+_FORWARD_KEYS = (
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cu_seq_lens_q",
+    "cu_seq_lens_k",
+    "seq_idx",
+    "max_length_q",
+    "max_length_k",
+)
 
 
-def _raise_missing_calibration(missing: Sequence[str]) -> None:
-    preview = ", ".join(missing[:5])
-    suffix = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
-    raise RuntimeError(f"Missing input activations during ActGRA calibration for {preview}{suffix}")
+def _world() -> int:
+    return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+
+
+def _rank() -> int:
+    return dist.get_rank() if _world() > 1 else 0
+
+
+def _seed(*parts: int) -> int:
+    return random.Random(repr(parts)).getrandbits(63)
+
+
+def _refuse(message: str, code: str = "model_unsupported", **facts: Any) -> ActuatorRefusal:
+    return ActuatorRefusal(message, code=code, facts={"optim": "actgra", **facts})
+
+
+@dataclass(frozen=True)
+class ActGRAConfig:
+    rank: int = 128
+    refresh: int = 8
+    min_sketch_tokens: int = 4096
+    remainder_bits: int = 4
+    lr: float = 1e-6
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = 1e-8
+    weight_decay: float = 0.0
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        rules = {
+            "lr": (0.0 < self.lr < math.inf, "finite and > 0"),
+            "eps": (0.0 < self.eps < math.inf, "finite and > 0"),
+            "betas": (
+                len(self.betas) == 2 and all(0.0 <= b < 1.0 for b in self.betas),
+                "a pair of floats in [0, 1)",
+            ),
+            "weight_decay": (0.0 <= self.weight_decay < math.inf, "finite and >= 0"),
+        }
+        for name, (holds, wanted) in rules.items():
+            if not holds:
+                raise ValueError(
+                    f"ActGRAConfig.{name} must be {wanted}, got {getattr(self, name)!r}"
+                )
+
+    @classmethod
+    def from_recipe(cls, recipe: Any, *, seed: int | None = None) -> ActGRAConfig:
+        """The recipe's settings; the trainer adds the learning rate, decay and epsilon it runs."""
+        settings = recipe.trainer_settings
+        engine = recipe.engine_args or {}
+        trainer = recipe.trainer_args or {}
+        asked = {
+            "rank": settings.actgra_rank,
+            "remainder_bits": settings.actgra_remainder_bits,
+            "refresh": engine.get("actgra_refresh"),
+            "min_sketch_tokens": engine.get("actgra_min_sketch_tokens"),
+            "seed": seed,
+        }
+        betas = (trainer.get("adam_beta1", cls.betas[0]), trainer.get("adam_beta2", cls.betas[1]))
+        return cls(betas=betas, **{k: int(v) for k, v in asked.items() if v is not None})
+
+
+# --- Weights finer than bfloat16 ---
+
+
+def _half_ulp(wide: torch.Tensor) -> torch.Tensor:
+    """Half the gap to the next bfloat16 above each float32 number."""
+    power = (wide.view(torch.int32) & 0x7F800000).view(torch.float32)
+    return power.mul_(1.0 / 256.0).clamp_min_(_SMALLEST_HALF_ULP)
+
+
+def _dither(like: torch.Tensor, key: int) -> torch.Tensor:
+    """An even spread over ``[0, 1)`` that ``key`` shifts, the same on every kind of card."""
+    steps = torch.arange(like.numel(), dtype=torch.int32, device=like.device)
+    steps.mul_(_GOLDEN).add_(key % 2**32 - 2**31)
+    return steps.to(torch.float32).mul_(2.0**-32).add_(0.5).view_as(like)
+
+
+class RoundingRemainder:
+    """What a bfloat16 weight lost to rounding, in 4 or 8 bits for each number.
+
+    A code is one of ``2**bits`` even steps from half an ulp below the weight to half above it.
+    """
+
+    def __init__(self, weight: torch.Tensor, bits: int) -> None:
+        self.bits = bits
+        self.top = 2**bits - 1
+        count = weight.numel() if bits == 8 else (weight.numel() + 1) // 2
+        # The two codes on either side of zero.
+        middle = 0x80 if bits == 8 else 0x87
+        self.codes = torch.full((count,), middle, dtype=torch.uint8, device=weight.device)
+
+    def _read(self, start: int, stop: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.bits == 8:
+            stored = self.codes[start:stop]
+            return stored, stored.float()
+        stored = self.codes[start // 2 : (stop + 1) // 2]
+        pairs = torch.stack((stored & 0x0F, stored >> 4), dim=1)
+        return stored, pairs.flatten()[: stop - start].float()
+
+    @torch.no_grad()
+    def add_(
+        self,
+        weight: torch.Tensor,
+        update: torch.Tensor,
+        basis: torch.Tensor,
+        *,
+        keep: float = 1.0,
+        key: int = 0,
+    ) -> None:
+        """``weight = weight * keep + update @ basis``, rounded up or down in proportion."""
+        rows, width = weight.shape
+        for row in range(0, rows, _CHUNK_ROWS):
+            target = weight[row : row + _CHUNK_ROWS]
+            start = row * width
+            stored, codes = self._read(start, start + target.numel())
+            wide = target.float()
+            lost = codes.mul_(2.0 / self.top).sub_(1.0).view_as(wide).mul_(_half_ulp(wide))
+            exact = wide.add_(lost)
+            if keep != 1.0:
+                exact.mul_(keep)
+            exact.add_(update[row : row + _CHUNK_ROWS] @ basis)
+            rounded = exact.to(torch.bfloat16)
+            wide = rounded.float()
+            place = exact.sub_(wide).div_(_half_ulp(wide)).add_(1.0).mul_(self.top / 2.0)
+            place.add_(_dither(place, _seed(key, row))).floor_().clamp_(0.0, self.top)
+            codes = place.to(torch.uint8).flatten()
+            if self.bits == 4:
+                low, high = F.pad(codes, (0, len(codes) % 2)).view(-1, 2).unbind(1)
+                codes = low | (high << 4)
+            stored.copy_(codes)
+            target.copy_(rounded)
+
+
+# --- One projected linear ---
+
+
+class _Projected:
+    """A linear trained through its projection: Adam state, basis, rounding remainder."""
+
+    def __init__(self, name: str, module: nn.Linear, config: ActGRAConfig) -> None:
+        self.name = name
+        self.module = module
+        weight = module.weight
+        rows, width = weight.shape
+        self.rank = min(config.rank, rows, width)
+        self.basis: torch.Tensor | None = None
+        self.grad: torch.Tensor | None = None
+        self.unsynced = False
+        self.momentum = weight.new_zeros((rows, self.rank))
+        self.variance = weight.new_zeros((rows, 1), dtype=torch.float32)
+        self.remainder = RoundingRemainder(weight, config.remainder_bits)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.module.weight
+        bias = self.module.bias
+        if not torch.is_grad_enabled():
+            return F.linear(x, weight, bias)
+        if self.basis is None:
+            raise RuntimeError(
+                f"ActGRA layer {self.name!r} has no fitted projection basis; calibrate the "
+                "optimizer before running forward/backward."
+            )
+        return _ProjectedProduct.apply(x, bias, weight, self)
+
+    def fit(self, sketch: torch.Tensor) -> None:
+        """Span the sketch's rows, and carry the momentum over to the new directions."""
+        if _rank() == 0:
+            typical = sketch.norm(dim=1).mean().clamp_min(1e-6)
+            sketch.add_(
+                torch.randn_like(sketch), alpha=1e-3 * float(typical) / sketch.shape[1] ** 0.5
+            )
+            basis = torch.linalg.qr(sketch.T).Q.T.contiguous()
+        else:
+            basis = torch.empty_like(sketch)
+        if _world() > 1:
+            dist.broadcast(basis, src=0)
+        if self.basis is not None:
+            self.momentum.copy_(self.momentum.float() @ (self.basis.float() @ basis.T))
+        self.basis = basis.to(self.momentum.dtype)
+
+    def step(self, group: Mapping[str, Any], number: int, key: int) -> None:
+        first, second = group["betas"]
+        lr = group["lr"]
+        weight = self.module.weight
+        grad = self.grad
+        self.variance.mul_(second).add_(grad.square().mean(1, keepdim=True), alpha=1.0 - second)
+        mean = self.momentum.float().mul_(first).add_(grad, alpha=1.0 - first)
+        self.momentum.copy_(mean)
+        spread = self.variance.div(1.0 - second**number).sqrt_().add_(group["eps"])
+        size = -lr * math.sqrt(weight.shape[1] / self.rank) / (1.0 - first**number)
+        update = mean.div_(spread).mul_(size).to(self.basis.dtype)
+        keep = 1.0 - lr * group["weight_decay"]
+        self.remainder.add_(weight, update, self.basis, keep=keep, key=key)
+
+
+class _ProjectedProduct(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: Any, bias: Any, weight: Any, layer: _Projected) -> torch.Tensor:
+        flat = x.detach().reshape(-1, x.shape[-1])
+        ctx.save_for_backward(flat @ layer.basis.to(flat.dtype).T)
+        ctx.layer = layer
+        ctx.weight = weight
+        ctx.dtypes = (x.dtype, None if bias is None else bias.dtype)
+        return F.linear(x, weight, bias)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, Any, None, None]:
+        (seen,) = ctx.saved_tensors
+        layer = ctx.layer
+        rows = grad_out.reshape(-1, grad_out.shape[-1])
+        part = (rows.T @ seen.to(rows.dtype)).float()
+        layer.grad = part if layer.grad is None else layer.grad.add_(part)
+        layer.unsynced = True
+        grad_x = grad_bias = None
+        if ctx.needs_input_grad[0]:
+            grad_x = (rows.to(ctx.weight.dtype) @ ctx.weight).to(ctx.dtypes[0])
+            grad_x = grad_x.view(*grad_out.shape[:-1], -1)
+        if ctx.needs_input_grad[1]:
+            grad_bias = rows.sum(dim=0, dtype=torch.float32).to(ctx.dtypes[1])
+        return grad_x, grad_bias, None, None
+
+
+class _Sketch:
+    """A random mix of the inputs one linear sees, one row for each direction to fit."""
+
+    def __init__(self, layer: _Projected, enough: int, seed: int) -> None:
+        weight = layer.module.weight
+        self.layer = layer
+        self.enough = enough
+        self.tokens = 0
+        self.value = weight.new_zeros((layer.rank, weight.shape[1]), dtype=torch.float32)
+        self.generator = torch.Generator(weight.device).manual_seed(seed)
+
+    def add(self, x: torch.Tensor, real: torch.Tensor | None, tokens: int) -> None:
+        if self.tokens >= self.enough:
+            return
+        rows = x.reshape(-1, x.shape[-1])
+        mix = torch.empty((len(self.value), len(rows)), device=x.device)
+        mix.normal_(generator=self.generator)
+        if real is not None and real.numel() == len(rows):
+            mix.mul_(real.reshape(-1))
+            self.tokens += tokens
+        else:
+            self.tokens += len(rows)
+        self.value.addmm_(mix, rows.float())
+
+
+# --- The model ---
+
+
+@dataclass
+class _Prepared:
+    projected: list[tuple[str, nn.Linear]]
+    small: list[nn.Parameter]
+
+
+def prepare_actgra_model(model: nn.Module, config: ActGRAConfig | None = None) -> dict[str, Any]:
+    """Choose what ActGRA projects, trains as it is, and freezes, before the fast path installs."""
+    model = _unwrap_model(model)
+    config = config or ActGRAConfig()
+    kind = type(model).__name__
+    device = next(model.parameters()).device
+    if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        raise _refuse(
+            "ActGRA requires a CUDA GPU with native bfloat16 support (compute capability >= 8.0).",
+            code="hardware_unsupported",
+            device=str(device),
+        )
+    decoder = discover_decoder_layers(model)
+    if not decoder:
+        raise _refuse(
+            "ActGRA could not discover a text decoder layer stack on this model.", model_class=kind
+        )
+    embedding = model.get_input_embeddings()
+    if embedding is None:
+        raise _refuse(
+            "ActGRA could not locate the model's input embedding module to anchor gradients.",
+            model_class=kind,
+        )
+    routers = [module for _, module in _discover_moe_routers(model)]
+    projected = []
+    convolutions = set()
+    for _, prefix, layer in decoder:
+        for name, module in layer.named_modules(prefix=prefix):
+            if isinstance(module, nn.Conv1d):
+                convolutions.add(id(module.weight))
+            elif isinstance(module, nn.Linear) and module not in routers:
+                if module.weight.dtype != torch.bfloat16:
+                    raise _refuse(
+                        f"ActGRA requires bfloat16 weights for projected linear {name!r}, "
+                        f"received {module.weight.dtype}.",
+                        code="incompatible",
+                        module=name,
+                        dtype=str(module.weight.dtype),
+                    )
+                projected.append((name, module))
+    if not projected:
+        raise _refuse(
+            "ActGRA discovered no eligible bfloat16 decoder linear layers to project.",
+            model_class=kind,
+        )
+    still = [embedding, model.get_output_embeddings(), *routers]
+    frozen = {id(p) for module in still if module is not None for p in module.parameters()}
+    frozen.update(id(module.weight) for _, module in projected)
+    small = []
+    for name, parameter in model.named_parameters():
+        shape = tuple(parameter.shape)
+        trains = not (id(parameter) in frozen or _in_tower(name))
+        parameter.requires_grad_(trains)
+        if not trains:
+            continue
+        if len(shape) >= 3 and id(parameter) not in convolutions:
+            raise _refuse(
+                f"ActGRA does not support 3D stacked expert parameter {name!r} with shape "
+                f"{shape}; use LoRA/QLoRA or layer offloading instead.",
+                parameter=name,
+                shape=list(shape),
+            )
+        if len(shape) == 2:
+            raise _refuse(
+                f"ActGRA has no parameter update rule for {name!r} (shape={shape}, ndim=2).",
+                parameter=name,
+                shape=list(shape),
+            )
+        small.append(parameter)
+    world = max(_world(), int(os.environ.get("WORLD_SIZE") or 1))
+    if world > 1 and not small:
+        raise _refuse(
+            "ActGRA under multi-GPU DDP requires at least one trainable small/1D parameter (for "
+            "example RMSNorm or LayerNorm weights) so DistributedDataParallel can attach a "
+            "gradient reducer.",
+            world_size=world,
+            small_params=0,
+        )
+    setattr(model, _PREPARED, _Prepared(projected, small))
+    return {
+        "projected_layers": len(projected),
+        "small_params": len(small),
+        "frozen_routers": len(routers),
+        "rank": config.rank,
+        "remainder_bits": config.remainder_bits,
+    }
+
+
+def uninstall_actgra(model: nn.Module) -> None:
+    """Give every projected linear its own forward back."""
+    model = _unwrap_model(model)
+    undo = getattr(model, _UNINSTALL, None)
+    if undo is not None:
+        undo()
+    vars(model).pop(_PREPARED, None)
 
 
 class ActGRAOptimizer(torch.optim.Optimizer):
-    """Low-memory full-weight BF16 optimizer using activation-projected gradients and remainders."""
+    """Projected Adam on decoder linears and AdamW in float32 on norms, biases and convolutions."""
 
     def __init__(self, model: nn.Module, config: ActGRAConfig | None = None) -> None:
-        cfg = config if config is not None else ActGRAConfig()
-        base_model = _unwrap_model(model)
-        existing_uninstall = getattr(base_model, _ACTGRA_UNINSTALL_ATTR, None)
-        if callable(existing_uninstall):
-            existing_uninstall()
-
-        prepared: _PreparedActGRA | None = getattr(base_model, _ACTGRA_PREPARED_ATTR, None)
-        if prepared is None:
-            prepare_actgra_model(base_model, cfg)
-            prepared = getattr(base_model, _ACTGRA_PREPARED_ATTR)
-        assert prepared is not None
-
-        world_size = _dist_world_size()
-        if world_size > 1 and not prepared.small_params:
-            raise ActuatorRefusal(
-                "ActGRA under multi-GPU DDP requires at least one trainable small/1D parameter "
-                "(for example RMSNorm or LayerNorm weights) so DistributedDataParallel can attach "
-                "a gradient reducer.",
-                code="model_unsupported",
-                facts={"optim": "actgra", "world_size": world_size, "small_params": 0},
-            )
-
-        self.model = base_model
-        self.config = cfg
-        self.rank = cfg.rank
-        self.refresh = cfg.refresh
-        self.min_sketch_tokens = cfg.min_sketch_tokens
-        self.remainder_bits = cfg.remainder_bits
-        self.max_grad_norm = cfg.max_grad_norm
-        self.seed = cfg.seed
-        self.chunk_rows = cfg.chunk_rows
-
-        self.step_number: int = 0
-        self._refitted_at: int = -1
-        self._calibrating: bool = False
-        self._grads_synced_box: list[bool] = [False]
-        self._layers: dict[str, _ProjectedLinear] = {}
-        self._generators: dict[torch.device, torch.Generator] = {}
-        self._small_params: list[tuple[str, nn.Parameter]] = list(prepared.small_params)
-        self._saved_forwards: list[tuple[nn.Linear, bool, Any]] = []
-        self._hook_handles: list[Any] = []
-
-        for idx, (mod_name, module) in enumerate(prepared.projected_modules):
-            layer_name = f"{mod_name}.weight"
-            layer_seed = (cfg.seed * 10007 + idx * 1009 + 17) & _SEED_MASK
-            self._layers[layer_name] = _ProjectedLinear(
-                name=layer_name,
-                module=module,
-                rank=cfg.rank,
-                seed=layer_seed,
-                remainder_bits=cfg.remainder_bits,
-                chunk_rows=cfg.chunk_rows,
-                _grads_synced_box=self._grads_synced_box,
-            )
-            device = module.weight.device
-            if device not in self._generators:
-                local_seed = (cfg.seed ^ (0x5A5A3C3C + len(self._generators))) & _SEED_MASK
-                self._generators[device] = torch.Generator(device=device).manual_seed(local_seed)
-
-        defaults = {
-            "lr": float(cfg.lr),
-            "betas": cfg.betas,
-            "eps": float(cfg.eps),
-            "weight_decay": float(cfg.weight_decay),
-        }
-        param_groups: list[dict[str, Any]] = [
-            {"name": "actgra_projected", "params": [], **defaults}
-        ]
-        if self._small_params:
-            param_groups.append(
-                {
-                    "name": "actgra_small",
-                    "params": [param for _, param in self._small_params],
-                    **defaults,
-                    "weight_decay": 0.0,
-                }
-            )
-        super().__init__(param_groups, defaults)
-
-        for _, param in self._small_params:
-            master = param.detach().to(dtype=torch.float32, copy=True)
-            self.state[param] = {
+        self.model = _unwrap_model(model)
+        self.config = config or ActGRAConfig()
+        if getattr(self.model, _PREPARED, None) is None:
+            prepare_actgra_model(self.model, self.config)
+        prepared = getattr(self.model, _PREPARED)
+        uninstall_actgra(self.model)
+        setattr(self.model, _PREPARED, prepared)
+        self.step_number = 0
+        self._fitted_at = -1
+        self._layers = [_Projected(f"{n}.weight", m, self.config) for n, m in prepared.projected]
+        defaults = {k: getattr(self.config, k) for k in ("lr", "betas", "eps", "weight_decay")}
+        groups = [{"name": "actgra_projected", "params": []}]
+        if prepared.small:
+            groups.append({"name": "actgra_small", "params": prepared.small, "weight_decay": 0.0})
+        super().__init__(groups, defaults)
+        self._small = prepared.small
+        for parameter in self._small:
+            master = parameter.detach().to(torch.float32, copy=True)
+            self.state[parameter] = {
                 "master": master,
                 "exp_avg": torch.zeros_like(master),
                 "exp_avg_sq": torch.zeros_like(master),
             }
-
-        for layer_state in self._layers.values():
-            mod = layer_state.module
-            self._saved_forwards.append((mod, "forward" in vars(mod), vars(mod).get("forward")))
-            setattr(mod, _ACTGRA_STATE_ATTR, layer_state)
-            setattr(mod, "forward", types.MethodType(_actgra_linear_forward, mod))
-
-        self._hook_handles.append(
-            prepared.input_embedding.register_forward_hook(_embed_anchor_hook)
-        )
-        setattr(base_model, _ACTGRA_UNINSTALL_ATTR, self.uninstall)
-
-    @property
-    def _grads_synced(self) -> bool:
-        return self._grads_synced_box[0]
-
-    @_grads_synced.setter
-    def _grads_synced(self, value: bool) -> None:
-        self._grads_synced_box[0] = bool(value)
+        self._patches = Patches()
+        for layer in self._layers:
+            self._patches.set(layer.module, "forward", layer.forward)
+        self.model.enable_input_require_grads()
+        setattr(self.model, _UNINSTALL, self.uninstall)
 
     def uninstall(self) -> None:
-        """Restore every bound ``nn.Linear.forward`` and remove embedding hooks cleanly."""
-        while self._hook_handles:
-            self._hook_handles.pop().remove()
-        while self._saved_forwards:
-            mod, had_own, prev_fwd = self._saved_forwards.pop()
-            if hasattr(mod, _ACTGRA_STATE_ATTR):
-                delattr(mod, _ACTGRA_STATE_ATTR)
-            if had_own:
-                mod.__dict__["forward"] = prev_fwd
-            else:
-                mod.__dict__.pop("forward", None)
-        if getattr(self.model, _ACTGRA_UNINSTALL_ATTR, None) == self.uninstall:
-            delattr(self.model, _ACTGRA_UNINSTALL_ATTR)
-        if hasattr(self.model, _ACTGRA_PREPARED_ATTR):
-            delattr(self.model, _ACTGRA_PREPARED_ATTR)
+        self._patches.undo()
+        self.model.disable_input_require_grads()
+        for name in (_UNINSTALL, _PREPARED):
+            vars(self.model).pop(name, None)
+
+    # --- Fitting the projections ---
 
     @property
     def needs_refit(self) -> bool:
-        return any(layer.basis is None for layer in self._layers.values()) or (
-            self.step_number % self.refresh == 0 and self._refitted_at != self.step_number
-        )
+        due = self.step_number % self.config.refresh == 0 and self._fitted_at != self.step_number
+        return due or any(layer.basis is None for layer in self._layers)
 
-    def _finalize_calibration(
-        self, sketches: dict[str, _ActivationSketch], comm_device: torch.device
-    ) -> None:
-        layer_items = list(self._layers.items())
-        world_size = _dist_world_size()
-        if world_size > 1 and layer_items:
-            local_counts = [sketches[n].tokens if n in sketches else 0 for n, _ in layer_items]
-            counts_t = torch.tensor(local_counts, dtype=torch.int64, device=comm_device)
-            torch.distributed.all_reduce(counts_t, op=torch.distributed.ReduceOp.SUM)
-            global_counts = counts_t.tolist()
-            missing = [n for (n, _), c in zip(layer_items, global_counts, strict=True) if c <= 0]
-            if missing:
-                sketches.clear()
-                _raise_missing_calibration(missing)
-            for (name, layer), global_tokens in zip(layer_items, global_counts, strict=True):
-                next_seed = (layer.seed + 100003) & _SEED_MASK
-                sketch = sketches.pop(name, None)
-                if sketch is None:
-                    w = layer.module.weight
-                    sketch = _ActivationSketch(
-                        value=torch.zeros(
-                            (layer.rank, w.shape[1]), device=w.device, dtype=torch.float32
-                        ),
-                        seed=next_seed,
-                    )
-                if not sketch.value.is_contiguous():
-                    sketch.value = sketch.value.contiguous()
-                torch.distributed.all_reduce(sketch.value, op=torch.distributed.ReduceOp.SUM)
-                layer.refit(sketch.value, int(global_tokens), next_seed)
+    def _tokens(self, sketches: Sequence[_Sketch]) -> list[int]:
+        counts = torch.tensor([sketch.tokens for sketch in sketches])
+        if _world() > 1:
+            counts = counts.to(sketches[0].value.device)
+            dist.all_reduce(counts)
+        return counts.tolist()
+
+    @torch.no_grad()
+    def refit(self, forward: Callable[..., Any], batches: Sequence[tuple[dict, Any]]) -> None:
+        """Fit every projection to the inputs ``forward`` gives it over ``(inputs, mask)`` pairs."""
+        count = len(batches)
+        if _world() > 1:
+            fewest = torch.tensor(count, device=self._layers[0].momentum.device)
+            dist.all_reduce(fewest, op=dist.ReduceOp.MIN)
+            count = int(fewest)
+        if count == 0:
             return
+        enough = self.config.min_sketch_tokens
+        when = (self.config.seed, self.step_number, _rank())
+        sketches = [_Sketch(layer, enough, _seed(*when, i)) for i, layer in enumerate(self._layers)]
+        mask = None
+        tokens = 0
 
-        missing = [n for n in self._layers if n not in sketches or sketches[n].tokens <= 0]
-        if missing:
-            sketches.clear()
-            _raise_missing_calibration(missing)
-        for name, layer in layer_items:
-            sketch = sketches.pop(name)
-            layer.refit(sketch.value, sketch.tokens, (layer.seed + 100003) & _SEED_MASK)
+        def watch(sketch: _Sketch) -> Any:
+            return sketch.layer.module.register_forward_pre_hook(
+                lambda _module, inputs: sketch.add(inputs[0], mask, tokens)
+            )
 
-    @contextmanager
-    def calibrate(self) -> Iterator[_CalibrationHandle]:
-        """Collect representative activation sketches under ``no_grad`` and refit all QR bases."""
-        if self._calibrating:
-            raise RuntimeError("ActGRAOptimizer.calibrate() cannot be re-entered while active")
-        self._calibrating = True
-        prev_active = {name: layer.active for name, layer in self._layers.items()}
-        sketches: dict[str, _ActivationSketch] = {}
-        handles: list[Any] = []
-        target_tokens = max(1, self.min_sketch_tokens)
-        step_mix = (self.step_number * _SPLITMIX_MUL_A) & _UINT_MASK
-        rank_mix = ((_dist_rank() + 1) * _SPLITMIX_GAMMA) & _UINT_MASK
-        comm_device = next(
-            (layer.module.weight.device for layer in self._layers.values()), torch.device("cpu")
-        )
-        cal_handle = _CalibrationHandle(
-            sketches, list(self._layers.keys()), target_tokens, comm_device
-        )
-
-        def _make_pre_hook(layer: _ProjectedLinear) -> Any:
-            next_layer_seed = (layer.seed + 100003) & _SEED_MASK
-            rank_sketch_seed = _splitmix_hash(next_layer_seed ^ rank_mix ^ step_mix) & _SEED_MASK
-
-            def _collect(_module: Any, inputs: tuple[Any, ...]) -> None:
-                if not inputs or not isinstance(inputs[0], torch.Tensor):
-                    return
-                sketch = sketches.get(layer.name)
-                if sketch is None:
-                    w = layer.module.weight
-                    sketch = _ActivationSketch(
-                        value=torch.zeros(
-                            (layer.rank, w.shape[1]), device=w.device, dtype=torch.float32
-                        ),
-                        seed=rank_sketch_seed,
-                    )
-                    sketches[layer.name] = sketch
-                if sketch.tokens < target_tokens:
-                    sketch.add(inputs[0], valid_mask=cal_handle._active_valid_mask)
-
-            return _collect
-
-        succeeded = False
+        hooks = [watch(sketch) for sketch in sketches]
         try:
-            for layer in self._layers.values():
-                layer.active = False
-                handles.append(layer.module.register_forward_pre_hook(_make_pre_hook(layer)))
-            with torch.no_grad():
-                yield cal_handle
-            succeeded = True
+            for inputs, mask in batches[:count]:
+                tokens = 0 if mask is None else int(mask.sum())
+                if mask is None or tokens:
+                    forward(**inputs)
+                if min(self._tokens(sketches)) >= enough:
+                    break
         finally:
-            cal_handle.set_valid_mask(None)
-            for handle in handles:
-                handle.remove()
-            for name, layer in self._layers.items():
-                layer.active = prev_active[name]
-            self._calibrating = False
-            if not succeeded:
-                sketches.clear()
+            for hook in hooks:
+                hook.remove()
+        missing = [
+            sketch.layer.name
+            for sketch, tokens in zip(sketches, self._tokens(sketches))
+            if tokens == 0
+        ]
+        if missing:
+            more = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+            raise RuntimeError(
+                "Missing input activations during ActGRA calibration for "
+                f"{', '.join(missing[:5])}{more}"
+            )
+        while sketches:
+            sketch = sketches.pop()
+            if _world() > 1:
+                dist.reduce(sketch.value, dst=0)
+            sketch.layer.fit(sketch.value)
+        self._fitted_at = self.step_number
 
-        self._finalize_calibration(sketches, comm_device)
-        self._refitted_at = self.step_number
+    # --- Gradients, as the trainer and the safety guard read them ---
+
+    def _holders(self) -> list[Any]:
+        return [holder for holder in (*self._layers, *self._small) if holder.grad is not None]
+
+    def iter_grad_tensors(self) -> Iterator[torch.Tensor]:
+        return (holder.grad for holder in self._holders())
 
     @torch.no_grad()
     def sync_projected_grads_(self) -> None:
-        """Idempotently all-reduce projected gradients across DDP ranks using AVG semantics."""
-        if self._grads_synced:
+        """Average the projected gradients over the ranks; DDP averages only its own parameters."""
+        if _world() == 1 or not any(layer.unsynced for layer in self._layers):
             return
-        world_size = _dist_world_size()
-        layers = list(self._layers.values())
-        if world_size <= 1 or not layers:
-            self._grads_synced = True
-            return
-
-        comm_device = layers[0].module.weight.device
-        present = torch.tensor(
-            [1 if layer.gradient is not None else 0 for layer in layers],
+        used = torch.tensor(
+            [layer.grad is not None for layer in self._layers],
             dtype=torch.int32,
-            device=comm_device,
+            device=self._layers[0].momentum.device,
         )
-        torch.distributed.all_reduce(present, op=torch.distributed.ReduceOp.MAX)
-        present_list = present.tolist()
-        if any(present_list):
-            pending: list[tuple[Any, torch.Tensor, bool]] = []
-            for layer, has_grad in zip(layers, present_list, strict=True):
-                if not has_grad:
-                    continue
-                grad = layer.gradient
-                if grad is None:
-                    grad = torch.zeros(
-                        (layer.module.weight.shape[0], layer.rank),
-                        dtype=torch.float32,
-                        device=layer.module.weight.device,
-                    )
-                    layer.gradient = grad
-                elif not grad.is_contiguous():
-                    grad = grad.contiguous()
-                    layer.gradient = grad
-                use_avg = _supports_reduce_avg(grad)
-                op = torch.distributed.ReduceOp.AVG if use_avg else torch.distributed.ReduceOp.SUM
-                pending.append(
-                    (torch.distributed.all_reduce(grad, op=op, async_op=True), grad, use_avg)
-                )
-            inv_world = 1.0 / float(world_size)
-            for work, grad, use_avg in pending:
-                if work is not None:
-                    work.wait()
-                if not use_avg:
-                    grad.mul_(inv_world)
-        self._grads_synced = True
-
-    def iter_grad_tensors(self) -> Iterator[torch.Tensor]:
-        for layer in self._layers.values():
-            if layer.gradient is not None:
-                yield layer.gradient
-        for _, param in self._small_params:
-            if param.grad is not None:
-                yield param.grad
+        dist.all_reduce(used, op=dist.ReduceOp.MAX)
+        grads = []
+        for layer, anywhere in zip(self._layers, used.tolist()):
+            layer.unsynced = False
+            if anywhere:
+                if layer.grad is None:
+                    layer.grad = torch.zeros_like(layer.momentum, dtype=torch.float32)
+                grads.append(layer.grad)
+        for bucket in _take_tensors(grads, _BUCKET_BYTES):
+            flat = _flatten_dense_tensors(bucket)
+            dist.all_reduce(flat)
+            flat.div_(_world())
+            torch._foreach_copy_(bucket, _unflatten_dense_tensors(flat, bucket))
 
     @torch.no_grad()
-    def has_nonfinite_grads(self) -> bool:
+    def _norm(self, order: float) -> torch.Tensor:
         self.sync_projected_grads_()
-        grads = list(self.iter_grad_tensors())
-        if not grads:
-            return False
-        primary_device = grads[0].device
-        flags = [(~torch.isfinite(g)).any().to(device=primary_device) for g in grads]
-        return bool(torch.stack(flags).any().item())
+        return get_total_norm([grad.float() for grad in self.iter_grad_tensors()], order)
 
-    @torch.no_grad()
-    def _unified_norm_tensor(self) -> torch.Tensor:
-        self.sync_projected_grads_()
-        grads = list(self.iter_grad_tensors())
-        if not grads:
-            primary_device = next(iter(self._generators), torch.device("cpu"))
-            return torch.zeros((), device=primary_device, dtype=torch.float32)
-
-        by_device: dict[torch.device, list[torch.Tensor]] = {}
-        for grad in grads:
-            by_device.setdefault(grad.device, []).append(grad)
-        per_tensor: list[torch.Tensor] = []
-        primary_device = grads[0].device
-        for group in by_device.values():
-            try:
-                norms = torch._foreach_norm(group, 2.0)
-            except (RuntimeError, TypeError):
-                norms = [torch.linalg.vector_norm(t, 2.0) for t in group]
-            for norm in norms:
-                per_tensor.append(norm.detach().to(device=primary_device, dtype=torch.float32))
-        return torch.linalg.vector_norm(torch.stack(per_tensor), 2.0)
-
-    @torch.no_grad()
     def grad_norm(self) -> float:
-        return float(self._unified_norm_tensor().item())
+        return float(self._norm(2.0))
 
     @torch.no_grad()
     def clip_grad_norm_(self, max_norm: float) -> torch.Tensor:
-        self.sync_projected_grads_()
-        total_norm = self._unified_norm_tensor()
-        if max_norm > 0.0 and math.isfinite(max_norm):
-            clip_coef = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1.0)
-            coef_cache: dict[torch.device, torch.Tensor] = {clip_coef.device: clip_coef}
-            for grad in self.iter_grad_tensors():
-                coef = coef_cache.get(grad.device)
-                if coef is None:
-                    coef = clip_coef.to(device=grad.device)
-                    coef_cache[grad.device] = coef
-                grad.mul_(coef)
-        return total_norm
+        total = self._norm(2.0)
+        if 0.0 < max_norm < math.inf:
+            clip_grads_with_norm_(self._holders(), max_norm, total)
+        return total
 
     def zero_projected_grads(self) -> None:
-        for layer in self._layers.values():
-            layer.gradient = None
-        self._grads_synced = False
+        for layer in self._layers:
+            layer.grad = None
+            layer.unsynced = False
 
     def zero_grad(self, set_to_none: bool = True) -> None:
-        for layer in self._layers.values():
-            if set_to_none:
-                layer.gradient = None
-            elif layer.gradient is not None:
-                layer.gradient.zero_()
-        self._grads_synced = False
+        self.zero_projected_grads()
         super().zero_grad(set_to_none=set_to_none)
+
+    # --- The step ---
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
-        """Apply one ActGRA update to projected BF16 weights and FP32-master small parameters."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-
-        self.sync_projected_grads_()
-        if self.has_nonfinite_grads():
+        if not math.isfinite(self._norm(math.inf)):
             raise FloatingPointError("ActGRA gradient is nonfinite")
-
-        next_step = self.step_number + 1
-        proj_group = self.param_groups[0]
-        lr = float(proj_group["lr"])
-        beta1, beta2 = proj_group["betas"]
-        eps = float(proj_group["eps"])
-        weight_decay = float(proj_group["weight_decay"])
-        bias_correction1 = 1.0 - (beta1**next_step)
-        bias_correction2 = 1.0 - (beta2**next_step)
-        decay_factor = (1.0 - lr * weight_decay) if weight_decay > 0.0 else 1.0
-
-        for layer in self._layers.values():
-            grad = layer.gradient
-            if grad is None:
-                continue
-            if layer.basis is None:
-                raise RuntimeError(
-                    (
-                        f"ActGRA layer {layer.name!r} has no fitted projection basis at step "
-                        f"{next_step}."
-                    )
-                )
-            layer.variance.mul_(beta2).add_(
-                grad.square().mean(dim=1, keepdim=True), alpha=1.0 - beta2
-            )
-            momentum = layer.momentum.float().mul_(beta1).add_(grad, alpha=1.0 - beta1)
-            layer.momentum.copy_(momentum)
-            denom = layer.variance.div(bias_correction2).sqrt_().add_(eps)
-            normalized = momentum.div_(bias_correction1).div_(denom)
-            weight = layer.module.weight
-            update = normalized.mul_(-lr * math.sqrt(weight.shape[1] / layer.rank)).to(
-                torch.bfloat16
-            )
-            layer.remainder.add_low_rank_(
-                weight,
-                update,
-                layer.basis,
-                self._generators[weight.device],
-                decay_factor=decay_factor,
-                base_seed=self.seed,
-                step=next_step,
-                layer_seed=layer.seed,
-            )
-            layer.gradient = None
-
-        if len(self.param_groups) > 1:
-            self._step_small_group(self.param_groups[1], next_step)
-
-        self._grads_synced = False
-        self.step_number = next_step
+        number = self.step_number + 1
+        projected, *small = self.param_groups
+        for index, layer in enumerate(self._layers):
+            if layer.grad is not None:
+                layer.step(projected, number, _seed(self.config.seed, number, index))
+                layer.grad = None
+        for group in small:
+            self._step_small(group, number)
+        self.step_number = number
         return loss
 
-    def _step_small_group(self, small_group: dict[str, Any], next_step: int) -> None:
-        s_lr = float(small_group["lr"])
-        s_beta1, s_beta2 = small_group["betas"]
-        s_eps = float(small_group["eps"])
-        s_wd = float(small_group["weight_decay"])
-        s_bc2_sqrt = math.sqrt(1.0 - (s_beta2**next_step))
-        step_size = s_lr / (1.0 - (s_beta1**next_step))
+    def _step_small(self, group: Mapping[str, Any], number: int) -> None:
+        moved = [p for p in group["params"] if p.grad is not None]
+        states = [self.state[p] for p in moved]
+        masters = [state["master"] for state in states]
+        adamw(
+            masters,
+            [p.grad.float() for p in moved],
+            [state["exp_avg"] for state in states],
+            [state["exp_avg_sq"] for state in states],
+            [],
+            [torch.tensor(float(number - 1)) for _ in moved],
+            amsgrad=False,
+            beta1=group["betas"][0],
+            beta2=group["betas"][1],
+            lr=group["lr"],
+            weight_decay=group["weight_decay"],
+            eps=group["eps"],
+            maximize=False,
+        )
+        torch._foreach_copy_(moved, masters)
 
-        for param in small_group["params"]:
-            grad = param.grad
-            if grad is None:
-                continue
-            grad_fp32 = grad.detach().float()
-            st = self.state[param]
-            if not st:
-                master = param.detach().to(dtype=torch.float32, copy=True)
-                st["master"] = master
-                st["exp_avg"] = torch.zeros_like(master)
-                st["exp_avg_sq"] = torch.zeros_like(master)
-            master = st["master"]
-            exp_avg = st["exp_avg"]
-            exp_avg_sq = st["exp_avg_sq"]
-            if s_wd > 0.0:
-                master.mul_(1.0 - s_lr * s_wd)
-            exp_avg.mul_(s_beta1).add_(grad_fp32, alpha=1.0 - s_beta1)
-            exp_avg_sq.mul_(s_beta2).addcmul_(grad_fp32, grad_fp32, value=1.0 - s_beta2)
-            denom = (exp_avg_sq.sqrt() / s_bc2_sqrt).add_(s_eps)
-            master.addcdiv_(exp_avg, denom, value=-step_size)
-            param.data.copy_(master.to(dtype=param.dtype))
+    # --- Checkpoints ---
+
+    def _settings(self) -> list[int]:
+        c = self.config
+        return [c.rank, c.refresh, c.min_sketch_tokens, c.remainder_bits]
 
     def state_dict(self) -> dict[str, Any]:
-        if self._calibrating:
-            raise RuntimeError("Cannot save ActGRAOptimizer state during calibration")
-        base = super().state_dict()
-        base["actgra"] = {
-            "version": 1,
-            "step_number": int(self.step_number),
-            "refitted_at": int(self._refitted_at),
-            "settings": [
-                int(self.rank),
-                int(self.refresh),
-                int(self.min_sketch_tokens),
-                int(self.remainder_bits),
-            ],
-            "projected": {
-                name: {
-                    "basis": None if layer.basis is None else layer.basis.detach(),
-                    "momentum": layer.momentum.detach(),
-                    "variance": layer.variance.detach(),
-                    "remainder": layer.remainder.counts.detach(),
-                    "seed": int(layer.seed),
-                }
-                for name, layer in self._layers.items()
-            },
-            "rounding_rng": [g.get_state().cpu() for g in self._generators.values()],
+        projected = {
+            layer.name: {
+                "basis": layer.basis,
+                "momentum": layer.momentum,
+                "variance": layer.variance,
+                "remainder": layer.remainder.codes,
+            }
+            for layer in self._layers
         }
-        return base
+        own = {
+            "version": 2,
+            "step_number": self.step_number,
+            "refitted_at": self._fitted_at,
+            "seed": self.config.seed,
+            "settings": self._settings(),
+            "projected": projected,
+        }
+        return {**super().state_dict(), "actgra": own}
 
     @torch.no_grad()
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        if self._calibrating:
-            raise RuntimeError("Cannot load ActGRAOptimizer state during calibration")
-        actgra_state = state_dict.get("actgra")
-        if not isinstance(actgra_state, Mapping) or actgra_state.get("version") != 1:
+        saved = state_dict.get("actgra")
+        if not isinstance(saved, Mapping) or saved.get("version") not in (1, 2):
             raise ValueError("Incompatible or missing 'actgra' section in optimizer state_dict")
-
-        saved_settings = list(actgra_state.get("settings", ()))
-        if len(saved_settings) < 4 or (
-            int(saved_settings[0]) != self.rank or int(saved_settings[3]) != self.remainder_bits
-        ):
+        rank, _, _, bits = saved["settings"]
+        if (rank, bits) != (self.config.rank, self.config.remainder_bits):
             raise ValueError(
                 "ActGRA checkpoint settings do not match current rank/remainder_bits: "
-                f"saved={saved_settings!r}, current=({self.rank}, {self.remainder_bits})"
+                f"saved={saved['settings']!r}, current=({self.config.rank}, "
+                f"{self.config.remainder_bits})"
             )
-
-        saved_projected = actgra_state.get("projected")
-        if not isinstance(saved_projected, Mapping) or set(saved_projected.keys()) != set(
-            self._layers.keys()
-        ):
+        projected = saved["projected"]
+        if set(projected) != {layer.name for layer in self._layers}:
             raise ValueError("ActGRA checkpoint projected layers do not match the live model")
-
-        saved_rng = actgra_state.get("rounding_rng")
-        if saved_rng is not None and not isinstance(saved_rng, Sequence):
-            raise ValueError("ActGRA checkpoint rounding_rng must be a sequence when present")
-
-        raw_state = state_dict.get("state", {})
-        raw_groups = state_dict.get("param_groups", [])
-        saved_to_param: list[tuple[Any, nn.Parameter]] = []
-        if len(raw_groups) == len(self.param_groups):
-            for saved_grp, live_grp in zip(raw_groups, self.param_groups, strict=True):
-                saved_ids = saved_grp.get("params", ())
-                live_params = live_grp.get("params", ())
-                if len(saved_ids) == len(live_params):
-                    saved_to_param.extend(zip(saved_ids, live_params, strict=True))
-
-        super().load_state_dict({"state": raw_state, "param_groups": raw_groups})
-
-        for saved_id, param in saved_to_param:
-            saved_entry = raw_state.get(saved_id)
-            live_entry = self.state.get(param)
-            if isinstance(saved_entry, Mapping) and isinstance(live_entry, dict):
-                for key in ("master", "exp_avg", "exp_avg_sq"):
-                    raw_val = saved_entry.get(key)
-                    if isinstance(raw_val, torch.Tensor):
-                        live_entry[key] = (
-                            raw_val.detach().to(device=param.device, dtype=torch.float32).clone()
-                        )
-
-        for param, entry in self.state.items():
-            for key in ("master", "exp_avg", "exp_avg_sq"):
-                tensor = entry.get(key)
-                if isinstance(tensor, torch.Tensor) and tensor.dtype != torch.float32:
-                    entry[key] = tensor.to(device=param.device, dtype=torch.float32)
-
-        for name, layer in self._layers.items():
-            saved = saved_projected[name]
-            device = layer.module.weight.device
-            basis = saved.get("basis")
-            layer.basis = (
-                None
-                if basis is None
-                else basis.detach().to(device=device, dtype=torch.bfloat16).clone()
-            )
-            layer.momentum.copy_(saved["momentum"].to(device=device, dtype=torch.bfloat16))
-            layer.variance.copy_(saved["variance"].to(device=device, dtype=torch.float32))
-            layer.remainder.counts.copy_(
-                saved["remainder"].to(device=device, dtype=layer.remainder.counts.dtype)
-            )
-            layer.seed = int(saved["seed"])
-            layer.gradient = None
-
-        restored_step = int(actgra_state["step_number"])
-        has_matching_rng = isinstance(saved_rng, Sequence) and len(saved_rng) == len(
-            self._generators
-        )
-        for idx, generator in enumerate(self._generators.values()):
-            restored = False
-            if has_matching_rng:
-                state_bytes = (
-                    saved_rng[idx].detach().to(device="cpu", dtype=torch.uint8).contiguous()
-                )
-                if state_bytes.numel() == generator.get_state().numel():
-                    generator.set_state(state_bytes)
-                    restored = True
-            if not restored:
-                fallback_seed = (
-                    self.seed ^ (0x5A5A3C3C + idx) ^ (restored_step * _SPLITMIX_GAMMA)
-                ) & _SEED_MASK
-                generator.manual_seed(fallback_seed)
-
-        self._grads_synced = False
-        self.step_number = restored_step
-        self._refitted_at = int(actgra_state["refitted_at"])
+        # torch's own loading would round the float32 masters to the parameters' bfloat16.
+        state = self.state
+        super().load_state_dict({"state": {}, "param_groups": state_dict["param_groups"]})
+        self.state = state
+        for index, parameter in enumerate(self._small):
+            for key, value in state_dict["state"][index].items():
+                state[parameter][key].copy_(value)
+        for layer in self._layers:
+            own = projected[layer.name]
+            layer.basis = None if own["basis"] is None else own["basis"].to(layer.momentum)
+            layer.momentum.copy_(own["momentum"])
+            layer.variance.copy_(own["variance"])
+            codes = own["remainder"]
+            if codes.dtype == torch.int8:  # version 1 counted 8-bit steps from zero
+                codes = codes.short() + 128
+            layer.remainder.codes.copy_(codes.flatten())
+        self.zero_projected_grads()
+        self.step_number = saved["step_number"]
+        self._fitted_at = saved["refitted_at"]
+        if saved.get("seed") is not None:
+            self.config = replace(self.config, seed=int(saved["seed"]))
 
 
-def unwrap_actgra_optimizer(optimizer: Any) -> ActGRAOptimizer | None:
-    """Unwrap ``optimizer`` (including Accelerate wrappers) to an :class:`ActGRAOptimizer` or ``None``."""
-    opt = optimizer
-    seen: set[int] = set()
-    while opt is not None and id(opt) not in seen:
-        seen.add(id(opt))
-        if isinstance(opt, ActGRAOptimizer):
-            return opt
-        opt = getattr(opt, "optimizer", None)
-    return None
+# --- The trainer ---
 
 
-def _is_tokenized_batch(sample: Any) -> bool:
+def _plain(sample: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
+    inputs = {key: sample[key] for key in _FORWARD_KEYS if sample.get(key) is not None}
+    mask = inputs.get("attention_mask")
+    fits = mask is not None and mask.shape == inputs["input_ids"].shape
+    return inputs, mask > 0 if fits else None
+
+
+def _calibration_batches(sample: Any) -> list[tuple[dict[str, Any], Any]]:
+    """The forward inputs of a training batch, each with the mask of its real tokens."""
     if not isinstance(sample, Mapping):
-        return False
-    return any(
-        isinstance((val := sample.get(k)), torch.Tensor) and val.numel() > 0
-        for k in ("input_ids", "chosen_input_ids", "prompt_ids")
-    )
-
-
-def _move_to_device(tensor: Any, device: torch.device | None) -> Any:
-    if device is None or not isinstance(tensor, torch.Tensor):
-        return tensor
-    return tensor.to(device=device, non_blocking=True) if tensor.device != device else tensor
-
-
-def _row_active_mask(
-    tensor: Any, batch_rows: int, device: torch.device | None, *, use_abs: bool = False
-) -> torch.Tensor | None:
-    if (
-        not isinstance(tensor, torch.Tensor)
-        or tensor.ndim < 2
-        or int(tensor.shape[0]) != batch_rows
-    ):
-        return None
-    moved = _move_to_device(tensor, device)
-    cond = (moved.abs() > 0) if use_abs else (moved > 0)
-    return cond.reshape(batch_rows, -1).any(dim=1).unsqueeze(1)
-
-
-def _calibration_forward_batches(
-    sample: Mapping[str, Any],
-    device: torch.device | None,
-) -> list[tuple[dict[str, Any], torch.Tensor | None]]:
-    """Extract ``(forward_kwargs, valid_token_mask)`` pairs from SFT, DPO, ORPO, or GRPO batches."""
-    if isinstance(sample.get("prompt_ids"), torch.Tensor) and isinstance(
-        sample.get("completion_ids"), torch.Tensor
-    ):
-        prompt_ids = _move_to_device(sample["prompt_ids"], device)
-        completion_ids = _move_to_device(sample["completion_ids"], device)
-        input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
-        kwargs: dict[str, Any] = {"input_ids": input_ids, "use_cache": False}
-        prompt_mask = sample.get("prompt_mask")
-        completion_mask = sample.get("completion_mask")
-        if isinstance(prompt_mask, torch.Tensor) and isinstance(completion_mask, torch.Tensor):
-            attn_mask = torch.cat(
-                [_move_to_device(prompt_mask, device), _move_to_device(completion_mask, device)],
-                dim=1,
-            )
-            kwargs["attention_mask"] = attn_mask
-            valid_mask = attn_mask > 0
-        else:
-            valid_mask = torch.ones_like(input_ids, dtype=torch.bool)
-
-        batch_rows = int(input_ids.shape[0])
-        tool_row = _row_active_mask(sample.get("tool_mask"), batch_rows, device)
-        if tool_row is not None:
-            valid_mask = valid_mask & tool_row
-        else:
-            wt_row = _row_active_mask(sample.get("token_weights"), batch_rows, device, use_abs=True)
-            if (wt_row) is not None:
-                valid_mask = valid_mask & wt_row
-        comp_row = _row_active_mask(completion_mask, batch_rows, device)
-        if comp_row is not None:
-            valid_mask = valid_mask & comp_row
-        return [(kwargs, valid_mask)]
-
-    if isinstance(sample.get("chosen_input_ids"), torch.Tensor):
-        out: list[tuple[dict[str, Any], torch.Tensor | None]] = []
-        for prefix in ("chosen_", "rejected_"):
-            ids = sample.get(f"{prefix}input_ids")
-            if not isinstance(ids, torch.Tensor):
-                continue
-            moved_ids = _move_to_device(ids, device)
-            kwargs = {"input_ids": moved_ids, "use_cache": False}
-            mask = sample.get(f"{prefix}attention_mask")
-            valid_pref: torch.Tensor | None = None
-            if isinstance(mask, torch.Tensor):
-                moved_mask = _move_to_device(mask, device)
-                kwargs["attention_mask"] = moved_mask
-                if tuple(moved_mask.shape) == tuple(moved_ids.shape):
-                    valid_pref = moved_mask > 0
-            out.append((kwargs, valid_pref))
-        return out
-
-    if isinstance(sample.get("input_ids"), torch.Tensor):
-        moved_ids = _move_to_device(sample["input_ids"], device)
-        kwargs = {"input_ids": moved_ids, "use_cache": False}
-        for key in ("attention_mask", "position_ids", "cu_seq_lens_q", "cu_seq_lens_k", "seq_idx"):
-            val = sample.get(key)
-            if isinstance(val, torch.Tensor):
-                kwargs[key] = _move_to_device(val, device)
-        for key in ("max_length_q", "max_length_k"):
-            val = sample.get(key)
-            if val is not None:
-                kwargs[key] = _move_to_device(val, device) if isinstance(val, torch.Tensor) else val
-        attn = kwargs.get("attention_mask")
-        valid_sft = (
-            (attn > 0)
-            if isinstance(attn, torch.Tensor) and tuple(attn.shape) == tuple(moved_ids.shape)
-            else None
-        )
-        return [(kwargs, valid_sft)]
-
-    return []
+        return []
+    if sample.get("completion_ids") is not None:
+        ids = torch.cat([sample["prompt_ids"], sample["completion_ids"]], dim=1)
+        mask = torch.cat([sample["prompt_mask"], sample["completion_mask"]], dim=1)
+        real = mask > 0
+        # A row no completion token of which is trained is filler.
+        for key in ("completion_mask", "tool_mask", "token_weights"):
+            if sample.get(key) is not None:
+                real = real & (sample[key] != 0).any(dim=1, keepdim=True)
+        return [({"input_ids": ids, "attention_mask": mask}, real)]
+    if sample.get("chosen_input_ids") is not None:
+        return [
+            _plain({k.removeprefix(side): v for k, v in sample.items() if k.startswith(side)})
+            for side in ("chosen_", "rejected_")
+        ]
+    return [_plain(sample)] if sample.get("input_ids") is not None else []
 
 
 class _ActGRATrainerMixin:
-    """Unified TRL trainer mixin wiring :class:`ActGRAOptimizer`, calibration, and clipping."""
-
     _actuator_actgra_base: type
     _actuator_actgra_config: ActGRAConfig | None = None
 
     def __init__(
-        self,
-        *args: Any,
-        actgra_config: ActGRAConfig | Mapping[str, Any] | None = None,
-        **kwargs: Any,
+        self, *args: Any, actgra_config: ActGRAConfig | None = None, **kwargs: Any
     ) -> None:
-        if actgra_config is not None:
-            self._actuator_actgra_config = (
-                actgra_config
-                if isinstance(actgra_config, ActGRAConfig)
-                else ActGRAConfig(**dict(actgra_config))
-            )
+        self._actuator_actgra: ActGRAOptimizer | None = None
+        self._actuator_actgra_config = actgra_config
         super().__init__(*args, **kwargs)
 
-    def _resolve_actgra_config(self) -> ActGRAConfig:
-        raw_cfg = getattr(self, "_actuator_actgra_config", None)
-        if isinstance(raw_cfg, ActGRAConfig):
-            base = raw_cfg
-        elif isinstance(raw_cfg, Mapping):
-            base = ActGRAConfig(**dict(raw_cfg))
-        else:
-            base = ActGRAConfig()
-
-        args = getattr(self, "args", None)
-        if args is None:
-            return base
-
-        def _finite_float(val: Any) -> float | None:
-            if val is None or isinstance(val, bool):
-                return None
-            try:
-                fval = float(val)
-            except (TypeError, ValueError):
-                return None
-            return fval if math.isfinite(fval) else None
-
-        lr = _finite_float(getattr(args, "learning_rate", None))
-        wd = _finite_float(getattr(args, "weight_decay", None))
-        clip = _finite_float(getattr(args, "max_grad_norm", None))
-        b1 = _finite_float(getattr(args, "adam_beta1", None))
-        b2 = _finite_float(getattr(args, "adam_beta2", None))
-        eps = _finite_float(getattr(args, "adam_epsilon", None))
-        raw_seed = getattr(args, "seed", None)
-        seed = (
-            int(raw_seed) if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) else None
-        )
-
-        eff_b1 = b1 if b1 is not None and 0.0 <= b1 < 1.0 else base.betas[0]
-        if b2 is not None and 0.0 <= b2 < 1.0:
-            eff_b2 = (
-                base.betas[1]
-                if abs(b2 - 0.999) <= 1e-12 and base.betas[1] == ACTGRA_DEFAULT_BETAS[1]
-                else b2
+    def create_optimizer(self, *args: Any, **kwargs: Any) -> Any:
+        if self.optimizer is None:
+            config = replace(
+                self._actuator_actgra_config or ActGRAConfig(),
+                lr=self.args.learning_rate,
+                weight_decay=self.args.weight_decay,
+                eps=self.args.adam_epsilon,
             )
-        else:
-            eff_b2 = base.betas[1]
-        return replace(
-            base,
-            lr=lr if lr is not None and lr > 0.0 else base.lr,
-            betas=(eff_b1, eff_b2),
-            eps=eps if eps is not None and eps > 0.0 else base.eps,
-            weight_decay=wd if wd is not None and wd >= 0.0 else base.weight_decay,
-            max_grad_norm=clip if clip is not None and clip > 0.0 else base.max_grad_norm,
-            seed=base.seed if base.seed != 42 else (seed if seed is not None else base.seed),
-        )
-
-    def create_optimizer(self) -> Any:
-        if getattr(self, "optimizer", None) is None:
-            self.optimizer = ActGRAOptimizer(self.model, config=self._resolve_actgra_config())
+            self._actuator_actgra = ActGRAOptimizer(self.model, config)
+            self.optimizer = self._actuator_actgra
             self.actuator_custom_optim = "actgra"
+            self.accelerator.clip_grad_norm_ = self._actuator_clip
         return self.optimizer
 
-    def _unwrap_actgra_optimizer(self) -> ActGRAOptimizer | None:
-        return unwrap_actgra_optimizer(getattr(self, "optimizer", None))
+    def _actuator_clip(self, _parameters: Any, max_norm: float, norm_type: float = 2.0) -> Any:
+        """The projected gradients are no parameter's own, so the optimizer clips them all."""
+        return self._actuator_actgra.clip_grad_norm_(max_norm)
 
-    def _calibration_device(self) -> torch.device | None:
-        accel = getattr(self, "accelerator", None)
-        if accel is not None and getattr(accel, "device", None) is not None:
-            return accel.device
-        first = next(_unwrap_model(self.model).parameters(), None)
-        return first.device if first is not None else None
+    def _actuator_refit(self, samples: Sequence[Any]) -> None:
+        from accelerate.utils import send_to_device
 
-    def _calibration_target(self) -> tuple[Any, bool]:
-        target = _unwrap_model(self.model)
-        decoder = getattr(target, "base_model", None)
-        if decoder is not None and decoder is not target and isinstance(decoder, nn.Module):
-            try:
-                sig = inspect.signature(decoder.forward)
-            except (TypeError, ValueError):
-                sig = None
-            if sig is not None and "input_ids" in sig.parameters:
-                return decoder, False
-        accepts_ltk = False
-        try:
-            accepts_ltk = "logits_to_keep" in inspect.signature(target.forward).parameters
-        except (TypeError, ValueError):
-            accepts_ltk = False
-        return target, accepts_ltk
+        batches = [
+            send_to_device(batch, self.accelerator.device)
+            for sample in samples
+            for batch in _calibration_batches(sample)
+        ]
+        decoder = _unwrap_model(self.model).base_model
+        self._actuator_actgra.refit(functools.partial(decoder, use_cache=False), batches)
 
-    def _run_actgra_calibration(
-        self, opt: ActGRAOptimizer, samples: Sequence[Mapping[str, Any]]
-    ) -> None:
-        device = self._calibration_device()
-        fwd_batches: list[tuple[dict[str, Any], torch.Tensor | None]] = []
-        for sample in samples:
-            fwd_batches.extend(_calibration_forward_batches(sample, device))
-
-        if _dist_world_size() > 1:
-            comm_device = (
-                device if device is not None else next(iter(opt._generators), torch.device("cpu"))
-            )
-            n_batches_t = torch.tensor([len(fwd_batches)], dtype=torch.int64, device=comm_device)
-            torch.distributed.all_reduce(n_batches_t, op=torch.distributed.ReduceOp.MIN)
-            n_batches = int(n_batches_t.item())
-            if n_batches <= 0:
-                return
-            fwd_batches = fwd_batches[:n_batches]
-        elif not fwd_batches:
-            return
-
-        target_mod, accepts_ltk = self._calibration_target()
-        with opt.calibrate() as cal, torch.no_grad():
-            for fwd_kwargs, valid_mask in fwd_batches:
-                if valid_mask is None or bool(valid_mask.any().item()):
-                    if accepts_ltk and "logits_to_keep" not in fwd_kwargs:
-                        fwd_kwargs["logits_to_keep"] = 1
-                    cal.set_valid_mask(valid_mask)
-                    try:
-                        target_mod(**fwd_kwargs)
-                    finally:
-                        cal.set_valid_mask(None)
-                if cal.done:
-                    return
-
-    def get_batch_samples(
-        self, epoch_iterator: Any, num_batches: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        result = super().get_batch_samples(epoch_iterator, num_batches, *args, **kwargs)
-        batch_samples = result[0] if isinstance(result, tuple) and result else ()
-        opt = self._unwrap_actgra_optimizer()
-        if opt is not None and opt.needs_refit:
-            tokenized = [sample for sample in batch_samples if _is_tokenized_batch(sample)]
-            if tokenized or _dist_world_size() > 1:
-                self._run_actgra_calibration(opt, tokenized)
-        return result
+    def get_batch_samples(self, *args: Any, **kwargs: Any) -> Any:
+        batches, count = super().get_batch_samples(*args, **kwargs)
+        if self._actuator_actgra is not None and self._actuator_actgra.needs_refit:
+            self._actuator_refit(batches)
+        return batches, count
 
     def _prepare_inputs(self, generation_batch: Any) -> Any:
         prepared = super()._prepare_inputs(generation_batch)
-        opt = self._unwrap_actgra_optimizer()
-        if opt is not None and opt.needs_refit and getattr(self.model, "training", False):
-            candidates: list[Mapping[str, Any]] = []
-            buffered = getattr(self, "_buffered_inputs", None)
-            if isinstance(buffered, Sequence) and not isinstance(buffered, (str, bytes)):
-                candidates = [item for item in buffered if _is_tokenized_batch(item)]
-            if not candidates and _is_tokenized_batch(prepared):
-                candidates = [prepared]
-            if candidates or _dist_world_size() > 1:
-                self._run_actgra_calibration(opt, candidates)
+        optimizer = self._actuator_actgra
+        # GRPO's batches exist only once it has generated them.
+        if optimizer is not None and optimizer.needs_refit and self.model.training:
+            self._actuator_refit(getattr(self, "_buffered_inputs", None) or [prepared])
         return prepared
 
-    def _clip_grad_norm(self, model: Any) -> Any:
-        opt = self._unwrap_actgra_optimizer()
-        if opt is not None:
-            return opt.clip_grad_norm_(float(getattr(self.args, "max_grad_norm", 0.0) or 0.0))
-        return super()._clip_grad_norm(model)
 
-    def _get_grad_norm(self, model: Any, grad_norm: Any = None) -> Any:
-        if grad_norm is None:
-            opt = self._unwrap_actgra_optimizer()
-            if opt is not None:
-                grad_norm = opt.grad_norm()
-        return super()._get_grad_norm(model, grad_norm=grad_norm)
-
-    def train(self, *args: Any, **kwargs: Any) -> Any:
-        accel = getattr(self, "accelerator", None)
-        had_own = accel is not None and "clip_grad_norm_" in vars(accel)
-        orig_clip = getattr(accel, "clip_grad_norm_", None) if accel is not None else None
-        if accel is not None and callable(orig_clip):
-            trainer_self = self
-
-            def _actgra_accel_clip(parameters: Any, max_norm: float, norm_type: float = 2.0) -> Any:
-                opt = trainer_self._unwrap_actgra_optimizer()
-                if opt is not None and float(norm_type) == 2.0:
-                    return opt.clip_grad_norm_(float(max_norm))
-                return orig_clip(parameters, max_norm, norm_type=norm_type)
-
-            accel.clip_grad_norm_ = _actgra_accel_clip
-        try:
-            return super().train(*args, **kwargs)
-        finally:
-            if accel is not None and callable(orig_clip):
-                if had_own:
-                    accel.clip_grad_norm_ = orig_clip
-                else:
-                    accel.__dict__.pop("clip_grad_norm_", None)
-
-
-def make_actgra_trainer_class(base_cls: type) -> type:
-    """Return a cached TRL trainer subclass combining :class:`_ActGRATrainerMixin` with ``base_cls``."""
-    if issubclass(base_cls, _ActGRATrainerMixin):
-        return base_cls
-    cached = _ACTGRA_TRAINER_CLASSES.get(base_cls)
-    if cached is not None:
-        return cached
-    made = type(
-        f"ActGRA{base_cls.__name__}",
-        (_ActGRATrainerMixin, base_cls),
-        {
-            "_actuator_actgra_base": base_cls,
-            "__module__": __name__,
-            "__doc__": base_cls.__doc__,
-        },
-    )
-    _ACTGRA_TRAINER_CLASSES[base_cls] = made
-    return made
+@functools.cache
+def make_actgra_trainer_class(base: type) -> type:
+    if issubclass(base, _ActGRATrainerMixin):
+        return base
+    facts = {"_actuator_actgra_base": base, "__module__": __name__, "__doc__": base.__doc__}
+    return type(f"ActGRA{base.__name__}", (_ActGRATrainerMixin, base), facts)

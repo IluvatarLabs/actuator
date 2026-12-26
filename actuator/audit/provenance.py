@@ -1,13 +1,7 @@
-"""Reproducible, secret-safe run provenance for audit logs and receipts.
-
-The environment record intentionally captures runtime facts and installed
-package versions, not ``os.environ``: environment variables commonly contain
-credentials and are not required to reproduce the Python execution surface.
-"""
+"""Reproducible, secret-safe run provenance (pure stdlib, never captures env)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import platform
@@ -20,107 +14,63 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-__all__ = ["RunProvenance", "capture_run_provenance", "config_digest"]
+from actuator.audit.evidence import digest_bytes
 
 
-def _canonical(value: Any) -> Any:
-    if isinstance(value, float) and not math.isfinite(value):
-        return {"non_finite_float": repr(value)}
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, Path):
-        return str(value)
-    if is_dataclass(value) and not isinstance(value, type):
-        return _canonical(asdict(value))
-    if isinstance(value, Mapping):
-        return {
-            str(key): _canonical(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        items = [_canonical(item) for item in value]
+def _canon(v: Any) -> Any:
+    if isinstance(v, float) and not math.isfinite(v):
+        return {"non_finite_float": repr(v)}
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    if isinstance(v, Path):
+        return str(v)
+    if is_dataclass(v) and not isinstance(v, type):
+        return _canon(asdict(v))
+    if isinstance(v, Mapping):
+        return {str(k): _canon(val) for k, val in sorted(v.items(), key=lambda p: str(p[0]))}
+    if isinstance(v, (list, tuple)):
+        return [_canon(i) for i in v]
+    if isinstance(v, (set, frozenset)):
         return sorted(
-            items,
-            key=lambda item: json.dumps(item, sort_keys=True, default=str),
+            (_canon(i) for i in v), key=lambda x: json.dumps(x, sort_keys=True, default=str)
         )
-    if callable(value):
-        module = getattr(value, "__module__", type(value).__module__)
-        name = getattr(value, "__qualname__", type(value).__qualname__)
-        return {"callable": f"{module}.{name}"}
-    return {
-        "type": f"{type(value).__module__}.{type(value).__qualname__}",
-        "repr": repr(value),
-    }
+    mod = getattr(v, "__module__", type(v).__module__)
+    name = getattr(v, "__qualname__", type(v).__qualname__)
+    return (
+        {"callable": f"{mod}.{name}"} if callable(v) else {"type": f"{mod}.{name}", "repr": repr(v)}
+    )
 
 
 def config_digest(config: Mapping[str, Any]) -> str:
-    payload = json.dumps(
-        _canonical(config),
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(payload).hexdigest()
+    raw = json.dumps(_canon(config), allow_nan=False, separators=(",", ":"), sort_keys=True)
+    return digest_bytes(raw.encode())
 
 
 @lru_cache(maxsize=32)
 def _git_cached(cwd_text: str) -> tuple[str | None, bool | None, str | None]:
-    cwd = Path(cwd_text)
-
     def run(*args: str) -> str | None:
+        cmd = ["git", "--no-optional-locks", "-C", cwd_text, *args]
         try:
-            completed = subprocess.run(
-                # --no-optional-locks: provenance is a read; without it `git status`
-                # refreshes the index, so every `actuator run` from inside a
-                # checkout would rewrite .git/index.
-                ["git", "--no-optional-locks", "-C", str(cwd), *args],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-            )
+            p = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=2.0)
         except (OSError, subprocess.SubprocessError):
             return None
-        return completed.stdout.strip() if completed.returncode == 0 else None
+        return p.stdout.strip() if p.returncode == 0 else None
 
     root = run("rev-parse", "--show-toplevel")
-    sha = run("rev-parse", "--verify", "HEAD") if root is not None else None
-    status = run("status", "--porcelain", "--untracked-files=normal") if root is not None else None
-    return sha, None if status is None else bool(status), root
-
-
-def _git(cwd: Path) -> dict[str, Any]:
-    sha, dirty, root = _git_cached(str(cwd))
-    return {"sha": sha, "dirty": dirty, "root": root}
+    if not root:
+        return None, None, None
+    st = run("status", "--porcelain", "--untracked-files=normal")
+    return run("rev-parse", "--verify", "HEAD"), None if st is None else bool(st), root
 
 
 @lru_cache(maxsize=1)
-def _package_items() -> tuple[tuple[str, str], ...]:
-    found: dict[str, str] = {}
-    for distribution in metadata.distributions():
-        name = distribution.metadata.get("Name")
-        if name:
-            found[str(name)] = str(distribution.version)
-    return tuple(sorted(found.items(), key=lambda item: item[0].lower()))
-
-
-def _packages() -> dict[str, str]:
-    return dict(_package_items())
-
-
-def _environment(cwd: Path) -> dict[str, Any]:
-    return {
-        "python_version": platform.python_version(),
-        "python_implementation": platform.python_implementation(),
-        "python_executable": sys.executable,
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "processor": platform.processor(),
-        "cwd": str(cwd),
-        "packages": _packages(),
+def _pkgs() -> dict[str, str]:
+    found = {
+        str(d.metadata["Name"]): str(d.version)
+        for d in metadata.distributions()
+        if d.metadata.get("Name")
     }
+    return dict(sorted(found.items(), key=lambda kv: kv[0].lower()))
 
 
 @dataclass(frozen=True)
@@ -130,20 +80,20 @@ class RunProvenance:
     environment: Mapping[str, Any]
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "config_sha256": self.config_sha256,
-            "code": dict(self.code),
-            "environment": dict(self.environment),
-        }
+        return asdict(self)
 
 
-def capture_run_provenance(
-    config: Mapping[str, Any], *, cwd: str | Path | None = None
-) -> RunProvenance:
-    root = Path.cwd() if cwd is None else Path(cwd)
-    root = root.resolve()
-    return RunProvenance(
-        config_sha256=config_digest(config),
-        code=_git(root),
-        environment=_environment(root),
-    )
+def capture_run_provenance(config: Mapping[str, Any]) -> RunProvenance:
+    root = Path.cwd().resolve()
+    sha, dirty, git_root = _git_cached(str(root))
+    env = {
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "python_executable": sys.executable,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "processor": platform.processor(),
+        "cwd": str(root),
+        "packages": _pkgs(),
+    }
+    return RunProvenance(config_digest(config), {"sha": sha, "dirty": dirty, "root": git_root}, env)

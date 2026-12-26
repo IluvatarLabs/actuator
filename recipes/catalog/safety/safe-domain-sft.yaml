@@ -19,11 +19,11 @@ steps:
     config:
       dataset: HuggingFaceH4/no_robots
       quantization: nf4
-      preserve_safety: true
+      lora: {r: 16, alpha: 16}
+      control: {preserve: {safety_anchor: true}}
       epochs: 1
-      export_mode: adapter
-      eval_mode: fast
-      canary: true
+      export: {format: adapter}
+      eval: {mode: fast, canary: true}
 
   - id: eval_safety
     kind: eval_safety

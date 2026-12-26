@@ -1,855 +1,771 @@
-"""Unified ``steps:`` pipeline execution state, managed rollout server setup, and step dispatch."""
+"""Unified pipeline runner: validate, prepare/resume, execute Lego blocks, and seal receipt."""
 
 from __future__ import annotations
 
 import contextlib
+import inspect
+import itertools
 import json
 import os
+import re
+import shutil
+import sys
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from actuator.audit.evidence import write_with_digest
-from actuator.recipes.contracts import get_block_executor
-from actuator.recipes.pipeline._runtime_finalize import _bind_harness_pins, _finalize_pipeline_run
-from actuator.recipes.pipeline._runtime_resolve import (
-    _BARE_STEP_ARTIFACT_ORDER as _BARE_STEP_ARTIFACT_ORDER,
-    _StepResolveMixin,
-)
-from actuator.recipes.pipeline._runtime_setup import (
-    _PIPELINE_STEPS_FILE,
-    _STOP_SENTINEL,
-    _check_docker_preflight,
-    _check_merge_base_before_coopt,
-    _check_reflection_preflight,
-    _prepare_pipeline_run_dir,
-    _restore_resumed_prefix,
-    _setup_managed_vllm,
-    pipeline_run_is_finished as pipeline_run_is_finished,
-)
-from actuator.recipes.pipeline.receipts import (
-    _PERSISTED_RUN_OPTIONS,
-    _build_coopt_eval_state,
-    _canonicalize_pctx_paths,
-    _canonicalize_run_path,
-    _eval_measurement_resume_fields,
-    _evaluate_promoted_eval_gate,
-    _pipeline_training_effort,
-    _step_config_digest,
-    _step_provenance_entry,
-    load_effective_pipeline_options,
-)
-from actuator.recipes.pipeline.single_run import (
-    _pipeline_budget_proxy,
-    _pipeline_spend_scope,
-    _say,
-    run_pipeline,
-)
-from actuator.recipes.pipeline.types import (
-    _STEP_FORMAT_TO_SEQ_KIND,
-    EXIT_OK,
-    ArtifactRecord,
-    FlowError,
-    PipelineContext,
-    PipelineResult,
-    StageRecord,
-    _compute_artifact_digest,
-    _phase,
-    _write_json_atomic,
-)
-from actuator.recipes.pipeline.validate import validate_document
-from actuator.recipes.schema import ApplianceRecipe, load_recipe_or_pipeline
-from actuator.recipes.stages import (
-    PipelineRecipe,
-    StepExecutionResult,
-    StepSpec,
-    validate_acl_scope,
-)
+from actuator.actuators.export import inspect_artifact
+from actuator.audit.shipgate import GateVerdict, evaluate_harness_ship_gate
+from actuator.audit.spend import spend_scope
+from actuator.data.quality import strings
+from actuator.errors import ActuatorRefusal
+from actuator.harness.contracts import HARNESS_VERSIONS_ENV
+from actuator.io.safe_tree import copy_tree_resolved_safe, seal_tree
+from actuator.recipes import stages
+from actuator.recipes.blocks.weights import kept_record
+from actuator.recipes.contracts import StepContext
+from actuator.recipes.hardware import detect
+from actuator.recipes.pipeline import state, types as flow, validate as _check
+from actuator.recipes.registry import get_block_executor
+from actuator.recipes.schema import load_recipe_or_pipeline, moves_base
+from actuator.recipes.stages import PipelineRecipe, StepSpec
 
-_PASSTHROUGH_STATE_OPTS = (
-    "gpus",
-    "export_mode",
-    "rollout_runner",
-    "hygiene_runner",
-    "reflection_lm_fn",
-    "proposer_fn",
-    "continuation_verifier",
-    "rewriter_fn",
-    "semantic_floor_guard",
-    "dev_evaluator",
-    "mlx_episodes",
-    "reflection_model",
-    "reflection_api_base",
-    "llm_url",
-    "guard_url",
-    "step_executor",
+RECIPE_FILES = (flow.PIPELINE_RECIPE_FILE, "steps_pipeline.yaml")
+ROLLOUT_KINDS = ("qualify", "harness_refine", "coopt", "eval_harness")
+COMPOSE_KINDS = ("lora_soup", "super_adapter")
+_LOCAL_SERVER = "http://127.0.0.1:8000"
+_DELIVERY_DIRS = {"adapter": flow.EXPORT_ADAPTER_DIR, "merged": "export-native"}
+_BACKING = (
+    "verdict.json",
+    "manifest.json",
+    "patch_metadata.json",
+    "adapter_config.json",
+    "adapter_composition.json",
 )
-_RUNTIME_OPTIONS = frozenset(
-    {
-        "out_dir",
-        "overwrite",
-        "resume",
-        "resume_from",
-        "dry_run",
-        "verbose",
-        "new_run_id",
-        "strict_gate",
-        "export_anyway",
-        "calibration_data",
-        "eval_data",
-        *_PASSTHROUGH_STATE_OPTS,
-    }
-)
+_DATA_KINDS = ("task_synth", "acl_filter", "company_brain", "verifier_hygiene", "qualify")
+_SOURCES = ("dataset", "traces", "source")
+_EVALS_THAT_JUDGE = ("eval_safety", "eval_epistemic", "eval_quantized", "eval_heldout")
 
 
-@dataclass
-class StepRunState(_StepResolveMixin):
-    """Shared mutable execution state passed to every modular block executor."""
-
-    pipeline: PipelineRecipe
-    enabled_steps: list[StepSpec]
-    run_dir: Path
-    verbose: bool = False
-    strict_gate: bool = False
-    gpus: int | None = None
-    export_mode: str | None = None
-    export_anyway: bool = False
-    calibration_data: str | None = None
-    eval_data: str | None = None
-    rollout_runner: Any | None = None
-    hygiene_runner: Any | None = None
-    reflection_lm_fn: Any | None = None
-    proposer_fn: Any | None = None
-    continuation_verifier: Any | None = None
-    rewriter_fn: Any | None = None
-    semantic_floor_guard: Any | None = None
-    dev_evaluator: Any | None = None
-    mlx_episodes: Any | None = None
-    reflection_model: str | None = None
-    reflection_api_base: str | None = None
-    llm_url: str | None = None
-    guard_url: str | None = None
-    step_executor: Callable[..., PipelineResult] | None = None
-    managed_vllm_base: str | None = None
-    pipeline_sleep_level: int = 1
-    register_live_loras: bool = False
-    live_guard_eligible: bool = True
-    pipeline_effort: str | None = None
-    has_qualify_step: bool = False
-    step_idx: int = 0
-    step_t0: float = 0.0
-    stop_pipeline: bool = False
-    resuming: bool = False
-    resume_from: Path | None = None
-    resumed_prefix_len: int = 0
-    live_steps_state: list[dict[str, Any]] = field(default_factory=list)
-    step_results: list[StepExecutionResult] = field(default_factory=list)
-    stage_records: list[StageRecord] = field(default_factory=list)
-    artifacts: dict[tuple[str, str], Path | None] = field(default_factory=dict)
-    objects: dict[tuple[str, str], Any] = field(default_factory=dict)
-    task_dirs_cache: dict[str, dict[str, Path]] = field(default_factory=dict)
-    pipeline_ctx: PipelineContext = field(default_factory=PipelineContext)
-    synthesized_tasks_dir: Path | None = None
-    acl_filtered_path: Path | None = None
-    company_brain_dataset_path: Path | None = None
-    company_brain_skill_cards_dir: Path | None = None
-    company_brain_provenance: dict[str, Any] = field(
-        default_factory=lambda: {
-            "source_doc_shas": [],
-            "mode": None,
-            "target_acl_scope": None,
-            "store_dir": None,
-            "out_dir": None,
-            "manifest_paths": [],
-        }
+def run_pipeline_recipe(
+    pipeline: PipelineRecipe | str | Path, **options: Any
+) -> flow.PipelineResult:
+    """Run a ``steps:`` recipe: execute each enabled step's registered block in order."""
+    raw = {k: os.fsdecode(v) if isinstance(v, os.PathLike) else v for k, v in options.items()}
+    opts = state.Options(**raw)
+    loaded = load_recipe_or_pipeline(pipeline)
+    planned = flow.run_folder(
+        loaded.report if opts.out_dir is None else opts.out_dir, opts.new_run_id
     )
-    has_company_brain_provenance: bool = False
-    hygiene_report: Any | None = None
-    split_obj: Any | None = None
-    latest_adapter_path: Path | None = None
-    latest_model_artifact: tuple[Path, str] | None = None
-    latest_cartridge_path: Path | None = None
-    latest_specialist_artifact: tuple[Path, str] | None = None
-    step_acl_scopes: dict[str, str] = field(default_factory=dict)
-    latest_model_acl: str | None = None
-    latest_16bit_acl: str | None = None
-    latest_adapter_acl: str | None = None
-    latest_acl_filter_acl: str | None = None
-    latest_company_brain_acl: str | None = None
-    latest_specialist_acl: str | None = None
-    promoted_eval_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    latest_eval_verdict_dict: dict[str, Any] | None = None
-    latest_eval_verdict_path: Path | None = None
-    latest_eval_verdict_step_id: str | None = None
-    latest_eval_measurement_files: dict[str, Path] = field(default_factory=dict)
-    latest_harness_patch: Any | None = None
-    latest_verdict: Any | None = None
-    latest_coopt_report: Any | None = None
-    coopt_test_rollouts: dict[str, list[Any]] | None = None
-    coopt_test_k: int | None = None
-    coopt_test_effort: str | None = None
-    coopt_eval_meta: dict[str, Any] | None = None
-    coopt_eval_metas: dict[str, dict[str, Any]] = field(default_factory=dict)
-    coopt_reports_by_step: dict[str, Any] = field(default_factory=dict)
-    coopt_test_rollouts_by_step: dict[str, dict[str, list[Any]]] = field(default_factory=dict)
-    split_digests: dict[str, str] = field(default_factory=dict)
-    test_reads: int = 0
-    trained_reasoning_by_step: dict[str, dict[str, Any]] = field(default_factory=dict)
-    served_by_vllm: dict[str, bool] = field(default_factory=dict)
-    rollout_concurrency: dict[str, int] = field(default_factory=dict)
-    bridges_used: list[Any] = field(default_factory=list)
-    harnesses_used: set[str] = field(default_factory=set)
-    step_provenance_chain: dict[str, dict[str, Any]] = field(default_factory=dict)
-    canonical_run_paths: dict[str, str] = field(default_factory=dict)
-    active_step_config_sha256: dict[str, str] = field(default_factory=dict)
-
-    def prev_step_ids(self) -> set[str]:
-        return {s.id for s in self.enabled_steps[: self.step_idx]}
-
-    def record_step_running(self, idx: int, step: StepSpec, step_dir: Path) -> None:
-        cfg_sha = _step_config_digest(step, self.pipeline, state=self)
-        self.active_step_config_sha256[step.id] = cfg_sha
-        eff_acl = str(
-            step.config.get("target_acl_scope")
-            or step.config.get("output_acl_scope")
-            or self.pipeline.effective_acl_scope(step)
-        )
-        entry = {
-            "step_id": step.id,
-            "kind": step.kind,
-            "status": "running",
-            "artifact_kind": None,
-            "artifact_path": None,
-            "receipt_path": None,
-            "metrics": {},
-            "elapsed_s": 0.0,
-            "step_config_sha256": cfg_sha,
-            "acl_scope": eff_acl,
-        }
-        self.live_steps_state[idx] = entry
-        (step_dir / "step_result.json.sha256").unlink(missing_ok=True)
-        _write_json_atomic(step_dir / "step_result.json", entry)
-        _write_json_atomic(self.run_dir / _PIPELINE_STEPS_FILE, self.live_steps_state)
-        _phase(self.run_dir, step.kind, "started")
-
-    def record_step_done(
-        self, idx: int, res: StepExecutionResult, step_dir: Path, *, emit_phase: bool = True
-    ) -> None:
-        self.step_results.append(res)
-        payload = res.to_dict()
-        self.live_steps_state[idx] = payload
-        step_obj = self.enabled_steps[idx]
-        cfg_sha = self.active_step_config_sha256.get(step_obj.id) or _step_config_digest(
-            step_obj, self.pipeline, state=self
-        )
-        if res.status == "ok":
-            if res.artifact_kind and res.artifact_path is not None and res.kind != "coopt":
-                self.artifacts.setdefault(
-                    (res.step_id, str(res.artifact_kind)), Path(res.artifact_path)
-                )
-            rec = self.pipeline_ctx.lookup_artifact(
-                step_id=res.step_id, kind=res.artifact_kind, path=res.artifact_path
-            )
-            step_arts = {
-                str(ak): str(ap)
-                for (sid, ak), ap in self.artifacts.items()
-                if sid == res.step_id and ap is not None
-            }
-            step_digests = {
-                ak: d
-                for ak, ap in step_arts.items()
-                if (d := _compute_artifact_digest(ap, step_dir)) is not None
-            }
-            sec_objs = {
-                str(ok): dict(ov)
-                for (sid, ok), ov in self.objects.items()
-                if sid == res.step_id and isinstance(ov, Mapping)
-            }
-            hp_obj = self.objects.get((res.step_id, "harness_patch"))
-            hv_obj = self.objects.get((res.step_id, "verdict"))
-            promo_ref = next(
-                (
-                    e
-                    for e in reversed(self.promoted_eval_outcomes)
-                    if e.get("step_id") == res.step_id
-                ),
-                None,
-            )
-            coopt_eval = _build_coopt_eval_state(self) if res.kind == "coopt" else None
-            art_digest = (
-                _compute_artifact_digest(str(res.artifact_path), step_dir)
-                if res.artifact_path
-                else None
-            )
-            em_fields = _eval_measurement_resume_fields(
-                step_dir,
-                latest_mf=(
-                    self.latest_eval_measurement_files
-                    if self.latest_eval_verdict_step_id == res.step_id
-                    else None
-                ),
-                metrics=res.metrics,
-                promo=promo_ref,
-            )
-            if promo_ref is not None:
-                if art_digest and not promo_ref.get("verdict_digest"):
-                    promo_ref["verdict_digest"] = art_digest
-                if isinstance(
-                    em_fields.get("eval_measurement_digests"), Mapping
-                ) and not promo_ref.get("eval_measurement_digests"):
-                    promo_ref["eval_measurement_digests"] = dict(
-                        em_fields["eval_measurement_digests"]
-                    )
-            promo = dict(promo_ref) if promo_ref is not None else None
-            step_acl = validate_acl_scope(
-                str(
-                    self.step_acl_scopes.get(res.step_id)
-                    or step_obj.config.get("target_acl_scope")
-                    or step_obj.config.get("output_acl_scope")
-                    or self.pipeline.effective_acl_scope(step_obj)
-                )
-            )
-            pctx_dict = self.pipeline_ctx.to_provenance_dict()
-            self.canonical_run_paths.update(
-                _canonicalize_pctx_paths(
-                    pctx_dict, self.run_dir, self.resume_from, self.canonical_run_paths
-                )
-            )
-            canon_art = _canonicalize_run_path(
-                res.artifact_path, self.run_dir, self.resume_from, self.canonical_run_paths
-            )
-            rstate = {
-                "step_config_sha256": cfg_sha,
-                "artifact_digest": art_digest,
-                "canonical_artifact_path": canon_art,
-                "acl_scope": step_acl,
-                "pipeline_context": pctx_dict,
-                **(
-                    {"canonical_run_paths": dict(self.canonical_run_paths)}
-                    if self.canonical_run_paths
-                    else {}
-                ),
-                "step_artifacts": step_arts,
-                "step_artifact_digests": step_digests,
-                "test_reads": int(self.test_reads),
-                **({"secondary_objects": sec_objs} if sec_objs else {}),
-                **({"split_digests": dict(self.split_digests)} if self.split_digests else {}),
-                **(
-                    {"trained_reasoning": dict(self.trained_reasoning_by_step[res.step_id])}
-                    if res.step_id in self.trained_reasoning_by_step
-                    else {}
-                ),
-                **em_fields,
-                **({"promoted_eval_outcome": promo} if promo is not None else {}),
-                **(
-                    {"harness_patch_meta": hp_obj.to_dict()}
-                    if hp_obj is not None and hasattr(hp_obj, "to_dict")
-                    else {}
-                ),
-                **(
-                    {"harness_verdict_meta": hv_obj.to_dict()}
-                    if res.kind == "eval_harness"
-                    and hv_obj is not None
-                    and hasattr(hv_obj, "to_dict")
-                    else {}
-                ),
-                **({"coopt_eval_state": coopt_eval} if coopt_eval is not None else {}),
-                **(
-                    {"company_brain_provenance": dict(self.company_brain_provenance)}
-                    if self.has_company_brain_provenance
-                    else {}
-                ),
-                **(
-                    {"vocab_trim": dict(self.pipeline_ctx.vocab_trim)}
-                    if self.pipeline_ctx.vocab_trim
-                    else {}
-                ),
-                **(
-                    {"vocab_trim_keep_ids": list(self.pipeline_ctx.vocab_trim_keep_ids)}
-                    if self.pipeline_ctx.vocab_trim_keep_ids
-                    else {}
-                ),
-                **(
-                    {"originating_run_dir": str(rec.originating_run_dir)}
-                    if rec and rec.originating_run_dir
-                    else {}
-                ),
-                **(
-                    {"peft_adapter_path": str(rec.peft_adapter_path)}
-                    if rec and rec.peft_adapter_path
-                    else {}
-                ),
-                **(
-                    {"source_reference_16bit": rec.source_reference_16bit}
-                    if rec and rec.source_reference_16bit
-                    else {}
-                ),
-                **(
-                    {"calibration_data": rec.calibration_data}
-                    if rec and rec.calibration_data
-                    else {}
-                ),
-                **(
-                    {
-                        "quantized_runtime": rec.quantized_runtime,
-                        "quantized_seq_kind": rec.quantized_seq_kind,
-                    }
-                    if rec and rec.quantized_runtime
-                    else {}
-                ),
-                **(
-                    {"company_brain_skill_cards_dir": str(self.company_brain_skill_cards_dir)}
-                    if res.kind == "company_brain" and self.company_brain_skill_cards_dir
-                    else {}
-                ),
-            }
-            write_with_digest(
-                step_dir / "step_result.json",
-                (
-                    json.dumps({**payload, "resume_state": rstate}, indent=2, sort_keys=True) + "\n"
-                ).encode("utf-8"),
-            )
-            self.step_provenance_chain[step_obj.id] = _step_provenance_entry(
-                cfg_sha=cfg_sha,
-                art_kind=res.artifact_kind,
-                art_path=res.artifact_path,
-                art_digest=art_digest,
-                step_digests=step_digests,
-                acl=step_acl,
-                run_dir=self.run_dir,
-                resume_from=self.resume_from,
-                canonical_art_path=canon_art,
-            )
-        else:
-            (step_dir / "step_result.json.sha256").unlink(missing_ok=True)
-            _write_json_atomic(
-                step_dir / "step_result.json",
-                {
-                    **payload,
-                    "step_config_sha256": cfg_sha,
-                    "acl_scope": self.step_acl_scopes.get(res.step_id)
-                    or str(
-                        step_obj.config.get("target_acl_scope")
-                        or step_obj.config.get("output_acl_scope")
-                        or self.pipeline.effective_acl_scope(step_obj)
-                    ),
-                },
-            )
-        _write_json_atomic(self.run_dir / _PIPELINE_STEPS_FILE, self.live_steps_state)
-        if emit_phase:
-            _phase(self.run_dir, res.kind, "done")
-
-    def complete_step(self, step: StepSpec, step_dir: Path, **opts: Any) -> None:
-        elapsed = float(opts.get("elapsed_s", time.perf_counter() - self.step_t0))
-        res = StepExecutionResult(
-            step_id=step.id,
-            kind=step.kind,
-            status=opts.get("status", "ok"),
-            artifact_kind=opts.get("artifact_kind"),
-            artifact_path=opts.get("artifact_path"),
-            receipt_path=opts.get("receipt_path"),
-            metrics=dict(opts.get("metrics") or {}),
-            elapsed_s=elapsed,
-            error=opts.get("error"),
-        )
-        self.record_step_done(
-            self.step_idx, res, step_dir, emit_phase=bool(opts.get("emit_phase", True))
-        )
-        self.stage_records.append(
-            StageRecord(
-                step.id,
-                str(opts.get("stage_status", res.status)),
-                elapsed,
-                str(opts.get("detail", step.kind)),
-            )
-        )
-
-    def fail_and_skip_remaining(
-        self,
-        step: StepSpec,
-        step_dir: Path,
-        *,
-        error: str,
-        skip_reason: str | None = None,
-        **opts: Any,
-    ) -> None:
-        self.complete_step(
-            step,
-            step_dir,
-            status="failed",
-            stage_status=opts.pop("stage_status", "failed"),
-            error=error,
-            detail=opts.pop("detail", error),
-            **opts,
-        )
-        reason = skip_reason or f"Skipped because prior step {step.id!r} failed."
-        for rem_idx in range(self.step_idx + 1, len(self.enabled_steps)):
-            rem = self.enabled_steps[rem_idx]
-            rem_dir = self.run_dir / "steps" / rem.id
-            rem_dir.mkdir(parents=True, exist_ok=True)
-            self.record_step_done(
-                rem_idx,
-                StepExecutionResult(step_id=rem.id, kind=rem.kind, status="skipped", error=reason),
-                rem_dir,
-                emit_phase=False,
-            )
-            self.stage_records.append(
-                StageRecord(rem.id, "skipped", 0.0, f"skipped after {step.id} failed")
-            )
-        self.stop_pipeline = True
-
-    def record_weight_artifact(
-        self,
-        step: StepSpec,
-        path: Path,
-        kind: str,
-        *,
-        acl_scope: str | None,
-        training_run_dir: Path | None = None,
-        originating_run_known: bool = True,
-        retained_peft: Path | None = None,
-    ) -> None:
-        self.artifacts[(step.id, kind)] = path
-        if acl_scope:
-            self.step_acl_scopes[step.id] = self.latest_model_acl = acl_scope
-        self.latest_model_artifact = (path, kind)
-        if kind == "adapter":
-            self.latest_adapter_path = path
-            if acl_scope:
-                self.latest_adapter_acl = acl_scope
-            self.pipeline_ctx.record_adapter(
-                path,
-                step_id=step.id,
-                training_run_dir=training_run_dir,
-                originating_run_known=originating_run_known,
-                acl_scope=acl_scope,
-            )
-        elif kind == "lora_gguf":
-            self.latest_adapter_path = retained_peft
-            if retained_peft is not None:
-                self.artifacts[(step.id, "adapter")] = retained_peft
-                if acl_scope:
-                    self.latest_adapter_acl = acl_scope
-            self.pipeline_ctx.record_lora_gguf(
-                path,
-                step_id=step.id,
-                peft_adapter_path=retained_peft,
-                training_run_dir=training_run_dir,
-                originating_run_known=originating_run_known,
-                acl_scope=acl_scope,
-            )
-        elif kind == "merged":
-            self.latest_adapter_path = None
-            if acl_scope:
-                self.latest_16bit_acl = acl_scope
-                self.latest_adapter_acl = None
-            self.pipeline_ctx.record_16bit(
-                path,
-                step_id=step.id,
-                training_run_dir=training_run_dir,
-                originating_run_known=originating_run_known,
-                acl_scope=acl_scope,
-            )
-
-    def record_quantized_artifact(self, step: StepSpec, path: Path, fmt: str, **opts: Any) -> None:
-        self.artifacts[(step.id, fmt)] = path
-        self.latest_adapter_path = None
-        self.latest_model_artifact = (path, fmt)
-        acl_scope = opts.get("acl_scope")
-        if acl_scope:
-            self.latest_model_acl, self.latest_adapter_acl, self.step_acl_scopes[step.id] = (
-                acl_scope,
-                None,
-                acl_scope,
-            )
-        self.pipeline_ctx.record_quantized(
-            path,
-            step_id=step.id,
-            fmt=fmt,
-            runtime=str(opts.get("runtime") or fmt),
-            seq_kind=str(opts.get("seq_kind") or _STEP_FORMAT_TO_SEQ_KIND.get(fmt, fmt)),
-            source_reference_16bit=str(opts.get("source_16bit") or ""),
-            calibration_data=opts.get("calibration_data"),
-            training_run_dir=opts.get("training_run_dir"),
-            originating_run_known=bool(opts.get("originating_run_known", True)),
-            acl_scope=acl_scope,
-        )
-
-    def record_specialist_artifact(
-        self, step: StepSpec, path: Path, kind: str, **opts: Any
-    ) -> None:
-        acl_scope = opts.get("acl_scope")
-        if opts.get("stamp_acl") and acl_scope:
-            self.stamp_specialist_acl(path, acl_scope, opts.get("receipt_path"))
-        self.artifacts[(step.id, kind)] = self.artifacts[(step.id, "bundle")] = path
-        self.latest_specialist_artifact = (path, kind)
-        if kind == "cartridge_bundle":
-            self.latest_cartridge_path = path
-        if acl_scope:
-            self.latest_specialist_acl = self.step_acl_scopes[step.id] = acl_scope
-        self.pipeline_ctx.register_artifact(
-            ArtifactRecord(
-                path=path,
-                kind=kind,
-                step_id=step.id,
-                originating_run_dir=opts.get("originating_run_dir"),
-                originating_run_known=bool(opts.get("originating_run_known", True)),
-                acl_scope=acl_scope,
-            ),
-            set_active=False,
-        )
-
-    def record_eval_verdict(
-        self,
-        step: StepSpec,
-        step_dir: Path,
-        *,
-        verdict_path: Path,
-        metadata: dict[str, Any],
-        measurement_files: Mapping[str, Path],
-        strict_gate: bool,
-        strict_err: str | None = None,
-    ) -> None:
-        self.artifacts[(step.id, "verdict")] = verdict_path
-        self.objects[(step.id, "verdict")] = self.latest_eval_verdict_dict = metadata
-        if strict_err is None:
-            self.latest_eval_verdict_path = verdict_path
-            self.latest_eval_verdict_step_id = step.id
-            self.latest_eval_measurement_files = {
-                str(k): Path(v) for k, v in measurement_files.items() if Path(v).is_file()
-            }
-        all_mf = {
-            **(
-                dict(metadata["measurement_files"])
-                if isinstance(metadata.get("measurement_files"), Mapping)
-                else {}
-            ),
-            **{str(k): str(v) for k, v in measurement_files.items()},
-        }
-        mf_digests = {
-            str(k): d
-            for k, p in all_mf.items()
-            if p and (d := _compute_artifact_digest(str(p), step_dir)) is not None
-        }
-        entry = {
-            "step_id": step.id,
-            "kind": step.kind,
-            "verdict_path": str(verdict_path),
-            "verdict_digest": _compute_artifact_digest(str(verdict_path), step_dir),
-            "eval_measurement_digests": mf_digests,
-            "metadata": metadata,
-            "strict_gate": strict_gate,
-            "strict_gate_error": strict_err,
-        }
-        self.promoted_eval_outcomes.append(entry)
-        fail_err = strict_err or (
-            sg.reason
-            if (
-                strict_gate
-                and (
-                    sg := _evaluate_promoted_eval_gate([entry], strict_gate=True, base_gate=None)
-                ).blocks_export
-            )
-            else None
-        )
-        if fail_err is not None:
-            self.fail_and_skip_remaining(
-                step,
-                step_dir,
-                error=fail_err,
-                artifact_kind="verdict",
-                artifact_path=verdict_path,
-                metrics=metadata,
-                skip_reason=f"Skipped because strict-gate step {step.id!r} failed.",
-            )
-            return
-        self.complete_step(
-            step,
-            step_dir,
-            artifact_kind="verdict",
-            artifact_path=verdict_path,
-            metrics=metadata,
-            detail=str(verdict_path),
-        )
-
-
-def run_pipeline_recipe(pipeline: PipelineRecipe | str | Path, **options: Any) -> PipelineResult:
-    """Execute a unified multi-step ``steps:`` :class:`PipelineRecipe` via lazy registered blocks."""
-    bad = sorted(set(options) - _RUNTIME_OPTIONS)
-    if bad:
-        raise TypeError(
-            f"run_pipeline_recipe() got unexpected keyword argument(s): {', '.join(bad)}"
-        )
-    options = {k: (os.fsdecode(v) if isinstance(v, os.PathLike) else v) for k, v in options.items()}
-    loaded = load_recipe_or_pipeline(pipeline) if isinstance(pipeline, (str, Path)) else pipeline
-    if isinstance(loaded, ApplianceRecipe):
-        return run_pipeline(
-            loaded,
-            out_dir=options.get("out_dir"),
-            overwrite=bool(options.get("overwrite", False)),
-            dry_run=bool(options.get("dry_run", False)),
-            verbose=bool(options.get("verbose", False)),
-            new_run_id=options.get("new_run_id"),
-            export_mode=options.get("export_mode"),
-        )
-    dry_run = bool(options.get("dry_run", False))
-    verbose = bool(options.get("verbose", False))
-    target_root = (
-        Path(options["out_dir"]) if options.get("out_dir") is not None else Path(loaded.report)
-    )
-    planned_dir = target_root / options["new_run_id"] if options.get("new_run_id") else target_root
-    resume = bool(options.get("resume", False))
-    overwrite = bool(options.get("overwrite", False))
-    resume_root = (
-        Path(options["resume_from"])
-        if (resume and options.get("resume_from") is not None)
-        else planned_dir
-    )
-    eff_opts = dict(options)
-    if resume and not dry_run:
-        saved_opts = load_effective_pipeline_options(resume_root)
-        for bk in ("strict_gate", "export_anyway"):
-            eff_opts[bk] = bool(eff_opts.get(bk) or saved_opts.get(bk, False))
-        for ok in _PERSISTED_RUN_OPTIONS:
-            if (
-                ok not in ("strict_gate", "export_anyway")
-                and eff_opts.get(ok) is None
-                and saved_opts.get(ok) is not None
-            ):
-                eff_opts[ok] = saved_opts[ok]
-    enabled_steps = list(loaded.enabled_steps())
-    if not dry_run:
-        from actuator.cli.launch import ensure_persistent_compile_caches
+    source = Path(opts.resume_from or planned) if opts.resume else None
+    if source is not None and not opts.dry_run:
+        saved = source / state.OPTIONS_FILE
+        found = flow.read_digested(saved) if saved.is_file() else {}
+        if found is None:
+            raise ActuatorRefusal(f"The saved options in {saved} were changed.", code="refused")
+        for name, value in found.items():
+            if name in state.SAVED_OPTIONS and not getattr(opts, name):
+                setattr(opts, name, value)
+    run = state.Run(loaded, list(loaded.enabled_steps()), planned, opts, resume_from=source)
+    if not opts.dry_run:
+        from actuator.runtime.launch import ensure_persistent_compile_caches
 
         ensure_persistent_compile_caches()
-    _check_docker_preflight(loaded, enabled_steps, eff_opts)
-    has_refl = bool(
-        eff_opts.get("proposer_fn") is not None
-        or eff_opts.get("reflection_lm_fn") is not None
-        or str(eff_opts.get("reflection_model") or "").strip()
-    )
-    _, val_report = validate_document(
-        loaded,
-        processes=eff_opts.get("gpus"),
-        has_reflection_lm=has_refl,
-        export_mode=eff_opts.get("export_mode"),
-    )
-    for warn in val_report.warnings:
-        _say(verbose, f"advisory: {warn}")
-    if dry_run:
-        return PipelineResult(
-            run_dir=planned_dir,
-            verdict="dry_run",
-            receipt_path=None,
-            artifact_path=None,
-            exit_code=EXIT_OK,
-            receipt=None,
-        )
-    _check_reflection_preflight(enabled_steps, eff_opts)
-    _check_merge_base_before_coopt(enabled_steps)
-
-    from actuator.recipes.blocks import register_builtin_blocks
-
-    register_builtin_blocks()
+    for advice in _check.check_pipeline(run):
+        if opts.verbose:
+            print(f"[actuator] advisory: {advice}")
+    if opts.dry_run:
+        return flow.PipelineResult(planned, "dry_run", None, None, flow.EXIT_OK, None)
+    pins = loaded.harness_versions
+    with contextlib.suppress(TypeError, ValueError):
+        pins = pins and {**json.loads(os.environ.get(HARNESS_VERSIONS_ENV) or "{}"), **pins}
     with contextlib.ExitStack() as stack:
-        _bind_harness_pins(stack, loaded)
-        managed_vllm = _setup_managed_vllm(stack, loaded, enabled_steps, eff_opts)
-        run_dir = _prepare_pipeline_run_dir(
-            loaded,
-            target_root,
-            planned_dir,
-            new_run_id=eff_opts.get("new_run_id"),
-            overwrite=overwrite,
-            resume=resume,
-            resume_root=resume_root,
-            run_options=eff_opts,
-        )
-        spend_ledger = stack.enter_context(
-            _pipeline_spend_scope(_pipeline_budget_proxy(loaded, enabled_steps), run_dir)
-        )
-        state = StepRunState(
-            pipeline=loaded,
-            enabled_steps=enabled_steps,
-            run_dir=run_dir,
-            verbose=verbose,
-            strict_gate=bool(eff_opts.get("strict_gate", False)),
-            export_anyway=bool(eff_opts.get("export_anyway", False)),
-            calibration_data=eff_opts.get("calibration_data") or loaded.calibration_data,
-            eval_data=eff_opts.get("eval_data") or loaded.eval_data,
-            managed_vllm_base=managed_vllm,
-            resuming=resume,
-            resume_from=resume_root if resume else None,
-            pipeline_sleep_level=max(
-                (int(s.config.get("vllm_sleep_level") or 1) for s in enabled_steps), default=1
-            ),
-            register_live_loras=bool(
-                managed_vllm is not None or eff_opts.get("rollout_runner") is None
-            ),
-            live_guard_eligible=bool(eff_opts.get("rollout_runner") is None),
-            pipeline_effort=_pipeline_training_effort(loaded, enabled_steps, run_dir),
-            has_qualify_step=any(s.kind == "qualify" for s in enabled_steps),
-            pipeline_ctx=PipelineContext(
-                behavioral_baseline=None,
-                reference_16bit=loaded.model,
-                latest_active_kind="16bit" if loaded.model else None,
-            ),
-            live_steps_state=[
-                {
-                    "step_id": s.id,
-                    "kind": s.kind,
-                    "status": "pending",
-                    "artifact_kind": None,
-                    "artifact_path": None,
-                    "receipt_path": None,
-                    "metrics": {},
-                    "elapsed_s": 0.0,
-                }
-                for s in enabled_steps
-            ],
-            **{k: eff_opts.get(k) for k in _PASSTHROUGH_STATE_OPTS},
-        )
-        if resume:
-            _restore_resumed_prefix(state, resume_root)
-        _write_json_atomic(run_dir / _PIPELINE_STEPS_FILE, state.live_steps_state)
-        started_all = time.perf_counter()
-        _run_step_loop(state)
-        return _finalize_pipeline_run(loaded, state, started_all, spend_ledger)
+        stack.enter_context(flow.using(planned))
+        env_pins = {HARNESS_VERSIONS_ENV: json.dumps(pins) if pins else None}
+        stack.enter_context(flow.scoped_env(**env_pins))
+        run.vllm = _shared_server(stack, run)
+        _prepare_run_dir(run)
+        ledger = stack.enter_context(spend_scope(_budget(run), planned))
+        run.effort, budgets = _check.training_plan(run)
+        done = run.restore(source) if source else 0
+        flow.write_json(run.dir / state.STEPS_FILE, run.status)
+        began = time.perf_counter()
+        for index, step in enumerate(run.steps[done:], done):
+            if (run.dir / flow.STOP_FILE).exists() or (run.dir / ".stop").exists():
+                why = "Stopped at step boundary as requested."
+                run.mark_rest(index, "stopped", why, "stop requested")
+                break
+            if run.opts.verbose:
+                print(f"[actuator] step {step.id} ({step.kind}) starting")
+            outcome = _invoke_block(run, step, run.begin(index))
+            run.finish(outcome)
+            if outcome.status == "failed":
+                gated = outcome.gate is not None and outcome.gate.blocks_export
+                why = f"Skipped because {'strict-gate ' if gated else ''}step {step.id!r} failed."
+                run.mark_rest(index + 1, "skipped", why, f"skipped after {step.id} failed")
+                break
+        return _seal(run, budgets, began, ledger)
 
 
-def _run_step_loop(state: StepRunState) -> None:
-    for idx, step in enumerate(state.enabled_steps):
-        if idx < state.resumed_prefix_len:
-            continue
-        if (state.run_dir / _STOP_SENTINEL).exists():
-            for rem_idx in range(idx, len(state.enabled_steps)):
-                rem = state.enabled_steps[rem_idx]
-                (rem_dir := state.run_dir / "steps" / rem.id).mkdir(parents=True, exist_ok=True)
-                state.record_step_done(
-                    rem_idx,
-                    StepExecutionResult(
-                        step_id=rem.id,
-                        kind=rem.kind,
-                        status="stopped",
-                        error="Stopped at step boundary as requested.",
-                    ),
-                    rem_dir,
-                    emit_phase=False,
-                )
-                state.stage_records.append(StageRecord(rem.id, "stopped", 0.0, "stop requested"))
-            break
-        (step_dir := state.run_dir / "steps" / step.id).mkdir(parents=True, exist_ok=True)
-        state.step_idx = idx
-        state.step_t0 = time.perf_counter()
-        state.record_step_running(idx, step, step_dir)
-        _say(state.verbose, f"step {step.id} ({step.kind}) starting")
-        try:
-            executor = get_block_executor(step.kind)
-        except KeyError as exc:
-            raise FlowError(
-                f"Unsupported pipeline step kind {step.kind!r} on step {step.id!r}."
-            ) from exc
-        executor(state, step, step_dir)
-        if state.stop_pipeline:
-            break
+def run_steps_pipeline(
+    pipeline: PipelineRecipe, *, allow_hub: bool | None = None, **options: Any
+) -> flow.PipelineResult:
+    online = not options.get("dry_run") if allow_hub is None else allow_hub
+    with flow.scoped_env(HF_HUB_OFFLINE=None if online else "1"):
+        return run_pipeline_recipe(with_choices(pipeline, options), **options)
+
+
+def with_choices(recipe: PipelineRecipe, options: Mapping[str, Any]) -> PipelineRecipe:
+    def picked(*names: str) -> dict[str, str]:
+        chosen: dict[str, str] = {}
+        for k in names:
+            v = str(options.get(k) or "").strip()
+            if v:
+                chosen[k] = v
+        return chosen
+
+    data = picked("model", "calibration_data", "eval_data")
+    reflects = picked("reflection_model", "reflection_api_base")
+    cal = data.get("calibration_data")
+    steps = []
+    for step in recipe.steps:
+        choices: dict[str, Any] = {}
+        if cal and step.kind in ("quantize", "prune_moe", "recover_eora"):
+            choices["calibration_data"] = cal
+        elif cal and step.kind in stages.TRAINING_RECIPE_KINDS and not step.asked("dataset"):
+            choices["dataset"] = cal
+        if "eval_data" in data and step.kind in _EVALS_THAT_JUDGE:
+            choices["data"] = data["eval_data"]
+        if options.get("export_anyway") and step.kind in ("export", "quantize"):
+            choices["export_anyway"] = True
+        cfg = dict(step.config)
+        if step.kind in stages.REFLECT_KINDS and reflects:
+            if "reflection_model" in reflects:
+                cfg.pop("reflection_api_base", None)
+            choices |= reflects
+        steps.append(step.told(cfg | choices) if choices else step)
+    return recipe.model_copy(update={"steps": tuple(steps), **data})
+
+
+def _budget(run: state.Run) -> Any:
+    limits = {}
+    for key, pick in (("max_cost_usd", min), ("gpu_hourly_usd", max)):
+        own = getattr(run.pipeline.budget, key, None)
+        named = [float(v) for v in (s.asked(key) for s in run.steps) if v is not None]
+        limits[key] = pick(named, default=None) if own is None else own
+    return SimpleNamespace(budget=SimpleNamespace(**limits))
+
+
+def _invoke_block(run: state.Run, step: StepSpec, out: Path) -> state.Outcome:
+    executor = get_block_executor(step.kind)
+    if "ctx" in inspect.signature(executor).parameters:
+        return executor(step.options, out, ctx=StepContext(run, step, step.inputs))
+    return executor(run, step, out)
+
+
+def _shared_server(stack: contextlib.ExitStack, run: state.Run) -> str | None:
+    steps = run.steps
+    base = run.pipeline.model
+    trains = [s for s in steps if s.kind in (*stages.TRAINING_RECIPE_KINDS, "coopt")]
+    modes = {
+        state.key_of(s.asked(k))
+        for s in trains
+        if s.kind != "mopd"
+        for k in ("execution_mode", "vllm_mode")
+    }
+    shared = bool(modes & {"shared_vllm_async", "async"})
+    plays = any(s.kind in ROLLOUT_KINDS or tunes_on_tasks(s) for s in steps)
+    rollouts = plays and run.opts.rollout_runner is None
+    urls = (run.opts.llm_url, *(s.config.get("llm_url") for s in steps))
+    url = next((str(u).strip() for u in urls if u), os.environ.get("ACTUATOR_LLM_URL"))
+    asks = (s for s in steps if s.kind in (*ROLLOUT_KINDS, *COMPOSE_KINDS))
+    models = list(
+        dict.fromkeys(filter(None, (str(s.asked("model") or base or "").strip() for s in asks)))
+    )
+    why = ""
+    if rollouts and (url or not shared):
+        adapters = bool(trains)
+        for s in steps:
+            if not adapters:
+                refs = (stages.parse_step_input_ref(r) for r in s.inputs.values())
+                named = (*s.inputs, *(str(r[2]) for r in refs if r and r[0] == "step"))
+                if (
+                    s.kind in COMPOSE_KINDS
+                    or s.config.get("adapters")
+                    or any(n.startswith("adapter") for n in named)
+                ):
+                    adapters = True
+        url, why = find_model_server(models, url, adapters=adapters)
+    if url or not (rollouts or (shared and base and detect().kind == "cuda")):
+        return None
+    from actuator.runtime.vllm_server import round_vllm_lora_rank
+
+    ranks = [int(s.config.get("max_lora_rank") or 0) for s in steps]
+    for s in steps:
+        r = s.asked("lora.r") or s.asked("r") or s.asked("lora_r")
+        if isinstance(r, int) and not isinstance(r, bool) and r > 0:
+            init = s.asked("lora_args.init_lora_weights") or s.asked("init_lora_weights")
+            ranks.append(r * 2 if moves_base(init) else r)
+    opts: dict[str, Any] = {
+        "max_lora_rank": round_vllm_lora_rank(max(ranks, default=16), min_rank=8),
+        "enable_sleep_mode": "sleep_wake_1gpu" in modes and not shared,
+    }
+    for key, opt, cast in (
+        ("vllm_gpu_memory_utilization", "gpu_memory_utilization", float),
+        ("vllm_max_model_length", "max_model_len", int),
+        ("vllm_tool_call_parser", "tool_call_parser", None),
+    ):
+        found = next((v for v in (s.asked(key) for s in steps) if v is not None), None)
+        if found:
+            opts[opt] = cast(found) if cast is not None else found
+    return start_model_server(stack, base or "".join(models[:1]), why, **opts)
+
+
+def find_model_server(
+    models: Sequence[str], asked: str | None = None, *, adapters: bool = False
+) -> tuple[str | None, str]:
+    target = asked or _LOCAL_SERVER
+    if asked and not flow._is_llm_endpoint_reachable(asked):
+        hint = "Start one there (vLLM, Ollama, llama-server or an MLX server)."
+        raise ActuatorRefusal(f"No model server answers at {asked!r}. {hint} Nothing was run.")
+    entries = flow._served_models(target) if (models or not asked) else []
+    if entries is None:
+        if asked:
+            print(f"[actuator] note: server at {asked} did not list models.", file=sys.stderr)
+        return (asked, "") if asked else (None, "")
+    missing = [n for n in models if not flow._serves_model(entries, n)]
+    if missing:
+        listed = flow._listed_model_ids(entries)
+        if asked:
+            msg = f"Server at {asked} serves {listed}, not {missing[0]}. Nothing was run."
+            raise ActuatorRefusal(msg, code="refused", facts={"url": asked, "model": missing[0]})
+        wanted = ", ".join(models) or "the run's model"
+        return None, f"The server at {_LOCAL_SERVER} serves {listed}, not {wanted}."
+    if asked:
+        return asked, ""
+    if adapters:
+        return None, f"The server at {_LOCAL_SERVER} is not ours to load a trained adapter into."
+    wanted = ", ".join(models) or "the run's model"
+    msg = f"[actuator] Using the model server at {_LOCAL_SERVER}, which serves {wanted}."
+    print(msg, file=sys.stderr, flush=True)
+    return f"{_LOCAL_SERVER}/v1", ""
+
+
+def start_model_server(
+    stack: contextlib.ExitStack, model: str, why: str = "", **settings: Any
+) -> str:
+    from actuator.runtime.launch import managed_vllm_server
+
+    why = why or f"No OpenAI-compatible model server answers at {_LOCAL_SERVER}/v1."
+    how = f"Start one that serves {model or 'the run model'} and set ACTUATOR_LLM_URL."
+    if not model or detect().kind != "cuda":
+        only = "Actuator starts its own only for a named model on an NVIDIA graphics card."
+        raise ActuatorRefusal(f"{why} {only} {how} Nothing was run.")
+    try:
+        url = stack.enter_context(managed_vllm_server(model, **settings))
+    except Exception as exc:
+        err = str(exc).rstrip(".")
+        raise ActuatorRefusal(
+            f"{why} Starting a vLLM server failed: {err}. {how} Nothing was run."
+        ) from exc
+    return flow.VllmControl(url).base_url
+
+
+def tunes_on_tasks(step: StepSpec) -> bool:
+    return step.kind in COMPOSE_KINDS and step.config.get("tune_weights_on_dev") is True
+
+
+def pipeline_run_is_finished(run_dir: Path) -> bool:
+    doc = flow.read_json(run_dir / "receipt.json")
+    if doc is None:
+        return False
+    steps = doc.get("pipeline_steps")
+    if not isinstance(steps, list) or not steps:
+        return True
+    status = str((doc.get("ship_gate") or {}).get("status") or "").strip().lower()
+    return status not in ("stopped", "failed") and all(
+        isinstance(s, Mapping) and s.get("status") == "ok" for s in steps
+    )
+
+
+def _resumes_in_place(run: state.Run) -> bool:
+    source = run.resume_from
+    if source is None:
+        return False
+    if pipeline_run_is_finished(source):
+        raise ActuatorRefusal(
+            f"The pipeline in {source} already finished. Use --overwrite to start over. Nothing was run."
+        )
+    saved = next((source / name for name in RECIPE_FILES if (source / name).is_file()), None)
+    prior = stages.load_pipeline_document(saved).model if saved else None
+    if prior and run.pipeline.model and state.same_ref(prior) != state.same_ref(run.pipeline.model):
+        raise ActuatorRefusal(
+            f"Cannot resume {source}: it trains {prior!r}, not {run.pipeline.model!r}.",
+            code="compat_conflict",
+        )
+    overlap = flow._paths_overlap(run.dir, source)
+    if overlap == "is the same path as":
+        if run.opts.overwrite:
+            raise ActuatorRefusal("Give --resume or --overwrite.", code="compat_conflict")
+        return True
+    if overlap is not None:
+        raise ActuatorRefusal(
+            f"Cannot resume from {source}: {run.dir} {overlap} it. Choose another --out.",
+            code="refused",
+            facts={"out": str(run.dir.resolve()), "resume_from": str(source.resolve())},
+        )
+    return False
+
+
+def _prepare_run_dir(run: state.Run) -> None:
+    target = run.dir
+    opts = run.opts
+    options = target / state.OPTIONS_FILE
+    if not _resumes_in_place(run):
+        if opts.overwrite:
+            flow.refuse_overwrite_input_overlap(target, run.pipeline)
+        own = (
+            *RECIPE_FILES,
+            "steps",
+            state.STEPS_FILE,
+            options.name,
+            f"{options.name}.sha256",
+            "spend.json",
+            "checkpoints",
+            state.TRY_FILE,
+        )
+        flow.claim_run_dir(target, overwrite=opts.overwrite, also=own)
+        if run.resume_from and (run.resume_from / "spend.json").is_file():
+            shutil.copy2(run.resume_from / "spend.json", target / "spend.json")
+        (target / flow.PHASES_FILE).write_text("", encoding="utf-8")
+    for file in (flow.REFUSED_FILE, flow.STOP_FILE, ".stop"):
+        (target / file).unlink(missing_ok=True)
+    if not any((target / name).is_file() for name in RECIPE_FILES):
+        body = run.pipeline.model_dump(mode="json", exclude_none=True, exclude={"source"})
+        flow.write_yaml(target / flow.PIPELINE_RECIPE_FILE, body)
+    given = {k: getattr(opts, k) for k in state.SAVED_OPTIONS if getattr(opts, k) is not None}
+    flow.write_digested(options, given)
+
+
+def _delivery(run: state.Run, aborted: bool) -> tuple[StepSpec, state.Artifact | None]:
+    step, wanted = run.pipeline.delivery_target()
+    made = [a for a in run.made if a.step_id == step.id]
+    if not made and run.pipeline.deliver is None:
+        return step, next(reversed(run.made), None)
+    kinds = state.kinds_named(state.key_of(wanted)) if wanted else ()
+    found = run.of_step(step.id, kinds) if wanted else next(reversed(made), None)
+    if found is None and not aborted:
+        have = ", ".join(a.kind for a in made) or "nothing"
+        raise flow.refusal(step, f"made {have}, not the {wanted or 'result'} to deliver.")
+    pair = [a.kind for a in made if a.kind == "adapter" or getattr(a.obj, "promoted", False)]
+    if step.kind == "coopt" and not wanted and len(pair) == 2:
+        packed = StepSpec(
+            id=step.id,
+            kind="bundle",
+            inputs={k: f"${step.id}.{k}" for k in pair},
+            acl_scope=run.scope(step),
+        )
+        found = _invoke_block(run, packed, run.dir / "steps" / step.id).made[0]
+    return step, found
+
+
+def _covering(run: state.Run, delivered: state.Artifact | None) -> tuple[Any | None, Any | None]:
+    parts = (delivered.holds or (delivered.key,)) if delivered else ()
+    shipped = {k for k in parts if k[1] in (*state.MODEL_KINDS, "harness_patch") or not k[0]}
+    upstream = run.upstream(*(sid for sid, _ in parts))
+    coopts = {a.step_id: a.obj["report"] for a in run.made if a.kind == "coopt_run"}
+    mine = upstream & coopts.keys()
+    reports = [r for sid, r in coopts.items() if sid in mine] or [*coopts.values()][-1:]
+    fell = next((r for r in reports if r.coopt_regressed_vs_baseline), None)
+    report = fell or (reports[-1] if reports else None)
+    verdicts = [a for a in run.made if a.kind == "verdict" and a.obj is not None]
+    exact = [a for a in verdicts if shipped and set(a.scored) == shipped]
+    related = [
+        a for a in verdicts if a in exact or a.step_id in upstream or run.upstream(a.step_id) & mine
+    ]
+    gates = {a.key: evaluate_harness_ship_gate(a.obj, strict=True) for a in related}
+    blocking = next((a for a in related if gates[a.key].blocks_export), None)
+    if blocking is not None:
+        return blocking.obj, report
+    if not exact and (shipped or (mine and fell is not None)):
+        return None, report
+    chosen = exact or related
+    if chosen:
+        return next((a for a in chosen if not gates[a.key].certified), chosen[-1]).obj, report
+    return (verdicts[-1].obj if verdicts and not mine else None), report
+
+
+def _unjudged(run: state.Run, delivered: state.Artifact | None, *, train: bool = False) -> str:
+    parts = (delivered.holds or (delivered.key,)) if delivered else ()
+    models = {run.origin(k) for k in parts if k[1] in state.MODEL_KINDS or not k[0]}
+    for sid, kind in parts:
+        if kind in ("adapter", "lora_gguf"):
+            models -= run.upstream(sid) - {run.origin((sid, kind))}
+    judged = (
+        dict(run.train_gates)
+        if train
+        else {
+            a.step_id: run.origin(a.scored[0])
+            for a in run.made
+            if a.kind == "verdict" and a.step_id in dict(run.gates)
+        }
+    )
+    left = sorted(models - (set(judged) if train else set(judged.values())))
+    if left:
+        named = ", ".join(map(repr, left))
+        if train:
+            return f"delivered model from {named} was not evaluated"
+        others = [f"{s!r} judged {m!r}" for s, m in judged.items() if m not in models]
+        return "; ".join([f"no evaluation judged {named}, which the recipe delivers", *others])
+    return (
+        "only the model was judged"
+        if not train and any(a.key in parts and a.unproven for a in run.made)
+        else ""
+    )
+
+
+def _gate(
+    run: state.Run, delivered: state.Artifact | None, verdict: Any, report: Any
+) -> GateVerdict:
+    strict = run.opts.strict_gate
+    failed = [r for r in run.results if r.status == "failed"]
+    if failed and not (run.gates and all(r.kind in _EVALS_THAT_JUDGE for r in failed)):
+        why = f"Pipeline failed on step(s): {', '.join(r.step_id for r in failed)}."
+        return state.gate_verdict("failed", "failed", why, blocks_export=True, strict_gate=strict)
+    base = None
+    if verdict is not None:
+        base = _harness_gate(run, verdict)
+    elif any(r.status == "stopped" for r in run.results) and not run.gates:
+        why = "Pipeline stopped at step boundary as requested; completed steps were preserved."
+        return state.gate_verdict("stopped", "stopped", why, strict_gate=strict)
+    elif report is not None and report.coopt_regressed_vs_baseline:
+        before = float(report.attribution.baseline_score)
+        after = float(report.attribution.co_optimized_score)
+        why = "Co-optimization regressed vs baseline on held-back test tasks."
+        scores = {"reference": before, "final": after, "delta": after - before}
+        chk = state.gate_check("coopt:paired_vs_baseline", "regressed", why, **scores)
+        ruled = {"blocks_export": strict, "checks": [chk], "strict_gate": strict}
+        base = state.gate_verdict("blocked" if strict else "regressed", "regressed", why, **ruled)
+    if run.gates:
+        return _fold_gates(run, run.gates, base, "" if base else _unjudged(run, delivered))
+    if base is not None:
+        return base
+    if run.train_gates:
+        gap = _unjudged(run, delivered, train=True)
+        return _fold_gates(run, run.train_gates, None, gap, train=True)
+    why = "Pipeline completed without a paired harness evaluation step."
+    return state.gate_verdict("not_applicable", "not_evaluated", why, strict_gate=strict)
+
+
+def _harness_gate(run: state.Run, verdict: Any) -> GateVerdict:
+    strict = run.opts.strict_gate
+    log = {"decision_log_path": run.dir / "decision.tsv", "run_id": run.pipeline.run.id or ""}
+    gate = evaluate_harness_ship_gate(verdict, strict=strict, **log)
+    reads = float(run.test_reads)
+    if reads <= 1:
+        return gate
+    doubt = f"test split was read {run.test_reads} times (single-read requires <= 1)"
+    chk = state.gate_check(
+        "harness:test_reads", "indeterminate", doubt, final=reads, delta=reads - 1.0
+    )
+    ruled = {
+        "status": "blocked" if strict else "indeterminate",
+        "verdict": "regressed" if gate.verdict == "regressed" else "inconclusive",
+        "reason": f"NOT CERTIFIED — {doubt}; {gate.reason}",
+        "certified": False,
+        "blocks_export": gate.blocks_export or strict,
+        "checks": (*gate.checks, chk),
+        "override_reason": "",
+    }
+    return replace(gate, **ruled)
+
+
+def _fold_gates(
+    run: state.Run,
+    gates: Sequence[tuple[str, GateVerdict]],
+    base: GateVerdict | None,
+    gap: str,
+    *,
+    train: bool = False,
+) -> GateVerdict:
+    strict = run.opts.strict_gate
+    prefix = train and len(gates) > 1
+    checks = tuple(
+        replace(c, probe=f"{sid}:{c.probe}" if prefix and sid else c.probe)
+        for sid, gate in (("", base), *gates)
+        if gate
+        for c in gate.checks
+    )
+    down = [(sid, g) for sid, g in gates if "regressed" in (g.verdict, g.status)]
+    unclear = down or [(sid, g) for sid, g in gates if not g.certified]
+    if not unclear and base is not None:
+        return replace(base, checks=checks, strict_gate=strict)
+    if not unclear and not gap:
+        last = gates[-1][1]
+        ok = last.verdict if train and last.verdict in ("improved", "held", "passed") else "passed"
+        noun = "training" if train else "evaluation"
+        why = (
+            last.reason
+            if train and len(gates) == 1
+            else f"All {len(gates)} pipeline {noun} step(s) passed."
+        )
+        return state.gate_verdict(
+            "certified", ok, why, certified=True, checks=checks, strict_gate=strict
+        )
+    blocks = any(g.blocks_export for _, g in gates) or (strict and bool(unclear or (train and gap)))
+    if gap and not train and not run.opts.export_anyway:
+        blocks = blocks or strict or any(g.strict_gate for _, g in gates)
+    verdict = "regressed" if down else "inconclusive"
+    status = "blocked" if blocks else "regressed" if down else "indeterminate"
+    bits = [
+        *(f"{sid}: {g.reason}" for sid, g in unclear),
+        *([gap if train else f"{gap}."] if gap else ()),
+    ]
+    said = "; ".join(bits)
+    ruled = {"blocks_export": blocks, "checks": checks, "strict_gate": blocks or strict}
+    if base is None:
+        msg = said if train else f"Pipeline evaluation {verdict}: {said}"
+        return state.gate_verdict(status, verdict, msg, **ruled)
+    ruled |= {"blocks_export": blocks or base.blocks_export, "override_reason": ""}
+    verdict = "regressed" if base.verdict == "regressed" else verdict
+    return replace(
+        base,
+        status=status,
+        verdict=verdict,
+        reason=f"{verdict.upper()} — {said}; {base.reason}",
+        certified=False,
+        **ruled,
+    )
+
+
+def _promote(chosen: state.Artifact | None, run_dir: Path) -> tuple[Path | None, str]:
+    kind = chosen.kind if chosen else "bundle"
+    source = chosen.path if chosen else None
+    if source is None or not source.exists():
+        return None, kind
+    if source.is_file():
+        if kind not in (*flow.QUANT_KINDS, "verdict", "traces"):
+            return (None if kind == "harness_patch" else source), kind
+        target = run_dir / ("verdict.json" if kind == "verdict" else source.name)
+        if source.resolve() != target.resolve():
+            shutil.copyfile(source, target)
+        return target, kind
+    own = (
+        *_DELIVERY_DIRS,
+        *flow.SPECIALIST_BUNDLES,
+        "bundle",
+        "harness_patch",
+        "serving_kit",
+        *flow.QUANT_KINDS,
+    )
+    if kind not in own:
+        return source, kind
+    target = run_dir / _DELIVERY_DIRS.get(
+        kind, f"export-{kind}" if kind in flow.QUANT_KINDS else kind
+    )
+    if source.resolve() != target.resolve():
+        shutil.rmtree(target, ignore_errors=True)
+        (copy_tree_resolved_safe if kind == "harness_patch" else shutil.copytree)(source, target)
+    if kind == "bundle":
+        kind = str(
+            (flow.read_json(target / "bundle_manifest.json") or {}).get("artifact_kind") or kind
+        )
+    return target, kind
+
+
+def _shown_to(
+    readers: str, run: state.Run, doc: Mapping[str, Any], hidden: Mapping[str, set[str]]
+) -> dict[str, Any]:
+    names = {*hidden, *itertools.chain(*hidden.values())}
+    for step in (s for s in run.steps if s.id in hidden):
+        names |= {t for t in strings(step.model_dump(mode="json")) if re.search(r"[\\/]", t)}
+        names |= {str(step.asked(k)) for k in _SOURCES if step.asked(k)}
+    pattern = re.compile(
+        rf"(?<!\w)(?:{'|'.join(map(re.escape, names - {run.pipeline.model}))})(?!\w)"
+    )
+
+    def named(value: Any) -> bool:
+        return isinstance(value, str) and pattern.search(value) is not None
+
+    def shown(value: Any) -> Any:
+        if isinstance(value, dict):
+            said = {k: None if named(v) else shown(v) for k, v in value.items()}
+            if named(value.get("reason")):
+                said["reason"] = pattern.sub("a withheld step", value["reason"])
+            return said
+        if isinstance(value, list):
+            texts = (v.values() if isinstance(v, dict) else (v,) for v in value)
+            return [shown(v) for v, held in zip(value, texts) if not any(map(named, held))]
+        return value
+
+    joint = {"spend", *run.told()}
+    left = shown({k: v for k, v in doc.items() if k not in joint} | run.told(*hidden))
+    left["withheld_steps"] = len(doc["pipeline_steps"]) - len(left["pipeline_steps"])
+    left["withheld_reason"] = (
+        f"Steps whose access scope is closed to {readers!r} are left out of this receipt, with the "
+        "run's spend. The hygiene report and the verdict files such a step made are not in the bundle either."
+    )
+    return left
+
+
+def _attach_receipt(run: state.Run, bundle: Path, receipt: Path, readers: str) -> None:
+    doc = flow.read_json(bundle / "bundle_manifest.json")
+    if doc is None:
+        return
+    from actuator.adapters.specialist.cartridge import verify_cartridge_bundle
+
+    kind = doc.get("kind")
+    if kind == "cartridge":
+        verify_cartridge_bundle(bundle)
+    shutil.copyfile(receipt, bundle / "receipt.json")
+    hidden = run.hidden_from(readers)
+    if hidden:
+        flow.write_json(
+            bundle / "receipt.json", _shown_to(readers, run, flow.read_json(receipt) or {}, hidden)
+        )
+    listed = list((doc.get("files") or {}).values())
+    bare = kind in flow.HEADS or (listed and all(isinstance(v, str) for v in listed))
+    seal_tree(
+        bundle,
+        {**doc, **({"receipt_file": "receipt.json"} if bare else {}), "has_receipt": True},
+        sizes=not bare,
+    )
+    if kind == "cartridge":
+        verify_cartridge_bundle(bundle)
+
+
+def _export_record(
+    run: state.Run, step: StepSpec, delivered: Path | None, kind: str, gate: GateVerdict
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "performed": delivered is not None,
+        "blocked": gate.blocks_export,
+        "path": delivered and str(delivered),
+        "mode": kind,
+        "delivery_step": step.id,
+    }
+    if delivered is None or (delivered / "bundle_manifest.json").is_file():
+        return record
+    found = inspect_artifact(delivered, format_name=kind)
+    shape = kind if kind in _DELIVERY_DIRS else state.kind_on_disk(delivered, kind)
+    root = run.dir.resolve()
+    here = delivered.resolve()
+    name = here.relative_to(root).as_posix() if here.is_relative_to(root) else delivered.name
+    record |= {
+        "artifact_digest": found.digest,
+        "digest": found.digest,
+        "files": list(found.files),
+        "retained_artifacts": {name: kept_record(delivered, shape, found.digest)},
+    }
+    if shape in _DELIVERY_DIRS:
+        record |= {f"{shape}_path": str(delivered), f"{shape}_digest": found.digest}
+    return record
+
+
+def _evidence(run: state.Run, delivered: Path | None, verdict: Mapping[str, Any]) -> list[Any]:
+    data: list[Any] = []
+    judged: list[Any] = []
+    for res in run.results:
+        made = (res.artifact_path, res.receipt_path)
+        if res.kind in _DATA_KINDS:
+            data.extend(made)
+        judged.extend((*made, *(res.metrics.get("measurement_files") or {}).values()))
+    if delivered is not None:
+        judged.extend(
+            (delivered, *(p for p in sorted(delivered.rglob("*.json")) if p.name in _BACKING))
+        )
+    root = run.dir.resolve()
+    paths = [Path(f) for f in dict.fromkeys(map(str, filter(None, (*data, *judged))))]
+    after = [p for p in paths if p.is_file() and p.resolve().is_relative_to(root)]
+    before = [p for p in after if p in data]
+    split = {"split_digests": run.split_digests, "test_reads": run.test_reads}
+    return state.evidence_bundles(
+        (
+            ("the untouched model's measurement", run.dir, before or after, split),
+            ("the ship-gate verdict", run.dir, after, {**verdict, "test_reads": run.test_reads}),
+        )
+    )
+
+
+def _seal(
+    run: state.Run, planned: Mapping[str, int], began: float, ledger: Any
+) -> flow.PipelineResult:
+    loaded = run.pipeline
+    aborted = any(r.status in ("failed", "stopped") for r in run.results)
+    step, chosen = _delivery(run, aborted)
+    verdict, report = _covering(run, chosen)
+    gate = _gate(run, chosen, verdict, report)
+    given = [a for a in run.made if chosen and a.key in (chosen.holds or (chosen.key,))]
+    notes = [gate.reason]
+    no_q = all(r.kind != "eval_quantized" for r in run.results)
+    if gate.certified and no_q and any(a.kind in flow.QUANT_KINDS for a in given):
+        notes.append("It was judged as 16-bit weights, before quantization.")
+    unproven = [repr(a.step_id) for a in given if a.unproven]
+    if unproven:
+        notes.append(
+            f"The skill from step {', '.join(unproven)} passed no gate: it was not promoted."
+        )
+    gate = replace(gate, reason=" ".join(notes))
+    held = aborted or gate.blocks_export
+    delivered, kind = _promote(None if held else chosen, run.dir)
+    kind = chosen.kind if held and chosen else kind
+    acl = str((chosen and chosen.acl) or loaded.effective_acl_scope(step))
+    labels = {"artifact_kind": kind, "acl_scope": acl}
+    done = {r.step_id: r.metrics.get("steps_completed") for r in run.results}
+    budget = sum(planned.get(s.id) or int(done.get(s.id) or 0) for s in run.steps)
+    read = [str(s.asked(k) or "") for s in run.steps for k in _SOURCES]
+    played = [n for n in read if n.startswith(("harbor:", "vf:", "env:"))]
+    tx = SimpleNamespace(
+        kind=f"pipeline:{step.kind}",
+        backend="pipeline",
+        dataset=next((n for n in read if n and n not in played), None),
+        environment=next(iter(played), None),
+    )
+    described = SimpleNamespace(
+        run=loaded.run,
+        model=loaded.model or "-",
+        transform=tx,
+        budget=SimpleNamespace(steps=budget),
+        source=loaded.source,
+    )
+    elapsed = round(time.perf_counter() - began, 3)
+    sections = {
+        **run.told(),
+        "coopt_report": report.to_dict() if report is not None else None,
+        "pipeline_context": run.provenance(),
+        "spend": ledger.snapshot() if ledger is not None else None,
+    }
+    traded = {
+        "budget_steps": budget,
+        "wall_clock_seconds": elapsed,
+        "wall_seconds": elapsed,
+        **labels,
+    }
+    ev = _evidence(run, delivered, {"status": gate.status, "verdict": gate.verdict, **labels})
+    reasoning = (chosen and chosen.reasoning) or getattr(verdict, "trained_reasoning", None)
+    result = state.seal_receipt(
+        run.dir,
+        gate=gate,
+        failed=any(r.status == "failed" for r in run.results),
+        artifact=delivered,
+        sections=sections,
+        traded=traded,
+        recipe=described,
+        config=loaded.model_dump(mode="json", exclude_none=True),
+        outcomes=(),
+        stages=run.stages,
+        evidence=ev,
+        export=_export_record(run, step, delivered, kind, gate),
+        pipeline_steps=run.results,
+        harness_verdict=verdict,
+        split_digests=run.split_digests,
+        test_reads=run.test_reads,
+        trained_reasoning=reasoning,
+        **labels,
+    )
+    if delivered is not None:
+        _attach_receipt(run, delivered, result.receipt_path, acl)
+    return result

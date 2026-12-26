@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.4.0"
+version = "0.4.1"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 readme = "README.md"
 # Pure Apache-2.0 core package. Actuator Studio and its server (actuator/server/,
@@ -32,12 +32,12 @@ dev = [
 ]
 # Actuator Studio web UI and local Job API server (`actuator ui`, `actuator serve`; AGPL-3.0-only).
 app = [
-  "actuator-studio==0.4.0",
+  "actuator-studio==0.4.1",
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
   "torch>=2.13,<2.16",
-  "transformers[serving]>=5.15,<5.27",
+  "transformers[serving]>=5.18,<5.27",
   "trl[vlm]>=1.19,<1.20",
   "datasets>=4.7,<6",
   "accelerate>=1.15,<2",
@@ -65,7 +65,7 @@ cuda = [
 unsloth = [
   "unsloth>=2026.11; platform_system == 'Linux' and platform_machine == 'x86_64'",
   "torch>=2.13,<2.16; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "transformers>=5.15; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "transformers>=5.18; platform_system == 'Linux' and platform_machine == 'x86_64'",
   "trl[vlm]>=1.14; platform_system == 'Linux' and platform_machine == 'x86_64'",
   "datasets>=4.7,<6; platform_system == 'Linux' and platform_machine == 'x86_64'",
   "accelerate>=1.15,<2; platform_system == 'Linux' and platform_machine == 'x86_64'",
@@ -90,12 +90,14 @@ openenv = [
 rl = [
   "actuator-train[openenv]",
   "aiohttp>=3.9",
+  "pip; platform_system == 'Linux'",
   "vllm>=0.23,<0.35; platform_system == 'Linux'",
   "verifiers>=0.5.0,<0.6",
 ]
 # vLLM rollout server extra (the range TRL supports, as in [rl]).
 vllm = [
   "aiohttp>=3.9",
+  "pip; platform_system == 'Linux'",
   "vllm>=0.23,<0.35; platform_system == 'Linux'",
 ]
 # Docker container RL task sets (`actuator train harbor:<dataset>` and `--harness`). Harbor stays

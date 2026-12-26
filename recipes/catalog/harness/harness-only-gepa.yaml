@@ -33,8 +33,6 @@ steps:
     kind: verifier_hygiene
     config:
       dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
-      sandbox: docker
-      timeout_sec: 120
 
   - id: qualify
     kind: qualify
@@ -103,7 +101,6 @@ steps:
         from_step: eval_harness
         artifact: verdict
     config:
-      format: harness_patch
       include_verifiers_manifest: true
 
 deliver: bundle

@@ -1,0 +1,84 @@
+{
+  "routes": [
+    ["GET", "/v0/version", "Actuator's version"],
+    ["GET", "/v0/doctor", "This computer: graphics cards, memory, installed parts, which models fit"],
+    ["GET", "/v0/settings", "The person's settings, read only"],
+    ["GET", "/v0/models", "The models Actuator lists for this computer, and the recommended one"],
+    ["GET", "/v0/local-models", "Models already on this computer"],
+    ["GET", "/v0/hub/models", "Search Hugging Face models (?search=)"],
+    ["GET", "/v0/hub/datasets", "Search Hugging Face datasets (?search=)"],
+    ["GET", "/v0/recipes", "Named recipes and the recipe catalog"],
+    ["GET", "/v0/train/options", "Every training option, and the built-in environments"],
+    ["GET", "/v0/jobs/options", "The options of another kind of job (?kind=)"],
+    ["POST", "/v0/validate", "Check a YAML recipe without running it"],
+    ["POST", "/v0/train/preview", "What a training request would run, and why it would be refused"],
+    ["POST", "/v0/data/preview", "How training reads a file of examples"],
+    ["POST", "/v0/env/check", "Check that an environment's checker cannot be gamed"],
+    ["GET", "/v0/projects", "Projects and their runs"],
+    ["GET", "/v0/jobs", "Every job and how it ended"],
+    ["POST", "/v0/jobs", "Start a job (a training run, a judging, an export, ...)"],
+    ["GET", "/v0/jobs/{job_id}", "One job"],
+    ["GET", "/v0/jobs/{job_id}/log", "What a job printed"],
+    ["GET", "/v0/jobs/{job_id}/metrics", "What a job measured while it trained"],
+    ["GET", "/v0/jobs/{job_id}/documents", "A run's record (receipt) and verdict"],
+    ["GET", "/v0/jobs/{job_id}/explain", "A run's verdict, checked against its files, in words"],
+    ["GET", "/v0/jobs/{job_id}/export/options", "The ways a run's model can be exported"],
+    ["POST", "/v0/jobs/{job_id}/stop", "Stop a run after its current step, keep its model, judge it"],
+    ["POST", "/v0/jobs/{job_id}/cancel", "Cancel a job"],
+    ["POST", "/v0/jobs/{job_id}/regrade", "Score a finished run's held-back answers with another checker"],
+    ["GET", "/v0/uploads", "Files sent to this server"],
+    ["GET", "/v0/cache", "Downloaded models and free disk space"],
+    ["GET", "/v0/addons", "Add-ons and whether each is installed"],
+    ["POST", "/v0/addons/engine/install", "Install the Training Engine"]
+  ],
+  "tools": [
+    {
+      "name": "actuator_skill",
+      "description": "Return Actuator's concise agent reference (CLI, YAML recipes, Python SDK, RL environments) plus a structured JSON overview of the /v0/* Job API routes call_actuator_api may call, catalog recipes, and pre-load compatibility stages.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "enum": ["all", "cli", "api", "recipes", "compat"],
+            "description": "Optional section filter (defaults to 'all')."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    },
+    {
+      "name": "call_actuator_api",
+      "description": "Call one Actuator Job API route (GET or POST) on this computer: read the machine, models, recipes and runs; check a recipe or a training request; start, stop or cancel a job; read a run's verdict; re-score a run; install the Training Engine. actuator_skill (topic 'api') lists every route allowed. Settings, the Hugging Face sign-in and deleting anything stay with the person using Actuator and are refused.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "method": {
+            "type": "string",
+            "enum": ["GET", "POST"],
+            "description": "HTTP method.",
+            "default": "GET"
+          },
+          "path": {
+            "type": "string",
+            "description": "Relative Job API path starting with '/v0/'."
+          },
+          "params": {
+            "type": "object",
+            "description": "Optional query parameters as a key-value JSON object.",
+            "additionalProperties": true
+          },
+          "body": {
+            "type": "object",
+            "description": "Optional JSON request body (for POST requests).",
+            "additionalProperties": true
+          }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      },
+      "annotations": {"openWorldHint": false}
+    }
+  ]
+}

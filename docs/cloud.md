@@ -2,7 +2,15 @@
 
 Run Actuator on Google Colab, Docker, RunPod, Modal, Hugging Face Jobs, Vast.ai, or any Linux NVIDIA server (Nebius, Shadeform, Fluid, or your own GPU box). Every deployment produces the same paired Before/After Verdict, Compare Chat, and export downloads.
 
-Ready-to-run manifests and scripts live in [deploy/](../deploy/README.md).
+## Deploy Kit Files
+
+| File | Purpose |
+| --- | --- |
+| [`deploy/Dockerfile`](../deploy/Dockerfile) | Lean Python 3.12 NVIDIA GPU container installing `actuator-train[cuda,app,documents]` via pinned `uv` |
+| [`deploy/entrypoint.sh`](../deploy/entrypoint.sh) | Starts `actuator serve` on `0.0.0.0:8765` with `--allow-remote` (plus optional `PUBLIC_KEY` `sshd`), or execs custom CLI args |
+| [`deploy/runpod/hub.json`](../deploy/runpod/hub.json) | RunPod Hub pod manifest (`8765/http`, `22/tcp`, persistent `/workspace`, `HF_TOKEN` & `ACTUATOR_SERVER_TOKEN`) |
+| [`deploy/modal_actuator.py`](../deploy/modal_actuator.py) | Standalone Modal GPU app with persistent `actuator-workspace` volume and Verdict output |
+| [`deploy/hf_jobs_train.py`](../deploy/hf_jobs_train.py) | Zero-setup inline-dependency UV script (`# /// script`) for `hf jobs uv run` with optional Hub push |
 
 ## 1. Google Colab (Free 15 GB GPU)
 
@@ -61,12 +69,22 @@ docker run --rm --gpus all \
 
 ## 3. RunPod
 
-Use the RunPod Hub manifest at [deploy/runpod/hub.json](../deploy/runpod/hub.json) (full walkthrough in [deploy/runpod/README.md](../deploy/runpod/README.md)):
+### Deploy a Pod
 
-1. Deploy the container image with HTTP port `8765`, TCP port `22`, and a persistent volume at `/workspace`.
-2. Optionally set `ACTUATOR_SERVER_TOKEN` and `HF_TOKEN` in the pod environment.
-3. Open RunPod's port `8765` link with `/?token=<your-token>` (if unset, copy the generated `token=...` from the Pod Logs).
-4. Click **Download** beside any finished export in Studio's **Export** view without needing SFTP.
+- **RunPod Hub Template:** [deploy/runpod/hub.json](../deploy/runpod/hub.json) follows RunPod Hub's `.runpod/hub.json` manifest format (`type: "pod"`, `category: "training"`, HTTP `8765`, SSH `22`, persistent `/workspace`). To publish on RunPod Hub, place it at `.runpod/hub.json` alongside `deploy/Dockerfile` and `deploy/entrypoint.sh`, link the repo in **RunPod Console → Hub**, and create a GitHub Release.
+- **Custom Pod Template:** Push your built image (`docker build -f deploy/Dockerfile -t <your-registry>/actuator-studio:latest . && docker push <your-registry>/actuator-studio:latest`; default `cu126` runs on CUDA 12 and CUDA 13 drivers; add `--build-arg UV_TORCH_BACKEND=cu130` for Blackwell/R580+), then configure in **RunPod Console → Templates → New Template**:
+  - **Container Disk:** `30 GB` · **Volume Disk:** `50 GB` (or larger for 14B–70B models) · **Volume Mount Path:** `/workspace`
+  - **Ports:** HTTP `8765`, TCP `22`
+  - **Environment:** `HF_HOME=/workspace/.cache/huggingface`, `ACTUATOR_HOME=/workspace/runs`, optional `HF_TOKEN`, optional `ACTUATOR_SERVER_TOKEN` (leave blank to auto-generate).
+
+### Connect, Persist & Download Exports
+
+When the pod boots, `deploy/entrypoint.sh` starts `actuator serve --host 0.0.0.0 --port 8765 --root /workspace/runs --allow-remote` (and `sshd` with `/workspace` env inheritance when RunPod injects `PUBLIC_KEY`):
+
+- **Browser Studio:** Open RunPod's port `8765` HTTP Service URL with `/?token=<your-token>` (or copy the generated `token=...` from **Pod Logs** if unset). Keep the token URL private: anyone with it can submit jobs and download files.
+- **Actuator Desktop over SSH:** Forward port `8765` (`ssh -L 8765:127.0.0.1:8765 root@<pod-ssh-host> -p <ssh-port>`) and connect via **Library › This Computer › Train on Another Computer** using `http://127.0.0.1:8765` and your bearer token.
+- **Persistent `/workspace`:** Model caches, training runs, rolling checkpoints (`actuator resume`), receipts, and exports persist across pod restarts and on RunPod Network Volumes.
+- **Retrieve models without SFTP:** Click **Download** beside any finished export in Studio's **Export** stage (single `.gguf` files download directly; adapters and merged models download as `.zip`), or click **Push to Hugging Face** / run `actuator push /workspace/runs/<run> --repo owner/model` over SSH.
 
 ## 4. Modal (Serverless Per-Second GPUs)
 

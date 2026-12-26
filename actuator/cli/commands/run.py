@@ -1,894 +1,458 @@
-"""``actuator run``, ``actuator resume``, ``actuator stop``, adapter probes, and Ctrl-C/OOM recovery."""
+"""``actuator run``, ``resume`` and ``stop``: execute a recipe, continue one, or stop early."""
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import sys
-from collections.abc import Mapping
+import textwrap
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
 from actuator.cli._render import labelled, render_account
-from actuator.cli.commands._run_recovery import (
-    _CHECKPOINT as _CHECKPOINT,
-    _EXAMPLE_PREFIX as _EXAMPLE_PREFIX,
-    MAC_PROCESSOR_NOTE as MAC_PROCESSOR_NOTE,
-    PROCESSOR_NOTE as PROCESSOR_NOTE,
-    _carries_on as _carries_on,
-    _checkpoints as _checkpoints,
-    _last_checkpoint as _last_checkpoint,
-    _offloaded as _offloaded,
-    _passed_over,
-    _processes_of,
-    _resume_by_recipe as _resume_by_recipe,
-    _resumes_from as _resumes_from,
-    _training_began as _training_began,
-    apply_pipeline_reflection_overrides,
-    claim_out,
-    cuda_levers_unavailable as cuda_levers_unavailable,
-    default_out as default_out,
-    discard_out,
-    end_by_ctrl_c as end_by_ctrl_c,
-    is_pipeline_run_dir,
-    kept_after_out_of_memory as kept_after_out_of_memory,
-    mps_available as mps_available,
-    pipeline_resume_point,
-    plan_lines,
-    processor_note,
-    refuse_unavailable,
-    resume_point,
-    stopped_account as stopped_account,
-    unsloth_unavailable as unsloth_unavailable,
-    vllm_unavailable as vllm_unavailable,
-    written_refusal,
-)
-from actuator.cli.commands.parser import (
+from actuator.cli.commands import (
     EXIT_BLOCKED,
     EXIT_OK,
     EXIT_REFUSED,
-    RECIPE_FILENAME,
-    parse_control_flags,
-    resolve_eval_flags,
-    typed_mode,
+    find_recipe,
+    parser,
+    read_recipe,
+)
+from actuator.cli.commands.doctor import processor_note
+from actuator.cli.commands.options import settings_of
+from actuator.cli.commands.runs import (
+    RECIPE_FILE,
+    claimed,
+    give_up,
+    is_pipeline_run_dir,
+    last_checkpoint,
+    pipeline_resume_point,
+    resume_point,
+    step_of,
+    write_recipe,
 )
 from actuator.cli.commands.validate import is_mergekit, pipeline_mde_line
+from actuator.cli.declare import typed_flags
+from actuator.cli.flags import OVER_ALL_STEPS, PIPELINE_ONLY
+from actuator.data import rows
 from actuator.errors import ActuatorRefusal, relay_refusal
+from actuator.eval.spec import HELDOUT
+from actuator.io.atomic import read_json
+from actuator.io.checkpoints import is_fsdp_checkpoint, random_state_ranks
+from actuator.recipes import hardware, pipeline, stages
+from actuator.recipes.hardware import home
+from actuator.recipes.memory.settings import method_name
+from actuator.recipes.pipeline import run_steps_pipeline
+from actuator.recipes.schema import load_recipe_or_pipeline, put
+from actuator.recipes.schema.places import value_at
+from actuator.recipes.stages import PipelineRecipe
+from actuator.recipes.train import GOAL_WORDS, as_yaml, complete
+from actuator.runtime import launch
+from actuator.runtime._process import stops_on_sigterm
 
-_CONTROL_FLAGS = (
-    "preserve_kl",
-    "replay_mix",
-    "adaptive_kl",
-    "adaptive_kl_ema",
-    "adaptive_kl_factor",
-    "preserve_safety",
-    "safety_data",
-)
+
+def steps_of(recipe: Any) -> str:
+    return " -> ".join(f"{step.id} ({step.kind})" for step in recipe.enabled_steps())
 
 
-def cmd_resume(args: Any) -> int:
-    import yaml
-    from actuator.cli import launch
-    from actuator.recipes import stages
-    from actuator.recipes.pipeline import is_fsdp_checkpoint, run_steps_pipeline
+def print_dry_run(recipe: Any, notes: Sequence[str], warnings: Sequence[str]) -> None:
+    lines = list(notes)
+    steps = isinstance(recipe, PipelineRecipe)
+    if steps:
+        lines += [f"Pipeline steps: {steps_of(recipe)}", *pipeline.coopt_plan_notes(recipe)]
+        warnings = warnings or ["clean (0 incompatible, 0 degraded)"]
+    lines += [f"Compatibility: {w}" for w in warnings]
+    if steps:
+        mde = pipeline_mde_line(recipe)
+        if mde:
+            lines.append(mde)
+    lines.append("Dry run (read-only): nothing was written to disk.")
+    print("\n".join(f"# {line}" for line in lines))
 
-    run = Path(args.run)
-    if is_pipeline_run_dir(run):
-        from actuator.recipes.pipeline.runtime import load_effective_pipeline_options
 
-        bad = [
-            f
-            for f, v in (
-                ("--gpus", getattr(args, "gpus", None) is not None),
-                ("--fsdp-offload", bool(getattr(args, "fsdp_offload", False))),
-            )
-            if v
-        ]
-        if bad:
-            raise ActuatorRefusal(
-                (
-                    f"{', '.join(bad)} {'is' if len(bad) == 1 else 'are'} not accepted when "
-                    f"resuming a multi-stage pipeline run. Remove {', '.join(bad)} and run "
-                    f"`actuator resume {run}` again. Nothing was run."
-                ),
-                code="compat_conflict",
-                facts={"unsupported_flags": bad, "run": str(run)},
-            )
-        pf = pipeline_resume_point(run)
-        saved_opts = load_effective_pipeline_options(run)
-        target = Path(args.out) if getattr(args, "out", None) else run
-        with launch.stops_on_sigterm():
-            res = run_steps_pipeline(
-                stages.load_pipeline_document(pf),
-                out_dir=target,
-                resume=True,
-                resume_from=run,
-                overwrite=bool(getattr(args, "overwrite", False)),
-                strict_gate=bool(
-                    getattr(args, "strict_gate", False) or saved_opts.get("strict_gate", False)
-                ),
-                export_anyway=bool(
-                    getattr(args, "export_anyway", False) or saved_opts.get("export_anyway", False)
-                ),
-                gpus=saved_opts.get("gpus"),
-                export_mode=saved_opts.get("export_mode"),
-                calibration_data=saved_opts.get("calibration_data"),
-                eval_data=saved_opts.get("eval_data"),
-                reflection_model=saved_opts.get("reflection_model"),
-                reflection_api_base=saved_opts.get("reflection_api_base"),
-                allow_hub=True,
-            )
-        print(
-            (
-                f"  resumed pipeline {run.name} in {res.run_dir}\n  final artifact: "
-                f"{res.artifact_path} ({res.verdict})\n  receipt: {res.receipt_path}"
-            )
-        )
-        return res.exit_code
-
-    written = run / RECIPE_FILENAME
-    checkpoint = resume_point(run)
-    fsdp_ckpt = is_fsdp_checkpoint(checkpoint)
-    if fsdp_ckpt and args.gpus == 1:
-        raise ActuatorRefusal(
-            (
-                f"{checkpoint} is an FSDP checkpoint, which can only resume under FSDP on 2 "
-                "or more GPUs (--gpus 2 or more). Remove --gpus 1 or pass --gpus 2 (or "
-                "more). Nothing was run."
-            )
-        )
-    gpus = _processes_of(checkpoint) if args.gpus is None else args.gpus
-    fsdp_offload = bool(getattr(args, "fsdp_offload", False))
-    launch.check_gpus(gpus, fsdp_offload=fsdp_offload)
-    document = yaml.safe_load(written.read_text(encoding="utf-8"))
-    fsdp_note: str | None = None
-    if fsdp_ckpt and not fsdp_offload and gpus >= 2:
-        tr = document.get("training") or {}
-        ta = document.get("trainer_args") or {}
-        tf = document.get("transform") or {}
-        if (
-            tr.get("engine") != "unsloth"
-            and not tr.get("use_liger_kernel")
-            and not (tf.get("kind") == "sft" and ta.get("loss_type") == "chunked_nll")
-        ):
-            fsdp_offload = args.fsdp_offload = True
-            fsdp_note = (
-                f"auto-detected FSDP checkpoint ({checkpoint.name}); enabling --fsdp-offload"
-            )
-        else:
-            fsdp_note = f"auto-detected FSDP checkpoint ({checkpoint.name}); resuming with FSDP2"
-    again = f"{written}" + (
-        ", with its training.resume_from_checkpoint removed"
-        if (document.get("training") or {}).get("resume_from_checkpoint")
-        else ""
+def _planned(recipe: Any, held: Any) -> list[str]:
+    return (
+        pipeline.check_summary(recipe, held)
+        + pipeline.pre_flight_notes(recipe, held)
+        + pipeline.outside_calls(recipe, held)
+        + processor_note(recipe)
     )
-    resumed_tr = {
-        **(document.get("training") or {}),
-        "resume_from_checkpoint": str(checkpoint.resolve()),
+
+
+def _split_notes(recipe: Any) -> list[str]:
+    named = recipe.transform.dataset
+    split = (
+        read_json(Path(named).expanduser().with_name("split.json"))
+        if named and rows.split_parts(named)
+        else None
+    )
+    if not split:
+        return []
+    notes: list[str] = []
+    copies = split.get("copies_set_aside")
+    if copies:
+        notes.append(
+            f"{copies:,} duplicate example{'s' * (copies != 1)} set aside before the split"
+        )
+    unused = ", ".join(split.get("unused_columns") or ())
+    if unused:
+        reads = "a reward may still read them; " if recipe.transform.kind == "grpo" else ""
+        notes.append(
+            f"your data's columns not trained on: {unused} ({reads}--columns names the columns to read)"
+        )
+    if split.get("split_note"):
+        notes.append(split["split_note"])
+    if split.get("revision_verified") is False:
+        notes.append(
+            "the Hub could not be asked (or offline mode is on), so the copy of the data already "
+            "on this computer was read, which may not be the revision you pinned"
+        )
+    return notes
+
+
+def _where(recipe: Any, gpus: int) -> str:
+    s = recipe.trainer_settings
+    if s.engine == "mlx" or s.device == "mps":
+        return "this Mac"
+    if s.device == "cpu" or hardware.detect().kind != "cuda":
+        return "this computer's processor (CPU)"
+    server = ", and another for vLLM's server" if launch.serves(recipe) else ""
+    return ("an NVIDIA GPU" if gpus == 1 else f"{gpus} NVIDIA GPUs") + server
+
+
+def _exported(recipe: Any, gpus: int) -> str:
+    s = recipe.trainer_settings
+    in_4bit = recipe.quantization is not None or s.experts_in_4bit is True
+    apart = launch.needs_processes(recipe, gpus) or s.engine == "mlx"
+    if recipe.saved_as != "merged" or recipe.lora is None or apart or not in_4bit:
+        return recipe.saved_as
+    mode = "fast" if recipe.eval.mode == "fast" else "single-process"
+    return (
+        f"adapter (4-bit {mode} mode writes the adapter; run actuator export --merged or --eval "
+        "strict --export merged for 16-bit merged weights)"
+    )
+
+
+def plan_lines(
+    recipe: Any, folder: Path, data: str | None, gpus: int, notes: Sequence[str], held: Any
+) -> list[str]:
+    transform = recipe.transform
+    doing = GOAL_WORDS.get(transform.kind.replace("_", "-"), "training").partition(" (")[0]
+    length = "auto budget"
+    if recipe.budget is not None:
+        epochs = recipe.budget.epochs
+        length = (
+            f"{epochs} pass{'es' * (epochs != 1)} over the data"
+            if epochs
+            else f"{recipe.budget.steps} steps"
+        )
+    named = recipe.named_recipes
+    which = " then ".join(f"the {n} recipe" for n in named.names) + ": " if named else ""
+    asked = {
+        "mode": recipe.eval.mode,
+        "judge": recipe.eval.judge,
+        "canary": recipe.eval.canary and "on",
+        "strict-gate": recipe.eval.strict_gate and "on",
+        "also": ", ".join(c.probe for c in recipe.eval.checks or () if c.probe != HELDOUT),
+        "export": _exported(recipe, gpus),
     }
-    sar = getattr(args, "stop_after_round", None)
-    if sar is not None:
-        resumed_tr["stop_after_round"] = int(sar)
-    else:
-        resumed_tr.pop("stop_after_round", None)
-    document["training"] = resumed_tr
-    chosen = args.out is None
-    overwrite = bool(getattr(args, "overwrite", False))
-    out = run.with_name(f"{run.name}-resumed") if chosen else Path(args.out)
-    if not chosen and out.exists():
-        if not out.is_dir():
-            raise ActuatorRefusal(
-                f"--out {out} exists and is a file, not a directory. Nothing was written."
-            )
-        if any(out.iterdir()) and not overwrite:
-            raise ActuatorRefusal(
-                (
-                    f"--out {out} already exists and is not an empty directory. Pass "
-                    "--overwrite or a new --out. Nothing was written."
-                )
-            )
-    if overwrite and out.is_dir():
-        discard_out(out, created=False)
-    out, created = claim_out(out, numbered=chosen)
-    args.claimed = out
-    path = out / RECIPE_FILENAME
-    text = (
-        f"# Resumed from {checkpoint.resolve()}: the recipe {written.resolve()} ran, with "
-        f"training.resume_from_checkpoint\n# set to that checkpoint. {run.resolve()} is "
-        "left as it was.\n"
-    ) + yaml.safe_dump(document, sort_keys=False)
-    try:
-        with path.open("x", encoding="utf-8") as stream:
-            stream.write(text)
-    except BaseException:
-        discard_out(out, created=created)
-        args.claimed = None
-        raise
-    step = checkpoint.name.split("-")[-1]
-    passed = [
-        f"{t}, so the step before it is resumed"
-        for t in _passed_over(checkpoint.parent, checkpoint)
-    ]
-    if args.verbose:
-        print(
-            (
-                f"{text}\n  wrote {path}, resuming from step {step} on {gpus} GPU"
-                f"{'s' if gpus > 1 else ''}"
-            )
-        )
-        if fsdp_note:
-            print(f"  {fsdp_note}")
-        for line in passed:
-            print(f"  skipped {line}")
-    else:
-        print(labelled("Resuming", [f"{run} from step {step}; {run} is left as it was"])[0])
-        if fsdp_note:
-            print(labelled("FSDP", [fsdp_note])[0])
-        for line in labelled("Skipped", passed):
-            print(line)
-    return cmd_run(
-        argparse.Namespace(
-            recipe=str(path),
-            out=str(out),
-            new_run_id=None,
-            no_cache=False,
-            dry_run=False,
-            overwrite=overwrite,
-            verbose=args.verbose,
-            gpus=gpus,
-            fsdp_offload=fsdp_offload,
-            owned={"dir": str(out), "created": created, "parent": args},
-            again=again,
-        )
-    )
+    kind = f"{method_name(transform.kind)}{' with LoRA' * (recipe.lora is not None)}"
+    said = {
+        "Folder": folder,
+        "Data": data or transform.environment or transform.dataset,
+        "Model": recipe.model.split("@")[0],
+        "Training": f"{which}{doing} ({kind}), {length}, on {_where(recipe, gpus)}",
+        "Verdict": ", ".join(f"{k}={v}" for k, v in asked.items() if v),
+    }
+    lines = [line for label, text in said.items() if text for line in labelled(label, [str(text)])]
+    return lines + labelled("Note", [*notes, *_split_notes(recipe), *_planned(recipe, held)])
 
 
 def cmd_stop(args: Any) -> int:
-    from actuator.cli import launch
-
     stop = launch.request_stop(args.run)
     print(
-        (
-            f"Asked the run in {args.run} to stop ({stop}): it ends training when the current "
-            "step finishes, saves the model, and computes its Verdict. When it ends: "
-            f"actuator explain {args.run} --plain"
-        )
+        f"Asked the run in {args.run} to stop ({stop}). It ends after the step it is on, keeps "
+        f"the model, and judges it. Then: actuator explain {args.run} --plain"
     )
     return EXIT_OK
 
 
-def _apply_cli_overrides_to_recipe(recipe: Any, opts: Mapping[str, Any]) -> Any:
-    from actuator.eval.spec import normalize_canary_suites
-
-    updates: dict[str, Any] = {}
-    for k in ("eval_mode", "export_mode", "gguf_file", "judge", "control"):
-        if opts.get(k) is not None:
-            updates[k] = opts[k]
-    if opts.get("strict_gate"):
-        updates["strict_gate"] = True
-    suites = normalize_canary_suites(opts.get("canary"))
-    if suites:
-        updates["canary"] = True if suites == ("general",) else ",".join(suites)
-    if opts.get("safety_audit") or "safety" in suites:
-        updates["safety_audit"] = True
-    if opts.get("epistemic"):
-        updates["epistemic"] = True
-    if opts.get("allow_high_lr"):
-        from actuator.recipes.schema import PreFlightSection
-
-        pf = getattr(recipe, "pre_flight", None)
-        updates["pre_flight"] = (
-            pf.model_copy(update={"allow_high_lr": True})
-            if (pf is not None and hasattr(pf, "model_copy"))
-            else PreFlightSection(allow_high_lr=True)
+def _resume_pipeline(args: Any, run: Path) -> int:
+    fixed = typed_flags(args, "gpus", "fsdp_offload", "stop_after_round")
+    if fixed:
+        raise ActuatorRefusal(
+            f"{' and '.join(fixed)} cannot change when a pipeline run resumes: each step keeps "
+            f"what it began with. Run `actuator resume {run}` without. Nothing was run.",
+            code="compat_conflict",
+            facts={"unsupported_flags": fixed, "run": str(run)},
         )
-    sar = opts.get("stop_after_round")
-    if sar is not None:
-        if int(sar) <= 0:
-            raise ActuatorRefusal("--stop-after-round must be a positive integer (>= 1).")
-        from actuator.recipes.schema import is_gguf_source, offload_layers_active
-
-        tr_s = getattr(recipe, "trainer_settings", None)
-        tr_tf = getattr(recipe, "transform", None)
-        is_streamed = bool(
-            getattr(tr_tf, "kind", None) == "grpo"
-            and not getattr(tr_s, "use_vllm", False)
-            and getattr(tr_s, "gguf_packed", None) is not False
-            and is_gguf_source(
-                getattr(recipe, "model", ""),
-                updates.get("gguf_file", getattr(recipe, "gguf_file", None)),
-            )
-            and offload_layers_active(getattr(tr_s, "offload_layers", None))
+    recipe = stages.load_pipeline_document(pipeline_resume_point(run))
+    with stops_on_sigterm():
+        done = run_steps_pipeline(
+            recipe,
+            out_dir=Path(args.out) if args.out else run,
+            resume=True,
+            resume_from=run,
+            allow_hub=True,
+            overwrite=args.overwrite,
+            export_anyway=args.export_anyway,
+            verbose=getattr(args, "verbose", False),
         )
-        if getattr(tr_s, "vllm_mode", None) != "sequential" and not is_streamed:
-            raise ActuatorRefusal(
-                (
-                    "--stop-after-round applies only to recipes with training.vllm_mode: "
-                    "sequential or streamed packed-GGUF GRPO."
-                )
-            )
-        from actuator.recipes.schema import TrainingSettings
+    print(
+        f"  resumed pipeline {run.name} in {done.run_dir}\n"
+        f"  final artifact: {done.artifact_path} ({done.verdict})\n  receipt: {done.receipt_path}"
+    )
+    return done.exit_code
 
-        tr_sec = getattr(recipe, "training", None)
-        updates["training"] = (
-            tr_sec.model_copy(update={"stop_after_round": int(sar)})
-            if (tr_sec is not None and hasattr(tr_sec, "model_copy"))
-            else TrainingSettings(stop_after_round=int(sar))
+
+def cmd_resume(args: Any) -> int:
+    run = Path(args.run)
+    with pipeline.using(run):
+        if is_pipeline_run_dir(run):
+            return _resume_pipeline(args, run)
+        checkpoint = resume_point(run)
+    sharded = is_fsdp_checkpoint(checkpoint)
+    if sharded and args.gpus == 1:
+        raise ActuatorRefusal(
+            f"{checkpoint} is an FSDP checkpoint, which resumes only under FSDP on 2 or more GPUs. "
+            "Leave out --gpus 1, or pass --gpus 2 (or more). Nothing was run."
         )
-    if opts.get("early_stop"):
-        from actuator.recipes.pipeline import early_stopped
+    if args.gpus is None:
+        ranks = random_state_ranks(checkpoint)
+        args.gpus = max(ranks[-1] + 1 if ranks else 1, 2 if ranks or sharded else 1)
+    launch.check_gpus(args.gpus)
+    written = run / RECIPE_FILE
+    document = read_recipe(written)
+    notes: list[str] = []
+    if sharded and not args.fsdp_offload:
+        args.fsdp_offload = launch.takes_offload(load_recipe(written, args), args.gpus)
+        how = "enabling --fsdp-offload" if args.fsdp_offload else "resuming with FSDP2"
+        notes = labelled("FSDP", [f"{checkpoint.name} was saved by FSDP; {how}"])
+    training = dict(document.get("training") or {})
+    again = str(written) + (
+        ", with its training.resume_from_checkpoint removed"
+        if training.pop("resume_from_checkpoint", None)
+        else ""
+    )
+    training["resume_from_checkpoint"] = str(checkpoint.resolve())
+    if args.stop_after_round is None:
+        training.pop("stop_after_round", None)
+    else:
+        training["stop_after_round"] = args.stop_after_round
+    text = (
+        f"# Resumed from {checkpoint.resolve()} (source: {written.resolve()}).\n"
+        + yaml.safe_dump(document | {"training": training}, sort_keys=False)
+    )
+    with claimed(args, run.with_name(f"{run.name}-resumed"), {"RUN": [checkpoint, written]}):
+        path = write_recipe(args, text)
+        _, torn = last_checkpoint(run)
+        notes += labelled("Skipped", [f"{problem}, so it was passed over" for problem in torn])
+        said = f"{run} from step {step_of(checkpoint)}; {run} is left as it is"
+        if args.verbose:
+            print(f"{text}\n  wrote {path}, on {args.gpus} GPU{'s' * (args.gpus > 1)}")
+        print("\n".join([*labelled("Resuming", [said]), *notes]))
+        return start_written(args, path, again=again)
 
-        recipe = early_stopped(recipe)
-    if not updates:
+
+def start_written(args: Any, path: Path, **how: Any) -> int:
+    named = (
+        "overwrite",
+        "verbose",
+        "gpus",
+        "fsdp_offload",
+        "reflection_model",
+        "reflection_api_base",
+        *OVER_ALL_STEPS,
+    )
+    given = parser.options(
+        "run", recipe=str(path), out=str(path.parent), **{n: getattr(args, n, None) for n in named}
+    )
+    given.claimed = args.claimed
+    given.created = args.created
+    try:
+        return start(given, load_recipe(path, given), **how)
+    finally:
+        args.claimed = given.claimed
+        args.created = given.created
+
+
+def load_recipe(path: str | Path, args: Any) -> Any:
+    recipe = load_recipe_or_pipeline(path)
+    if not isinstance(recipe, PipelineRecipe):
         return recipe
-    if hasattr(recipe, "model_copy"):
-        accepted = {
-            k: v for k, v in updates.items() if k in getattr(type(recipe), "model_fields", {})
-        }
-        if accepted:
-            return recipe.model_copy(update=accepted)
-    for k, v in updates.items():
-        if hasattr(recipe, k):
-            with contextlib.suppress(AttributeError, TypeError):
-                setattr(recipe, k, v)
+    return pipeline.with_choices(recipe, vars(args) | {"calibration_data": args.data})
+
+
+def _named_recipe(args: Any) -> Any:
+    named = args.recipe
+    args.recipe = str(find_recipe(named))
+    if is_mergekit(read_recipe(args.recipe, strict=False)):
+        raise ActuatorRefusal(
+            f"{named} is a model-merge configuration, which actuator merge reads, not a training "
+            f"recipe: actuator merge {named} --out <dir>. Nothing was run."
+        )
+    recipe = load_recipe(args.recipe, args)
+    steps = isinstance(recipe, PipelineRecipe)
+    if steps and args.no_cache:
+        raise ActuatorRefusal(
+            f"--no-cache applies to recipes of one training run, and {named} has several steps. To measure "
+            f"their originals again, delete {home() / 'measurements'}. Nothing was run."
+        )
+    useless = [] if steps else typed_flags(args, *PIPELINE_ONLY)
+    if useless:
+        raise ActuatorRefusal(
+            f"{', '.join(useless)} appl{'y' if useless[1:] else 'ies'} to pipeline recipes (steps:), "
+            f"and {named} is a training recipe. Use `actuator train`, or edit the recipe. Nothing was run."
+        )
+    asked = settings_of(args)
+    typed = {p: f for p, f in asked.typed.items() if p not in OVER_ALL_STEPS}
+    if steps and typed:
+        shown = " and ".join(dict.fromkeys(typed.values()))
+        keys = ", ".join(f"{p}: {asked.settings[p]}" for p in typed)
+        raise ActuatorRefusal(
+            f"{shown} set what one training run does, and {named} has several steps. Set {keys} "
+            "under `recipe:` of the step it is for. Nothing was run."
+        )
     return recipe
 
 
-def _recipe_file(spec: str) -> str:
-    if Path(spec).expanduser().is_file():
-        return spec
-    from actuator.recipes.catalog import fetch_catalog
-
-    try:
-        return str(fetch_catalog(spec))
-    except ActuatorRefusal as exc:
-        why = str(exc).split(" Use list_catalog()")[0].strip().rstrip(".")
-        raise ActuatorRefusal(
-            (
-                f"{spec}: no such file, and not a catalog recipe ({why}). Give a path to a "
-                "recipe YAML, or a catalog id from `actuator recipes list`. Nothing was run."
-            )
-        ) from None
-
-
-def _refuse_merge_configuration(spec: str, path: str) -> None:
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return
-    if not is_mergekit(text):
-        return
-    how = (
-        f"actuator merge {spec} --out DIR [--data FILE]"
-        if Path(spec).expanduser().is_file()
-        else (
-            f"actuator recipes fetch {spec} --out {Path(path).name}, then actuator merge "
-            f"{Path(path).name} --out DIR [--data FILE]"
-        )
-    )
-    raise ActuatorRefusal(
-        (
-            f"{spec} is a model-merge configuration, which actuator merge reads, not a "
-            f"training recipe: {how}. Nothing was run."
-        )
-    )
-
-
-def _read_yaml_mapping(path: str) -> dict[str, Any] | None:
-    import yaml
-
-    try:
-        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return None
-    return raw if isinstance(raw, dict) else None
-
-
-def _load_cli_recipe(path: str | Path, *, processes: int | None = None) -> Any:
-    from actuator.recipes import stages
-    from actuator.recipes.schema import load_recipe_or_pipeline
-
-    raw = _read_yaml_mapping(str(path))
-    if raw is not None and stages.is_stages_pipeline_document(raw):
-        return stages.load_pipeline_document(path)
-    return load_recipe_or_pipeline(path, processes=processes)
-
-
-def _refuse_typed_checks(args: Any, opts: Mapping[str, Any]) -> None:
-    from actuator.eval.spec import format_canary_suites, normalize_canary_suites
-    from actuator.recipes import pipeline
-    from actuator.recipes.stages import PipelineRecipe
-
-    eval_mode = opts["eval_mode"] if opts["has_explicit_eval"] else None
-    mode_as = typed_mode(args) if eval_mode is not None else None
-    suites = normalize_canary_suites(opts["canary"])
-    if not suites and not opts["safety_audit"] and not opts["epistemic"] and mode_as is None:
-        return
-    loaded = _load_cli_recipe(args.recipe)
-    if isinstance(loaded, PipelineRecipe):
-        return
-    update: dict[str, Any] = {"eval_mode": eval_mode} if eval_mode is not None else {}
-    if suites:
-        update["canary"] = True if suites == ("general",) else ",".join(suites)
-    if opts["safety_audit"]:
-        update["safety_audit"] = True
-    if opts["epistemic"]:
-        update["epistemic"] = True
-    s_as = (
-        "--safety-canary"
-        if getattr(args, "safety_canary", False)
-        else (
-            "--preserve-safety"
-            if getattr(args, "preserve_safety", False)
-            else ("--eval safety" if opts["safety_audit"] else None)
-        )
-    )
-    refusal = pipeline.unmade_check(
-        loaded.model_copy(update=update),
-        canary_as=format_canary_suites(suites) if suites else None,
-        mode_as=mode_as,
-        safety_as=s_as,
-        epistemic_as="--eval epistemic" if opts["epistemic"] else None,
-    )
-    if (refusal) is not None:
-        raise ActuatorRefusal(f"{refusal} Nothing was run.", code="canary_unscored")
-
-
-def _refuse_typed_on_mac(args: Any, opts: Mapping[str, Any]) -> None:
-    from actuator.adapters.mlx import MLX_CANNOT, mlx_refusal
-    from actuator.eval.spec import format_canary_suites, normalize_canary_suites
-    from actuator.recipes import pipeline
-    from actuator.recipes.stages import PipelineRecipe
-
-    suites = normalize_canary_suites(opts["canary"])
-    flags = [
-        (name, flag)
-        for name, flag, asked in (
-            ("canary", format_canary_suites(suites), bool(suites)),
-            *(
-                (n, f"--{n.replace('_', '-')}", getattr(args, n, None) is not None)
-                for n in ("preserve_kl", "replay_mix", "adaptive_kl")
-            ),
-            ("preserve", "--agem", bool(getattr(args, "agem", False))),
-            ("early_stop", "--early-stop", opts["early_stop"]),
-        )
-        if asked
-    ]
-    extra: list[tuple[str, str, str, str]] = []
-    if getattr(args, "preserve_safety", False):
-        extra.append(
-            (
-                "anchor safety guardrails during training",
-                "--preserve-safety",
-                "leave out",
-                "--preserve-safety",
-            )
-        )
-    elif opts["safety_audit"]:
-        sf = "--safety-canary" if getattr(args, "safety_canary", False) else "--eval safety"
-        extra.append(("run the safety calibration check", sf, "leave out", sf))
-    if opts["epistemic"]:
-        extra.append(
-            (
-                "run the epistemic calibration check",
-                "--eval epistemic",
-                "leave out",
-                "--eval epistemic",
-            )
-        )
-    if not flags and not extra:
-        return
-    recipe = _load_cli_recipe(args.recipe)
-    if isinstance(recipe, PipelineRecipe) or recipe.trainer_settings.engine != "mlx":
-        return
-    mode = opts["eval_mode"] or recipe.eval_mode
-    typed = [
-        (MLX_CANNOT[n], f, "leave out", f) for n, f in flags if n != "canary" or mode == "fast"
-    ]
-    typed += [item for item in extra if mode == "fast" or item[1] == "--preserve-safety"]
-    if typed:
-        own = pipeline.mac_cannot(recipe.model_copy(update={"eval_mode": mode}))
-        raise ActuatorRefusal(
-            mlx_refusal(
-                [*own, *typed],
-                engine="Remove training.engine: mlx from the recipe",
-                ends="Nothing was run.",
-            )
-        )
-
-
-def _copies_line(document: Mapping[str, Any]) -> list[str]:
-    copies = (document.get("data") or {}).get("copies_set_aside")
-    if not copies:
-        return []
-    return labelled(
-        "Copies",
-        [
-            (
-                f"{copies:,} repeated example{'s were' if copies != 1 else ' was'} set aside, "
-                "so each held-back example was judged once and none of them was trained on."
-            )
-        ],
-    )
-
-
-def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> bool:
-    from actuator.recipes.pipeline import RUN_ARTIFACTS
-
-    if (
-        not any((run_dir / n).exists() for n in RUN_ARTIFACTS)
-        and not (run_dir / "checkpoints").exists()
-    ):
-        discard_out(Path(owned["dir"]), created=bool(owned["created"]))
-        return True
-    return False
-
-
-def _cmd_run_dry_run(args: Any, opts: Mapping[str, Any]) -> int:
-    import yaml
-    from actuator.cli import launch
-    from actuator.eval.spec import normalize_canary_suites
-    from actuator.recipes import pipeline
-    from actuator.recipes.hardware import hardware_recipe_refusal
-    from actuator.recipes.schema import load_recipe_or_pipeline, parse_recipe
-    from actuator.recipes.stages import (
-        is_pipeline_document,
-        is_stages_pipeline_document,
-        stages_doc_to_steps,
-    )
-
-    recipe_path = Path(args.recipe)
-    if not recipe_path.is_file():
-        raise ActuatorRefusal(f"{recipe_path}: no such file. Give a path to a recipe YAML.")
-    raw = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ActuatorRefusal(f"{recipe_path}: recipe YAML must be a mapping at the top level.")
-    raw_gpus = getattr(args, "gpus", None)
-    gpus = 1 if raw_gpus is None else raw_gpus
-    offload = bool(getattr(args, "fsdp_offload", False))
-    if gpus < 1:
-        try:
-            launch.check_gpus(raw_gpus)
-        except ActuatorRefusal as exc:
-            raise written_refusal(exc) from None
-
-    if is_pipeline_document(raw) or is_stages_pipeline_document(raw):
-        if is_stages_pipeline_document(raw):
-            raw = stages_doc_to_steps(raw, source=str(recipe_path))
-        raw.update(
-            {
-                k: str(v)
-                for k, v in (
-                    ("report", args.out),
-                    ("model", getattr(args, "model", None)),
-                    ("calibration_data", getattr(args, "data", None)),
-                    ("eval_data", getattr(args, "eval_data", None)),
-                )
-                if v is not None
-            }
-        )
-        refl_m = getattr(args, "reflection_model", None)
-        refl_b = getattr(args, "reflection_api_base", None)
-        pipe_recipe = apply_pipeline_reflection_overrides(
-            load_recipe_or_pipeline(raw, source=str(recipe_path), processes=gpus), refl_m, refl_b
-        )
-        with contextlib.redirect_stdout(sys.stderr):
-            hw_r = hardware_recipe_refusal(pipe_recipe)
-            if hw_r is not None:
-                raise written_refusal(hw_r) from None
-            _, report = pipeline.validate_document(
-                pipe_recipe,
-                processes=gpus,
-                has_reflection_lm=bool(refl_m and str(refl_m).strip()),
-                export_mode=opts["export_mode"],
-            )
-        print(
-            yaml.safe_dump(pipe_recipe.model_dump(mode="json", exclude_none=True), sort_keys=False),
-            end="",
-        )
-        print(
-            (
-                "# Pipeline steps: "
-                f"{' -> '.join(f'{s.id} ({s.kind})' for s in pipe_recipe.enabled_steps())}"
-            )
-        )
-        for note in pipeline.coopt_plan_notes(pipe_recipe):
-            print(f"# {note}")
-        warnings = list(getattr(report, "warnings", ()) or ())
-        print(
-            "\n".join(f"# Compatibility: {w}" for w in warnings)
-            if warnings
-            else "# Compatibility: clean (0 incompatible, 0 degraded)"
-        )
-        mde = pipeline_mde_line(pipe_recipe)
-        if mde:
-            print(f"# {mde}")
-        print("# Dry run (read-only): nothing was written to disk.")
-        return EXIT_OK
-
-    for k in ("eval_mode", "export_mode", "gguf_file", "judge", "control"):
-        if opts.get(k) is not None:
-            raw[k] = opts[k]
-    if opts["strict_gate"]:
-        raw["strict_gate"] = True
-    suites = normalize_canary_suites(opts["canary"])
-    if suites:
-        raw["canary"] = True if suites == ("general",) else ",".join(suites)
-    if opts["safety_audit"] or "safety" in suites:
-        raw["safety_audit"] = True
-    if opts["epistemic"]:
-        raw["epistemic"] = True
-    if opts["allow_high_lr"]:
-        raw["pre_flight"] = {**dict(raw.get("pre_flight") or {}), "allow_high_lr": True}
-    if opts.get("stop_after_round") is not None:
-        raw["training"] = {
-            **dict(raw.get("training") or {}),
-            "stop_after_round": int(opts["stop_after_round"]),
+def _dry_run(args: Any, recipe: Any) -> int:
+    steps = isinstance(recipe, PipelineRecipe)
+    if steps:
+        recipe = recipe.model_copy(update={"report": args.out or recipe.report})
+    asked = (
+        {
+            "export_mode": getattr(args, "export.format", None),
+            "has_reflection_lm": bool(args.reflection_model),
+            "starts": True,
         }
-    if opts["early_stop"]:
-        tr_b = dict(raw.get("training") or {})
-        tr_b.setdefault("select_best", True)
-        tr_b.setdefault("early_stopping_patience", 3)
-        raw["training"] = tr_b
-    if args.out is not None:
-        raw["report"] = str(args.out)
-
-    recipe = parse_recipe(raw, source=str(recipe_path), processes=gpus)
+        if steps
+        else {}
+    )
     with contextlib.redirect_stdout(sys.stderr):
-        compat_report = pipeline.refuse_incompatible(recipe, processes=gpus)
-        hw_r = hardware_recipe_refusal(recipe)
-        if hw_r is not None:
-            raise written_refusal(hw_r) from None
-        try:
-            launch.check(recipe, gpus, fsdp_offload=offload, read_hub=False)
-        except ActuatorRefusal as exc:
-            raise written_refusal(exc) from None
-        _, val_report = pipeline.validate_document(recipe, processes=gpus)
-        refuse_unavailable(recipe, runs=False, read_hub=False)
-    held = pipeline.plan_held_out(recipe, read_hub=False)
-    val_warns = getattr(val_report, "warnings", ()) or ()
-    said = [
-        *compat_report.notes(),
-        *pipeline.check_summary(recipe, held),
-        *pipeline.pre_flight_notes(recipe, held),
-        *pipeline.outside_calls(recipe, held),
-        *(f"warning: {w}" for w in val_warns),
-        *processor_note(recipe),
-        *(f"Compatibility: {w}" for w in val_warns),
-    ]
-    print(yaml.safe_dump(raw, sort_keys=False), end="")
-    for line in said:
-        print(f"# {line}")
-    print("# Dry run (read-only): nothing was written to disk.")
+        report, *_ = launch.preflight(
+            recipe, args.gpus, offload=args.fsdp_offload, runs=False, read_hub=False, **asked
+        )
+    stated = {
+        "exclude_none": True,
+        "exclude_unset": not steps,
+        **({"exclude": {"source"}} if steps else {}),
+    }
+    print(
+        as_yaml(recipe.model_dump(mode="json", **stated), {} if steps else recipe.reasons), end=""
+    )
+    for name, sub in report.recipes.items():
+        held = sub.model_dump(mode="json")
+        lines: dict[str, Any] = {}
+        for path in sub.reasons:
+            put(lines, path, value_at(held, path))
+        print(f"# Step {name}, where its recipe says nothing:")
+        print(textwrap.indent(as_yaml(lines, sub.reasons), "#   "), end="")
+    held = None if steps else pipeline.plan_held_out(recipe, read_hub=False)
+    print_dry_run(
+        recipe, [] if steps else [*recipe.notes, *_planned(recipe, held)], report.warnings
+    )
     return EXIT_OK
 
 
-def _resolve_run_opts(args: Any) -> dict[str, Any]:
-    from actuator.eval.spec import normalize_canary_suites
-
-    has_explicit_eval = (
-        bool(getattr(args, "no_eval", False))
-        or bool(getattr(args, "verify_export", False))
-        or getattr(args, "eval", None) is not None
-    )
-    if has_explicit_eval:
-        eval_mode, judge, _ = resolve_eval_flags(args)
-        args.eval_mode = eval_mode
-        if judge is not None:
-            args.judge = judge
-    else:
-        eval_mode = getattr(args, "eval_mode", None)
-        raw_j = getattr(args, "judge", None)
-        judge = (
-            (str(raw_j).strip().removeprefix("judge:").strip() or None)
-            if raw_j is not None
-            else None
-        )
-        if judge is not None:
-            args.judge = judge
-    canary_suites = normalize_canary_suites(getattr(args, "canary", None))
-    canary: bool | str = (
-        False
-        if not canary_suites
-        else (True if canary_suites == ("general",) else ",".join(canary_suites))
-    )
-    safety_audit = (
-        bool(getattr(args, "safety_audit", False))
-        or bool(getattr(args, "safety_canary", False))
-        or bool(getattr(args, "preserve_safety", False))
-        or ("safety" in canary_suites)
-    )
-    control = getattr(args, "control", None)
-    if control is None and (
-        any(getattr(args, n, None) not in (None, False) for n in _CONTROL_FLAGS)
-        or bool(getattr(args, "agem", False))
-    ):
-        raw_doc = _read_yaml_mapping(args.recipe)
-        base_ctrl = (
-            raw_doc.get("control")
-            if isinstance(raw_doc, dict) and isinstance(raw_doc.get("control"), Mapping)
-            else None
-        )
-        control = parse_control_flags(args, base=base_ctrl)
-    args.control = control
-    return {
-        "has_explicit_eval": has_explicit_eval,
-        "eval_mode": eval_mode,
-        "judge": judge,
-        "strict_gate": bool(getattr(args, "strict_gate", False)),
-        "export_mode": getattr(args, "export_mode", None),
-        "canary": canary,
-        "safety_audit": safety_audit,
-        "epistemic": bool(getattr(args, "epistemic", False)),
-        "early_stop": bool(getattr(args, "early_stop", False)),
-        "allow_high_lr": bool(getattr(args, "allow_high_lr", False)),
-        "control": control,
-        "gguf_file": getattr(args, "gguf_file", None),
-        "stop_after_round": getattr(args, "stop_after_round", None),
-    }
-
-
-def _run_steps_pipeline_live(args: Any, recipe: Any, opts: Mapping[str, Any], gpus: int) -> int:
-    from actuator.cli import launch
-    from actuator.recipes import pipeline
-
-    refl_m = getattr(args, "reflection_model", None)
-    refl_b = getattr(args, "reflection_api_base", None)
-    recipe = apply_pipeline_reflection_overrides(recipe, refl_m, refl_b)
-    if getattr(args, "model", None):
-        recipe = recipe.model_copy(update={"model": args.model})
-    target_root = Path(args.out) if args.out is not None else Path(recipe.report)
-    new_run_id = getattr(args, "new_run_id", None)
-    owned = getattr(args, "owned", None)
-    plain = not (getattr(args, "verbose", False) or launch.inside_launch())
-    by_train = bool(getattr(args, "by_train", False))
-    with launch.stops_on_sigterm():
-        try:
-            res = pipeline.run_steps_pipeline(
-                recipe,
-                out_dir=target_root,
-                overwrite=bool(getattr(args, "overwrite", False)),
-                dry_run=False,
-                verbose=bool(getattr(args, "verbose", False)),
-                new_run_id=new_run_id,
-                calibration_data=getattr(args, "data", None),
-                eval_data=getattr(args, "eval_data", None),
-                export_anyway=bool(getattr(args, "export_anyway", False)),
-                reflection_model=refl_m,
-                reflection_api_base=refl_b,
-                strict_gate=opts["strict_gate"],
-                gpus=gpus,
-                export_mode=opts["export_mode"],
+def print_run_account(run: Path, *, typed_flags: bool, recipe: str | None = None) -> None:
+    if (run / RECEIPT_FILENAME).is_file():
+        print(
+            "\n".join(
+                render_account(read_receipt(run), run, typed_flags=typed_flags, recipe=recipe)
             )
-        except BaseException:
-            if owned is not None:
-                _discard_untrained(
-                    owned, target_root / str(new_run_id) if new_run_id else target_root
-                )
-            raise
-    run_dir = res.run_dir
-    args.claimed = run_dir
-    if plain:
-        from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
-
-        if (run_dir / RECEIPT_FILENAME).is_file():
-            doc = read_receipt(run_dir)
-            for line in [
-                *render_account(
-                    doc, run_dir, typed_flags=by_train, recipe=getattr(args, "again", None)
-                ),
-                *_copies_line(doc),
-            ]:
-                print(line)
-    return EXIT_BLOCKED if getattr(res, "exit_code", 0) != 0 else EXIT_OK
+        )
 
 
 def cmd_run(args: Any) -> int:
-    from actuator.cli import launch
-    from actuator.recipes import stages
-    from actuator.recipes.stages import PipelineRecipe
-
-    if not getattr(args, "by_train", False):
-        spec = str(args.recipe)
-        args.recipe = _recipe_file(spec)
-        _refuse_merge_configuration(spec, args.recipe)
-        parsed_doc = _read_yaml_mapping(args.recipe)
-        pipe_only = [
-            f
-            for f, v in (
-                ("--model", getattr(args, "model", None)),
-                ("--data", getattr(args, "data", None)),
-                ("--eval-data", getattr(args, "eval_data", None)),
-                ("--export-anyway", getattr(args, "export_anyway", False)),
-            )
-            if v
-        ]
-        if pipe_only and not (
-            parsed_doc is not None
-            and (
-                stages.is_pipeline_document(parsed_doc)
-                or stages.is_stages_pipeline_document(parsed_doc)
-            )
-        ):
-            raise ActuatorRefusal(
-                (
-                    f"{', '.join(pipe_only)} apply to multi-stage pipeline recipes, not "
-                    "single-stage training recipes. Use `actuator train` or edit "
-                    f"{args.recipe}. Nothing was run."
-                )
-            )
-
-    opts = _resolve_run_opts(args)
-    if not getattr(args, "by_train", False):
-        _refuse_typed_checks(args, opts)
-        _refuse_typed_on_mac(args, opts)
-    if getattr(args, "dry_run", False):
-        return _cmd_run_dry_run(args, opts)
-
-    raw_gpus = getattr(args, "gpus", None)
-    gpus = 1 if raw_gpus is None else raw_gpus
-    if not launch.inside_launch() and gpus < 1:
-        launch.check_gpus(raw_gpus)
-    recipe = _load_cli_recipe(args.recipe, processes=None if launch.inside_launch() else gpus)
+    if launch.inside_launch():
+        with stops_on_sigterm():
+            return pipeline.run_recipe(args)
+    launch.check_gpus(args.gpus)
+    recipe = _named_recipe(args)
     if isinstance(recipe, PipelineRecipe):
-        return _run_steps_pipeline_live(args, recipe, opts, gpus)
+        carried_steps = getattr(args, "_carried_step_notes", None) or {}
+        for step in recipe.steps:
+            prior = carried_steps.get(step.id)
+            if prior:
+                step._notes = tuple(dict.fromkeys([*prior, *step.notes]))
+    else:
+        prior_notes = getattr(args, "_carried_notes", ()) or ()
+        if prior_notes:
+            recipe._notes = tuple(dict.fromkeys([*prior_notes, *recipe.notes]))
+        typed = settings_of(args, recipe).settings
+        if args.model is not None:
+            typed["model"] = args.model
+        if args.data is not None:
+            typed["transform.dataset"] = args.data
+        if args.dry_run and args.out is not None:
+            typed["report"] = args.out
+        recipe = complete(recipe.having(typed) if typed else recipe, gpus=args.gpus or 1)
+    return _dry_run(args, recipe) if args.dry_run else start(args, recipe)
 
-    recipe = _apply_cli_overrides_to_recipe(recipe, opts)
-    owned = getattr(args, "owned", None)
-    plain = not (getattr(args, "verbose", False) or launch.inside_launch())
-    by_train = bool(getattr(args, "by_train", False))
-    run_dir = launch.report_dir(args, recipe)
-    if by_train:
-        args.claimed = run_dir
-    if not launch.inside_launch():
-        from actuator.recipes import pipeline
 
-        def plan_run() -> None:
-            args.held_out = pipeline.plan_held_out(recipe)
-            if plain and not by_train:
-                for line in plan_lines(recipe, run_dir, None, gpus, held=args.held_out):
-                    print(line, flush=True)
-            elif not by_train:
-                for line in processor_note(recipe):
-                    print(line, flush=True)
+def start(
+    args: Any,
+    recipe: Any,
+    *,
+    trains_on: str | None = None,
+    notes: Sequence[str] = (),
+    again: str | None = None,
+) -> int:
+    run = pipeline.run_folder(args.out or recipe.report, args.new_run_id)
+    by_train = trains_on is not None
+    wrote = labelled("Recipe", [f"{run / RECIPE_FILE} (every setting, with the reason for it)"])
 
-        args.plan_run = plan_run
-    with launch.stops_on_sigterm():
-        try:
-            if not launch.inside_launch():
-                code = launch.relaunch(args, recipe)
-            else:
-                from actuator.recipes.pipeline import run_recipe
+    def plan(held: Any) -> None:
+        lines = (
+            processor_note(recipe)
+            if args.verbose
+            else plan_lines(recipe, run, trains_on, args.gpus, notes or recipe.notes, held)
+            + wrote * by_train
+        )
+        if lines:
+            print("\n".join(lines), flush=True)
 
-                code = run_recipe(args)
-        except BaseException as exc:
-            if (
-                owned is not None
-                and not isinstance(exc, launch.LoggedRefusal)
-                and _discard_untrained(owned, run_dir)
-            ):
-                args.claimed = None
-                if owned.get("parent") is not None:
-                    owned["parent"].claimed = None
-            raise
-    if getattr(args, "claimed", None) is None:
-        args.claimed = run_dir
-    if code == EXIT_REFUSED:
-        relay_refusal()
-        if owned is not None and _discard_untrained(owned, run_dir):
-            args.claimed = None
-            if owned.get("parent") is not None:
-                owned["parent"].claimed = None
-    if plain:
-        from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
-
-        if (run_dir / RECEIPT_FILENAME).is_file():
-            doc = read_receipt(run_dir)
-            for line in [
-                *render_account(
-                    doc, run_dir, typed_flags=by_train, recipe=getattr(args, "again", None)
+    if isinstance(recipe, PipelineRecipe):
+        if by_train and not args.verbose:
+            print(
+                "\n".join(
+                    [
+                        *labelled("Folder", [str(run)]),
+                        *labelled("Pipeline", [steps_of(recipe)]),
+                        *wrote,
+                    ]
                 ),
-                *_copies_line(doc),
-            ]:
-                print(line)
+                flush=True,
+            )
+        with stops_on_sigterm():
+            done = run_steps_pipeline(
+                recipe,
+                out_dir=Path(args.out or recipe.report),
+                overwrite=args.overwrite,
+                verbose=args.verbose,
+                new_run_id=args.new_run_id,
+                calibration_data=args.data,
+                eval_data=args.eval_data,
+                export_anyway=args.export_anyway,
+                reflection_model=args.reflection_model,
+                reflection_api_base=args.reflection_api_base,
+                strict_gate=getattr(args, "eval.strict_gate", False),
+                gpus=args.gpus,
+                export_mode=getattr(args, "export.format", None),
+            )
+        args.claimed = done.run_dir
+        code = EXIT_BLOCKED if done.exit_code else EXIT_OK
+    else:
+        with stops_on_sigterm():
+            code = launch.relaunch(args, recipe, plan=plan)
+        args.claimed = args.claimed or run
+        if code == EXIT_REFUSED:
+            relay_refusal()
+            give_up(args)
+    if not args.verbose and args.claimed is not None:
+        print_run_account(args.claimed, typed_flags=by_train, recipe=again)
     return code

@@ -2,7 +2,7 @@
 # Harvests failed agent sessions captured by `actuator proxy start` (or any supported trace
 # format), strips secrets, paths, hashes, and task identifiers, clusters recurring tool and
 # verification failure signatures, and proposes a bounded markdown skill under `skills/`
-# (300 to 1500 tokens) while scanning for benchmark-hint or tamper leakage.
+# (at most 1500 tokens) while scanning for benchmark-hint or tamper leakage.
 #
 # Runs completely offline on Linux, macOS, or Windows with zero Docker requirement. Ships in
 # `proposal_only: true` mode so offline runs honestly emit `promoted=false` and

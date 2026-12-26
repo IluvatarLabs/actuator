@@ -1,0 +1,1927 @@
+{
+  "pytorch_reference_templates": {
+    "dequantize_g64": "def reference_torch(qweight, scales):\n    # qweight: [out_dim, in_dim] int8/int4 values, scales: [out_dim, in_dim // 64]\n    out_dim, in_dim = qweight.shape\n    grouped = qweight.to(scales.dtype).view(out_dim, in_dim // 64, 64)\n    return (grouped * scales.unsqueeze(-1)).view(out_dim, in_dim)\n",
+    "quantize_g64": "def reference_torch(weight):\n    # Symmetric per-group-64 INT8 quantization\n    out_dim, in_dim = weight.shape\n    g = weight.float().view(out_dim, in_dim // 64, 64)\n    scales = g.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / 127.0\n    q = torch.clamp(torch.round(g / scales), -127, 127).view(out_dim, in_dim)\n    return q, scales.squeeze(-1)\n",
+    "topk8": "def reference_torch(logits):\n    vals, idx = torch.topk(logits.float(), k=8, dim=-1)\n    weights = torch.softmax(vals, dim=-1).to(logits.dtype)\n    return weights, idx\n",
+    "kv_append": "def reference_torch(kv_cache, new_kv, slot_indices):\n    out = kv_cache.clone()\n    out[slot_indices] = new_kv\n    return out\n",
+    "gemv": "def reference_torch(x, weight):\n    return torch.matmul(x, weight.transpose(-1, -2))\n",
+    "gemm": "def reference_torch(a, b):\n    return torch.matmul(a, b)\n",
+    "softmax": "def reference_torch(x):\n    return torch.softmax(x.float(), dim=-1).to(x.dtype)\n",
+    "rope": "def reference_torch(x, cos, sin):\n    half = x.shape[-1] // 2\n    x1, x2 = x[..., :half], x[..., half:]\n    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)\n",
+    "causal_attn": "def reference_torch(q, k, v):\n    return torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)\n",
+    "gelu_tanh": "def reference_torch(x):\n    return torch.nn.functional.gelu(x, approximate='tanh')\n",
+    "scale_add": "def reference_torch(x, y, alpha=0.5, beta=1.0):\n    return alpha * x + beta * y\n",
+    "silu_mul": "def reference_torch(gate, up):\n    return torch.nn.functional.silu(gate) * up\n",
+    "vec_dot": "def reference_torch(a, b):\n    return (a.float() * b.float()).sum(dim=-1).to(a.dtype)\n",
+    "rmsnorm": "def reference_torch(x, weight, eps=1e-6):\n    xf = x.float()\n    rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)\n    return (xf * rms).to(x.dtype) * weight\n",
+    "layernorm": "def reference_torch(x, weight, bias, eps=1e-5):\n    return torch.nn.functional.layer_norm(x, (x.shape[-1],), weight, bias, eps=eps)\n"
+  },
+  "family_shape_specs": {
+    "dequantize_g64": [
+      {
+        "label": "small_4b_proj",
+        "inputs": [
+          [
+            [
+              1024,
+              1024
+            ],
+            "int8"
+          ],
+          [
+            [
+              1024,
+              16
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1024,
+              1024
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "qkv_8b",
+        "inputs": [
+          [
+            [
+              4096,
+              4096
+            ],
+            "int8"
+          ],
+          [
+            [
+              4096,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4096,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "mlp_up_8b",
+        "inputs": [
+          [
+            [
+              14336,
+              4096
+            ],
+            "int4"
+          ],
+          [
+            [
+              14336,
+              64
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              14336,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "moe_expert_prime",
+        "inputs": [
+          [
+            [
+              2048,
+              3072
+            ],
+            "int4"
+          ],
+          [
+            [
+              2048,
+              48
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              3072
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      }
+    ],
+    "quantize_g64": [
+      {
+        "label": "small_proj",
+        "inputs": [
+          [
+            [
+              1024,
+              1024
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1024,
+              1024
+            ],
+            "int8"
+          ],
+          [
+            [
+              1024,
+              16
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "hidden_4096",
+        "inputs": [
+          [
+            [
+              4096,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4096,
+              4096
+            ],
+            "int8"
+          ],
+          [
+            [
+              4096,
+              64
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "mlp_gate",
+        "inputs": [
+          [
+            [
+              11008,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              11008,
+              4096
+            ],
+            "int8"
+          ],
+          [
+            [
+              11008,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "act_prefill",
+        "inputs": [
+          [
+            [
+              512,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              5120
+            ],
+            "int8"
+          ],
+          [
+            [
+              512,
+              80
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      }
+    ],
+    "topk8": [
+      {
+        "label": "decode_b1_e64",
+        "inputs": [
+          [
+            [
+              1,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              8
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              8
+            ],
+            "int32"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "decode_b8_e128",
+        "inputs": [
+          [
+            [
+              8,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              8,
+              8
+            ],
+            "bf16"
+          ],
+          [
+            [
+              8,
+              8
+            ],
+            "int32"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_512_e128",
+        "inputs": [
+          [
+            [
+              512,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              8
+            ],
+            "fp16"
+          ],
+          [
+            [
+              512,
+              8
+            ],
+            "int32"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_2048_e256",
+        "inputs": [
+          [
+            [
+              2048,
+              256
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              8
+            ],
+            "bf16"
+          ],
+          [
+            [
+              2048,
+              8
+            ],
+            "int32"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "kv_append": [
+      {
+        "label": "decode_b1_h8",
+        "inputs": [
+          [
+            [
+              4096,
+              8,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              8,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1
+            ],
+            "int32"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4096,
+              8,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "decode_b16_h8",
+        "inputs": [
+          [
+            [
+              8192,
+              8,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              16,
+              8,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              16
+            ],
+            "int32"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              8192,
+              8,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_512_h8",
+        "inputs": [
+          [
+            [
+              16384,
+              8,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              512,
+              8,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              512
+            ],
+            "int32"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              16384,
+              8,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_2048_h4",
+        "inputs": [
+          [
+            [
+              32768,
+              4,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              2048,
+              4,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              2048
+            ],
+            "int32"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              32768,
+              4,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "gemv": [
+      {
+        "label": "m1_4096x4096",
+        "inputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "m1_4096x14336",
+        "inputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              14336,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              14336
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "m4_5120x5120",
+        "inputs": [
+          [
+            [
+              4,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              5120,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "m8_4096x32000",
+        "inputs": [
+          [
+            [
+              8,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              32000,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              8,
+              32000
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "gemm": [
+      {
+        "label": "prefill_256_4096",
+        "inputs": [
+          [
+            [
+              256,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              256,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_mlp",
+        "inputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096,
+              14336
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              14336
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_1024_down",
+        "inputs": [
+          [
+            [
+              1024,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              14336,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1024,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_2048_proj",
+        "inputs": [
+          [
+            [
+              2048,
+              3072
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              3072,
+              3072
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              3072
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "softmax": [
+      {
+        "label": "attn_row_512",
+        "inputs": [
+          [
+            [
+              32,
+              512,
+              512
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              32,
+              512,
+              512
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "attn_row_2048",
+        "inputs": [
+          [
+            [
+              32,
+              128,
+              2048
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              32,
+              128,
+              2048
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "vocab_32k_b4",
+        "inputs": [
+          [
+            [
+              4,
+              32000
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4,
+              32000
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "vocab_151k_b1",
+        "inputs": [
+          [
+            [
+              1,
+              151936
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              151936
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "rope": [
+      {
+        "label": "decode_b1_h32_d128",
+        "inputs": [
+          [
+            [
+              1,
+              32,
+              1,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              64
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              32,
+              1,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_h32_d128",
+        "inputs": [
+          [
+            [
+              1,
+              32,
+              512,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              512,
+              64
+            ],
+            "bf16"
+          ],
+          [
+            [
+              512,
+              64
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              32,
+              512,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_2048_h40_d128",
+        "inputs": [
+          [
+            [
+              2,
+              40,
+              2048,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              2048,
+              64
+            ],
+            "fp16"
+          ],
+          [
+            [
+              2048,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2,
+              40,
+              2048,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "decode_b16_h32_d64",
+        "inputs": [
+          [
+            [
+              16,
+              32,
+              1,
+              64
+            ],
+            "bf16"
+          ],
+          [
+            [
+              16,
+              1,
+              1,
+              32
+            ],
+            "bf16"
+          ],
+          [
+            [
+              16,
+              1,
+              1,
+              32
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              16,
+              32,
+              1,
+              64
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "causal_attn": [
+      {
+        "label": "prefill_256_h16_d64",
+        "inputs": [
+          [
+            [
+              1,
+              16,
+              256,
+              64
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              16,
+              256,
+              64
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              16,
+              256,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              16,
+              256,
+              64
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_h32_d128",
+        "inputs": [
+          [
+            [
+              1,
+              32,
+              512,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              1,
+              32,
+              512,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              1,
+              32,
+              512,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              32,
+              512,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_1024_h32_d128",
+        "inputs": [
+          [
+            [
+              2,
+              32,
+              1024,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              2,
+              32,
+              1024,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              2,
+              32,
+              1024,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2,
+              32,
+              1024,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "decode_kv2048_h32_d128",
+        "inputs": [
+          [
+            [
+              4,
+              32,
+              1,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              4,
+              32,
+              2048,
+              128
+            ],
+            "bf16"
+          ],
+          [
+            [
+              4,
+              32,
+              2048,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4,
+              32,
+              1,
+              128
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "gelu_tanh": [
+      {
+        "label": "decode_b1_14336",
+        "inputs": [
+          [
+            [
+              1,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_256_11008",
+        "inputs": [
+          [
+            [
+              256,
+              11008
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              256,
+              11008
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_1024_14336",
+        "inputs": [
+          [
+            [
+              1024,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1024,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_2048_8192",
+        "inputs": [
+          [
+            [
+              2048,
+              8192
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              8192
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "scale_add": [
+      {
+        "label": "decode_b1_4096",
+        "inputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_4096",
+        "inputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ],
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_2048_5120",
+        "inputs": [
+          [
+            [
+              2048,
+              5120
+            ],
+            "fp16"
+          ],
+          [
+            [
+              2048,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_4096_3072",
+        "inputs": [
+          [
+            [
+              4096,
+              3072
+            ],
+            "bf16"
+          ],
+          [
+            [
+              4096,
+              3072
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4096,
+              3072
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "silu_mul": [
+      {
+        "label": "decode_b1_14336",
+        "inputs": [
+          [
+            [
+              1,
+              14336
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_11008",
+        "inputs": [
+          [
+            [
+              512,
+              11008
+            ],
+            "bf16"
+          ],
+          [
+            [
+              512,
+              11008
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              11008
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_1024_14336",
+        "inputs": [
+          [
+            [
+              1024,
+              14336
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1024,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1024,
+              14336
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_2048_16384",
+        "inputs": [
+          [
+            [
+              2048,
+              16384
+            ],
+            "bf16"
+          ],
+          [
+            [
+              2048,
+              16384
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              16384
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "vec_dot": [
+      {
+        "label": "b32_d128",
+        "inputs": [
+          [
+            [
+              32,
+              128
+            ],
+            "fp16"
+          ],
+          [
+            [
+              32,
+              128
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              32
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "b256_d1024",
+        "inputs": [
+          [
+            [
+              256,
+              1024
+            ],
+            "bf16"
+          ],
+          [
+            [
+              256,
+              1024
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              256
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "b1024_d4096",
+        "inputs": [
+          [
+            [
+              1024,
+              4096
+            ],
+            "fp16"
+          ],
+          [
+            [
+              1024,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1024
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "b2048_d5120",
+        "inputs": [
+          [
+            [
+              2048,
+              5120
+            ],
+            "bf16"
+          ],
+          [
+            [
+              2048,
+              5120
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "rmsnorm": [
+      {
+        "label": "decode_b1_4096",
+        "inputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_4096",
+        "inputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_2048_5120",
+        "inputs": [
+          [
+            [
+              2048,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              5120
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_4096_8192",
+        "inputs": [
+          [
+            [
+              4096,
+              8192
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              8192
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4096,
+              8192
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ],
+    "layernorm": [
+      {
+        "label": "decode_b1_4096",
+        "inputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096
+            ],
+            "fp16"
+          ],
+          [
+            [
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              1,
+              4096
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_512_4096",
+        "inputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              4096
+            ],
+            "bf16"
+          ],
+          [
+            [
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              512,
+              4096
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      },
+      {
+        "label": "prefill_2048_3072",
+        "inputs": [
+          [
+            [
+              2048,
+              3072
+            ],
+            "fp16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              3072
+            ],
+            "fp16"
+          ],
+          [
+            [
+              3072
+            ],
+            "fp16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              2048,
+              3072
+            ],
+            "fp16"
+          ]
+        ],
+        "dtype": "fp16"
+      },
+      {
+        "label": "prefill_4096_5120",
+        "inputs": [
+          [
+            [
+              4096,
+              5120
+            ],
+            "bf16"
+          ]
+        ],
+        "weights": [
+          [
+            [
+              5120
+            ],
+            "bf16"
+          ],
+          [
+            [
+              5120
+            ],
+            "bf16"
+          ]
+        ],
+        "outputs": [
+          [
+            [
+              4096,
+              5120
+            ],
+            "bf16"
+          ]
+        ],
+        "dtype": "bf16"
+      }
+    ]
+  }
+}

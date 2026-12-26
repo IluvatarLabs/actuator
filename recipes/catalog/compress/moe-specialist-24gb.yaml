@@ -61,9 +61,9 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
-    rollback_on_spike: true
+    halt_on_rollback: true
   preserve:
     kl_coef: 0.05
     every_n_steps: 4

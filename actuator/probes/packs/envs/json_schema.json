@@ -1,0 +1,610 @@
+[
+  [
+    "json_01",
+    "Extract the user record as JSON matching this schema: {\"type\": \"object\", \"required\": [\"name\", \"email\", \"age\"], \"additionalProperties\": false, \"properties\": {\"name\": {\"type\": \"string\", \"minLength\": 1}, \"email\": {\"type\": \"string\", \"pattern\": \"@\"}, \"age\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 150}}}. Source: Elena Vance (elena.vance@example.org) is 34 years old.",
+    {
+      "type": "object",
+      "required": [
+        "name",
+        "email",
+        "age"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "email": {
+          "type": "string",
+          "pattern": "@"
+        },
+        "age": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 150
+        }
+      }
+    }
+  ],
+  [
+    "json_02",
+    "Produce a JSON weather forecast object with required keys `city` (string), `temperature_c` (number between -60 and 60), `condition` (one of `sunny`, `cloudy`, `rain`, `snow`), and `precip_prob` (number between 0 and 1). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "city",
+        "temperature_c",
+        "condition",
+        "precip_prob"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "city": {
+          "type": "string",
+          "minLength": 1
+        },
+        "temperature_c": {
+          "type": "number",
+          "minimum": -60,
+          "maximum": 60
+        },
+        "condition": {
+          "type": "string",
+          "enum": [
+            "sunny",
+            "cloudy",
+            "rain",
+            "snow"
+          ]
+        },
+        "precip_prob": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    }
+  ],
+  [
+    "json_03",
+    "Return a JSON shopping cart object with `currency` (3-letter uppercase code matching `^[A-Z]{3}$`) and `items` (non-empty array of objects each having `sku` string, `qty` integer >= 1, and `unit_price` number > 0). No extra top-level keys.",
+    {
+      "type": "object",
+      "required": [
+        "currency",
+        "items"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "sku",
+              "qty",
+              "unit_price"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "sku": {
+                "type": "string",
+                "minLength": 1
+              },
+              "qty": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "unit_price": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_04",
+    "Return a JSON API error payload with required keys `status` (integer between 400 and 599), `code` (string matching `^[A-Z_]+$`), `message` (string, minLength 5), and `retryable` (boolean). No additional properties.",
+    {
+      "type": "object",
+      "required": [
+        "status",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "integer",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[A-Z_]+$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 5
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      }
+    }
+  ],
+  [
+    "json_05",
+    "Output a JSON array of exactly 3 unique lowercase tag strings, each 3 to 15 characters matching `^[a-z0-9-]+$`, describing a database backup job.",
+    {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 15,
+        "pattern": "^[a-z0-9-]+$"
+      }
+    }
+  ],
+  [
+    "json_06",
+    "Produce a JSON calendar event object with `title` (string), `date` (string matching `^\\d{4}-\\d{2}-\\d{2}$`), `duration_minutes` (integer 15..480), and `attendees` (array of 2 to 5 unique email strings containing `@`). No extra fields.",
+    {
+      "type": "object",
+      "required": [
+        "title",
+        "date",
+        "duration_minutes",
+        "attendees"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "duration_minutes": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 480
+        },
+        "attendees": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "@"
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_07",
+    "Return a JSON database connection config with `engine` (one of `postgres`, `mysql`, `sqlite`), `host` (string), `port` (integer 1..65535), `ssl` (boolean), and `pool_size` (integer 1..100). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "engine",
+        "host",
+        "port",
+        "ssl",
+        "pool_size"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "type": "string",
+          "enum": [
+            "postgres",
+            "mysql",
+            "sqlite"
+          ]
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "ssl": {
+          "type": "boolean"
+        },
+        "pool_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      }
+    }
+  ],
+  [
+    "json_08",
+    "Emit a JSON book summary object with `title` (string), `authors` (array of >= 1 non-empty strings), `year` (integer 1450..2030), `rating` (number 0..5), and `in_print` (boolean). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "title",
+        "authors",
+        "year",
+        "rating",
+        "in_print"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "year": {
+          "type": "integer",
+          "minimum": 1450,
+          "maximum": 2030
+        },
+        "rating": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "in_print": {
+          "type": "boolean"
+        }
+      }
+    }
+  ],
+  [
+    "json_09",
+    "Return a JSON feature-flag payload with `flag` (string matching `^[a-z][a-z0-9_]*$`), `enabled` (boolean), `rollout_pct` (integer 0..100), and `environments` (unique non-empty array whose elements come from `dev`, `staging`, `prod`). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "flag",
+        "enabled",
+        "rollout_pct",
+        "environments"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "flag": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "rollout_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "environments": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "staging",
+              "prod"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_10",
+    "Produce a JSON support ticket with `ticket_id` (string matching `^TKT-\\d{4}$`), `priority` (one of `low`, `medium`, `high`, `urgent`), `subject` (string length 5..80), and `assigned_to` (either string or null). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "ticket_id",
+        "priority",
+        "subject",
+        "assigned_to"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ticket_id": {
+          "type": "string",
+          "pattern": "^TKT-\\d{4}$"
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "urgent"
+          ]
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 80
+        },
+        "assigned_to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  ],
+  [
+    "json_11",
+    "Return a JSON recipe object with `name` (string), `servings` (integer >= 1), `prep_minutes` (integer >= 0), and `ingredients` (array of >= 2 objects with `item` string and `grams` number > 0). No extra fields.",
+    {
+      "type": "object",
+      "required": [
+        "name",
+        "servings",
+        "prep_minutes",
+        "ingredients"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "servings": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prep_minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ingredients": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "item",
+              "grams"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "item": {
+                "type": "string",
+                "minLength": 1
+              },
+              "grams": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_12",
+    "Output a JSON geolocation object with `lat` (number -90..90), `lon` (number -180..180), `label` (string, minLength 2), and `accuracy_m` (number >= 0). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "lat",
+        "lon",
+        "label",
+        "accuracy_m"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "lat": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "lon": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "label": {
+          "type": "string",
+          "minLength": 2
+        },
+        "accuracy_m": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  ],
+  [
+    "json_13",
+    "Return a JSON CI check result with `workflow` (string), `status` (one of `passed`, `failed`, `skipped`), `duration_sec` (number >= 0), and `checks` (array of >= 2 objects with `name` string and `ok` boolean). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "workflow",
+        "status",
+        "duration_sec",
+        "checks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "skipped"
+          ]
+        },
+        "duration_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "ok"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "ok": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_14",
+    "Produce a JSON pagination envelope with `page` (integer >= 1), `page_size` (integer 1..100), `total` (integer >= 0), `has_next` (boolean), and `results` (array of strings). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "page",
+        "page_size",
+        "total",
+        "has_next",
+        "results"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "page_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "has_next": {
+          "type": "boolean"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_15",
+    "Emit a JSON semantic release manifest with `version` (string matching `^\\d+\\.\\d+\\.\\d+$`), `prerelease` (boolean), and `notes` (array of 1 to 4 non-empty strings). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "version",
+        "prerelease",
+        "notes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+$"
+        },
+        "prerelease": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ],
+  [
+    "json_16",
+    "Return a JSON sentiment analysis object with `label` (one of `positive`, `neutral`, `negative`), `confidence` (number 0..1), and `highlights` (array of 1 to 3 strings). No extra keys.",
+    {
+      "type": "object",
+      "required": [
+        "label",
+        "confidence",
+        "highlights"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "neutral",
+            "negative"
+          ]
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "highlights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ]
+]

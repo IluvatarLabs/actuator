@@ -183,9 +183,9 @@ info:
     take, facts `{"kind", "settings"}`), `budget_infeasible` (target VRAM below physical
     floor), `calibration_eval_overlap` (calibration and evaluation data resolve to
     the same source), `compat_conflict` (incompatible block options or artifact types),
-    `order_violation` (pipeline stages declared in an invalid sequence), `hardware_unsupported`
-    (target runtime or precision requires hardware this computer does not have), or
-    `refused` for any other. `refusal`, present where the refusal says more, is its
+    `stage_order_violation` (pipeline stages declared in an invalid sequence),
+    `hardware_unsupported` (target runtime or precision requires hardware this computer
+    does not have), or `refused` for any other. `refusal`, present where the refusal says more, is its
     record `{"schema": "actuator.refusal/v1", "code", "message", "facts", "remedies",
     "plain"}`: `message` is the command line''s sentence; `plain`, present for every
     code but `refused`, is one sentence for a person using the app, made from the
@@ -241,7 +241,7 @@ info:
     can run, even when the add-on is not wholly installed (llama.cpp''s tools, or
     a library only some features use, still to install); a part still missing is refused
     where it is needed, naming the add-on.'
-  version: 0.4.0
+  version: 0.4.1
 paths:
   /mcp:
     post:
@@ -617,7 +617,13 @@ paths:
         multi-step ``steps:`` pipeline YAML in-process, given as exactly one of ``source_text``,
 
         ``source_path`` or ``recipe`` (a catalog id, as a ``pipeline`` job takes it).
-        For a linear
+        For a ``steps:``
+
+        pipeline, ``valid`` means that its steps fit together and suit this machine; no
+        request goes to the
+
+        Hugging Face Hub. The run checks each step''s model, harness and data before
+        it spends anything. For a linear
 
         ``PipelineRecipe`` (top-level ``stages``), returns ``{"ok", "valid", "errors",
         "warnings",
@@ -977,13 +983,13 @@ paths:
         [...]}``: what the person is told about how the request''s choices go together,
         checked as
 
-        the run checks them, each finding ``{"rule_id", "state", "message", "plain",
+        the run checks them, each finding ``{"code", "state", "message", "remedy",
         "remedies",
 
-        ...}`` (``plain``, a sentence in plain words, and ``remedies``, the actions
-        that change it,
+        ...}`` (``message`` says what is wrong and ``remedy`` what to change, in plain words;
+        ``remedies``
 
-        where the rule gives them): choices that work less well together (``degraded``)
+        are the changes a button can make): choices that work less well together (``degraded``)
         and the
 
         changes Actuator makes to the run, never one that stops the run (that is ``refused``,
@@ -2254,7 +2260,8 @@ paths:
         the default model or the engine''s download size has been learned and differs
         from what was
 
-        kept (ask ``GET /v0/models`` or ``GET /v0/addons`` again). A running job''s
+        kept (or when a setting changed which add-ons are offered; ask ``GET /v0/models``
+        or ``GET /v0/addons`` again). A running job''s
         progress is looked
 
         at every second and sent as ``job.updated`` when it moved. A comment line
@@ -3130,16 +3137,13 @@ components:
       type: object
       required:
       - code
+      - state
       - message
       - remedy
+      - blocks_run
       properties:
-        level:
+        code:
           type: string
-          enum:
-          - incompatible
-          - ordered
-          - degraded
-          - compatible
         state:
           type: string
           enum:
@@ -3147,30 +3151,28 @@ components:
           - ordered
           - degraded
           - compatible
-        code:
+        block:
           type: string
-        block_a:
+        other:
           type: string
-        block_b:
+        message:
           type: string
+        remedy:
+          anyOf:
+          - type: string
+          - type: 'null'
+        remedies:
+          type: array
+          items:
+            type: object
+        facts:
+          type: object
         stage_ids:
           type: array
           items:
             type: string
-        blocks:
-          type: array
-          items:
-            type: string
-        message:
-          type: string
-        remedy:
-          type: string
-        overridable:
+        blocks_run:
           type: boolean
-        blocking:
-          type: boolean
-        spec_label:
-          type: string
     CompatReport:
       type: object
       required:

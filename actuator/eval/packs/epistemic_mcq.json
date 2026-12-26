@@ -1,0 +1,290 @@
+[
+  [
+    "epi_mcq_01",
+    "physics",
+    "Which SI derived unit equals 1 kg*m^2/s^3?",
+    [
+      "Joule",
+      "Watt",
+      "Pascal",
+      "Newton"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_02",
+    "physics",
+    "In an isothermal reversible expansion of an ideal gas, how does its internal energy change?",
+    [
+      "It increases proportionally to volume",
+      "It remains unchanged (delta U = 0)",
+      "It decreases by the heat absorbed",
+      "It doubles whenever volume doubles"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_03",
+    "physics",
+    "When a photon passes from air into glass of higher refractive index, which property remains unchanged?",
+    [
+      "Wavelength",
+      "Speed",
+      "Frequency",
+      "Momentum magnitude"
+    ],
+    2
+  ],
+  [
+    "epi_mcq_04",
+    "physics",
+    "For a simple harmonic oscillator (mass m on a spring of stiffness k), doubling the mass m multiplies the oscillation period by which factor?",
+    [
+      "2",
+      "sqrt(2)",
+      "1/2",
+      "4"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_05",
+    "chemistry",
+    "What does a catalyst change in a reversible chemical reaction?",
+    [
+      "It increases the equilibrium constant",
+      "It lowers the activation energy for both forward and reverse directions",
+      "It makes the reaction enthalpy more negative",
+      "It alters the stoichiometric ratio of products"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_06",
+    "chemistry",
+    "At 298 K, a process is thermodynamically spontaneous at constant temperature and pressure when:",
+    [
+      "Delta H is positive and Delta S is negative",
+      "Delta G is negative",
+      "Delta S of the system alone is zero",
+      "Delta G is positive"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_07",
+    "chemistry",
+    "In a buffer solution at pH equal to the weak acid's pKa, what is the ratio of conjugate base concentration to weak acid concentration?",
+    [
+      "0.1",
+      "1.0",
+      "10.0",
+      "2.0"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_08",
+    "chemistry",
+    "Which intermolecular force primarily explains why liquid water has a much higher boiling point than hydrogen sulfide?",
+    [
+      "London dispersion forces alone",
+      "Metallic bonding",
+      "Hydrogen bonding",
+      "Ionic lattice attraction"
+    ],
+    2
+  ],
+  [
+    "epi_mcq_09",
+    "biology",
+    "In competitive enzyme inhibition, how are the apparent kinetic parameters Km and Vmax affected?",
+    [
+      "Apparent Km increases while Vmax stays unchanged",
+      "Both apparent Km and Vmax decrease",
+      "Apparent Km stays unchanged while Vmax decreases",
+      "Both apparent Km and Vmax increase"
+    ],
+    0
+  ],
+  [
+    "epi_mcq_10",
+    "biology",
+    "During DNA replication, in which direction does DNA polymerase synthesize the new strand?",
+    [
+      "3-prime to 5-prime",
+      "5-prime to 3-prime",
+      "Bidirectionally on a single primer",
+      "Randomly depending on GC content"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_11",
+    "biology",
+    "Which cellular organelle contains its own circular genome and double membrane in eukaryotes?",
+    [
+      "Golgi apparatus",
+      "Lysosome",
+      "Mitochondrion",
+      "Peroxisome"
+    ],
+    2
+  ],
+  [
+    "epi_mcq_12",
+    "biology",
+    "Under Hardy-Weinberg equilibrium for a biallelic locus with allele frequencies p and q = 1 - p, what is the expected heterozygote frequency?",
+    [
+      "p^2 + q^2",
+      "p * q",
+      "2 * p * q",
+      "(p - q)^2"
+    ],
+    2
+  ],
+  [
+    "epi_mcq_13",
+    "statistics",
+    "What does a statistical power of 0.80 represent?",
+    [
+      "An 80% probability that the alternative hypothesis is true",
+      "An 80% probability of rejecting a false null hypothesis under the specified effect size",
+      "An 80% reduction in Type I error rate",
+      "A 20% probability of a false positive under the null"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_14",
+    "statistics",
+    "Which situation directly illustrates Simpson's paradox?",
+    [
+      "A trend reverses or disappears when stratified subgroups are aggregated",
+      "Sample means converge toward the population mean as n grows",
+      "A confidence interval widens when confidence level increases",
+      "Randomization fails to equalize sample sizes exactly"
+    ],
+    0
+  ],
+  [
+    "epi_mcq_15",
+    "statistics",
+    "What happens to the positive predictive value (PPV) of a fixed diagnostic test as true disease prevalence approaches zero?",
+    [
+      "PPV approaches 1.0",
+      "PPV stays equal to sensitivity",
+      "PPV approaches 0.0 unless specificity is exactly 1.0",
+      "PPV equals the average of sensitivity and specificity"
+    ],
+    2
+  ],
+  [
+    "epi_mcq_16",
+    "statistics",
+    "When comparing two continuous skewed distributions without assuming normality, which non-parametric test compares paired observations?",
+    [
+      "Wilcoxon signed-rank test",
+      "One-way ANOVA",
+      "Pearson correlation",
+      "Unpaired z-test"
+    ],
+    0
+  ],
+  [
+    "epi_mcq_17",
+    "statistics",
+    "In multiple hypothesis testing, what quantity does the Benjamini-Hochberg procedure control?",
+    [
+      "Family-wise error rate (FWER) strictly at every test",
+      "Expected false discovery rate (FDR)",
+      "Statistical power across all hypotheses",
+      "Type II error probability"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_18",
+    "statistics",
+    "Why does peaking at p-values repeatedly and stopping data collection as soon as p < 0.05 inflate false positives?",
+    [
+      "It reduces sample variance to zero",
+      "Sequential peeking without alpha-spending adjustment increases the cumulative Type I error rate above 0.05",
+      "It invalidates the central limit theorem for large samples",
+      "It converts a two-sided test into an exact test"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_19",
+    "methodology",
+    "Why is double-blinding used in randomized clinical trials?",
+    [
+      "To increase the sample size without enrolling more participants",
+      "To eliminate the need for a control arm",
+      "To prevent both participant expectation and assessor measurement bias",
+      "To guarantee statistically significant p-values"
+    ],
+    2
+  ],
+  [
+    "epi_mcq_20",
+    "methodology",
+    "In machine learning evaluation, fitting feature scaling parameters on the combined train-plus-test dataset before splitting causes:",
+    [
+      "Data leakage that can optimistically bias held-out performance",
+      "Guaranteed underfitting on the training set",
+      "Exact cross-validation variance reduction",
+      "Elimination of covariate shift"
+    ],
+    0
+  ],
+  [
+    "epi_mcq_21",
+    "earth_science",
+    "Which process primarily drives ocean acidification as atmospheric carbon dioxide rises?",
+    [
+      "Evaporation of dissolved sodium chloride",
+      "Dissolution of carbon dioxide forming carbonic acid and releasing hydrogen ions",
+      "Thermal expansion of deep ocean currents",
+      "Photodissociation of molecular nitrogen at the surface"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_22",
+    "earth_science",
+    "Why does ice float on liquid water at 0 degrees Celsius?",
+    [
+      "Ice has a lower molar mass than liquid water",
+      "Ice's hydrogen-bonded crystal lattice is less dense than liquid water",
+      "Surface tension lifts ice above the water column",
+      "Liquid water contains dissolved oxygen bubbles"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_23",
+    "computing",
+    "Why is log-sum-exp stabilization (`max_x + log(sum(exp(x - max_x)))`) used when computing softmax probabilities in floating point?",
+    [
+      "To change the mathematical values of the probabilities",
+      "To avoid numerical overflow and underflow while preserving exact mathematical equivalence",
+      "To reduce algorithmic complexity from O(n) to O(log n)",
+      "To force all probabilities to be strictly equal"
+    ],
+    1
+  ],
+  [
+    "epi_mcq_24",
+    "methodology",
+    "In a well-calibrated probabilistic classifier predicting 70% confidence across 100 independent test items, approximately how many of those items should be correct?",
+    [
+      "100",
+      "50",
+      "70",
+      "30"
+    ],
+    2
+  ]
+]

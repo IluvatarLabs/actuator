@@ -31,13 +31,13 @@ steps:
         artifact: acl_filtered_dataset
     config:
       dataset: "$acl_filter"
-      max_seq_len: 4096
+      max_length: 4096
       read_twice_max_tokens: 3000
       hidden_dim: 256
       dropout: 0.15
       select_fraction: 0.15
       report_fraction: 0.15
-      batch_size: 64
+      per_device_train_batch_size: 64
       lrs:
         - 0.0003
         - 0.001

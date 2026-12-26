@@ -12,6 +12,7 @@ run:
 
 model: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
 gguf_file: AD-IQ1_M/DeepSeek-V4.1-Flash-1214-AD-IQ1_M-00001-of-00007.gguf
+# The file splits text in a way that transformers does not know, so the words come from the original.
 tokenizer: deepseek-ai/DeepSeek-V4.1-Flash-1214
 
 lora:
@@ -54,7 +55,7 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
 
 export:

@@ -5,41 +5,26 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
+from actuator.errors import ActuatorRefusal, install_command
+from actuator.probes.packs._loader import load_env_pack
 from actuator.text.thinking import split_thinking
 
-__all__ = [
-    "REFERENCE_COLUMNS",
-    "ROW_META_JSON_COL",
-    "EnvironmentTask",
-    "RolloutEnvironment",
-    "StepResult",
-    "ToolCall",
-    "ToolResult",
-    "completion_text",
-    "extract_fenced_block",
-    "given_reference",
-    "strip_think_block",
-    "task_row",
-]
-
 ROW_META_JSON_COL = "_actuator_row_json"
-REFERENCE_COLUMNS: tuple[str, ...] = (
-    "oracle",
-    "oracle_solution",
-    "reference_solution",
-    "solution",
-    "reference",
-)
+REFERENCE_COLUMNS = ("oracle", "oracle_solution", "reference_solution", "solution", "reference")
+
+
+def _as_messages(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, str):
+        return [{"role": "user", "content": raw}]
+    return [dict(m) for m in raw]
 
 
 @dataclass(frozen=True)
 class EnvironmentTask:
-    """One task instance served by a :class:`RolloutEnvironment`."""
-
     prompt: str | list[dict[str, Any]]
     answer: Any = None
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -47,28 +32,20 @@ class EnvironmentTask:
     system_prompt: str | None = None
 
     def to_messages(self) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = (
-            [{"role": "system", "content": self.system_prompt}] if self.system_prompt else []
-        )
-        if isinstance(self.prompt, str):
-            messages.append({"role": "user", "content": self.prompt})
-        else:
-            messages.extend(dict(msg) for msg in self.prompt)
-        return messages
+        prefix = [{"role": "system", "content": self.system_prompt}] if self.system_prompt else []
+        return prefix + _as_messages(self.prompt)
 
     def to_row(self) -> dict[str, Any]:
         row: dict[str, Any] = {"prompt": self.to_messages(), "task_id": self.task_id}
         if self.answer is not None:
             row["answer"] = self.answer
-        for key, value in self.metadata.items():
-            row.setdefault(key, value)
+        for k, v in self.metadata.items():
+            row.setdefault(k, v)
         return row
 
 
 @dataclass
 class ToolCall:
-    """One structured tool invocation parsed from an assistant turn."""
-
     name: str
     arguments: dict[str, Any]
     call_id: str = ""
@@ -76,8 +53,6 @@ class ToolCall:
 
 @dataclass
 class ToolResult:
-    """Result returned by executing one :class:`ToolCall`."""
-
     call_id: str
     name: str
     content: str
@@ -86,8 +61,6 @@ class ToolResult:
 
 @dataclass
 class StepResult:
-    """Outcome of advancing an environment by one assistant turn."""
-
     observation: str = ""
     reward: float = 0.0
     done: bool = True
@@ -95,20 +68,28 @@ class StepResult:
     info: dict[str, Any] = field(default_factory=dict)
 
 
+def require_science_addon(env_name: str, package: str, purpose: str) -> ActuatorRefusal:
+    command = install_command("science")
+    return ActuatorRefusal(
+        f"env:{env_name} requires {package} for {purpose}, which is not installed here: "
+        f"install Science Verifiers from the app, or run {command}.",
+        code="addon_missing",
+        facts={"addon": "science", "missing": package},
+        remedies=({"addon": "science"}, {"command": command}),
+    )
+
+
 def completion_text(completion: Any) -> str:
-    """Extract the assistant's text content from a string or TRL message list."""
     if completion is None:
         return ""
     if isinstance(completion, str):
         return completion
     if isinstance(completion, Sequence) and completion:
         for item in reversed(completion):
-            if (
-                isinstance(item, Mapping)
-                and item.get("role") == "assistant"
-                and isinstance(item.get("content"), str)
-            ):
-                return item["content"]
+            if isinstance(item, Mapping) and item.get("role") == "assistant":
+                content = item.get("content")
+                if isinstance(content, str):
+                    return content
         last = completion[-1]
         if isinstance(last, Mapping):
             content = last.get("content", "")
@@ -117,63 +98,107 @@ def completion_text(completion: Any) -> str:
 
 
 def strip_think_block(text: str) -> str | None:
-    """Strip reasoning blocks via :func:`actuator.text.thinking.split_thinking`; ``None`` if unclosed."""
     if not text:
         return ""
     _, answer, unclosed = split_thinking(text)
     return None if unclosed else answer
 
 
+def task_of(state: Any, task: EnvironmentTask | Mapping[str, Any] | None) -> Any:
+    return task if task is not None else (state.get("task") if isinstance(state, Mapping) else None)
+
+
 def task_row(task: EnvironmentTask | Mapping[str, Any]) -> dict[str, Any]:
-    """Return ``task`` normalized as a dataset row dict."""
     return task.to_row() if isinstance(task, EnvironmentTask) else dict(task)
 
 
-def given_reference(row: Mapping[str, Any]) -> str | None:
-    """Return the first non-empty reference string in :data:`REFERENCE_COLUMNS`, or ``None``."""
-    sources: list[Mapping[str, Any]] = [row] + (
-        [row["metadata"]] if isinstance(row.get("metadata"), Mapping) else []
+def decode_json_spec(raw: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def task_fields(target: Any, *, answer_fallback: str | None = None) -> dict[str, Any]:
+    if isinstance(target, EnvironmentTask):
+        out = {**target.metadata, "prompt": target.prompt}
+        if target.task_id:
+            out.setdefault("task_id", target.task_id)
+        if target.answer is not None:
+            out["answer"] = target.answer
+        return out
+    if not isinstance(target, Mapping):
+        return {}
+    nested = target.get("metadata")
+    out = {**(dict(nested) if isinstance(nested, Mapping) else {}), **dict(target)}
+    raw_meta = target.get(ROW_META_JSON_COL)
+    meta = decode_json_spec(raw_meta) if raw_meta else None
+    if isinstance(meta, Mapping):
+        out.update(meta)
+    if answer_fallback and out.get("answer") is None and out.get(answer_fallback) is not None:
+        out["answer"] = out[answer_fallback]
+    return out
+
+
+def extract_row_spec(target: Any, key: str) -> tuple[Any, str | None]:
+    fields = task_fields(target)
+    return next(
+        ((fields[k], k) for k in (key, "answer") if fields.get(k) is not None), (None, None)
     )
-    for source in sources:
-        for key in REFERENCE_COLUMNS:
-            value = source.get(key)
-            if isinstance(value, str) and value.strip():
-                return value
+
+
+def validate_json_spec_rows(
+    env_name: str,
+    rows: Iterable[Any],
+    *,
+    key: str,
+    missing_hint: str,
+    validator: Callable[[Any], str | None],
+    invalid_fmt: str,
+) -> str | None:
+    label = f"env:{env_name}"
+    for number, row in enumerate(rows, start=1):
+        if not isinstance(row, (EnvironmentTask, Mapping)):
+            return f"{label} row {number} must be a mapping, got {type(row).__name__}"
+        spec, field_name = extract_row_spec(row, key)
+        if spec is None:
+            return f"{label} scores each row against {missing_hint}, and row {number} has none"
+        if isinstance(spec, str):
+            try:
+                spec = json.loads(spec)
+            except (ValueError, RecursionError) as exc:
+                return f"{label} row {number} has invalid JSON in {field_name!r}: {exc}"
+        problem = validator(spec)
+        if problem is not None:
+            return invalid_fmt.format(label=label, number=number, problem=problem)
     return None
 
 
-def _system_text(row: Mapping[str, Any]) -> str:
-    raw = row.get("system_prompt")
-    if isinstance(raw, str) and raw.strip():
-        return raw
-    turns = row.get("prompt") if "prompt" in row else row.get("messages")
-    if not isinstance(turns, list):
-        return ""
-    return "\n".join(
-        str(t.get("content"))
-        for t in turns
-        if isinstance(t, Mapping)
-        and t.get("role") == "system"
-        and isinstance(t.get("content"), str)
-    )
+def given_reference(row: Mapping[str, Any]) -> str | None:
+    nested = row.get("metadata")
+    for src in (row, nested) if isinstance(nested, Mapping) else (row,):
+        for key in REFERENCE_COLUMNS:
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return None
 
 
 def extract_fenced_block(text: str, languages: Sequence[str] = ()) -> str | None:
-    """Return the content of the last fenced code block matching ``languages`` (or any)."""
     matches = list(re.finditer(r"```([a-zA-Z0-9_+-]*)\s*\n(.*?)```", text, re.DOTALL))
     if not matches:
         return None
     wanted = {lang.lower() for lang in languages}
     if wanted:
-        for match in reversed(matches):
-            if match.group(1).strip().lower() in wanted:
-                return match.group(2).strip()
+        for m in reversed(matches):
+            if m.group(1).strip().lower() in wanted:
+                return m.group(2).strip()
     return matches[-1].group(2).strip()
 
 
 class RolloutEnvironment(ABC):
-    """Unified interface for single-turn and multi-turn RL environments."""
-
     name: str = ""
     title: str = ""
     description: str = ""
@@ -181,12 +206,18 @@ class RolloutEnvironment(ABC):
     max_turns: int = 1
     tools_schema: ClassVar[list[dict[str, Any]]] = []
 
+    def _system_prompt(self) -> Any:
+        return load_env_pack("system_prompts").get(self.name)
+
+    def _task(self, prompt: Any, answer: Any, task_id: Any, **metadata: Any) -> EnvironmentTask:
+        return EnvironmentTask(prompt, answer, metadata, str(task_id), self._system_prompt())
+
     @abstractmethod
     def tasks(self) -> list[EnvironmentTask]:
-        """Return the environment's starter/loaded tasks."""
+        pass
 
     def dataset_rows(self) -> list[dict[str, Any]]:
-        return [task.to_row() for task in self.tasks()]
+        return [t.to_row() for t in self.tasks()]
 
     def reset(self, task: EnvironmentTask | Mapping[str, Any]) -> Any:
         return {"task": task, "turns": 0, "history": []}
@@ -195,72 +226,70 @@ class RolloutEnvironment(ABC):
         self, state: Any, response: str, tool_calls: Sequence[ToolCall] | None = None
     ) -> StepResult:
         task = state["task"] if isinstance(state, Mapping) else state
-        return StepResult(observation="", reward=self.score(state, response, task), done=True)
+        return StepResult(reward=self.score(state, response, task), done=True)
 
-    @abstractmethod
     def score(
         self, state: Any, completion: Any, task: EnvironmentTask | Mapping[str, Any] | None = None
     ) -> float:
-        """Return a scalar reward in ``[0.0, 1.0]`` (or ``math.nan`` if unscorable)."""
+        return self.grade_answer(completion_text(completion), task_of(state, task))
+
+    def grade_answer(self, text: str, target: Any) -> float:
+        raise NotImplementedError
 
     def close_episode(self, state: Any) -> None:
-        """Optional cleanup hook invoked when an episode ends or is cancelled."""
+        pass
 
     def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | list[str] | None:
-        """Return a correct reference answer for ``task`` in this environment's format, or ``None``."""
         row = task_row(task)
         given = given_reference(row)
         if given is not None:
             return given
-        answer = row.get("answer")
-        if "tests" in row or not isinstance(answer, str) or not answer.strip():
+        ans = row.get("answer")
+        if "tests" in row or not isinstance(ans, str) or not ans.strip():
             return None
-        return (
-            f"\\boxed{{{answer}}}"
-            if ("\\boxed{" in _system_text(row) and "\\boxed{" not in answer)
-            else answer
-        )
+        sys_txt = row.get("system_prompt")
+        if not isinstance(sys_txt, str) or not sys_txt.strip():
+            turns = row.get("prompt") if "prompt" in row else row.get("messages")
+            sys_txt = "\n".join(
+                str(t["content"])
+                for t in (turns if isinstance(turns, list) else ())
+                if isinstance(t, Mapping)
+                and t.get("role") == "system"
+                and isinstance(t.get("content"), str)
+            )
+        return f"\\boxed{{{ans}}}" if "\\boxed{" in sys_txt and "\\boxed{" not in ans else ans
 
     def reward_func(self) -> Callable[..., list[float]]:
-        """Return a TRL-compatible reward callable scoring a batch of completions."""
-        env = self
-
         def reward(
             completions: list[Any], prompts: list[Any] | None = None, **columns: Any
         ) -> list[float]:
             meta_col = columns.get(ROW_META_JSON_COL)
+            has_meta = isinstance(meta_col, Sequence) and not isinstance(meta_col, (str, bytes))
+            seq_cols = {
+                k: v
+                for k, v in columns.items()
+                if k != ROW_META_JSON_COL
+                and isinstance(v, Sequence)
+                and not isinstance(v, (str, bytes))
+            }
             scores: list[float] = []
-            for idx in range(len(completions)):
-                row: dict[str, Any] = {}
-                if (
-                    isinstance(meta_col, Sequence)
-                    and not isinstance(meta_col, (str, bytes))
-                    and idx < len(meta_col)
-                    and isinstance(meta_col[idx], str)
-                    and meta_col[idx]
-                ):
-                    try:
-                        parsed = json.loads(meta_col[idx])
-                        if isinstance(parsed, Mapping):
-                            row.update(parsed)
-                    except (TypeError, ValueError):
-                        pass
+            for idx, completion in enumerate(completions):
+                parsed = (
+                    decode_json_spec(meta_col[idx])
+                    if has_meta and idx < len(meta_col) and meta_col[idx]
+                    else None
+                )
+                row: dict[str, Any] = dict(parsed) if isinstance(parsed, Mapping) else {}
                 if prompts is not None and idx < len(prompts) and prompts[idx] is not None:
                     row["prompt"] = prompts[idx]
-                for key, values in columns.items():
-                    if (
-                        key != ROW_META_JSON_COL
-                        and isinstance(values, Sequence)
-                        and not isinstance(values, (str, bytes))
-                        and idx < len(values)
-                        and values[idx] is not None
-                    ):
-                        row.setdefault(key, values[idx])
-                state = env.reset(row)
+                for key, vals in seq_cols.items():
+                    if idx < len(vals) and vals[idx] is not None:
+                        row.setdefault(key, vals[idx])
+                state = self.reset(row)
                 try:
-                    scores.append(float(env.score(state, completions[idx], row)))
+                    scores.append(float(self.score(state, completion, row)))
                 finally:
-                    env.close_episode(state)
+                    self.close_episode(state)
             return scores
 
         reward.__name__ = f"env_{self.name.replace('-', '_')}"
@@ -268,3 +297,35 @@ class RolloutEnvironment(ABC):
 
     def trl_environment_factory(self) -> Callable[[], Any] | None:
         return None
+
+
+def play_task(
+    env: RolloutEnvironment,
+    task: EnvironmentTask,
+    reply: Callable[[list[dict[str, Any]]], str | None],
+) -> tuple[float, int]:
+    state = env.reset(task)
+    results = 0
+    text = ""
+    try:
+        opening = state.get("initial_messages") if isinstance(state, Mapping) else None
+        messages = _as_messages(opening or task.to_messages())
+        for _ in range(max(1, env.max_turns) if env.multi_turn else 1):
+            said = reply(messages)
+            if said is None:
+                break
+            text = said
+            step = env.step(state, text)
+            results += len(step.tool_results)
+            if step.done:
+                return float(step.reward), results
+            messages.append({"role": "assistant", "content": text})
+            info = step.info or {}
+            if info.get("context_reset"):
+                messages = _as_messages(info["context_reset"])
+            elif step.observation:
+                role = str(info.get("observation_role") or "user")
+                messages.append({"role": role, "content": step.observation})
+        return float(env.score(state, text, task)), results
+    finally:
+        env.close_episode(state)

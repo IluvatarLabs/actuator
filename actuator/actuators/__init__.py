@@ -1,6 +1,3 @@
-"""Exporting and publishing trained models: :mod:`~actuator.actuators.export`,
-:mod:`~actuator.actuators.quantize`, and :mod:`~actuator.actuators.hub`.
+"""Model export, quantization, and Hub publication actuators."""
 
-This package carries no eager imports of its own so reading recipes or receipts
-never pulls PyTorch or Transformers into a lightweight process.
-"""
+from __future__ import annotations

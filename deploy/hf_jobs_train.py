@@ -19,20 +19,12 @@
 # ///
 """Run ``actuator train`` on Hugging Face Jobs via ``hf jobs uv run``.
 
-Examples:
+Example:
     hf jobs uv run --flavor a10g-small --secrets HF_TOKEN -- \\
-        deploy/hf_jobs_train.py \\
+        deploy/hf_jobs_train.py [--push-repo owner/model] [--push-public] \\
         example:tiny-sft --model Qwen/Qwen3-4B --fast
 
-    hf jobs uv run --flavor a10g-small --secrets HF_TOKEN -- \\
-        deploy/hf_jobs_train.py \\
-        --push-repo your-user/qwen3-4b-tuned \\
-        example:tiny-sft --model Qwen/Qwen3-4B
-
-All arguments except ``--push-repo`` and ``--push-public`` are forwarded
-verbatim to ``actuator train``. If ``--out`` is not supplied, the run writes to
-``./actuator-run`` so the script can print the Verdict with ``actuator explain``
-and optionally upload the finished model with ``actuator push``.
+All other flags forward verbatim to ``actuator train`` (default ``--out ./actuator-run``).
 """
 
 from __future__ import annotations
@@ -61,6 +53,12 @@ def _parse_wrapper_args(argv: list[str]) -> tuple[list[str], str, str, bool]:
     return train_args, out_dir, known.push_repo, bool(known.push_public)
 
 
+def _run(cmd: list[str], *, lead_newline: bool = False) -> int:
+    prefix = "\n$" if lead_newline else "$"
+    print(prefix, shlex.join(cmd), flush=True)
+    return subprocess.run(cmd, check=False).returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw or raw in (["-h"], ["--help"]):
@@ -70,33 +68,20 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(["actuator", "train", "--help"], check=False).returncode
 
     train_args, out_dir, push_repo, push_public = _parse_wrapper_args(raw)
-    is_dry_run = "--dry-run" in train_args or "--plan" in train_args
-
-    train_cmd = ["actuator", "train", *train_args]
-    print("$", shlex.join(train_cmd), flush=True)
-    train_res = subprocess.run(train_cmd, check=False)
-
-    if is_dry_run:
-        return train_res.returncode
+    rc = _run(["actuator", "train", *train_args])
+    if "--dry-run" in train_args or "--plan" in train_args:
+        return rc
 
     run_path = Path(out_dir)
     if run_path.exists():
-        explain_cmd = ["actuator", "explain", str(run_path), "--plain"]
-        print("\n$", shlex.join(explain_cmd), flush=True)
-        subprocess.run(explain_cmd, check=False)
+        _run(["actuator", "explain", str(run_path), "--plain"], lead_newline=True)
+    if rc != 0 or not push_repo:
+        return rc
 
-    if train_res.returncode != 0:
-        return train_res.returncode
-
-    if push_repo:
-        push_cmd = ["actuator", "push", str(run_path), "--repo", push_repo]
-        if push_public:
-            push_cmd.append("--public")
-        print("\n$", shlex.join(push_cmd), flush=True)
-        push_res = subprocess.run(push_cmd, check=False)
-        return push_res.returncode
-
-    return 0
+    push_cmd = ["actuator", "push", str(run_path), "--repo", push_repo]
+    if push_public:
+        push_cmd.append("--public")
+    return _run(push_cmd, lead_newline=True)
 
 
 if __name__ == "__main__":

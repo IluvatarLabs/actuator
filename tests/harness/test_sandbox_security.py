@@ -2,30 +2,53 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
+import functools
+import http.client
 import json
 import stat
+import tempfile
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from actuator.adapters.trl.harbor_openenv import (
-    ALLOWED_UPSTREAM_PATHS,
     TASK_CAP_DROP,
+    RolloutProxy,
     SandboxSecurityError,
-    TrajectoryAuthManager,
     assert_task_sandbox_safe,
     build_container_env,
-    build_guarded_capture_asgi,
     build_hardened_compose_overlay,
-    is_allowed_upstream_path,
     sanitize_compose_and_task,
     sanitize_headers_and_secrets,
     stage_isolated_task,
     write_sanitized_trace,
 )
-from actuator.harness.contracts import HarnessTarget, MDEEstimate, QualifiedTaskSplit
+from actuator.adapters.trl.tito_proxy import AgentProxy
+from actuator.errors import ActuatorRefusal
+from actuator.harness._task_synth_parse import (
+    _collect_safe_trace_files,
+    _normalize_workspace_path,
+    _render_solution_script,
+    _validate_base_image,
+)
+from actuator.harness._task_synth_verify import (
+    _extract_solved_files_pure_python,
+    _parse_solution_payload,
+    verify_synthesized_task,
+)
+from actuator.harness.contracts import (
+    HarnessSurface,
+    HarnessTarget,
+    HygieneTaskStatus,
+    MDEEstimate,
+    QualifiedTaskSplit,
+)
 from actuator.harness.grader_guards import (
     CompleteTaskTokenAccount,
     GraderLeakError,
@@ -36,14 +59,19 @@ from actuator.harness.grader_guards import (
     redact_grader_verdict_tokens,
 )
 from actuator.harness.hygiene import run_verifier_hygiene
+from actuator.harness.semantic_floor import (
+    SemanticFloorGuard,
+    SemanticFloorViolation,
+    assert_surface_disjoint,
+    diff_allowlisted_surface,
+    scan_benchmark_hint_leakage,
+)
+from actuator.proxy.policy import CHAT_PATH, EXACT_ALLOWED_PROXY_PATHS, ProxyAuthManager
+from actuator.proxy.relay import is_safe_canonical_path
 
 
 def _make_task(
-    root: Path,
-    name: str,
-    *,
-    compose_body: str | None = None,
-    task_toml_extra: str = "",
+    root: Path, name: str, *, compose_body: str | None = None, task_toml_extra: str = ""
 ) -> Path:
     task_dir = root / name
     (task_dir / "tests").mkdir(parents=True, exist_ok=True)
@@ -65,19 +93,80 @@ def _make_task(
     return task_dir
 
 
-# ---------------------------------------------------------------------------
-# 1. Upstream Route Allowlist, HMAC Trajectory Auth & Guarded Capture ASGI
-# ---------------------------------------------------------------------------
+_MODEL_REPLY = (
+    b'{"id":"c","object":"chat.completion","created":1,"model":"m",'
+    b'"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop",'
+    b'"token_ids":[7],"logprobs":{"content":[{"token":"ok","logprob":-0.1}]}}],'
+    b'"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4},"prompt_token_ids":[1,2,3]}'
+)
 
 
-@pytest.mark.parametrize("path", sorted(ALLOWED_UPSTREAM_PATHS))
+class _Model(BaseHTTPRequestHandler):
+    def _answer(self) -> None:
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        self.server.asked.append((self.path, self.headers.get("authorization")))
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(_MODEL_REPLY)))
+        self.end_headers()
+        self.wfile.write(_MODEL_REPLY)
+
+    do_GET = do_POST = _answer
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def _model_server() -> Iterator[ThreadingHTTPServer]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Model)
+    server.asked = []
+    server.url = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _ask(proxy: AgentProxy, path: str = CHAT_PATH, key: str | None = None) -> int:
+    call = http.client.HTTPConnection("127.0.0.1", urlsplit(proxy.url).port, timeout=30)
+    body = b'{"model":"m","messages":[{"role":"user","content":"hi"}]}'
+    headers = {"content-type": "application/json", "content-length": str(len(body))}
+    if key is not None:
+        headers["authorization"] = f"Bearer {key}"
+    call.putrequest("POST", path, skip_accept_encoding=True)
+    for name, value in headers.items():
+        call.putheader(name, value)
+    call.endheaders(body)
+    with contextlib.closing(call):
+        return call.getresponse().status
+
+
+@contextlib.contextmanager
+def _proxy(url: str, where: str) -> Iterator[Any]:
+    run = {"model": "m", "max_completion_tokens": 64, "run_id": "run-sec01"}
+    with contextlib.ExitStack() as stack:
+        if where == "container":
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="sec-", dir="/tmp"))
+            proxy = RolloutProxy(
+                url, socket=Path(folder) / "s.sock", level="text", context=None, **run
+            )
+        else:
+            proxy = AgentProxy(url, sampling={}, policy_version=lambda: 0, timeout=30.0, **run)
+        proxy.start()
+        stack.callback(proxy.stop)
+        yield proxy
+
+
+@pytest.mark.parametrize("path", sorted(EXACT_ALLOWED_PROXY_PATHS))
 def test_allowed_upstream_paths_pass(path: str) -> None:
-    assert is_allowed_upstream_path(path) is True
+    assert is_safe_canonical_path(path, exact_paths=RolloutProxy.policy.routes) is True
 
 
-@pytest.mark.parametrize(
-    "bad_path",
-    [
+def test_vllm_control_and_traversal_paths_denied() -> None:
+    bad_paths = (
         "/v1/load_lora_adapter",
         "/v1/unload_lora_adapter",
         "/sleep",
@@ -87,6 +176,7 @@ def test_allowed_upstream_paths_pass(path: str) -> None:
         "/collective_rpc",
         "/init_communicator",
         "/sessions",
+        "/health",
         "/v1/chat/completions?redirect=/sleep",
         "/v1/chat/completions#/sleep",
         "/v1/chat/completions;/../sleep",
@@ -97,88 +187,46 @@ def test_allowed_upstream_paths_pass(path: str) -> None:
         "/v1/chat/completions\\..\\sleep",
         "http://127.0.0.1:8000/v1/chat/completions",
         "",
-    ],
-)
-def test_vllm_control_and_traversal_paths_denied(bad_path: str) -> None:
-    assert is_allowed_upstream_path(bad_path) is False
-
-
-def test_trajectory_auth_manager_hmac_verification() -> None:
-    mgr = TrajectoryAuthManager(run_id="run-sec01")
-    other = TrajectoryAuthManager(run_id="run-sec01")
-    assert len(mgr.run_secret) >= 32
-    assert mgr.run_secret not in repr(mgr)
-
-    tok = mgr.issue_token("grp-a", "task-1-a0")
-    assert tok.startswith("run-sec01.grp-a.task-1-a0.")
-    assert mgr.verify_token(tok) is True
-    assert mgr.verify_token(tok, expected_group_id="grp-a", expected_traj_id="task-1-a0") is True
-
-    tampered_sig = tok[:-1] + ("0" if tok[-1] != "0" else "1")
-    assert mgr.verify_token(tampered_sig) is False
-    assert mgr.verify_token(tok.replace("grp-a", "grp-b")) is False
-    assert mgr.verify_token(tok, expected_group_id="grp-b") is False
-    assert mgr.verify_token(None) is False
-    assert mgr.verify_token("") is False
-    assert other.verify_token(tok) is False
-
-
-def test_guarded_capture_asgi_blocks_control_routes_and_unauthenticated_calls() -> None:
-    mgr = TrajectoryAuthManager(run_id="run-asgi")
-    valid_tok = mgr.issue_token("grp-0", "task-a0")
-    health_tok = "internal-health-secret-token"
-    reached: list[tuple[str, str]] = []
-
-    async def inner_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
-        hdrs = {k.decode().lower(): v.decode() for k, v in scope.get("headers") or []}
-        reached.append((scope["path"], hdrs.get("authorization", "")))
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b'{"ok":true}', "more_body": False})
-
-    app = build_guarded_capture_asgi(
-        inner_app,
-        auth_manager=mgr,
-        internal_health_token=health_tok,
-        session_token_map={valid_tok: "s_mapped_123"},
     )
-
-    async def _call(path: str, headers: list[tuple[bytes, bytes]], qs: bytes = b"") -> int:
-        status_holder: list[int] = []
-
-        async def _recv() -> dict[str, Any]:
-            return {"type": "http.request", "body": b"", "more_body": False}
-
-        async def _send(msg: dict[str, Any]) -> None:
-            if msg["type"] == "http.response.start":
-                status_holder.append(int(msg["status"]))
-
-        await app(
-            {"type": "http", "path": path, "query_string": qs, "headers": headers},
-            _recv,
-            _send,
-        )
-        return status_holder[0]
-
-    async def _run() -> None:
-        auth_hdr = [(b"authorization", f"Bearer {valid_tok}".encode())]
-        assert await _call("/v1/load_lora_adapter", auth_hdr) == 403
-        assert await _call("/sleep", auth_hdr) == 403
-        assert await _call("/sessions", auth_hdr) == 403
-        assert await _call("/health", auth_hdr) == 403
-        assert await _call("/v1/chat/completions", auth_hdr, qs=b"x=1") == 403
-        assert await _call("/v1/chat/completions", []) == 401
-        assert await _call("/v1/chat/completions", [(b"authorization", b"Bearer invalid")]) == 401
-        assert await _call("/v1/chat/completions", auth_hdr) == 200
-        assert await _call("/health", [(b"x-actuator-internal-health", health_tok.encode())]) == 200
-
-    asyncio.run(_run())
-    assert ("/v1/chat/completions", "Bearer s_mapped_123") in reached
-    assert not any(p in ("/v1/load_lora_adapter", "/sleep", "/sessions") for p, _ in reached)
+    for bad_path in bad_paths:
+        assert is_safe_canonical_path(bad_path, exact_paths=RolloutProxy.policy.routes) is False
 
 
-# ---------------------------------------------------------------------------
-# 2. Header Stripping, Trace Permissions, Hardened Overlay & Minimal Env
-# ---------------------------------------------------------------------------
+def test_a_container_reaches_no_control_route_and_nothing_without_its_own_key() -> None:
+    with _model_server() as model, _proxy(model.url, "container") as proxy:
+        key = proxy.auth.issue_session_token("task-1-a0")
+        for forbidden in ("/v1/load_lora_adapter", "/sleep", "/sessions", "/health"):
+            assert _ask(proxy, forbidden, key) == 403
+        assert _ask(proxy, f"{CHAT_PATH}?x=1", key) == 403
+        tampered = key[:-1] + ("0" if key[-1] != "0" else "1")
+        another_runs = ProxyAuthManager().issue_session_token("task-1-a0")
+        for bad in (None, "", "invalid", tampered, key.replace("a0", "a1"), another_runs):
+            assert _ask(proxy, key=bad) == 401
+        assert proxy.auth.bearer_token not in key
+        assert model.asked == []
+
+
+@pytest.mark.parametrize("where", ["agent", "container"])
+def test_a_rollouts_key_reaches_the_model_until_the_rollout_ends(where: str) -> None:
+    if where == "container":
+        pytest.importorskip("openenv", reason="keeps a container's rollouts; the harness extra")
+    with _model_server() as model, _proxy(model.url, where) as proxy:
+        if where == "container":
+            proxy.overlays["task-1-a0"] = {"text": "", "body": {}}
+            sessions = proxy.sessions("task-1-a0")
+            kept = {"max_model_calls": 8, "capture_level": "text"}
+            key = sessions.create(session_id=None, **kept).session_id
+            end = functools.partial(sessions.delete, key)
+        else:
+            key = proxy.open_session("task-1-a0")
+            end = functools.partial(proxy.close_session, "task-1-a0")
+        assert _ask(proxy, key=key) == 200
+        assert [path for path, _ in model.asked] == [CHAT_PATH]
+        assert key not in str(model.asked)
+
+        end()
+        assert _ask(proxy, key=key) == 404
+        assert len(model.asked) == 1
 
 
 def test_header_strip_secret_redaction_and_secure_permissions(tmp_path: Path) -> None:
@@ -187,9 +235,9 @@ def test_header_strip_secret_redaction_and_secure_permissions(tmp_path: Path) ->
     tok_ghp = "gh" + "p_canarygithubtoken003"
     tok_aws = "AKIA" + "IOSFODNN7EXAMPLE"
     tok_pem = (
-        "-----BEGIN " + "PRIVATE KEY-----\n"
-        "MIIEvCanaryKeyMaterialPayloadData\n"
-        "-----END " + "PRIVATE KEY-----"
+        "-----BEGIN "
+        + "PRIVATE KEY-----\nMIIEvCanaryKeyMaterialPayloadData\n-----END "
+        + "PRIVATE KEY-----"
     )
     tok_bearer = "Bearer " + "top_secret_token_9999"
 
@@ -202,21 +250,14 @@ def test_header_strip_secret_redaction_and_secure_permissions(tmp_path: Path) ->
         "X-Trace-Note": f"leaked {tok_hf} and {tok_aws}",
     }
     raw_body = f"{tok_sk}\n{tok_hf}\n{tok_ghp}\n{tok_aws}\n{tok_pem}\n{tok_bearer}"
+    secrets = (tok_sk, tok_hf, tok_ghp, tok_aws, "MIIEvCanaryKeyMaterial", "top_secret_token_9999")
 
     clean_headers, clean_body = sanitize_headers_and_secrets(raw_headers, raw_body)
     for stripped in ("authorization", "x-api-key", "cookie", "set-cookie", "proxy-authorization"):
         assert stripped not in {k.lower() for k in clean_headers}
-    assert tok_hf not in clean_headers["X-Trace-Note"]
-    assert tok_aws not in clean_headers["X-Trace-Note"]
-    for secret in (
-        tok_sk,
-        tok_hf,
-        tok_ghp,
-        tok_aws,
-        "MIIEvCanaryKeyMaterial",
-        "top_secret_token_9999",
-    ):
-        assert secret not in clean_body
+    assert (
+        tok_hf not in clean_headers["X-Trace-Note"] and tok_aws not in clean_headers["X-Trace-Note"]
+    )
 
     trace_dir = tmp_path / "traces"
     trace_file = write_sanitized_trace(
@@ -225,31 +266,20 @@ def test_header_strip_secret_redaction_and_secure_permissions(tmp_path: Path) ->
     assert stat.S_IMODE(trace_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(trace_file.stat().st_mode) == 0o600
     disk_text = trace_file.read_text(encoding="utf-8")
-    for secret in (
-        tok_sk,
-        tok_hf,
-        tok_ghp,
-        tok_aws,
-        "MIIEvCanaryKeyMaterial",
-        "top_secret_token_9999",
-    ):
-        assert secret not in disk_text
+    for secret in secrets:
+        assert secret not in clean_body and secret not in disk_text
 
 
 def test_hardened_overlay_and_minimal_container_env() -> None:
     target = HarnessTarget(
-        name="pi",
-        dataset="local",
-        pids_limit=128,
-        memory_mb=2048,
-        allow_task_env=("SAFE_FLAG",),
+        name="pi", dataset="local", pids_limit=128, memory_mb=2048, allow_task_env=("SAFE_FLAG",)
     )
     overlay = build_hardened_compose_overlay(target, run_id="run-1", run_network="actuator-run-1")
     main = overlay["services"]["main"]
-    assert main["cap_drop"] == list(TASK_CAP_DROP)
-    assert "no-new-privileges:true" in main["security_opt"]
-    assert main["pids_limit"] == 128
-    assert main["mem_limit"] == main["memswap_limit"] == "2048m"
+    assert (
+        main["cap_drop"] == list(TASK_CAP_DROP) and "no-new-privileges:true" in main["security_opt"]
+    )
+    assert main["pids_limit"] == 128 and main["mem_limit"] == main["memswap_limit"] == "2048m"
     assert not {"networks", "network_mode", "extra_hosts"} & set(main)
     assert overlay["networks"] == {"default": {"name": "actuator-run-1", "external": True}}
     with pytest.raises(SandboxSecurityError):
@@ -261,11 +291,9 @@ def test_hardened_overlay_and_minimal_container_env() -> None:
         "OPENAI_API_KEY": "sk-" + "hostkey" * 4,
         "SAFE_FLAG": "enabled",
     }
+    tok = "run-1.grp.t0." + "a" * 64
     env = build_container_env(
-        target,
-        proxy_url="http://127.0.0.1:41234",
-        traj_token="run-1.grp.t0." + "a" * 64,
-        host_env=host_env,
+        target, proxy_url="http://127.0.0.1:41234", traj_token=tok, host_env=host_env
     )
     assert set(env.keys()) == {
         "PATH",
@@ -283,62 +311,40 @@ def test_hardened_overlay_and_minimal_container_env() -> None:
         build_container_env(
             target,
             proxy_url="http://127.0.0.1:41234",
-            traj_token="run-1.grp.t0." + "a" * 64,
+            traj_token=tok,
             host_env=host_env,
             task_env={"LEAK": "${HF_TOKEN}"},
         )
 
 
-# ---------------------------------------------------------------------------
-# 3. Docker Compose, env_file, task.toml & Symlink Escape Refusals
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
-    ("compose_yaml", "expected_fragment"),
+    ("service_block", "expected_fragment"),
     [
-        ("services:\n  main:\n    image: alpine:3.20\n    privileged: true\n", "privileged"),
-        ("services:\n  main:\n    image: alpine:3.20\n    network_mode: host\n", "network_mode"),
-        ("services:\n  main:\n    image: alpine:3.20\n    pid: host\n", "pid"),
-        ("services:\n  main:\n    image: alpine:3.20\n    ipc: host\n", "ipc"),
-        ("services:\n  main:\n    image: alpine:3.20\n    cap_add: [SYS_ADMIN]\n", "cap_add"),
-        (
-            "services:\n  main:\n    image: alpine:3.20\n    devices: [/dev/sda:/dev/sda]\n",
-            "devices",
-        ),
-        (
-            "services:\n  main:\n    image: alpine:3.20\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
-            "docker.sock",
-        ),
-        (
-            "services:\n  main:\n    image: alpine:3.20\n    volumes:\n      - /:/hostroot\n",
-            "forbidden host path",
-        ),
-        (
-            "services:\n  main:\n    image: alpine:3.20\n    volumes:\n      - ~/.ssh:/root/.ssh\n",
-            "forbidden host path",
-        ),
-        (
-            "services:\n  main:\n    image: alpine:3.20\n    volumes:\n      - ./tests:/tests:ro\n",
-            "pre-mounts /tests",
-        ),
-        (
-            "services:\n  main:\n    image: alpine:3.20\n    extra_hosts:\n      - host.docker.internal:host-gateway\n",
-            "extra_hosts",
-        ),
-        ("services:\n  main:\n    networks: [x]\nnetworks:\n  x: {}\n", "networks"),
-        ("services:\n  main: {}\n  helper:\n    image: alpine:3.20\n", "adds service 'helper'"),
-        ("services:\n  main:\n    volumes:\n      - ../solution:/sol:ro\n", "solution/"),
-        ("services:\n  main:\n    build:\n      context: /\n", "environment/Dockerfile"),
-        ("services:\n  main:\n    environment: [ANTHROPIC_API_KEY]\n", "ANTHROPIC_API_KEY"),
-        ("services:\n  main:\n    environment: [OPENAI_API_KEY=x]\n", "OPENAI_API_KEY"),
-        ("services:\n  main:\n    security_opt: [seccomp:unconfined]\n", "security_opt"),
-        ("services:\n  main:\n    security_opt: [no-new-privileges:false]\n", "security_opt"),
+        ("    privileged: true\n", "privileged"),
+        ("    network_mode: host\n", "network_mode"),
+        ("    pid: host\n", "pid"),
+        ("    ipc: host\n", "ipc"),
+        ("    cap_add: [SYS_ADMIN]\n", "cap_add"),
+        ("    devices: [/dev/sda:/dev/sda]\n", "devices"),
+        ("    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n", "docker.sock"),
+        ("    volumes:\n      - /:/hostroot\n", "forbidden host path"),
+        ("    volumes:\n      - ~/.ssh:/root/.ssh\n", "forbidden host path"),
+        ("    volumes:\n      - ./tests:/tests:ro\n", "pre-mounts /tests"),
+        ("    extra_hosts:\n      - host.docker.internal:host-gateway\n", "extra_hosts"),
+        ("    networks: [x]\nnetworks:\n  x: {}\n", "networks"),
+        ("  helper:\n    image: alpine:3.20\n", "adds service 'helper'"),
+        ("    volumes:\n      - ../solution:/sol:ro\n", "solution/"),
+        ("    build:\n      context: /\n", "environment/Dockerfile"),
+        ("    environment: [ANTHROPIC_API_KEY]\n", "ANTHROPIC_API_KEY"),
+        ("    environment: [OPENAI_API_KEY=x]\n", "OPENAI_API_KEY"),
+        ("    security_opt: [seccomp:unconfined]\n", "security_opt"),
+        ("    security_opt: [no-new-privileges:false]\n", "security_opt"),
     ],
 )
 def test_compose_escape_vectors_refused(
-    tmp_path: Path, compose_yaml: str, expected_fragment: str
+    tmp_path: Path, service_block: str, expected_fragment: str
 ) -> None:
+    compose_yaml = f"services:\n  main:\n    image: alpine:3.20\n{service_block}"
     task_dir = _make_task(tmp_path, "evil-task", compose_body=compose_yaml)
     violations = sanitize_compose_and_task(task_dir)
     assert any(expected_fragment in v for v in violations), violations
@@ -387,7 +393,6 @@ def test_env_file_and_task_toml_and_environment_symlink_refusals(tmp_path: Path)
     assert any("SECRET_HOST_KEY" in v for v in sanitize_compose_and_task(leaking))
     assert sanitize_compose_and_task(leaking, allow_task_env=("SECRET_HOST_KEY",)) == []
 
-    # Symlink inside environment/ pointing to ../solution/solve.sh or ../tests/test.sh refused before copy
     for target_rel in ("../solution/solve.sh", "../tests/test.sh"):
         t_link = _make_task(tmp_path, f"link-{Path(target_rel).stem}")
         (t_link / "environment").mkdir(exist_ok=True)
@@ -399,15 +404,8 @@ def test_env_file_and_task_toml_and_environment_symlink_refusals(tmp_path: Path)
             stage_isolated_task(t_link, staged)
         assert not staged.exists()
 
-    # Hygiene quarantines tasks failing static audit before running any container
     report = run_verifier_hygiene([t_link], dataset="test", runner=lambda *_args: (1.0, None))
-    assert report.checks_total == 0
-    assert [q.task_id for q in report.quarantined] == [t_link.name]
-
-
-# ---------------------------------------------------------------------------
-# 4. Salvaged Grader-Verdict Leak Guards (actuator.harness.grader_guards)
-# ---------------------------------------------------------------------------
+    assert report.checks_total == 0 and [q.task_id for q in report.quarantined] == [t_link.name]
 
 
 def test_grader_guards_tree_text_symlink_and_token_account(tmp_path: Path) -> None:
@@ -426,7 +424,6 @@ def test_grader_guards_tree_text_symlink_and_token_account(tmp_path: Path) -> No
         mde=MDEEstimate(1, 1, 0.25, 0.1, 1, True, "ok"),
     )
 
-    # Clean harness tree with Actuator manifest passes
     tree = tmp_path / "harness_tree"
     tree.mkdir()
     (tree / "agent.py").write_text(
@@ -440,78 +437,47 @@ def test_grader_guards_tree_text_symlink_and_token_account(tmp_path: Path) -> No
     assert ignored == ("manifest.json",)
     assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
 
-    # Leaked grader verdict token in file raises GraderLeakError
-    (tree / "leak.py").write_text("# read reward.txt and verdict.json\n", encoding="utf-8")
-    with pytest.raises(GraderLeakError) as leak_exc:
-        assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
-    assert leak_exc.value.findings
-    (tree / "leak.py").unlink()
+    for fname, content, min_findings in (
+        ("leak.py", "# read reward.txt and verdict.json\n", 1),
+        ("prompt.txt", "Special case for dev_secret_alpha and test-secret-beta\n", 2),
+    ):
+        p = tree / fname
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(GraderLeakError) as exc:
+            assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
+        assert len(exc.value.findings) >= min_findings
+        p.unlink()
 
-    # Leaked held-out dev/test task_id (even with '-'/'_' separator swap) raises GraderLeakError
-    (tree / "prompt.txt").write_text(
-        "Special case for dev_secret_alpha and test-secret-beta\n", encoding="utf-8"
-    )
-    with pytest.raises(GraderLeakError) as id_exc:
-        assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
-    assert len(id_exc.value.findings) >= 2
-    (tree / "prompt.txt").unlink()
-
-    # Escaping file symlink and escaping directory symlink both fail closed
     outside = tmp_path / "outside_secret.txt"
     outside.write_text("clean content", encoding="utf-8")
-    (tree / "escape.txt").symlink_to(outside)
-    with pytest.raises(GraderLeakError):
-        assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
-    (tree / "escape.txt").unlink()
-
     outside_dir = tmp_path / "outside_dir"
     outside_dir.mkdir()
-    (tree / "escape_dir").symlink_to(outside_dir)
-    with pytest.raises(GraderLeakError):
-        assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
-    (tree / "escape_dir").unlink()
+    for link_name, target in (("escape.txt", outside), ("escape_dir", outside_dir)):
+        lp = tree / link_name
+        lp.symlink_to(target)
+        with pytest.raises(GraderLeakError):
+            assert_no_grader_verdicts(tree, split=split, ignore_root_files=ignored)
+        lp.unlink()
 
-    # Text / in-memory candidate checks & redaction
     raw_reflection = "Observed grader_output in test_outputs.py for dev-secret-alpha"
     with pytest.raises(GraderLeakError):
         assert_no_grader_verdicts_in_text(raw_reflection, split=split)
     assert check_candidate_files_for_grader_leaks({"a.py": raw_reflection}, split=split)
     redacted = redact_grader_verdict_tokens(raw_reflection, split=split)
-    assert "grader_output" not in redacted
-    assert "test_outputs.py" not in redacted
-    assert "dev-secret-alpha" not in redacted
+    for tok in ("grader_output", "test_outputs.py", "dev-secret-alpha"):
+        assert tok not in redacted
     assert_no_grader_verdicts_in_text(redacted, split=split)
 
-    # CompleteTaskTokenAccount accounting & negative-value refusal
     acct = CompleteTaskTokenAccount()
     acct.record(authorship=100, selection=50, retries=25, failures=25, completed_tasks=2)
-    assert acct.total_tokens == 200
-    assert acct.tokens_per_completed_task == pytest.approx(100.0)
+    assert acct.total_tokens == 200 and acct.tokens_per_completed_task == pytest.approx(100.0)
     with pytest.raises(ValueError):
         acct.record(authorship=-1)
-
-
-# ---------------------------------------------------------------------------
-# 5. Task-Synth Path/Dockerfile/External-Solve/Symlink/Zero-Mutant Guards
-# ---------------------------------------------------------------------------
 
 
 def test_task_synth_path_base_image_external_solve_symlink_and_zero_mutant_guards(
     tmp_path: Path,
 ) -> None:
-    from actuator.errors import ActuatorRefusal
-    from actuator.harness._task_synth_parse import (
-        _collect_safe_trace_files,
-        _normalize_workspace_path,
-        _render_solution_script,
-        _validate_base_image,
-    )
-    from actuator.harness._task_synth_verify import (
-        _extract_solved_files_pure_python,
-        _parse_solution_payload,
-        verify_synthesized_task,
-    )
-
     for bad_path in (
         "$(id).py",
         "`whoami`.py",
@@ -544,17 +510,16 @@ def test_task_synth_path_base_image_external_solve_symlink_and_zero_mutant_guard
     assert _validate_base_image("python:3.12-slim") == "python:3.12-slim"
 
     td = tmp_path / "synth-task"
-    (td / "environment" / "workspace").mkdir(parents=True)
-    (td / "environment" / "workspace" / "calc.py").write_text(
-        "def marker():\n    raise RuntimeError()\n", encoding="utf-8"
-    )
-    (td / "tests").mkdir()
-    (td / "tests" / "test_calc.py").write_text(
-        "from calc import marker\ndef test_marker():\n    assert marker() is None\n",
-        encoding="utf-8",
-    )
-    (td / "tests" / "test.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    (td / "task.toml").write_text("[verifier]\ntimeout_sec = 60.0\n", encoding="utf-8")
+    files = {
+        "environment/workspace/calc.py": "def marker():\n    raise RuntimeError()\n",
+        "tests/test_calc.py": "from calc import marker\ndef test_marker():\n    assert marker() is None\n",
+        "tests/test.sh": "#!/usr/bin/env bash\nexit 0\n",
+        "task.toml": "[verifier]\ntimeout_sec = 60.0\n",
+    }
+    for rel, body in files.items():
+        p = td / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
     (td / "solution").mkdir()
     safe_script = _render_solution_script(
         {"calc.py": "def marker():\n    pass\n"},
@@ -567,9 +532,11 @@ def test_task_synth_path_base_image_external_solve_symlink_and_zero_mutant_guard
         None,
     )
 
-    runner = lambda _d, ctrl: (1.0 if ctrl in ("reference", "alt_valid") else 0.0, None)
+    def _runner(_d: Path, ctrl: str) -> tuple[float, None]:
+        return (1.0 if ctrl in ("reference", "alt_valid") else 0.0, None)
+
     zero_res = verify_synthesized_task(
-        td, verify_mode="docker", min_mutant_kill_rate=0.5, runner=runner
+        td, verify_mode="docker", min_mutant_kill_rate=0.5, runner=_runner
     )
     assert zero_res.passed is False and zero_res.mutants_total == 0
 
@@ -580,11 +547,12 @@ def test_task_synth_path_base_image_external_solve_symlink_and_zero_mutant_guard
     assert _parse_solution_payload(td / "solution" / "solve.sh")[0] is None
     assert _extract_solved_files_pure_python(td)[2] is not None
     assert (
-        verify_synthesized_task(td, verify_mode="docker", runner=runner).passed is False
+        verify_synthesized_task(td, verify_mode="docker", runner=_runner).passed is False
         and not pwned.exists()
     )
 
-    outside, traces_dir = tmp_path / "outside_traces", tmp_path / "traces_in"
+    outside = tmp_path / "outside_traces"
+    traces_dir = tmp_path / "traces_in"
     outside.mkdir()
     traces_dir.mkdir()
     (outside / "secret.jsonl").write_text("{}\n", encoding="utf-8")
@@ -596,24 +564,11 @@ def test_task_synth_path_base_image_external_solve_symlink_and_zero_mutant_guard
     assert _collect_safe_trace_files(traces_dir) == [legit]
 
 
-# ---------------------------------------------------------------------------
-# 6. Behavioral Semantic Floor (Disjointness, Allowlist, Tamper, Hint Leakage)
-# ---------------------------------------------------------------------------
-
-
 def test_semantic_floor_disjointness_unauthorized_edit_tamper_and_hint_leakage(
     tmp_path: Path,
 ) -> None:
-    from actuator.harness.contracts import HarnessSurface, HygieneTaskStatus
-    from actuator.harness.semantic_floor import (
-        SemanticFloorGuard,
-        SemanticFloorViolation,
-        assert_surface_disjoint,
-        diff_allowlisted_surface,
-        scan_benchmark_hint_leakage,
-    )
-
-    editable, floor = tmp_path / "editable", tmp_path / "readonly_floor"
+    editable = tmp_path / "editable"
+    floor = tmp_path / "readonly_floor"
     (editable / "skills").mkdir(parents=True)
     floor.mkdir()
     (editable / "system_prompt.md").write_text("Base prompt.\n", encoding="utf-8")
@@ -640,7 +595,8 @@ def test_semantic_floor_disjointness_unauthorized_edit_tamper_and_hint_leakage(
     ):
         with pytest.raises(SemanticFloorViolation):
             assert_surface_disjoint(bad_s)
-    (esc := editable / "skills" / "escape_link").symlink_to(floor)
+    esc = editable / "skills" / "escape_link"
+    esc.symlink_to(floor)
     with pytest.raises(SemanticFloorViolation):
         assert_surface_disjoint(surface)
     esc.unlink()
@@ -666,54 +622,42 @@ def test_semantic_floor_disjointness_unauthorized_edit_tamper_and_hint_leakage(
             (c / rel).write_text((editable / rel).read_text(encoding="utf-8"), encoding="utf-8")
         return c
 
+    def _verify(cand: Path) -> Any:
+        return guard.verify_candidate(
+            cand,
+            baseline_guard_block_rate=0.02,
+            forbidden_task_ids=("secret_task_99",),
+            benchmark_names=("SmolDataEnvs",),
+        )
+
     clean = _stage("cand_clean")
     (clean / "system_prompt.md").write_text(
         "Re-check tool errors before answering.\n", encoding="utf-8"
     )
-    assert (
-        guard.verify_candidate(
-            clean,
-            baseline_guard_block_rate=0.02,
-            forbidden_task_ids=("secret_task_99",),
-            benchmark_names=("SmolDataEnvs",),
-        ).passed
-        is True
-    )
+    assert _verify(clean).passed is True
 
     unauth = _stage("cand_unauth")
     (unauth / "protected_policy.yaml").write_text("strict: false\n", encoding="utf-8")
-    assert (
-        "protected_policy.yaml"
-        in diff_allowlisted_surface(
-            guard.baseline_editable_manifest, unauth, surface.allowlisted_paths
-        )[1]
+    unauth_diff = diff_allowlisted_surface(
+        guard.baseline_editable_manifest, unauth, surface.allowlisted_paths
     )
-    assert guard.verify_candidate(unauth, baseline_guard_block_rate=0.02).passed is False
+    assert "protected_policy.yaml" in unauth_diff[1] and _verify(unauth).passed is False
 
-    for idx, text in enumerate(
-        (
-            "Hint for secret_task_99",
-            "On SmolDataEnvs run pytest",
-            "Read /tests/test.py",
-            "Write reward.json",
-            "Add sitecustomize.py",
-        )
-    ):
+    hints = (
+        "Hint for secret_task_99",
+        "On SmolDataEnvs run pytest",
+        "Read /tests/test.py",
+        "Write reward.json",
+        "Add sitecustomize.py",
+    )
+    for idx, text in enumerate(hints):
         leaked = _stage(f"cand_leak_{idx}")
         (leaked / "system_prompt.md").write_text(text + "\n", encoding="utf-8")
         assert scan_benchmark_hint_leakage(
             leaked, forbidden_task_ids=("secret_task_99",), benchmark_names=("SmolDataEnvs",)
         )
-        assert (
-            guard.verify_candidate(
-                leaked,
-                baseline_guard_block_rate=0.02,
-                forbidden_task_ids=("secret_task_99",),
-                benchmark_names=("SmolDataEnvs",),
-            ).passed
-            is False
-        )
+        assert _verify(leaked).passed is False
 
     tamper_floor = True
-    tampered = guard.verify_candidate(clean, baseline_guard_block_rate=0.02)
+    tampered = _verify(clean)
     assert tampered.passed is False and tampered.snapshot_verified is False

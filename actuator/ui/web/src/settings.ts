@@ -248,7 +248,7 @@ const HELP: Record<string, string> = {
   early_stop: "Holds back some examples to watch training, stops once its score on them has not improved for 3 checks in a row, and keeps the best point it reached.",
   steps: "How many times it updates the model. Give steps or passes over the examples, not both.",
   epochs: "How many times it goes through all your examples.",
-  quant: "Loads the starting model in 4-bit to use less memory: nf4 on an NVIDIA graphics card, affine4 on a Mac.",
+  quant: "Loads the starting model in 4-bit to use less memory: nf4 on an NVIDIA graphics card, affine4 (or affine8, for 8-bit) on a Mac.",
   learning_rate: "How big a change it makes each time it learns from a batch of examples. Higher learns faster but can break what the model already does well. Left empty, it is chosen for the kind of training.",
   lora_r: "The size of the adapter training adds to the model: larger can learn more and uses more memory. Default 16.",
   lora_alpha: "How strongly the adapter's changes count. Usually the same as LoRA rank. Default 16.",
@@ -274,7 +274,7 @@ const HELP: Record<string, string> = {
   stop_after_round: "In sequential vLLM mode, stop cleanly after this 1-indexed round and write an atomic resumable checkpoint.",
   sequential_judge_model: "Optional non-same-family judge served on the same GPU between sequential vLLM rollout shutdown and trainer resume.",
   sequential_judge_reasoning_effort: "Optional reasoning effort forwarded to the sequential vLLM judge model (for example low).",
-  vllm_weight_sharing: "Shares one copy of the model's weights between training and vLLM rollouts on a single NVIDIA GPU: Off (default), Automatic, Zero-copy shared (full-weight dense models), or Sleep between steps (LoRA and 4-bit models).",
+  vllm_weight_sharing: "Shares one copy of the model's weights between training and vLLM rollouts on a single NVIDIA GPU: Off (default), Automatic, Zero-copy shared (16-bit dense text models, full-weight or compatible LoRA), or Sleep between steps (4-bit, non-dense, or other LoRA setups).",
   optim: "The optimizer used to update model weights (for example adamw_torch_fused, paged_adamw_8bit, or actgra for low-memory full-weight training on NVIDIA GPUs).",
   actgra_rank: "Low-rank gradient projection rank for the ActGRA full-weight optimizer (default 128). Higher uses slightly more memory and keeps more gradient directions.",
   actgra_remainder_bits: "Precision of the compact stochastic rounding remainder used by ActGRA to preserve small weight updates in 16-bit (4-bit compact by default, or 8-bit high precision).",
@@ -296,7 +296,7 @@ const HELP: Record<string, string> = {
   coopt: "Alternating: improves the harness and trains the model in turns, and also trains the model alone on the same number of tries (one more training run), then scores them all on held-back tasks.",
   harness_opt: "Rewrites the agent's instructions (GEPA), or teaches it reusable skills (SkillOpt). Either keeps a change only if it scores better.",
   guard: "Checks every command the agent is about to run, on this computer, and blocks unsafe ones.",
-  efficiency_shaping: "On tasks the agent already solves, rewards solving them in fewer steps; failed attempts are not penalized.",
+  efficiency_shaping: "On tasks the agent already solves, rewards solving them in fewer steps; failed attempts are not penalized. The number is the most it adds to a reward: 0.1 is usual.",
   reflection_model: "Required to improve the harness: a second model that reads what went wrong on practice tasks and suggests changes. A Claude or OpenAI model needs its API key set where Actuator starts; a model served on this computer, through Ollama (ollama/<name>) or any OpenAI-compatible server, needs none.",
   reflection_api_base: "The address of the OpenAI-compatible server the reflection model runs on (for example http://localhost:8000/v1). Leave it empty for Claude, OpenAI or Ollama.",
   embed_loss: "Contrastive or ranking loss for embedding or reranker training (auto picks MNRL for retrieval pairs, CoSENT for scored similarity pairs, or BCE for cross-encoder rerankers).",
@@ -368,6 +368,11 @@ export function optionMap(options: TrainOption[] | null): Map<string, TrainOptio
 /** The option whose flag is `--<name>`: how a named recipe (fast, best, low-memory) is sent. */
 export function optionForFlag(options: TrainOption[] | null, flag: string): TrainOption | null {
   return (options || []).find((o) => o.flag === flag) ?? null;
+}
+
+/** The option that sets a line of a recipe, by its place or by a name it had before. */
+export function optionForKey(options: TrainOption[] | null, key: string): TrainOption | null {
+  return (options || []).find((o) => o.name === key || (o.keys || []).includes(key)) ?? null;
 }
 
 /** Narrow an option's choices to what the server's computer can run (`mlx` only on Apple Silicon
@@ -482,7 +487,7 @@ const GROUP_WORDS: Record<string, string> = {
   "agent harness & co-optimization": "Agent tasks and harness",
   "agent harness & co-optimization (opt-in; requires GRPO or Harbor task environment)": "Agent tasks and harness",
   "embeddings & rerankers (--goal embed / --goal rerank)": "Embeddings and rerankers",
-  "recipe keys": "Training details",
+  "recipe settings": "Training details",
 };
 
 export function groupTitle(group: string): string {

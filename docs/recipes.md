@@ -61,6 +61,7 @@ Combine presets freely on the CLI. Later flags override earlier ones:
 
 YAML recipes that omit optional fields inherit the same hardware-aware defaults as `actuator train`:
 
+- **Length:** `epochs: 1`; GRPO takes `epochs: 3` on rows with answers and `steps: 50` on tasks or environments.
 - **SFT LoRA / QLoRA:** `r: 16`, `alpha: 16` (`alpha/r = 1.0`), `dropout: 0.0`, `targets: all-linear`, effective batch `8`, `learning_rate: 2e-4`, `lr_scheduler_type: cosine`, `weight_decay: 0.01`, `max_length: 2048`.
 - **Full Fine-Tuning (`--full-finetuning`):** No `lora:` block, `learning_rate: 2e-5`, `weight_decay: 0.01`.
 - **Preference Alignment (DPO / KTO / ORPO):** `learning_rate: 1e-5` for LoRA (`1e-6` full-parameter), `beta: 0.1`, effective batch `8`, `epochs: 1` (`2` with `--best`).
@@ -78,7 +79,7 @@ run:
   seed: 42
 
 model: Qwen/Qwen3-8B
-quantization: nf4            # omit for bf16 LoRA; use affine4 on Apple Silicon MLX
+quantization: nf4            # omit for bf16 LoRA; use affine4 or affine8 on Apple Silicon MLX
 
 lora:
   r: 16
@@ -89,6 +90,7 @@ lora:
 transform:
   kind: sft                  # sft | dpo | kto | orpo | simpo | grpo | circuit_breaker | distill | self_distill | sdpo | mopd | embed | rerank | reward | decision | router
   dataset: my-data.jsonl     # local file or Hugging Face dataset ID
+  # teacher_model: self               # distill: a model to learn from, or a frozen copy of the base model
   # Optional RL / on-policy distillation fields:
   # environment: openenv:https://...  # env:<name> | vf:<env> | harbor:<tasks> | openenv:<url>
   # external_agent: {tasks: example:agent-tasks, command: "python -m actuator.examples.simple_agent"}
@@ -111,7 +113,7 @@ transform:
 pre_flight:                  # optional pre-training checks and example selection
   check_env: false           # verify oracle=1, empty=0, cheat probes=0 before GPU spend
   filter_pass_rate: null     # e.g. [0.125, 0.875] to keep GRPO prompts solved 1..7 of 8 tries
-  filter_samples: 8
+  # filter_samples: 8         # answers to each prompt for that (grpo)
   allow_high_lr: false       # override 4-bit GRPO high-LR / 8-bit tiny-epsilon safety checks
 
 budget:
@@ -131,11 +133,10 @@ training:
   padding_free: true
   save_steps: 100
   save_total_limit: 2
-  # Optional QAT / FP8 speed / self-distillation (16-bit CUDA weights only):
+  # Optional QAT / FP8 speed (16-bit CUDA weights only):
   # qat_scheme: nvfp4        # int4 | int8 | fp8-fp8 | nvfp4 | mxfp4 | mxfp8 | ste-1.58 | ste-2bit
   # qat_warmup_steps: 20     # full-precision optimizer steps before fake quantization
   # fp8_training: tensorwise # tensorwise | rowwise (SM89+ training speed; distinct from QAT)
-  # distill_teacher: self    # with transform.kind: distill, distill from the frozen base model
   # Optional RL-specific controls:
   # moe_router: freeze       # grpo on MoE: freeze (default) | train (no-op on dense)
   # lora_merge_aware: bf16   # grpo on 16-bit base: simulate merged BF16 LoRA forward
@@ -193,7 +194,9 @@ engine_args:
 - `self_distill` with an external `teacher_model`, missing hint columns, or unsupported engines (`mlx`, `unsloth`, multi-GPU).
 - `sdpo` with `--harness` or missing reward, environment, feedback, or SKALD inputs.
 - `mopd` on fewer than 2 NVIDIA CUDA GPUs, with quantization, with `use_liger_kernel: true`, or without `use_vllm: true` + `vllm_mode: async`.
-- `skald_tilt_init > 0` on `sampled_token`, or `$company_brain_skills` after `company_brain` `mode: vtr`.
+- `skald_tilt_init > 0` on `sampled_token`, or `$company_brain_skills` without a `company_brain` step before it.
+- `training.padding_free: true` on a model whose layers are not all full attention, such as Qwen3.5.
+- An adapter start that changes the original weights (`init_lora_weights: pissa`, `olora`, `loftq`, `corda`) with a method that asks the original model by switching the adapter off (`dpo`, `kto`, `kl_coef`), or with a vLLM that gets the adapter alone.
 - `uni_mopd_init_adapters` with mismatched base models, revisions, or ACL scopes.
 - `openenv:docker://` without a reachable Docker daemon.
 
@@ -225,7 +228,7 @@ acl_scope: org               # public | org | tenant:<id> | group:<id>, carried 
 steps:
   - id: hygiene
     kind: verifier_hygiene   # test each task's own check before training
-    config: {dataset: "harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa", sandbox: docker}
+    config: {dataset: "harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa"}
   - id: qualify
     kind: qualify            # split into training, tuning, and held-out tasks
     inputs: {quarantine: {from_step: hygiene, artifact: quarantine_report}}
@@ -245,7 +248,6 @@ steps:
     inputs:
       harness_patch: {from_step: refine_harness, artifact: harness_patch}
       verdict: {from_step: eval_harness, artifact: verdict}
-    config: {format: harness_patch}
 
 deliver: bundle
 report: runs/my-agent/
@@ -334,8 +336,8 @@ Any YAML file with a top-level `stages:` list executes top-to-bottom through `ac
 ```yaml
 name: local-agent-8gb
 model: Qwen/Qwen3-8B          # local checkpoint, Actuator run dir, or HF Hub ID
-calibration_data: null        # optional; override with --data FILE
-eval_data: null               # strictly disjoint from calibration_data; override with --eval-data FILE
+calibration_data: null        # examples that show which weights matter: name a file here, or give --data FILE
+eval_data: null               # other examples, which judge the result: name a file here, or give --eval-data FILE
 stages:
   - kind: export
     runtime: gguf

@@ -26,7 +26,7 @@ Actuator keeps the fast **logprob margin** always on — and pairs it with **`--
 | **`orpo`** | `(prompt, chosen, rejected)` pairs | **No** (reference-free odds ratio + SFT) | NVIDIA CUDA & Apple Silicon MLX | Single-stage alignment from a base or lightly tuned model, including Apple Silicon Macs |
 | **`simpo`** | `(prompt, chosen, rejected)` pairs | **No** (reference-free length-normalized margin) | NVIDIA CUDA | Strong defense against verbosity hacking; zero reference pass; composes cleanly with `--preserve-safety` |
 
-> **Full DPO loss catalog:** In addition to `sigmoid`, `ipo`, `apo_zero`, and `robust`, Actuator supports typed DPO losses directly via `--loss-type` (or YAML `training.dpo_loss_type`): `hinge`, `exo_pair`, `nca_pair`, `bco_pair`, `sppo_hard`, `aot`, `aot_pair`, `discopop`, `apo_down`, and `sft`.
+> **Full DPO loss catalog:** In addition to `sigmoid`, `ipo`, `apo_zero`, and `robust`, Actuator supports typed DPO losses directly via `--loss-type` (or YAML `training.loss_type`): `hinge`, `exo_pair`, `nca_pair`, `bco_pair`, `sppo_hard`, `aot`, `aot_unpaired`, `discopop`, `apo_down`, `sigmoid_norm`, `udpo`, and `sft`.
 
 ---
 

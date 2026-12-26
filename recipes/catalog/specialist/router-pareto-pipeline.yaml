@@ -45,12 +45,12 @@ steps:
         - 0.0
         - 1.0
       layer: auto
-      max_seq_len: 4096
+      max_length: 4096
       hidden_dim: 256
       dropout: 0.15
       select_fraction: 0.15
       report_fraction: 0.15
-      batch_size: 64
+      per_device_train_batch_size: 64
       lrs:
         - 0.0003
         - 0.001

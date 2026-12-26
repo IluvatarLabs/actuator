@@ -1,73 +1,66 @@
-"""Shared runtime primitives for harness refinement: budget ledger, reflection LM, dev gate, staging, execution evidence, and schedulers."""
+"""What every harness optimizer shares: its budget, its reflection model, and the one way a
+candidate harness is staged, checked, scored and published."""
 
 from __future__ import annotations
 
 import collections
+import dataclasses
+import difflib
+import functools
 import json
-import logging
 import math
 import os
 import re
+import shutil
+import statistics
+import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal
 
+from pydantic import NonNegativeInt, PositiveFloat
+from pydantic.dataclasses import dataclass as checked
+
+from actuator.audit.spend import SpendError
 from actuator.errors import ActuatorRefusal
-from actuator.eval.stats import (
-    ALPHA,
-    continuous_paired_test,
-    continuous_significant_improvement,
-    continuous_significant_regression,
+from actuator.eval.providers import (
+    ParsedProvider,
+    ProviderAmbiguousError,
+    ProviderHTTPError,
+    complete,
+    estimate_token_count,
 )
-from actuator.harness._refine_runtime_workspace import (
-    _BACKTICK_CMD_RE as _BACKTICK_CMD_RE,
-    _HEADING_RULE_RE as _HEADING_RULE_RE,
-    _TEXT_SUFFIXES as _TEXT_SUFFIXES,
-    _TOOL_DEF_RE as _TOOL_DEF_RE,
-    _ZERO_GAIN_EPS,
-    ExecutionEvidenceResult as ExecutionEvidenceResult,
-    ForkBranchResult as ForkBranchResult,
-    IsolatedCandidateWorkspace as IsolatedCandidateWorkspace,
-    _apply_skill_edits_fallback as _apply_skill_edits_fallback,
-    _apply_skill_proposal as _apply_skill_proposal,
-    _atomic_promote_patch as _atomic_promote_patch,
-    _build_unified_diff as _build_unified_diff,
-    _build_unified_diff_from_maps as _build_unified_diff_from_maps,
-    _candidate_digest as _candidate_digest,
-    _collect_trace_execution_corpus as _collect_trace_execution_corpus,
-    _extract_added_mechanisms as _extract_added_mechanisms,
-    _extract_json_fallback as _extract_json_fallback,
-    _is_clean_git_repo_root as _is_clean_git_repo_root,
-    _load_allowlisted_texts as _load_allowlisted_texts,
-    _load_skillopt_primitives as _load_skillopt_primitives,
-    _write_token_accounting as _write_token_accounting,
-    apply_forgetting_reset as apply_forgetting_reset,
-    run_fork_and_flush_checkpoint as run_fork_and_flush_checkpoint,
-    should_fork_at_progress as should_fork_at_progress,
-    verify_candidate_execution_evidence as verify_candidate_execution_evidence,
-)
-from actuator.harness.contracts import QualifiedTaskSplit, SemanticFloorResult
-from actuator.net.ssrf import is_loopback_host
+from actuator.eval import stats
+from actuator.harness import contracts, grader_guards, semantic_floor
+from actuator.io.atomic import atomic_stage_dir, atomic_write_json, atomic_write_text
+from actuator.io.safe_tree import compute_tree_manifest, copy_tree_resolved_safe
+from actuator.net.ssrf import SSRFError, is_loopback_host
+from actuator.probes.judge import extract_json_object
+from actuator.proxy.redact import RedactionStats, redact_text
+from actuator.recipes.schema.fields import Names, Text, option
 
-logger = logging.getLogger(__name__)
+ReflectionLM = Callable[[str | Sequence[Mapping[str, Any]]], str]
+DevScorer = Callable[[Path], tuple[Mapping[str, float], Sequence[Any]]]
 
-GEPA_MERGE_MIN_BILLIONS = 8.0
 DEFAULT_SKILL_MIN_TOKENS = 300
 DEFAULT_SKILL_MAX_TOKENS = 2000
-DEFAULT_REFLECTION_MAX_TOKENS = 16000
 MAX_INFRA_FAILURE_SHARE = 0.25
-_MIN_ROLLOUTS_FOR_INFRA_SHARE = 8
-_UNSCORED_RETRIES = 2
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+NEVER_SAY = (
+    "NEVER include task IDs, benchmark names, verifier paths (/tests/, /logs/verifier, "
+    "reward.json), or Python import hooks (conftest.py, sitecustomize.py)."
+)
+_FEW_ROLLOUTS = 8
+_NO_GAIN = 1e-9
+_TEXT_SUFFIXES = frozenset({".md", ".txt", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini"})
 
 
 class BudgetExhaustedError(RuntimeError):
-    """Raised when a hard cap on rollouts, reflection calls, or wall-clock time is reached."""
+    """A hard cap on rollouts, reflection calls or time was reached."""
 
 
 class RolloutInfraFailure(ActuatorRefusal):
@@ -75,740 +68,752 @@ class RolloutInfraFailure(ActuatorRefusal):
 
 
 class ReflectionReplyError(ActuatorRefusal):
-    """The reflection model's reply was cut off at its token limit or came back empty."""
+    """The reflection model could not be asked, or its reply was cut off or empty."""
+
+
+def first_error_line(raw: Any, fallback: str = "") -> str:
+    said = str(raw or "").strip() or fallback
+    return re.sub(r"\s+", " ", said.splitlines()[0])[:160] if said else ""
+
+
+def format_rollout_causes(counts: Mapping[str, int], *, limit: int = 3) -> tuple[str, ...]:
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
+    return tuple(f"{why} ({n} rollout{'s' if n != 1 else ''})" for why, n in ranked)
 
 
 def is_scored_rollout(result: Any) -> bool:
-    """Whether a rollout counts in a score (no ``infra_error`` and finite numeric correctness)."""
-    correctness = getattr(result, "correctness", math.nan)
-    return bool(
-        (
-            getattr(result, "ok", False)
-            or getattr(result, "timed_out", None) in ("agent", "verifier")
-        )
-        and getattr(result, "infra_error", None) is None
-        and isinstance(correctness, (int, float))
-        and not isinstance(correctness, bool)
-        and math.isfinite(float(correctness))
-    )
+    ran = getattr(result, "ok", False) or getattr(result, "timed_out", None) is not None
+    broke = getattr(result, "infra_error", None) is not None
+    return bool(ran and not broke and contracts.finite(getattr(result, "correctness", None)))
 
 
-def _infra_cause(text: str) -> str:
-    first = str(text or "").strip().splitlines()[0] if str(text or "").strip() else "unknown"
-    return re.sub(r"\s+", " ", first)[:160]
-
-
-def infra_failure_refusal(
-    failed: int,
-    total: int,
-    *,
-    what: str,
-    causes: Mapping[str, int] | None = None,
-) -> RolloutInfraFailure | None:
-    """Refusal when more than :data:`MAX_INFRA_FAILURE_SHARE` of ``total`` rollouts failed locally."""
-    if total <= 0 or failed <= 0 or (total < _MIN_ROLLOUTS_FOR_INFRA_SHARE and failed < total):
-        return None
-    if failed / total <= MAX_INFRA_FAILURE_SHARE:
-        return None
-    common = ""
-    if causes:
-        ranked = sorted(causes.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
-        common = (
-            " Most common causes: "
-            + "; ".join(f"{c} ({n} rollout{'s' if n != 1 else ''})" for c, n in ranked)
-            + "."
-        )
-    return RolloutInfraFailure(
-        f"{failed} of {total} rollouts while {what} failed on this computer (Docker, a task "
-        f"container or the model server), not in the task: more than {MAX_INFRA_FAILURE_SHARE:.0%}, "
-        f"so the scores they would decide on cannot be trusted and the run stopped rather than "
-        f"count them as wrong answers.{common} Fix the cause and run again.",
-        code="refused",
-        facts={"failed": failed, "total": total, "what": what},
-    )
+def infra_cause(result: Any) -> str:
+    return first_error_line(getattr(result, "infra_error", None), "no usable score")
 
 
 def check_infra_failures(results: Sequence[Any], *, what: str) -> None:
-    """Raise :class:`RolloutInfraFailure` when too many ``results`` failed locally."""
-    failed = [r for r in results if not is_scored_rollout(r)]
-    causes = collections.Counter(
-        _infra_cause(getattr(r, "infra_error", None) or "no usable score") for r in failed
-    )
-    refusal = infra_failure_refusal(len(failed), len(results), what=what, causes=causes)
-    if (refusal) is not None:
-        raise refusal
+    BudgetLedger().record_outcomes(results, what=what)
 
 
-@dataclass
+@checked
 class BudgetLedger:
-    """Thread-safe shared resource ledger enforcing hard rollout, reflection, and time caps."""
-
-    max_rollout_calls: int | None = None
-    max_reflection_calls: int | None = None
-    max_wall_seconds: float | None = None
-    rollout_calls: int = 0
-    reflection_calls: int = 0
-    rollouts_returned: int = 0
-    rollouts_infra_failed: int = 0
-    _infra_causes: collections.Counter[str] = field(default_factory=collections.Counter, repr=False)
-    _started_at: float = field(default_factory=time.monotonic, repr=False)
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    max_rollout_calls: NonNegativeInt | None = None
+    max_reflection_calls: NonNegativeInt | None = None
+    max_wall_seconds: PositiveFloat | None = None
 
     def __post_init__(self) -> None:
-        if self.max_rollout_calls is not None and self.max_rollout_calls < 0:
-            raise ValueError("max_rollout_calls must be non-negative")
-        if self.max_reflection_calls is not None and self.max_reflection_calls < 0:
-            raise ValueError("max_reflection_calls must be non-negative")
-        if self.max_wall_seconds is not None and self.max_wall_seconds <= 0.0:
-            raise ValueError("max_wall_seconds must be positive")
+        self.rollout_calls = 0
+        self.reflection_calls = 0
+        self.rollouts_returned = 0
+        self._causes: collections.Counter[str] = collections.Counter()
+        self._started_at = time.monotonic()
+        self._lock = threading.RLock()
 
     def record_outcomes(self, results: Sequence[Any], *, what: str) -> None:
         with self._lock:
-            for res in results:
-                self.rollouts_returned += 1
-                if not is_scored_rollout(res):
-                    self.rollouts_infra_failed += 1
-                    self._infra_causes[
-                        _infra_cause(getattr(res, "infra_error", None) or "no usable score")
-                    ] += 1
-            refusal = infra_failure_refusal(
-                self.rollouts_infra_failed,
-                self.rollouts_returned,
-                what=what,
-                causes=dict(self._infra_causes),
-            )
-        if refusal is not None:
-            raise refusal
-
-    def elapsed_seconds(self) -> float:
-        return max(0.0, time.monotonic() - self._started_at)
+            self.rollouts_returned += len(results)
+            self._causes.update(infra_cause(r) for r in results if not is_scored_rollout(r))
+            total = self.rollouts_returned
+            failed = self._causes.total()
+            few = total < _FEW_ROLLOUTS and failed < total
+            if not failed or few or failed / total <= MAX_INFRA_FAILURE_SHARE:
+                return
+            common = "; ".join(format_rollout_causes(self._causes, limit=3))
+        raise RolloutInfraFailure(
+            f"{failed} of {total} rollouts while {what} failed on this computer (Docker, a task "
+            "container or the model server), not in the task: more than "
+            f"{MAX_INFRA_FAILURE_SHARE:.0%}, so the scores they would decide on cannot be trusted "
+            "and the run stopped rather than count them as wrong answers. Most common causes: "
+            f"{common}. Fix the cause and run again."
+        )
 
     def remaining_rollouts(self) -> int | None:
-        with self._lock:
-            return (
-                None
-                if self.max_rollout_calls is None
-                else max(0, self.max_rollout_calls - self.rollout_calls)
-            )
+        cap = self.max_rollout_calls
+        return None if cap is None else max(0, cap - self.rollout_calls)
 
-    def remaining_reflections(self) -> int | None:
-        with self._lock:
-            return (
-                None
-                if self.max_reflection_calls is None
-                else max(0, self.max_reflection_calls - self.reflection_calls)
-            )
-
-    def _exhaustion_reason_unlocked(
-        self, *, extra_rollouts: int = 0, extra_reflections: int = 0
-    ) -> str | None:
-        if (
-            self.max_wall_seconds is not None
-            and (time.monotonic() - self._started_at) >= self.max_wall_seconds
+    def reached(self, rollouts: int = 1, reflections: int = 1) -> str | None:
+        cap = self.max_wall_seconds
+        if cap is not None and time.monotonic() - self._started_at >= cap:
+            return f"wall-clock cap reached ({cap:g} s; raise max_wall_seconds for more)"
+        for name, used, more, limit in (
+            ("rollout", self.rollout_calls, rollouts, self.max_rollout_calls),
+            ("reflection LM", self.reflection_calls, reflections, self.max_reflection_calls),
         ):
-            return f"wall-clock cap reached ({self.max_wall_seconds:.1f}s)"
-        if (
-            self.max_rollout_calls is not None
-            and (self.rollout_calls + extra_rollouts) > self.max_rollout_calls
-        ):
-            return (
-                f"rollout cap exceeded ({self.rollout_calls + extra_rollouts} > "
-                f"{self.max_rollout_calls})"
-            )
-        if (
-            self.max_reflection_calls is not None
-            and (self.reflection_calls + extra_reflections) > self.max_reflection_calls
-        ):
-            return (
-                f"reflection LM cap exceeded ({self.reflection_calls + extra_reflections} > "
-                f"{self.max_reflection_calls})"
-            )
+            if limit is not None and more and used + more > limit:
+                return f"{name} cap reached ({used} used and {more} more asked of {limit})"
         return None
 
-    def exhaustion_reason(self) -> str | None:
-        with self._lock:
-            if (
-                self.max_wall_seconds is not None
-                and (time.monotonic() - self._started_at) >= self.max_wall_seconds
-            ):
-                return f"wall-clock cap reached ({self.max_wall_seconds:.1f}s)"
-            if self.max_rollout_calls is not None and self.rollout_calls >= self.max_rollout_calls:
-                return f"rollout cap reached ({self.rollout_calls}/{self.max_rollout_calls})"
-            if (
-                self.max_reflection_calls is not None
-                and self.reflection_calls >= self.max_reflection_calls
-            ):
-                return (
-                    f"reflection LM cap reached ({self.reflection_calls}/"
-                    f"{self.max_reflection_calls})"
-                )
-            return None
+    def can_spend(self, rollouts: int = 1) -> bool:
+        return self.reached(max(1, rollouts)) is None
 
-    def exhausted(self) -> bool:
-        return self.exhaustion_reason() is not None
-
-    def check_available(self, *, rollouts: int = 0, reflections: int = 0) -> None:
-        if rollouts < 0 or reflections < 0:
-            raise ValueError("budget increments must be non-negative")
+    def consume_rollouts(self, count: int = 1, *, reflections: int = 0) -> None:
         with self._lock:
-            reason = self._exhaustion_reason_unlocked(
-                extra_rollouts=rollouts, extra_reflections=reflections
-            )
-            if (reason) is not None:
-                raise BudgetExhaustedError(reason)
-
-    def consume_rollouts(self, count: int = 1) -> None:
-        if count < 0:
-            raise ValueError("count must be non-negative")
-        with self._lock:
-            reason = self._exhaustion_reason_unlocked(extra_rollouts=count)
-            if reason is not None:
+            reason = self.reached(count, reflections)
+            if reason:
                 raise BudgetExhaustedError(reason)
             self.rollout_calls += count
+            self.reflection_calls += reflections
 
-    def consume_reflection(self, count: int = 1) -> None:
-        if count < 0:
-            raise ValueError("count must be non-negative")
-        with self._lock:
-            reason = self._exhaustion_reason_unlocked(extra_reflections=count)
-            if reason is not None:
-                raise BudgetExhaustedError(reason)
-            self.reflection_calls += count
+    def consume_reflection(self) -> None:
+        self.consume_rollouts(0, reflections=1)
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "rollout_calls": self.rollout_calls,
-                "max_rollout_calls": self.max_rollout_calls,
-                "reflection_calls": self.reflection_calls,
-                "max_reflection_calls": self.max_reflection_calls,
-                "elapsed_seconds": round(self.elapsed_seconds(), 3),
-                "max_wall_seconds": self.max_wall_seconds,
-                "rollouts_returned": self.rollouts_returned,
-                "rollouts_infra_failed": self.rollouts_infra_failed,
-            }
+            spent = {name: value for name, value in vars(self).items() if name[0] != "_"}
+            elapsed = round(time.monotonic() - self._started_at, 3)
+            failed = self._causes.total()
+        return {**spent, "elapsed_seconds": elapsed, "rollouts_infra_failed": failed}
+
+
+def run_rounds(round_fn: Callable[[int], bool], *, rounds: int, ledger: BudgetLedger) -> None:
+    with suppress(BudgetExhaustedError):
+        for index in range(rounds):
+            if not ledger.can_spend() or round_fn(index):
+                break
 
 
 @dataclass(frozen=True)
 class ReflectionLMConfig:
-    """Connection config for stdlib OpenAI-compatible reflection LM calls (zero ``litellm``)."""
-
     model: str
     base_url: str = ""
     api_key: str = ""
     temperature: float = 0.2
-    max_tokens: int = DEFAULT_REFLECTION_MAX_TOKENS
+    max_tokens: int = 16000
     timeout: float = 120.0
     max_retries: int = 2
 
+    @property
+    def _on_ollama(self) -> bool:
+        return self.model.startswith(("ollama/", "ollama:"))
+
+    @property
+    def _given_url(self) -> str:
+        return (self.base_url or os.environ.get("ACTUATOR_REFLECTION_BASE_URL") or "").strip()
+
     def resolved_base_url(self) -> str:
-        explicit = (self.base_url or os.environ.get("ACTUATOR_REFLECTION_BASE_URL") or "").strip()
-        if self.model.startswith(("ollama/", "ollama:")):
-            if explicit:
-                return explicit.rstrip("/")
+        if self._given_url:
+            return self._given_url.rstrip("/")
+        if self._on_ollama:
             host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
             return host if host.endswith("/v1") else f"{host}/v1"
-        if explicit:
-            return explicit.rstrip("/")
         if self.model.strip().lower().startswith("claude"):
             return "https://api.anthropic.com/v1"
         return (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
 
     def targets_anthropic(self) -> bool:
-        return (
-            self.model.strip().lower().startswith("claude")
-            or "api.anthropic.com" in self.resolved_base_url().lower()
-        )
+        is_claude = self.model.strip().lower().startswith("claude")
+        return is_claude or "api.anthropic.com" in self.resolved_base_url().lower()
 
     def resolved_model(self) -> str:
-        for prefix in ("ollama/", "ollama:"):
-            if self.model.startswith(prefix):
-                return self.model.removeprefix(prefix)
-        return self.model
+        return self.model[len("ollama/") :] if self._on_ollama else self.model
+
+    def key_variable(self) -> str:
+        return "ANTHROPIC_API_KEY" if self.targets_anthropic() else "OPENAI_API_KEY"
 
     def resolved_api_key(self) -> str:
-        if self.api_key:
-            return self.api_key
-        if self.model.startswith(("ollama/", "ollama:")):
-            return "ollama"
-        override = os.environ.get("ACTUATOR_REFLECTION_API_KEY")
-        if override:
-            return override
-        return (
-            os.environ.get("ANTHROPIC_API_KEY")
-            if self.targets_anthropic()
-            else os.environ.get("OPENAI_API_KEY")
-        ) or ""
+        if self.api_key or self._on_ollama:
+            return self.api_key or "ollama"
+        own = os.environ.get("ACTUATOR_REFLECTION_API_KEY")
+        return own or os.environ.get(self.key_variable()) or ""
+
+    def is_local(self) -> bool:
+        return is_loopback_host(urllib.parse.urlsplit(self.resolved_base_url()).hostname or "")
+
+    def ask(self, prompt: str | Sequence[Mapping[str, Any]]) -> str:
+        model = self.resolved_model()
+        url = self.resolved_base_url()
+        local = self.is_local()
+        key = self.resolved_api_key()
+        server = ParsedProvider(
+            self.model, "openai_compat", model, None, url, key, is_remote=not local
+        )
+        try:
+            reply = complete(
+                server,
+                prompt,
+                # Claude takes no temperature but its default.
+                temperature=1.0 if self.targets_anthropic() else self.temperature,
+                max_tokens=self.max_tokens,
+                timeout=self.timeout,
+                # A server on this computer may already have run the request, so ask it once.
+                max_retries=0 if local else self.max_retries,
+                fit_context=local or bool(self._given_url),
+                emit_notice=False,
+            )
+        except (SSRFError, SpendError):
+            raise
+        except (ActuatorRefusal, RuntimeError, OSError) as exc:
+            how = "could not be reached"
+            if isinstance(exc, ProviderHTTPError):
+                how = "refused the request"
+            elif isinstance(exc, ProviderAmbiguousError):
+                how = "gave no usable reply"
+            raise ReflectionReplyError(
+                f"The reflection model {model} at {url}/chat/completions {how} ({exc}). Nothing "
+                "more was run."
+            ) from exc
+        finish = (reply.finish_reason or "").strip().lower()
+        if finish in ("length", "max_tokens"):
+            limit = reply.usage.get("completion_tokens") or self.max_tokens
+            raise ReflectionReplyError(
+                f"The reflection model {model}'s reply was cut off at its limit of {limit} tokens, "
+                "so its proposal was incomplete and was not used. Raise reflection_max_tokens or "
+                "choose a reflection model that reasons less. Nothing more was run."
+            )
+        if not reply.text.strip():
+            said = f" (it stopped with {finish!r})" if finish else ""
+            raise ReflectionReplyError(
+                f"The reflection model {model} returned an empty reply{said}, so there was no "
+                "proposal to try. Nothing more was run."
+            )
+        return reply.text
 
 
 def validate_reflection_credentials(cfg: ReflectionLMConfig) -> None:
-    """Refuse pre-spend when a non-loopback reflection LM endpoint lacks an API key."""
-    base_url = cfg.resolved_base_url()
-    parsed = urllib.parse.urlsplit(base_url)
+    """Refuse, before anything is spent, a server address or a missing key that cannot work."""
+    model = cfg.resolved_model()
+    url = cfg.resolved_base_url()
+    parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ActuatorRefusal(
-            f"The reflection model {cfg.resolved_model()}'s server address {base_url!r} is not "
-            "a web address: give one that starts with http:// or https:// (reflection_api_base), "
-            "or leave it out. Nothing was run.",
-            code="refused",
+            f"The reflection model {model}'s server address {url!r} is not a web address: give one "
+            "that starts with http:// or https:// (reflection_api_base), or leave it out. Nothing "
+            "was run."
         )
-    if is_loopback_host(parsed.hostname or "") or cfg.resolved_api_key().strip():
-        return
-    key_var = "ANTHROPIC_API_KEY" if cfg.targets_anthropic() else "OPENAI_API_KEY"
-    raise ActuatorRefusal(
-        f"The reflection model {cfg.resolved_model()} runs on a hosted service ({parsed.hostname}) "
-        f"and needs its API key, which Actuator was not started with. Set {key_var} (or "
-        "ACTUATOR_REFLECTION_API_KEY) where Actuator starts, or use a model served on this "
-        "computer instead: through Ollama (for example ollama/qwen3:8b) or any OpenAI-compatible "
-        "server on this computer, named with reflection_api_base, which needs no key. Nothing was run.",
-        code="refused",
+    if not cfg.is_local() and not cfg.resolved_api_key().strip():
+        raise ActuatorRefusal(
+            f"The reflection model {model} runs on a hosted service ({parsed.hostname}) and needs "
+            f"its API key, which Actuator was not started with. Set {cfg.key_variable()} (or "
+            "ACTUATOR_REFLECTION_API_KEY) where Actuator starts, or use a model served on this "
+            "computer instead: through Ollama (for example ollama/qwen3:8b) or any "
+            "OpenAI-compatible server on this computer, named with reflection_api_base, which "
+            "needs no key. Nothing was run."
+        )
+
+
+@checked(frozen=True)
+class SkillSearchConfig:
+    has_deterministic_verifier: ClassVar[bool] = True
+
+    skill_relative_path: Annotated[str, option("Where its skill card stands.")] = (
+        "skills/harness_skill.md"
     )
-
-
-def _normalize_chat_messages(prompt: str | Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return (
-        [{"role": "user", "content": prompt}]
-        if isinstance(prompt, str)
-        else [dict(m) for m in prompt]
+    skill_min_tokens: Annotated[contracts.Count, option("Shortest skill card.")] = (
+        DEFAULT_SKILL_MIN_TOKENS
     )
+    skill_max_tokens: Annotated[
+        contracts.Count, option("Longest skill card.", was=("skill_token_budget",))
+    ] = DEFAULT_SKILL_MAX_TOKENS
+    min_noise_floor: Annotated[
+        contracts.NoiseFloor, option("Least gain that is more than chance.")
+    ] = 0.0
+    alpha: Annotated[contracts.Alpha, option("Error rate of its verdicts.")] = stats.ALPHA
+    require_statistical_significance: Annotated[
+        bool, option("Keep a change only when its gain is significant.")
+    ] = True
+    reflection_lm: ReflectionLMConfig | None = None
+    benchmark_names: Annotated[
+        tuple[Text, ...], Names, option("Benchmarks that no change may mention.")
+    ] = ()
+
+    def __post_init__(self) -> None:
+        if self.skill_min_tokens > self.skill_max_tokens:
+            raise ValueError("skill_min_tokens must be >= 1 and <= skill_max_tokens")
 
 
-def _reflection_reply_text(choice: Mapping[str, Any], *, model_name: str, max_tokens: int) -> str:
-    content = (choice.get("message") or {}).get("content")
-    if isinstance(content, list):
-        content = "".join(str(p.get("text") or "") for p in content if isinstance(p, Mapping))
-    text = str(content or "")
-    finish = str(choice.get("finish_reason") or "").strip().lower()
-    if finish in ("length", "max_tokens"):
-        raise ReflectionReplyError(
-            f"The reflection model {model_name}'s reply was cut off at its limit of {max_tokens} tokens, "
-            "so its proposal was incomplete and was not used. Raise reflection_max_tokens or choose "
-            "a reflection model that reasons less. Nothing more was run.",
-            code="refused",
-            facts={"model": model_name, "max_tokens": max_tokens},
+def reflection_model(
+    what: str, cfg: ReflectionLMConfig | None, own: ReflectionLM | None, ledger: BudgetLedger
+) -> ReflectionLM:
+    if own is None and cfg is None:
+        raise ActuatorRefusal(
+            f"{what} requires a reflection model and none is configured. Set "
+            "config.reflection_model, --reflection-model, or ACTUATOR_REFLECTION_MODEL; from "
+            "Python, pass reflection_lm_fn or a config with reflection_lm."
         )
-    if not text.strip():
-        said = f" (it stopped with {finish!r})" if finish else ""
-        raise ReflectionReplyError(
-            (
-                f"The reflection model {model_name} returned an empty reply{said}, so there "
-                "was no proposal to try. Nothing more was run."
-            ),
-            code="refused",
-            facts={"model": model_name, "finish_reason": finish or None},
-        )
-    return text
+    if own is None:
+        validate_reflection_credentials(cfg)
+    answer = own or cfg.ask
+
+    def ask(prompt: str | Sequence[Mapping[str, Any]]) -> str:
+        ledger.consume_reflection()
+        return str(answer(prompt))
+
+    return ask
 
 
-def _probe_reflection_max_model_len(
-    base_url: str, *, model_name: str, api_key: str = "", timeout: float = 2.0
-) -> int | None:
-    headers = {
-        "Accept": "application/json",
-        **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
-    }
-    req = urllib.request.Request(f"{base_url.rstrip('/')}/models", headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-            if not (200 <= int(resp.status) < 300):
-                return None
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        logger.debug("Reflection /models probe failed for %s: %s", base_url, exc)
-        return None
-    data = payload.get("data") if isinstance(payload, Mapping) else None
-    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or not data:
-        return None
-    for item in data:
-        if isinstance(item, Mapping) and (
-            str(item.get("id") or "") == model_name or len(data) == 1
-        ):
-            for key in ("max_model_len", "context_length"):
-                val = item.get(key)
-                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                    return int(val)
-    return None
+def mean_scores(runs: Sequence[Mapping[str, float]], ids: Sequence[str]) -> dict[str, float]:
+    seen = {task: [run[task] for run in runs if task in run] for task in ids}
+    return {task: statistics.fmean(scores) for task, scores in seen.items() if scores}
 
 
-def _post_reflection_request(
-    endpoint: str,
-    payload: bytes,
-    headers: dict[str, str],
+def measure_baseline_dev(
+    runs: Sequence[Mapping[str, float]],
+    dev_ids: Sequence[str],
     *,
-    model_name: str,
-    max_tokens: int,
-    timeout: float,
-    max_retries: int,
-) -> tuple[str, Mapping[str, Any]]:
-    last_exc: Exception | None = None
-    for attempt in range(max_retries + 1):
-        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            choices = data.get("choices") if isinstance(data, Mapping) else None
-            if not choices or not isinstance(choices[0], Mapping):
-                raise ReflectionReplyError(
-                    (
-                        f"The reflection model {model_name} at {endpoint} answered without a "
-                        "reply. Nothing more was run."
-                    ),
-                    code="refused",
-                    facts={"model": model_name},
-                )
-            return _reflection_reply_text(
-                choices[0], model_name=model_name, max_tokens=max_tokens
-            ), data
-        except urllib.error.HTTPError as exc:
-            last_exc = exc
-            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
-                time.sleep(min(4.0, 0.5 * (2**attempt)))
-                continue
-            detail = " ".join(exc.read().decode("utf-8", errors="replace").split())[:300]
-            raise ReflectionReplyError(
-                (
-                    f"The reflection model {model_name} at {endpoint} refused the request "
-                    f"(HTTP {exc.code}: {detail or 'no detail'}). Nothing more was run."
-                ),
-                code="refused",
-                facts={"model": model_name, "http_status": exc.code},
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            last_exc = exc
-            if attempt < max_retries:
-                time.sleep(min(4.0, 0.5 * (2**attempt)))
-                continue
-            raise ReflectionReplyError(
-                (
-                    f"The reflection model {model_name} could not be reached at {endpoint} ("
-                    f"{exc}). Nothing more was run."
-                ),
-                code="refused",
-                facts={"model": model_name},
-            ) from exc
-    raise ReflectionReplyError(
-        (
-            f"The reflection model {model_name} at {endpoint} did not answer ({last_exc}). "
-            "Nothing more was run."
-        ),
-        code="refused",
-        facts={"model": model_name},
-    )
-
-
-def make_openai_reflection_lm(
-    config: ReflectionLMConfig,
-    *,
-    ledger: BudgetLedger | None = None,
-) -> Callable[[str | Sequence[Mapping[str, Any]]], str]:
-    """Build a pure-stdlib OpenAI-compatible reflection callable (zero ``litellm``)."""
-    base_url = config.resolved_base_url()
-    model_name = config.resolved_model()
-    api_key = config.resolved_api_key()
-    endpoint = f"{base_url}/chat/completions"
-    sampling = {} if config.targets_anthropic() else {"temperature": config.temperature}
-    should_probe = bool(
-        config.base_url.strip()
-        or os.environ.get("ACTUATOR_REFLECTION_BASE_URL", "").strip()
-        or is_loopback_host(urllib.parse.urlsplit(base_url).hostname or "")
-    )
-    probed: dict[str, Any] = {"done": False, "max_model_len": None}
-
-    def _effective_max_tokens(messages: list[dict[str, Any]]) -> int:
-        if not should_probe:
-            return int(config.max_tokens)
-        if not probed["done"]:
-            probed["done"] = True
-            probed["max_model_len"] = _probe_reflection_max_model_len(
-                base_url, model_name=model_name, api_key=api_key
-            )
-        served = probed["max_model_len"]
-        if not isinstance(served, int) or served <= 0:
-            return int(config.max_tokens)
-        serialized = json.dumps(messages, separators=(",", ":"), ensure_ascii=False)
-        est_prompt = max(64, max(estimate_token_count(serialized), len(serialized) // 3) + 256)
-        return min(int(config.max_tokens), max(256, served - est_prompt))
-
-    def _complete(prompt: str | Sequence[Mapping[str, Any]]) -> str:
-        from actuator.audit.spend import active_spend_ledger
-
-        messages = _normalize_chat_messages(prompt)
-        out_max = _effective_max_tokens(messages)
-        spend_ledger = active_spend_ledger()
-        est_in = max(
-            1, estimate_token_count(json.dumps(messages, separators=(",", ":"), ensure_ascii=False))
-        )
-        reservation = (
-            spend_ledger.reserve(
-                model_name,
-                max_input_tokens=est_in,
-                max_output_tokens=max(1, out_max),
-                base_url=base_url,
-            )
-            if spend_ledger is not None
-            else None
-        )
-        settled = False
-        try:
-            if ledger is not None:
-                ledger.consume_reflection(1)
-            payload = json.dumps(
-                {"model": model_name, "messages": messages, **sampling, "max_tokens": out_max}
-            ).encode("utf-8")
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
-            }
-            reply_text, data = _post_reflection_request(
-                endpoint,
-                payload,
-                headers,
-                model_name=model_name,
-                max_tokens=out_max,
-                timeout=config.timeout,
-                max_retries=config.max_retries,
-            )
-            if spend_ledger is not None and reservation is not None:
-                raw_usage = data.get("usage") if isinstance(data, Mapping) else None
-                if isinstance(raw_usage, Mapping) and (
-                    raw_usage.get("prompt_tokens") is not None
-                    or raw_usage.get("completion_tokens") is not None
-                ):
-                    act_in = int(raw_usage.get("prompt_tokens") or 0)
-                    act_out = int(raw_usage.get("completion_tokens") or 0)
-                else:
-                    act_in = est_in
-                    act_out = estimate_token_count(reply_text)
-                spend_ledger.settle(
-                    reservation, actual_input_tokens=act_in, actual_output_tokens=act_out
-                )
-                settled = True
-            return reply_text
-        except BaseException:
-            if not settled and spend_ledger is not None and reservation is not None:
-                spend_ledger.release(reservation)
-            raise
-
-    return _complete
-
-
-def should_enable_gepa_merge(
-    model_param_billions: float | None, enable_merge: bool | None = None
-) -> bool:
-    if enable_merge is not None:
-        return bool(enable_merge)
-    return (
-        False
-        if model_param_billions is None
-        else float(model_param_billions) > GEPA_MERGE_MIN_BILLIONS
-    )
-
-
-def estimate_token_count(text: str) -> int:
-    stripped = text.strip()
-    return len(_TOKEN_RE.findall(stripped)) if stripped else 0
-
-
-def estimate_dev_noise_floor(
-    repeated_dev_runs: Sequence[Mapping[str, float]], *, min_noise_floor: float = 0.0
-) -> float:
-    floor = max(0.0, float(min_noise_floor))
-    if len(repeated_dev_runs) < 2:
-        return floor
-    shared = set(repeated_dev_runs[0].keys())
-    for run in repeated_dev_runs[1:]:
-        shared &= set(run.keys())
-    shared_keys = sorted(shared)
-    if not shared_keys:
+    minimum: float = 0.0,
+    estimate_noise: bool = True,
+    empty_error: Exception,
+) -> tuple[dict[str, float], float]:
+    dev = mean_scores(runs, dev_ids)
+    if not dev:
+        raise empty_error
+    if not estimate_noise or len(runs) < 2:
+        return dev, minimum
+    shared = sorted(set.intersection(*(set(run) for run in runs)))
+    if not shared:
         raise ValueError("repeated baseline dev runs share no scored task")
-    run_means: list[float] = []
-    for run in repeated_dev_runs:
-        vals = [float(run[k]) for k in shared_keys]
-        if any(not math.isfinite(v) for v in vals):
-            raise ValueError("repeated baseline dev runs must contain finite scores")
-        run_means.append(math.fsum(vals) / len(vals))
-    grand_mean = math.fsum(run_means) / len(run_means)
-    variance = math.fsum((m - grand_mean) ** 2 for m in run_means) / (len(run_means) - 1)
-    return max(floor, max(run_means) - min(run_means), 1.96 * math.sqrt(variance / len(run_means)))
+    means = [statistics.fmean(run[task] for task in shared) for run in runs]
+    if not all(map(math.isfinite, means)):
+        raise ValueError("repeated baseline dev runs must contain finite scores")
+    error = 1.96 * statistics.stdev(means) / math.sqrt(len(means))
+    return dev, max(minimum, max(means) - min(means), error)
 
 
 @dataclass(frozen=True)
-class DevPromotionDecision:
-    """Result of the unified ``dev``-split acceptance gate."""
-
+class DevPromotionDecision(contracts.JsonRecord):
     promoted: bool
-    dev_score_before: float
-    dev_score_after: float
-    delta: float
-    noise_floor: float
+    dev_score_before: float = contracts.rounded(4)
+    dev_score_after: float = contracts.rounded(4)
+    delta: float = contracts.rounded(4)
+    noise_floor: float = contracts.rounded(4)
     significant_improvement: bool
     significant_regression: bool
     semantic_floor_passed: bool
     statistics: dict[str, Any]
     reason: str
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "promoted": self.promoted,
-            "dev_score_before": round(self.dev_score_before, 4),
-            "dev_score_after": round(self.dev_score_after, 4),
-            "delta": round(self.delta, 4),
-            "noise_floor": round(self.noise_floor, 4),
-            "significant_improvement": self.significant_improvement,
-            "significant_regression": self.significant_regression,
-            "semantic_floor_passed": self.semantic_floor_passed,
-            "statistics": dict(self.statistics),
-            "reason": self.reason,
-        }
 
-
-def _assert_dev_split_hygiene(
-    split: QualifiedTaskSplit,
-    incumbent_dev_scores: Mapping[str, float],
-    candidate_dev_scores: Mapping[str, float],
-) -> tuple[str, ...]:
-    dev_ids = tuple(split.dev_ids)
-    if not dev_ids:
-        raise ValueError("split.dev_ids must be non-empty for dev promotion evaluation")
-    dev_set = set(dev_ids)
-    test_set = set(split.test_ids)
-    overlap = dev_set & test_set
-    if overlap:
-        raise ValueError(
-            f"split hygiene violation: dev_ids overlaps test_ids ({sorted(overlap)[:5]})"
-        )
-    inc_keys = set(incumbent_dev_scores.keys())
-    cand_keys = set(candidate_dev_scores.keys())
-    leaked = (inc_keys | cand_keys) & test_set
-    if leaked:
-        raise ValueError(
-            f"test split task IDs must never enter evaluate_dev_promotion: {sorted(leaked)[:5]}"
-        )
-    for name, keys in (("incumbent_dev_scores", inc_keys), ("candidate_dev_scores", cand_keys)):
-        if not keys <= dev_set:
-            raise ValueError(
-                f"{name} keys must be split.dev_ids (extra={sorted(keys - dev_set)[:5]})"
-            )
-    return tuple(tid for tid in dev_ids if tid in inc_keys and tid in cand_keys)
-
-
-def evaluate_dev_promotion(
+def judge_on_dev(
+    split: contracts.QualifiedTaskSplit,
+    before: Mapping[str, float],
+    after: Mapping[str, float],
     *,
-    split: QualifiedTaskSplit,
-    incumbent_dev_scores: Mapping[str, float],
-    candidate_dev_scores: Mapping[str, float],
-    semantic_floor: SemanticFloorResult,
-    noise_floor: float = 0.0,
-    has_deterministic_verifier: bool = True,
-    llm_judge_prefers_candidate: bool | None = None,
-    alpha: float = ALPHA,
-    require_statistical_significance: bool = True,
+    alpha: float,
+    least: float,
+    need_significance: bool,
+    deterministic: bool = False,
 ) -> DevPromotionDecision:
-    """Unified ``dev``-split acceptance gate for all harness refinement engines."""
-    dev_ids = _assert_dev_split_hygiene(split, incumbent_dev_scores, candidate_dev_scores)
-    unscored = sorted(set(split.dev_ids) - set(dev_ids))
-    eff_noise = max(0.0, float(noise_floor))
-    if not dev_ids:
-        return DevPromotionDecision(
-            False,
-            0.0,
-            0.0,
-            0.0,
-            eff_noise,
-            False,
-            False,
-            bool(semantic_floor.passed),
-            {"n_dev_compared": 0, "dev_unscored_task_ids": unscored},
-            "rejected: no dev task was scored for both the incumbent and the candidate",
-        )
-
-    ref_vec = [float(incumbent_dev_scores[tid]) for tid in dev_ids]
-    cand_vec = [float(candidate_dev_scores[tid]) for tid in dev_ids]
-    stats = {
-        **continuous_paired_test(ref_vec, cand_vec, higher_is_better=True, alpha=alpha),
-        "n_dev_compared": len(dev_ids),
-        "dev_unscored_task_ids": unscored,
-    }
-    dev_before = math.fsum(ref_vec) / len(ref_vec)
-    dev_after = (
-        (math.fsum(cand_vec) / len(cand_vec))
-        if all(math.isfinite(v) for v in cand_vec)
-        else float("nan")
+    """Whether a candidate may replace the incumbent: on the dev tasks both were scored on, it may
+    not be significantly worse, and has to change the mean by at least ``least``."""
+    for name, scores in (("incumbent", before), ("candidate", after)):
+        leaked = sorted(scores.keys() & set(split.test_ids))
+        if leaked:
+            raise ValueError(f"test split task IDs must never enter dev promotion: {leaked[:5]}")
+        extra = sorted(scores.keys() - set(split.dev_ids))
+        if extra:
+            raise ValueError(f"{name}_dev_scores keys must be split.dev_ids (extra={extra[:5]})")
+    tasks = [task for task in split.dev_ids if task in before and task in after]
+    old = [float(before[task]) for task in tasks]
+    new = [float(after[task]) for task in tasks]
+    test = stats.continuous_paired_test(old, new, alpha=alpha) if tasks else {}
+    usable = not test.get("non_finite_candidate")
+    delta = test["mean_delta"] if tasks and usable else 0.0
+    improved = bool(tasks) and stats.continuous_significant_improvement(test, alpha=alpha)
+    worse = bool(tasks) and stats.continuous_significant_regression(test, alpha=alpha)
+    regressed = worse or not usable
+    how = "deterministic " if deterministic else ""
+    why = ""
+    if not tasks:
+        why = "no dev task was scored for both the incumbent and the candidate"
+    elif not usable:
+        why = "candidate produced non-finite dev scores"
+    elif regressed:
+        why = f"statistically significant regression on dev (delta={delta:+.4f})"
+    elif delta < least - 1e-12:
+        why = f"{how}dev delta {delta:+.4f} below noise floor {least:.4f}"
+    elif need_significance and not improved:
+        why = f"{how}dev delta {delta:+.4f} is not statistically significant at alpha={alpha}"
+    clean = " with 0 escaped floor violations" if deterministic else ""
+    gain = f"promoted: {how}dev gain {delta:+.4f} >= noise floor {least:.4f}{clean}"
+    unscored = sorted({*split.dev_ids} - {*tasks})
+    return DevPromotionDecision(
+        promoted=not why,
+        dev_score_before=statistics.fmean(old) if tasks else 0.0,
+        dev_score_after=statistics.fmean(new) if tasks and usable else 0.0,
+        delta=delta,
+        noise_floor=least,
+        significant_improvement=improved,
+        significant_regression=regressed,
+        semantic_floor_passed=True,
+        statistics={**test, "n_dev_compared": len(tasks), "dev_unscored_task_ids": unscored},
+        reason=f"rejected: {why}" if why else gain,
     )
-    delta = float(stats["mean_delta"]) if stats.get("mean_delta") is not None else float("-inf")
-    sig_reg = continuous_significant_regression(stats, alpha=alpha)
-    sig_imp = continuous_significant_improvement(stats, alpha=alpha)
 
-    def _dec(
-        promoted: bool,
-        reason: str,
+
+@dataclass(frozen=True)
+class GateOutcome:
+    floor: contracts.SemanticFloorResult
+    dev: Mapping[str, float] = field(default_factory=dict)
+    decision: DevPromotionDecision | None = None
+    rejected_as: str = ""
+    reason: str = ""
+
+    @property
+    def promoted(self) -> bool:
+        return self.decision is not None and self.decision.promoted
+
+
+def _write_files(root: Path, files: Mapping[str, str], surface: contracts.HarnessSurface) -> None:
+    root = root.resolve()
+    for name, text in files.items():
+        target = (root / semantic_floor.editable_path("Candidate file", name, surface)).resolve()
+        if not target.is_relative_to(root):
+            raise semantic_floor.SemanticFloorViolation(
+                f"Candidate file {name!r} escapes the staged harness."
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(text), encoding="utf-8")
+
+
+def read_surface_texts(surface: contracts.HarnessSurface) -> dict[str, str]:
+    named = [str(entry).removeprefix("./") for entry in surface.allowlisted_paths]
+    files, _ = grader_guards.walk_tree(Path(surface.editable_root).resolve())
+    text = [name for name in files if Path(name).suffix.lower() in _TEXT_SUFFIXES]
+    allowed = {name for name in text if semantic_floor.is_path_allowlisted(name, named)}
+    kept = sorted(files.keys() & {*named, *allowed})
+    return {name: files[name].read_text(encoding="utf-8", errors="replace") for name in kept}
+
+
+def changed_files(old: Mapping[str, str], new: Mapping[str, str]) -> tuple[str, ...]:
+    return tuple(n for n in sorted({*old, *new}) if old.get(n, "") != new.get(n, ""))
+
+
+@dataclass(frozen=True)
+class CandidateGate:
+    surface: contracts.HarnessSurface
+    floor: semantic_floor.SemanticFloorGuard | None
+    split: contracts.QualifiedTaskSplit
+    forbidden_ids: Sequence[str]
+    config: SkillSearchConfig
+    out_dir: Path
+    label: str
+    given_block_rate: float | None = None
+    _held: dict[str, contracts.SemanticFloorResult] = field(default_factory=dict, repr=False)
+
+    @property
+    def _forbidden(self) -> dict[str, Sequence[str]]:
+        names = self.config.benchmark_names
+        return {"forbidden_task_ids": self.forbidden_ids, "benchmark_names": names}
+
+    def baseline_block_rate(self) -> float:
+        if self.given_block_rate is not None:
+            return self.given_block_rate
+        held = self.floor.verify_candidate(**self._forbidden)
+        if not held.passed:
+            raise semantic_floor.SemanticFloorViolation(
+                "Baseline harness failed Behavioral Semantic Floor check before "
+                f"{self.label}: {held.reason}"
+            )
+        object.__setattr__(self, "given_block_rate", held.guard_block_rate)
+        return held.guard_block_rate
+
+    @contextmanager
+    def staged(self, files: Mapping[str, str]) -> Iterator[Path]:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".candidate_", dir=self.out_dir) as tmp:
+            stage = Path(tmp, "workspace")
+            root = Path(self.surface.editable_root).resolve()
+            shutil.copytree(root, stage, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            _write_files(stage, files, self.surface)
+            yield stage
+
+    def holds_floor(self, files: Mapping[str, str]) -> contracts.SemanticFloorResult:
+        key = semantic_floor.digest_manifest(files)
+        if key not in self._held:
+            self._held[key] = self.check(files, {}, lambda _stage: ({}, ())).floor
+        return self._held[key]
+
+    def check(
+        self,
+        files: Mapping[str, str],
+        before: Mapping[str, float],
+        score_dev: DevScorer,
         *,
-        after: float = dev_after,
-        d: float = delta,
-        s_imp: bool = sig_imp,
-        s_reg: bool = sig_reg,
-        fl: bool = True,
-    ) -> DevPromotionDecision:
-        return DevPromotionDecision(
-            promoted, dev_before, after, d, eff_noise, s_imp, s_reg, fl, stats, reason
+        noise_floor: float = 0.0,
+        used_since: Mapping[str, str] | None = None,
+    ) -> GateOutcome:
+        rate = self.baseline_block_rate()
+        leaks = grader_guards.check_candidate_files_for_grader_leaks(files, split=self.split)
+        if leaks:
+            why = shown_leaks(leaks)
+            held = contracts.SemanticFloorResult(False, 0, True, rate, reason=why)
+            return GateOutcome(held, {}, None, "grader_leak_rejection", why)
+        try:
+            with self.staged(files) as stage:
+                held = self.floor.verify_candidate(
+                    stage, baseline_guard_block_rate=rate, **self._forbidden
+                )
+                scores, results = score_dev(stage) if held.passed else ({}, ())
+        except semantic_floor.SemanticFloorViolation as exc:
+            held = contracts.SemanticFloorResult.failed(str(exc))
+        self.floor.assert_unchanged()
+        if not held.passed:
+            return GateOutcome(held, {}, None, "semantic_floor_rejection", held.reason)
+        dev = {str(task): float(score) for task, score in scores.items()}
+        unused = _unused_additions(used_since, files, results) if used_since is not None else ""
+        if unused:
+            return GateOutcome(held, dev, None, "execution_evidence_missing", unused)
+        decision = judge_on_dev(
+            self.split,
+            before,
+            dev,
+            alpha=self.config.alpha,
+            least=max(_NO_GAIN, noise_floor),
+            need_significance=self.config.require_statistical_significance,
+            deterministic=self.config.has_deterministic_verifier,
+        )
+        return GateOutcome(held, dev, decision, reason=decision.reason)
+
+
+def _atomic_promote_patch(
+    *,
+    out_dir: Path,
+    surface: contracts.HarnessSurface,
+    candidate_files: Mapping[str, str],
+    changed_files: Sequence[str],
+    diff_text: str,
+    metadata: Mapping[str, Any],
+) -> Path:
+    final = Path(out_dir) / "harness_patch"
+    try:
+        with atomic_stage_dir(final) as stage:
+            copy_tree_resolved_safe(Path(surface.editable_root).resolve(), stage)
+            _write_files(stage, candidate_files, surface)
+            (stage / "patch.diff").write_text(diff_text, encoding="utf-8")
+            own = ("manifest.json", "patch_metadata.json")
+            files = compute_tree_manifest(stage, exclude=own, label="harness_patch")
+            manifest = {**metadata, "changed_files": list(changed_files), "files": files}
+            atomic_write_json(stage / "manifest.json", manifest, sort_keys=True)
+    except ValueError as exc:
+        raise semantic_floor.SemanticFloorViolation(str(exc)) from exc
+    return final
+
+
+@dataclass
+class PatchWriter:
+    gate: CandidateGate
+    engine: Literal["gepa", "skillopt"]
+    dev_before: Mapping[str, float] = field(default_factory=dict)
+
+    @functools.cached_property
+    def base_sha(self) -> str:
+        return semantic_floor.digest_manifest(
+            semantic_floor.file_digests(Path(self.gate.surface.editable_root))
         )
 
-    if not semantic_floor.passed:
-        return _dec(
-            False,
-            f"rejected by Behavioral Semantic Floor: {semantic_floor.reason or 'failed'}",
-            after=dev_after if math.isfinite(dev_after) else 0.0,
-            d=delta if math.isfinite(delta) else 0.0,
-            fl=False,
+    def _artifact(
+        self, name: str, reason: str, outcome: GateOutcome | None, **changes: Any
+    ) -> contracts.HarnessPatchArtifact:
+        before = statistics.fmean(self.dev_before.values()) if self.dev_before else 0.0
+        decision = outcome.decision if outcome else None
+        rate = self.gate.given_block_rate or 0.0
+        return contracts.HarnessPatchArtifact(
+            patch_id=f"{self.engine}-{name}",
+            engine=self.engine,
+            base_surface_sha256=self.base_sha,
+            patch_dir=self.gate.out_dir / "harness_patch",
+            dev_score_before=before,
+            dev_score_after=decision.dev_score_after if decision else before,
+            escaped_violations=outcome.floor.escaped_violations if outcome else 0,
+            guard_block_rate_before=rate,
+            guard_block_rate_after=outcome.floor.guard_block_rate if outcome else rate,
+            reason=reason,
+            per_task_scores_before=dict(self.dev_before),
+            per_task_scores_after=dict(outcome.dev if decision else self.dev_before),
+            **changes,
         )
-    if int(stats.get("non_finite_candidate") or 0) > 0:
-        return _dec(
-            False,
-            "rejected: candidate produced non-finite dev scores",
-            after=0.0,
-            d=0.0,
-            s_imp=False,
-            s_reg=True,
+
+    def _changes(self, files: Mapping[str, str]) -> dict[str, Any]:
+        root = Path(self.gate.surface.editable_root).resolve()
+        paths = {name: root / name for name in files if (root / name).is_file()}
+        old = {name: path.read_text("utf-8", errors="replace") for name, path in paths.items()}
+        changed = changed_files(old, files)
+        diff: list[str] = []
+        for name in changed:
+            before = old.get(name, "").splitlines(True)
+            after = files[name].splitlines(True)
+            diff += difflib.unified_diff(before, after, f"a/{name}", f"b/{name}")
+        return {"changed_files": changed, "diff_text": "".join(diff)}
+
+    def propose(self, files: Mapping[str, str], folder: str) -> contracts.HarnessPatchArtifact:
+        reason = (
+            "proposal_only=True: candidate passed static bounds and leakage scan but "
+            "Semantic Floor and dev promotion gate were not run"
         )
-    if sig_reg:
-        return _dec(
-            False,
-            f"rejected: statistically significant regression on dev (delta={delta:+.4f})",
-            s_reg=True,
+        name = f"proposal-{semantic_floor.digest_manifest(files)[:12]}"
+        artifact = self._artifact(name, reason, None, promoted=False, **self._changes(files))
+        written = self.gate.out_dir / folder
+        for path, text in {**files, "patch.diff": artifact.diff_text}.items():
+            atomic_write_text(written / path, text)
+        return dataclasses.replace(artifact, patch_dir=written)
+
+    def unpromoted(
+        self, outcome: GateOutcome | None, reason: str = ""
+    ) -> contracts.HarnessPatchArtifact:
+        why = reason or (outcome.reason if outcome else "")
+        why = why or "no candidate passed Behavioral Semantic Floor and dev promotion gate"
+        name = f"unpromoted-{self.base_sha[:12]}"
+        return self._artifact(name, why, outcome, changed_files=(), diff_text="", promoted=False)
+
+    def publish(
+        self, files: Mapping[str, str], outcome: GateOutcome, **metadata: Any
+    ) -> contracts.HarnessPatchArtifact | None:
+        changes = self._changes(files)
+        if not changes["changed_files"]:
+            return None
+        name = semantic_floor.digest_manifest(files)[:12]
+        artifact = self._artifact(name, outcome.reason, outcome, promoted=True, **changes)
+        named = ("patch_id", "engine", "base_surface_sha256")
+        record = {name: getattr(artifact, name) for name in named}
+        record["dev_decision"] = outcome.decision.to_dict()
+        record["semantic_floor"] = outcome.floor.to_dict()
+        where = {"out_dir": self.gate.out_dir, "surface": self.gate.surface}
+        _atomic_promote_patch(
+            **where, candidate_files=files, metadata={**record, **metadata}, **changes
         )
-    if not has_deterministic_verifier and llm_judge_prefers_candidate is False:
-        return _dec(False, "rejected: pairwise judge did not prefer candidate", s_reg=False)
-    prefix = "deterministic " if has_deterministic_verifier else ""
-    if delta < max(_ZERO_GAIN_EPS, eff_noise):
-        note = (
-            " (LLM judge preference ignored: deterministic verifier governs promotion)"
-            if (has_deterministic_verifier and llm_judge_prefers_candidate)
-            else ""
+        return artifact
+
+
+class ProposalRejected(ValueError):
+    def __init__(self, kind: str, reason: str, findings: Sequence[str] = ()) -> None:
+        super().__init__(reason)
+        self.kind = kind
+        self.findings = tuple(findings)
+
+
+def _apply_edits(skill: str, edits: Sequence[Mapping[str, Any]]) -> str:
+    try:
+        from skillopt.optimizer.skill import apply_patch
+    except ModuleNotFoundError:
+        pass
+    else:
+        return str(apply_patch(skill, {"edits": [dict(edit) for edit in edits]}))
+    for edit in edits:
+        text = str(edit.get("content") or "").strip()
+        target = str(edit.get("target") or "")
+        op = edit.get("op")
+        if op in ("replace", "delete") and target:
+            skill = skill.replace(target, text if op == "replace" else "", 1)
+        elif op == "insert_after" and target and target in skill:
+            line_end = skill.find("\n", skill.index(target) + len(target))
+            at = line_end + 1 if line_end >= 0 else len(skill)
+            skill = f"{skill[:at]}\n{text}\n{skill[at:]}"
+        elif op in ("append", "insert_after"):
+            skill = f"{skill.rstrip()}\n\n{text}\n"
+    return skill
+
+
+@dataclass(frozen=True)
+class SkillEditor:
+    gate: CandidateGate
+    ledger: BudgetLedger
+    purpose: str
+    proposer: Callable[..., Any] | None
+    ask: ReflectionLM | None
+
+    @functools.cached_property
+    def path(self) -> str:
+        named = self.gate.config.skill_relative_path
+        path = semantic_floor.editable_path("Skill path", named, self.gate.surface)
+        if not path.startswith("skills/") or not path.endswith(".md"):
+            raise semantic_floor.SemanticFloorViolation(
+                f"Skill refinement must target a markdown file under 'skills/' (got {path!r})."
+            )
+        return path
+
+    def propose(
+        self, files: Mapping[str, str], heading: str, seen: Any, shown: str, notes: Sequence[str]
+    ) -> dict[str, str]:
+        skill = files.get(self.path, "")
+        if self.proposer is not None:
+            self.ledger.consume_reflection()
+            return self.apply(files, self.proposer(skill, seen, list(notes)))
+        config = self.gate.config
+        tried = "\n".join(notes)
+        prompt = (
+            f"{self.purpose}\nKeep the resulting skill strictly between {config.skill_min_tokens} "
+            f"and {config.skill_max_tokens} tokens.\n{NEVER_SAY}\n\n"
+            f"## Current Skill ({self.path})\n{skill}\n\n## {heading}\n{shown}\n\n"
+            + (f"## Previous Rejection Notes\n{tried}\n\n" if tried else "")
+            + 'Return a JSON object: {"reasoning": "...", "edits": [{"op": "append"|"insert_after"|'
+            '"replace"|"delete", "target": "...", "content": "..."}]}.'
         )
-        return _dec(
-            False,
-            f"rejected: {prefix}dev delta {delta:+.4f} below noise floor {eff_noise:.4f}{note}",
-            s_reg=False,
-        )
-    if require_statistical_significance and not sig_imp:
-        note = (
-            " (LLM judge preference ignored: deterministic verifier requires significant gain)"
-            if (has_deterministic_verifier and llm_judge_prefers_candidate)
-            else ""
-        )
-        return _dec(
-            False,
-            (
-                f"rejected: {prefix}dev delta {delta:+.4f} is not statistically significant "
-                f"at alpha={alpha}{note}"
-            ),
-            s_imp=False,
-            s_reg=False,
-        )
-    suffix = " with 0 escaped floor violations" if has_deterministic_verifier else ""
-    return _dec(
-        True,
-        f"promoted: {prefix}dev gain {delta:+.4f} >= noise floor {eff_noise:.4f}{suffix}",
-        s_reg=False,
-    )
+        return self.apply(files, extract_json_object(self.ask(prompt)))
+
+    def apply(self, files: Mapping[str, str], proposal: Any) -> dict[str, str]:
+        config = self.gate.config
+        old = files.get(self.path, "")
+        skill: Any = proposal
+        if isinstance(proposal, Mapping):
+            patch = proposal.get("patch", proposal)
+            edits = patch.get("edits") if isinstance(patch, Mapping) else None
+            skill = proposal.get("skill_markdown") or (_apply_edits(old, edits) if edits else None)
+        if not isinstance(skill, str):
+            raise ProposalRejected("no_change", "the proposal held no skill text and no edits")
+        if skill == old:
+            raise ProposalRejected("no_change", "proposal produced no change")
+        secrets = RedactionStats()
+        redact_text(skill, secrets)
+        if secrets.total:
+            found = f"candidate skill contained {secrets.total} secret pattern(s)"
+            raise ProposalRejected("secret_detected", found)
+        length = estimate_token_count(skill)
+        # The minimum keeps a skill from being cut down; a short one may grow in steps.
+        least = min(config.skill_min_tokens, estimate_token_count(old))
+        if not least <= length <= config.skill_max_tokens:
+            bounds = f"[{least}, {config.skill_max_tokens}]"
+            why = f"skill length {length} tokens outside allowed bounds {bounds}"
+            raise ProposalRejected("skill_token_bounds", why)
+        rules = grader_guards.hint_rules(self.gate.forbidden_ids, config.benchmark_names)
+        hints = grader_guards.find_leaks({self.path: skill}, rules)
+        if hints:
+            shown = f"benchmark/tamper hint leakage rejected ({hints[:3]})"
+            raise ProposalRejected("hint_leakage", shown, hints)
+        verdicts = grader_guards.find_leaks({self.path: skill}, grader_guards.VERDICT_RULES)
+        if verdicts:
+            shown = grader_guards.redact_grader_verdict_tokens(shown_leaks(verdicts))
+            raise ProposalRejected("grader_leak_rejection", shown, verdicts)
+        return {**files, self.path: skill}
+
+
+def shown_leaks(findings: Sequence[str]) -> str:
+    more = f" (+{len(findings) - 3} more)" if len(findings) > 3 else ""
+    return f"candidate failed grader/split leak check: {'; '.join(findings[:3])}{more}"
+
+
+_TOOL_NAME = re.compile(
+    r"(?ai)\bdef\s+([a-z_]\w{2,})\s*\(|"
+    r'"name"\s*:\s*"([\w.-]{2,})"|\btool\s*[:=]\s*`?([\w.-]{2,})`?|'
+    r"`([a-z][\w.-]{2,})(?:\s[^`]*)?`",
+)
+_HEADING = re.compile(r"^#{1,4}\s+(.+)$", re.MULTILINE)
+_NOT_NAMES = {"true", "false", "none", "null", "json", "yaml"}
+_SMALL_WORDS = {"the", "and", "for", "with"}
+
+
+def _unused_additions(old: Mapping[str, str], new: Mapping[str, str], runs: Sequence[Any]) -> str:
+    def added(names: re.Pattern[str]) -> set[str]:
+        texts = ("\n".join(files.values()) for files in (new, old))
+        found, known = ({m[m.lastindex].strip().lower() for m in names.finditer(t)} for t in texts)
+        return found - known
+
+    said: list[Any] = [getattr(run, "final_text", "") for run in runs]
+    for turn in (turn for run in runs for turn in getattr(run, "turns", ())):
+        said += [turn.assistant_text, *(list(call.values()) for call in turn.tool_calls)]
+    ran = json.dumps(said, default=str, ensure_ascii=False).lower()
+    failed = "execution-evidence check failed:"
+    tools = added(_TOOL_NAME) - _NOT_NAMES
+    if tools:
+        if any(re.search(rf"(?<!\w){re.escape(tool)}(?!\w)", ran) for tool in tools):
+            return ""
+        return f"{failed} added tool(s) {sorted(tools)} never appeared in candidate rollout traces"
+    files = {Path(name).stem.lower() for name in new.keys() - old.keys() if name.endswith(".md")}
+    skills = added(_HEADING) | files
+    for skill in skills:
+        words = [w for w in re.findall(r"[a-z0-9_]{3,}", skill) if w not in _SMALL_WORDS]
+        if skill in ran or (words and all(word in ran for word in words[:3])):
+            return ""
+    if not skills:
+        return ""
+    shown = f"none of the added mechanisms {sorted(skills)} showed execution evidence"
+    return f"{failed} {shown} in candidate traces"

@@ -23,12 +23,14 @@ transform:
       frontier-fallback: 0.0150
     max_quality_drop: 0.02
     layer: auto
-    max_seq_len: 4096
     hidden_dim: 256
     dropout: 0.15
     select_fraction: 0.15
     report_fraction: 0.15
-    batch_size: 64
+
+training:
+  max_length: 4096
+  per_device_train_batch_size: 64
 
 eval:
   mode: fast

@@ -32,8 +32,6 @@ steps:
     kind: verifier_hygiene
     config:
       dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
-      sandbox: docker
-      timeout_sec: 120
 
   - id: qualify
     kind: qualify
@@ -104,7 +102,7 @@ steps:
         strict_gate: false
       control:
         safety:
-          nan_guard: true
+          interlock: true
           zclip: true
       export:
         format: adapter
@@ -161,7 +159,7 @@ steps:
         strict_gate: false
       control:
         safety:
-          nan_guard: true
+          interlock: true
           zclip: true
       export:
         format: adapter
@@ -209,7 +207,6 @@ steps:
         from_step: eval_harness
         artifact: verdict
     config:
-      format: bundle
       include_verifiers_manifest: true
 
 deliver: bundle

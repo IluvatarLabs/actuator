@@ -1,53 +1,125 @@
-"""Step recipe compilation, document validation, and pre-spend refusal checks."""
+"""Pre-spend validation and step training plans for single recipes and pipelines."""
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from actuator.adapters import mlx
+from actuator.data.rows import DataRefusal, load_hub, rows_as_trained, split_parts
 from actuator.errors import ActuatorRefusal
-from actuator.eval.spec import is_pack
+from actuator.eval.behavioral import (
+    load_behavioral_pack,
+    validate_step_checks as behavioral_checks,
+)
+from actuator.eval.heldout import MIN_HELDOUT_ROWS
+from actuator.eval.spec import HELDOUT, is_pack, lm_eval_task
+from actuator.harness import contracts
+from actuator.harness.contracts import container_runs_refusal, harness_training_reasoning_effort
+from actuator.harness.coopt import coopt_plan
+from actuator.io.checkpoints import refuse_unresumable
 from actuator.probes import load_pack
-from actuator.recipes.pipeline._validate_checks import (
-    _check_compat_and_refuse,
-    _check_group_judge_refusals,
-    _check_recipe_compat,
-    _compat_advisory_lines,
-    _first_row as _first_row,
-    _refuse_mismatched_rows,
-    _refuse_unmeasurable_checks,
-    _refuse_unrun_on_mac,
-    _refuse_unrunnable_document,
-    coopt_plan_notes as coopt_plan_notes,
-    mac_cannot as mac_cannot,
-    refuse_incompatible,
-    refuse_unscorable_rows,
-    unmade_check as unmade_check,
-)
-from actuator.recipes.pipeline._validate_compile import (
-    _compile_pipeline_step_recipe,
-    _step_uses_acl_filter_placeholder,
-    _step_uses_company_brain_placeholder,
-    _step_uses_company_brain_skills_placeholder,
-    _step_uses_task_synth_placeholder,
-    _validate_task_synth_placeholders,
-)
-from actuator.recipes.pipeline.types import (
-    EXAMPLE,
-    ValidationReport,
-    _engine,
-    local_dataset_path,
-)
-from actuator.recipes.schema import ApplianceRecipe, hub_source, resolve_distill_teacher
-from actuator.recipes.stages import (
-    TRAINING_RECIPE_KINDS,
-    CompatReport,
-    PipelineRecipe,
-    StageArtifactRef,
-    StepSpec,
-    parse_step_input_ref,
-)
+from actuator.probes.envs import load_environment
+from actuator.probes.reward import reward_problem, row_checking_environments
+from actuator.recipes import compat, hardware, stages
+from actuator.recipes.pipeline import heldout, types as flow
+from actuator.recipes.pipeline.state import Run
+from actuator.recipes.pipeline.types import not_run
+from actuator.recipes.schema import WRITERS, ApplianceRecipe, hub_source
+from actuator.recipes.stages import PipelineRecipe
+from actuator.recipes.train import complete
+from actuator.recipes.train.steps import PENDING_ROWS, pending_outputs, step_recipe
+
+_DATA_STEPS = ("task_synth", "acl_filter", "company_brain")
+_TASK_STEPS = ("qualify", "harness_refine", "coopt", "eval_harness", "harness_adapter")
+_PREFERENCE_KINDS = ("dpo", "orpo", "simpo", "reward")
+_TEXT_KINDS = ("sft", "distill", "self_distill")
+
+
+def training_plan(run: Run) -> tuple[str | None, dict[str, int]]:
+    """Shared reasoning effort and planned step counts across a pipeline's training steps."""
+    planned: dict[str, int] = {}
+    efforts: dict[str, str | None] = {}
+    seen: set[str] = set()
+    for step in run.steps:
+        if step.kind in _DATA_STEPS:
+            seen.add(step.kind)
+        if step.kind == "coopt":
+            planned[step.id] = coopt_plan(step.options, step.recipe)["weight_steps"]
+        elif step.kind in stages.TRAINING_RECIPE_KINDS:
+            planned[step.id] = int(step.asked("budget.steps", 0))
+        if not step.recipe or step.id not in planned:
+            continue
+        compiled = step_recipe(
+            run.pipeline, step, parent_out=run.dir, **pending_outputs(step, seen)
+        )
+        if step.kind == "coopt" or (
+            compiled.transform.kind == "grpo" and compiled.transform.harnesses
+        ):
+            efforts[step.id] = harness_training_reasoning_effort(compiled)
+    if len(set(efforts.values())) > 1:
+        said = ", ".join(f"{name}: {val or 'server default'}" for name, val in efforts.items())
+        print(
+            f"[actuator] note: agent steps use the server's reasoning default ({said}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None, planned
+    return next(iter(efforts.values()), None), planned
+
+
+def check_pipeline(run: Run) -> tuple[str, ...]:
+    """Refuse a pipeline that cannot run; return advisories for one that can."""
+    from actuator.harness.refine import validate_reflection_credentials
+    from actuator.recipes.blocks._common import reflection_config
+    from actuator.surgery.run import refuse_missing_packages
+
+    opts = run.opts
+    loaded = run.pipeline
+    if (
+        opts.rollout_runner is None
+        and stages.runs_agent_tasks(loaded)
+        and container_runs_refusal() is None
+    ):
+        refuse_without_docker()
+    writes = opts.proposer_fn or opts.reflection_lm_fn or str(opts.reflection_model or "").strip()
+    _, report = validate_document(
+        loaded,
+        processes=opts.gpus,
+        has_reflection_lm=bool(writes),
+        export_mode=opts.export_mode,
+        starts=True,
+    )
+    for step in () if opts.dry_run else run.steps:
+        rewrites = step.kind == "trace_repair" and opts.rewriter_fn is None
+        if (rewrites or step.kind in ("harness_refine", "coopt", "skillopt_sleep")) and not (
+            opts.proposer_fn or opts.reflection_lm_fn
+        ):
+            cfg = reflection_config(step.options, opts)
+            if cfg is not None:
+                validate_reflection_credentials(cfg)
+        if step.kind == "abliterate":
+            method = step.asked("transform.surgery.method", "actuator")
+            if method != "heretic":
+                refuse_missing_packages(searches=method == "actuator")
+        for check in behavioral_checks(step):
+            if not flow.looks_like_local_dataset_path(check.pack):
+                load_behavioral_pack(check.pack)
+    return report.warnings
+
+
+def refuse_without_docker() -> None:
+    for reason, code in (
+        (contracts.container_runs_refusal(), stages.AGENT_TASKS_PLATFORM_CODE),
+        (contracts.container_runtime_refusal(), contracts.DOCKER_UNAVAILABLE_CODE),
+    ):
+        if reason is not None:
+            raise ActuatorRefusal(f"{reason} Nothing was run.", code=code)
 
 
 def validate_document(
@@ -56,451 +128,222 @@ def validate_document(
     processes: int | None = None,
     has_reflection_lm: bool = False,
     export_mode: str | None = None,
-) -> tuple[ApplianceRecipe | PipelineRecipe, ValidationReport]:
-    """Validate *recipe* before spending compute. Returns ``(recipe, ValidationReport)``."""
-    from actuator.recipes.pipeline.eval_prep import plan_held_out
-
-    if isinstance(recipe, PipelineRecipe):
-        group_warnings, compat_report, _ = _refuse_before_spending_with_compat(
-            recipe,
-            processes=processes,
-            has_reflection_lm=has_reflection_lm,
-            export_mode=export_mode,
-        )
-        warnings = list(dict.fromkeys([*group_warnings, *_compat_advisory_lines(compat_report)]))
-        return recipe, ValidationReport(ok=True, warnings=tuple(warnings))
-    if recipe.transform.dataset is not None:
-        local_dataset_path(recipe.transform.dataset)
-    recipe_compat_warnings, compat_report, rl_compat_report = _refuse_before_spending_with_compat(
-        recipe, processes=processes, has_reflection_lm=has_reflection_lm, export_mode=export_mode
-    )
-    plan_held_out(recipe, read_hub=False)
-    for name in dict.fromkeys(recipe.probes):
-        if is_pack(name):
-            load_pack(name)
-    rl_notes = rl_compat_report.notes() if rl_compat_report is not None else ()
-    warnings = list(dict.fromkeys([*rl_notes, *recipe_compat_warnings]))
-    if _engine(recipe) == "mlx":
-        from actuator.adapters.mlx import mlx_key_notes
-
-        warnings.extend(mlx_key_notes(recipe))
-    warnings.extend(w for w in _compat_advisory_lines(compat_report) if w not in warnings)
-    return recipe, ValidationReport(
-        ok=True,
-        warnings=tuple(warnings),
-        compatibility=rl_compat_report.to_dict() if rl_compat_report is not None else None,
-    )
-
-
-def refuse_before_spending(
-    recipe: ApplianceRecipe | PipelineRecipe,
-    *,
-    processes: int | None = None,
-    has_reflection_lm: bool = False,
-    harness_versions: Mapping[str, str] | None = None,
-    export_mode: str | None = None,
-) -> None:
-    """Check every refusal knowable from *recipe* and local inputs before loading models."""
-    _refuse_before_spending_with_compat(
+    starts: bool = False,
+    read_hub: bool = True,
+    offload: bool = False,
+) -> tuple[ApplianceRecipe | PipelineRecipe, flow.ValidationReport]:
+    """Validate any recipe or pipeline before spending compute, returning advisories."""
+    problem = stages.agent_tasks_refusal(recipe)
+    if problem is not None:
+        raise problem
+    gpus = processes or int(os.environ.get("WORLD_SIZE", "1"))
+    if isinstance(recipe, ApplianceRecipe):
+        recipe = complete(recipe, gpus=gpus, read_hub=read_hub)
+    report = compat.check(
         recipe,
-        processes=processes,
-        has_reflection_lm=has_reflection_lm,
-        harness_versions=harness_versions,
+        machine=hardware.detect(),
+        gpus=gpus,
+        can_reflect=has_reflection_lm,
         export_mode=export_mode,
+        draft=not starts,
+        read_hub=read_hub,
+        offload=offload,
     )
-
-
-def _validate_local_mlx_harness_step_config(
-    pipeline: PipelineRecipe, step: StepSpec, *, model_override: str | None = None
-) -> None:
-    from actuator.adapters.mlx.harness_rl import MLXHarnessRLConfig
-
-    body = dict(step.recipe or {})
-    lora = dict(body.get("lora") or {})
-    tr = dict(body.get("training") or {})
-    ta = dict(body.get("trainer_args") or {})
-    tf = dict(body.get("transform") or {})
-    eff_model = str(
-        model_override or step.config.get("model") or body.get("model") or pipeline.model or ""
-    ).strip()
-    if not eff_model:
-        raise ActuatorRefusal(
-            f"Step {step.id!r} (harness_adapter, engine=mlx) requires a model.", code="refused"
-        )
-    raw_quant = (
-        step.config.get("quantization")
-        if step.config.get("quantization") is not None
-        else body.get("quantization")
-    )
-    raw_effort = step.config.get("reasoning_effort")
-    if raw_effort is None and isinstance(tr.get("enable_thinking"), bool):
-        raw_effort = "on" if tr["enable_thinking"] else "off"
-    tok_mode: Any = (
-        "dr_grpo"
-        if str(
-            step.config.get("token_weight_mode") or tf.get("token_weight_mode") or "uniform"
-        ).strip()
-        == "dr_grpo"
-        else "uniform"
-    )
-    try:
-        MLXHarnessRLConfig(
-            model=eff_model,
-            lora_rank=int(step.config.get("lora_rank", lora.get("r", 16))),
-            lora_alpha=float(step.config.get("lora_alpha", lora.get("alpha", 32.0))),
-            lora_layers=int(step.config.get("lora_layers", 16)),
-            learning_rate=float(step.config.get("learning_rate", tr.get("learning_rate", 1e-5))),
-            group_size=int(
-                step.config.get(
-                    "group_size", step.config.get("num_generations", ta.get("num_generations", 4))
-                )
-            ),
-            kl_beta=float(step.config.get("kl_beta", tr.get("beta", 0.04))),
-            clip_eps=float(step.config.get("clip_eps", 0.2)),
-            logprob_chunk_size=int(step.config.get("logprob_chunk_size", 128)),
-            token_weight_mode=tok_mode,
-            efficiency_weight=float(
-                step.config.get("efficiency_weight", tf.get("efficiency_weight", 0.0))
-            ),
-            efficiency_budget_calls=int(step.config.get("efficiency_budget_calls", 30)),
-            max_seq_len=int(step.config.get("max_seq_len", tr.get("max_length", 4096))),
-            max_grad_norm=float(step.config.get("max_grad_norm", 1.0)),
-            seed=int(step.config.get("seed", pipeline.run.seed)),
-            reasoning_effort=raw_effort,
-            quantization=str(raw_quant) if raw_quant is not None else None,
-        )
-    except ValueError as exc:
-        raise ActuatorRefusal(
-            f"Step {step.id!r} (harness_adapter, engine=mlx): {exc} Nothing was run.",
-            code="refused",
-        ) from None
-    env_spec = str(step.config.get("environment") or tf.get("environment") or "").strip()
-    if env_spec.startswith("env:"):
-        from actuator.probes.envs import load_environment
-
-        try:
-            load_environment(env_spec)
-        except (ActuatorRefusal, KeyError, ValueError, ImportError) as exc:
-            raise ActuatorRefusal(
-                (
-                    f"Step {step.id!r} (harness_adapter, engine=mlx): unknown local "
-                    f"environment {env_spec!r} ({exc}). Nothing was run."
-                ),
-                code="refused",
-            ) from None
-
-
-def _preflight_pipeline_steps(
-    recipe: PipelineRecipe,
-    *,
-    processes: int | None,
-    has_reflection_lm: bool,
-    export_mode: str | None,
-) -> tuple[list[str], CompatReport, Any]:
-    from actuator.recipes.compat import compile_abliterate_surgery_settings
-    from actuator.recipes.hardware import hardware_recipe_refusal
-    from actuator.recipes.pipeline.receipts import _refuse_unpinned_harnesses
-    from actuator.recipes.stages import is_local_mlx_harness_step
-
-    if recipe.model is not None:
-        hub_source(recipe.model)
-    hw_ref = hardware_recipe_refusal(recipe)
-    if hw_ref is not None:
-        raise hw_ref
-    enabled = list(recipe.enabled_steps())
-    _refuse_unpinned_harnesses(recipe, enabled)
-    group_warnings = _check_group_judge_refusals(recipe)
-    _validate_task_synth_placeholders(recipe)
-    compat_report = _check_compat_and_refuse(
-        recipe, has_reflection_lm=has_reflection_lm, export_mode=export_mode
-    )
-    parent_out = Path(recipe.report)
-    known_ids = {s.id for s in enabled}
-    step_models: dict[str, str] = {}
-    latest_16bit: str | None = recipe.model
-    seen = {"ts": False, "af": False, "cb": False}
-
-    for step in enabled:
-        pf_m = _pf_resolve_model(step, known_ids, step_models, latest_16bit, recipe.model)
-        pf_d = _pf_resolve_dataset(step, known_ids)
-        eff_m = str(
-            pf_m
-            or step.config.get("model")
-            or ((step.recipe or {}).get("model") if isinstance(step.recipe, Mapping) else None)
-            or latest_16bit
-            or recipe.model
-            or ""
-        ).strip()
-        if eff_m:
-            step_models[step.id] = eff_m
-        if step.kind == "task_synth":
-            seen["ts"] = True
-            continue
-        if step.kind == "acl_filter":
-            seen["af"] = True
-            raw_ds = str(step.config.get("dataset") or "").strip()
-            if raw_ds.startswith(EXAMPLE):
-                local_dataset_path(raw_ds)
-            continue
-        if step.kind == "company_brain":
-            seen["cb"] = True
-            continue
-        if step.kind in ("merge_base", "convert", "rotate", "prune_moe", "mergekit"):
-            if eff_m:
-                latest_16bit = eff_m
-            continue
-        latest_16bit = _preflight_compile_step(
-            recipe,
-            step,
-            parent_out=parent_out,
-            seen=seen,
-            pf_m=pf_m,
-            pf_d=pf_d,
-            latest_16bit=latest_16bit,
-            processes=processes,
-            has_reflection_lm=has_reflection_lm,
-            is_local_mlx_fn=is_local_mlx_harness_step,
-            compile_ablit_fn=compile_abliterate_surgery_settings,
-        )
-    return group_warnings, compat_report, None
-
-
-def _pf_resolve_model(
-    step: StepSpec,
-    known_ids: set[str],
-    step_models: Mapping[str, str],
-    latest_16bit: str | None,
-    pipe_model: str | None,
-) -> str | None:
-    for in_k, ref in step.inputs.items():
-        parsed = parse_step_input_ref(ref, known_step_ids=known_ids)
-        if parsed is None:
-            continue
-        kn = str(in_k).strip().lower().replace("-", "_")
-        if parsed[0] == "path" and kn in ("model", "merged"):
-            return str(parsed[1])
-        if parsed[0] == "step" and (
-            kn in ("model", "merged")
-            or str(parsed[2] or "").strip().lower().replace("-", "_") == "merged"
-        ):
-            return step_models.get(parsed[1]) or latest_16bit or pipe_model
-    rec_m = step.recipe.get("model") if isinstance(step.recipe, Mapping) else None
-    if (isinstance(step.config.get("model"), str) and step.config["model"].strip()) or (
-        isinstance(rec_m, str) and rec_m.strip()
-    ):
-        return None
-    if latest_16bit and (latest_16bit != pipe_model or not pipe_model):
-        return latest_16bit
-    return None
-
-
-def _pf_resolve_dataset(step: StepSpec, known_ids: set[str]) -> str | None:
-    for in_k, ref in step.inputs.items():
-        parsed = parse_step_input_ref(ref, known_step_ids=known_ids)
-        if parsed is None:
-            continue
-        kn = str(in_k).strip().lower().replace("-", "_")
-        an = str(parsed[2] or "").strip().lower().replace("-", "_") if parsed[0] == "step" else ""
-        if kn in ("dataset", "data") or an in (
-            "acl_filtered_dataset",
-            "company_brain_dataset",
-            "synthesized_tasks",
-        ):
-            if parsed[0] == "path":
-                return str(parsed[1])
-            return {
-                "acl_filtered_dataset": "local:__acl_filter__",
-                "company_brain_dataset": "local:__company_brain__",
-                "synthesized_tasks": "local:__task_synth__",
-            }.get(an, "local:__acl_filter__")
-    return None
-
-
-def _preflight_compile_step(
-    recipe: PipelineRecipe,
-    step: StepSpec,
-    *,
-    parent_out: Path,
-    seen: Mapping[str, bool],
-    pf_m: str | None,
-    pf_d: str | None,
-    latest_16bit: str | None,
-    processes: int | None,
-    has_reflection_lm: bool,
-    **helpers: Any,
-) -> str | None:
-    compile_kw = {
-        "parent_out": parent_out,
-        "model_override": pf_m,
-        "dataset_override": pf_d,
-        "synthesized_tasks_dir": Path("__task_synth__")
-        if (seen["ts"] and _step_uses_task_synth_placeholder(step))
-        else None,
-        "acl_filtered_path": Path("__acl_filter__")
-        if (seen["af"] and _step_uses_acl_filter_placeholder(step))
-        else None,
-        "company_brain_dataset_path": Path("__company_brain__")
-        if (seen["cb"] and _step_uses_company_brain_placeholder(step))
-        else None,
-        "company_brain_skill_cards_dir": Path("__company_brain_skills__")
-        if (seen["cb"] and _step_uses_company_brain_skills_placeholder(step))
-        else None,
-    }
-    has_body = bool(step.recipe) and (step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt")
-    is_bare_special = not step.recipe and step.kind in (
-        "abliterate",
-        "cartridge",
-        "decision",
-        "router",
-        "reward_head",
-        "qat",
-        "circuit_breaker",
-    )
-    is_bare_va = (
-        not step.recipe
-        and step.config.get("vocab_adapt") is not None
-        and (step.kind in TRAINING_RECIPE_KINDS or step.kind in ("coopt", "trace_sft"))
-    )
-    if has_body or is_bare_special or is_bare_va:
-        is_mlx = (
-            has_body
-            and step.kind == "harness_adapter"
-            and helpers["is_local_mlx_fn"](step, top_harness=recipe.harness)
-        )
-        if is_mlx:
-            _validate_local_mlx_harness_step_config(recipe, step, model_override=pf_m)
-        step_rec = _compile_pipeline_step_recipe(recipe, step, **compile_kw)
-        if is_mlx:
-            step_rec = step_rec.model_copy(
-                update={
-                    "transform": step_rec.transform.model_copy(
-                        update={"harness": None, "harnesses": ()}
-                    )
-                }
-            )
-        if step.kind == "abliterate":
-            _refuse_before_spending_with_compat(
-                step_rec,
-                processes=processes,
-                has_reflection_lm=has_reflection_lm,
-                harness_versions=recipe.harness_versions,
-                _allow_pipeline_abliterate=True,
-            )
-            if (
-                helpers["compile_ablit_fn"](step.id, step.config, step.recipe)["output"]
-                != "adapter"
-            ):
-                return step_rec.model
-            return latest_16bit
-        refuse_before_spending(
-            step_rec,
-            processes=processes,
-            has_reflection_lm=has_reflection_lm,
-            harness_versions=recipe.harness_versions,
-            export_mode=step_rec.export_mode if is_bare_va else None,
-        )
-        if step_rec.export_mode == "merged" or step_rec.lora is None:
-            return step_rec.model
-        return latest_16bit
-    if step.kind == "trace_sft" and step.recipe:
-        has_tr = any(
-            isinstance(r, StageArtifactRef) and r.artifact == "traces" for r in step.inputs.values()
-        ) or bool(step.config.get("traces") or step.config.get("source"))
-        bc = dict(step.recipe)
-        tr = dict(bc.get("transform") or {})
-        tr.setdefault("kind", "sft")
-        if has_tr and not tr.get("dataset"):
-            tr["dataset"] = "upstream-traces"
-        bc["transform"] = tr
-        step_rec = _compile_pipeline_step_recipe(
-            recipe,
-            step.model_copy(update={"recipe": bc}),
-            parent_out=parent_out,
-            model_override=pf_m,
-        )
-        refuse_before_spending(
-            step_rec,
-            processes=processes,
-            has_reflection_lm=has_reflection_lm,
-            harness_versions=recipe.harness_versions,
-        )
-    return latest_16bit
-
-
-def _refuse_before_spending_with_compat(
-    recipe: ApplianceRecipe | PipelineRecipe,
-    *,
-    processes: int | None = None,
-    has_reflection_lm: bool = False,
-    harness_versions: Mapping[str, str] | None = None,
-    export_mode: str | None = None,
-    _allow_pipeline_abliterate: bool = False,
-) -> tuple[list[str], CompatReport, Any]:
-    from actuator.recipes.hardware import hardware_recipe_refusal
-    from actuator.recipes.pipeline.vllm_client import harness_runnable_refusal
-    from actuator.recipes.stages import agent_tasks_refusal
-
-    if not isinstance(recipe, (ApplianceRecipe, PipelineRecipe)) and hasattr(recipe, "recipe"):
-        recipe = recipe.recipe
-    plat_ref = agent_tasks_refusal(recipe)
-    if plat_ref is not None:
-        raise plat_ref
+    report.raise_if_incompatible(flow.FlowError)
+    notes = tuple(f"[{f.state.upper()}] ({f.code}) {f.sentence}" for f in report.notes)
+    found = report.to_dict()
     if isinstance(recipe, PipelineRecipe):
-        return _preflight_pipeline_steps(
-            recipe,
-            processes=processes,
-            has_reflection_lm=has_reflection_lm,
-            export_mode=export_mode,
-        )
+        from actuator.recipes.blocks.harness import harness_names
+
+        if recipe.model is not None:
+            hub_source(recipe.model)
+        pins = recipe.harness_versions
+        for step in recipe.enabled_steps():
+            behavioral_checks(step)
+            if step.kind in _TASK_STEPS:
+                unnamed = "" if stages.is_local_mlx_harness_step(step) else "pi"
+                for name in filter(None, harness_names(recipe, step, unnamed)):
+                    _check_harness(name, pins)
+            shipped = str(step.asked("dataset") or "").strip()
+            if step.kind == "acl_filter" and shipped.startswith("example:"):
+                flow.local_dataset_path(shipped)
+            compiled = report.recipes.get(step.id)
+            if compiled is not None:
+                _check_training(compiled, gpus, pins=pins, surgery=step.kind == "abliterate")
+        return recipe, flow.ValidationReport(True, notes, (), found, report.recipes)
+    _check_training(recipe, gpus)
+    heldout.counted(recipe, processes=gpus)
+    held = heldout.plan_held_out(recipe, read_hub=False)
+    ds_path = (
+        flow.local_dataset_path(recipe.transform.dataset) if recipe.transform.dataset else None
+    )
+    if ds_path and ds_path.is_file() and ds_path.suffix.lower() == ".parquet":
+        if not (held and held.write and held.rows is not None):
+            rows_as_trained(ds_path, recipe.transform.kind)
+    for name in filter(is_pack, dict.fromkeys(recipe.probes)):
+        load_pack(name)
+    if recipe.trainer_settings.engine == "mlx":
+        notes += tuple(mlx.mlx_key_notes(recipe))
+    return recipe, flow.ValidationReport(warnings=notes, compatibility=found)
+
+
+def _check_harness(name: str, pins: Mapping[str, str]) -> None:
+    reason = flow.harness_runnable_refusal(name, pins.get(name))
+    if reason is not None:
+        raise ActuatorRefusal(f"{reason} Nothing was run.", code="refused", facts={"harness": name})
+
+
+def coopt_plan_notes(recipe: Any) -> list[str]:
+    notes = []
+    for step in recipe.enabled_steps() if isinstance(recipe, PipelineRecipe) else ():
+        if step.kind == "coopt":
+            p = coopt_plan(step.options, step.recipe)
+            tail = (
+                f"Up to {p['matched_steps_max']:,} more train the model alone, to compare."
+                if p["matched_arm"]
+                else "Set run_matched_budget_arm: true to compare with training the model alone."
+            )
+            notes.append(
+                f"The harness and the model improve in turns, over up to {p['weight_steps']:,} training steps. {tail}"
+            )
+    return notes
+
+
+def _check_training(
+    recipe: ApplianceRecipe, processes: int, *, pins: Mapping[str, str] = {}, surgery: bool = False
+) -> None:
+    t = recipe.transform
     for name in (
         recipe.model,
         recipe.tokenizer,
         recipe.trainer_settings.chat_template,
-        resolve_distill_teacher(recipe.transform.teacher_model, recipe.model),
-        *((recipe.transform.teacher_models or {}).values()),
+        t.teacher_model,
+        *(t.teacher_models or {}).values(),
     ):
         if name is not None:
             hub_source(name)
-    _refuse_unmeasurable_checks(recipe)
-    _refuse_unrunnable_document(
-        recipe, processes, _allow_pipeline_abliterate=_allow_pipeline_abliterate
+    path = (
+        flow.local_dataset_path(t.dataset)
+        if t.dataset is not None and t.dataset not in PENDING_ROWS.values()
+        else None
     )
-    rl_report = refuse_incompatible(recipe, processes=processes)
-    for h_name in dict.fromkeys(
-        (
-            *((recipe.transform.harness,) if recipe.transform.harness else ()),
-            *recipe.transform.harnesses,
-        )
-    ):
-        reason = harness_runnable_refusal(str(h_name), (harness_versions or {}).get(str(h_name)))
-        if (reason) is not None:
-            raise ActuatorRefusal(
-                f"{reason} Nothing was run.", code="refused", facts={"harness": str(h_name)}
-            )
-    hw_ref = hardware_recipe_refusal(recipe)
-    if hw_ref is not None:
-        raise hw_ref
-    _refuse_unrun_on_mac(recipe)
-    rec_warnings = _check_recipe_compat(recipe)
-    rec_warnings.extend(_check_group_judge_refusals(recipe))
-    compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
-    tf = recipe.transform
-    path = None
-    if tf.dataset is not None and tf.dataset not in (
-        "local:__task_synth__",
-        "local:__acl_filter__",
-        "local:__company_brain__",
-    ):
-        path = local_dataset_path(tf.dataset)
-        if path is not None and path.is_file():
-            _refuse_mismatched_rows(path, tf.dataset, tf.kind)
-    refuse_unscorable_rows(recipe, path)
-    ctrl = recipe.control_config()
+    _check_probes(recipe)
+    s = recipe.trainer_settings
     if (
-        ctrl.enabled
-        and ctrl.preserve is not None
-        and ctrl.preserve.replay_ratio > 0.0
-        and ctrl.preserve.replay_dataset
+        t.kind == "grpo"
+        and s.engine != "mlx"
+        and all(map(importlib.util.find_spec, ("torch", "trl")))
     ):
-        local_dataset_path(ctrl.preserve.replay_dataset)
-    return rec_warnings, compat_report, rl_report
+        from actuator.adapters.trl.methods import group_size_problem
+
+        problem = group_size_problem(recipe, processes)
+        if problem is not None:
+            raise flow.FlowError(problem)
+    if t.kind == "abliterate" and not surgery:
+        raise not_run(f"Use `actuator abliterate {recipe.model} --out DIR`, or a pipeline step.")
+    if t.kind == "circuit_breaker" and recipe.eval.mode == "strict":
+        raise not_run("transform.kind: circuit_breaker takes eval.mode: fast or none, not strict.")
+    if s.resume_from_checkpoint is not None:
+        refuse_unresumable(s.resume_from_checkpoint, error_cls=flow.FlowError)
+    parts = split_parts(t.dataset) if t.dataset is not None else None
+    if s.select_best and parts is not None and "dev" not in parts:
+        raise not_run(f"training.select_best needs development rows, and {t.dataset} has none.")
+    for name in t.harnesses:
+        _check_harness(name, pins)
+    _check_rows(recipe, path)
+    preserve = recipe.control_config().preserve if recipe.control_config().enabled else None
+    for name in ("replay_dataset", "safety_dataset") if preserve else ():
+        named = getattr(preserve, name)
+        if named is not None:
+            flow.local_dataset_path(named, f"control.preserve.{name}")
+
+
+def _check_probes(recipe: ApplianceRecipe) -> None:
+    t = recipe.transform
+    problem = heldout.unmade_check(recipe)
+    if problem is not None:
+        asks = bool(recipe.canary_suites) or recipe.eval.safety_audit or recipe.eval.epistemic
+        raise not_run(problem, "canary_unscored" if asks and recipe.eval.mode != "fast" else None)
+    others = sorted(p for p in set(recipe.probes) if p != HELDOUT)
+    if t.kind not in WRITERS and others:
+        raise not_run(f"eval.checks: only heldout can judge a {t.kind} model, not {others}.")
+    for entry in recipe.eval.checks:
+        if entry.probe == HELDOUT and not entry.setpoint.is_invariant:
+            raise not_run(
+                f"eval.checks: heldout takes no-regression only, not {entry.setpoint.text!r}."
+            )
+    if recipe.probe_scores is not None:
+        named = [p for p in (recipe.probe_scores.items or ()) if not is_pack(p)]
+        if named:
+            raise not_run(f"probe_scores.items: only probe packs run during training, not {named}.")
+        if not any(is_pack(e.probe) for e in recipe.eval.checks):
+            raise not_run("probe_scores scores the probe packs in eval.checks, which names none.")
+    asked = heldout.asked_check(recipe)
+    if (
+        asked
+        and t.dataset is None
+        and t.kind != "circuit_breaker"
+        and len(heldout._environment_rows(recipe)) < MIN_HELDOUT_ROWS * 2
+    ):
+        raise not_run(f"{asked} needs held-back examples: name a dataset beside {t.environment}.")
+    if recipe.eval.mode != "none":
+        from actuator.eval.harness import task_problem
+
+        for task in sorted({lm_eval_task(p) for p in recipe.probes} - {None}):
+            issue = task_problem(task)
+            if issue is not None:
+                raise not_run(issue)
+
+
+def _check_rows(recipe: ApplianceRecipe, path: Path | None) -> None:
+    def score(spec: str, rows: Any, where: str = "") -> None:
+        problem = reward_problem(spec, rows)
+        if problem:
+            raise not_run(f"{where}{problem}.")
+
+    t = recipe.transform
+    env = [t.environment] if str(t.environment or "").startswith("env:") else []
+    if t.dataset is None:
+        for spec in env:
+            score(spec, load_environment(spec).dataset_rows())
+        return
+    specs = [*([t.reward] if t.reward else []), *env]
+    if path is not None and path.is_file():
+        try:
+            rows = [
+                r
+                for r in rows_as_trained(path, t.kind, allow_embedded_images=True)[0]
+                if isinstance(r, dict)
+            ]
+        except DataRefusal:
+            rows = []
+        if rows:
+            pair = "chosen" in rows[0] and "rejected" in rows[0]
+            if t.kind in (_TEXT_KINDS if pair else _PREFERENCE_KINDS):
+                wants = "text or chat rows, not" if pair else "rows with"
+                msg = (
+                    f"transform.kind {t.kind!r} trains on {wants} preference pairs "
+                    f"('chosen' and 'rejected'): {t.dataset!r}."
+                )
+                raise not_run(msg)
+            for spec in specs:
+                score(spec, rows)
+    entries = dict.fromkeys(e for spec in specs for e in row_checking_environments(spec))
+    held: dict[str, list[Any]] = {}
+    if entries and path is not None:
+        for name, file in (split_parts(t.dataset) or {}).items():
+            if name != "train":
+                held[str(file)] = [
+                    json.loads(ln)
+                    for ln in file.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+    elif (
+        entries
+        and not t.dataset.startswith(("harbor:", "local:"))
+        and importlib.util.find_spec("datasets")
+    ):
+        held[t.dataset] = list(load_hub(t.dataset))
+    for entry in entries:
+        for where, found in held.items():
+            score(entry, [r for r in found if isinstance(r, dict)], f"In {where}: ")

@@ -1,80 +1,34 @@
-"""Live progress for the TRL engine: one JSON row per log event in ``<run>/metrics.jsonl``, TRL's
-sampled completions in ``<run>/completions.jsonl``, and the stop file ``<run>/stop``.
-
-A transformers ``TrainerCallback`` whose ``on_log`` appends one row, the way LLaMA-Factory's
-``LogCallback`` writes ``trainer_log.jsonl``: the CLI's progress line (``cli/live.py``) and the
-web app's chart tail the file, so neither needs the trainer's process. The twelve keys are a
-frozen interface; every other number the log event carries rides in ``extra``, so GRPO's
-``reward_std``, ``frac_reward_zero_std``, KL, entropy, lengths and clip ratios reach the live
-view. The mlx engine writes the same rows. A
-value the event does not carry is ``null``, and so is a non-finite one: a reader parsing strict
-JSON (a browser) refuses ``NaN``. Only the main process writes (``state.is_world_process_zero``),
-so a multi-process run writes one row per event.
-
-The training thread does no file I/O in the run folder: on a network folder one ``stat`` can take
-over a second. Rows go to a queue that one thread of their own writes, in order, as TensorBoard's
-event writer does (2.21.0 ``tensorboard/summary/writer/event_file_writer.py:137-292``, its
-``_AsyncWriter``), and the stop file is looked for by a thread of its own
-(:class:`StopFileCallback`).
-"""
+"""Live TRL progress JSONL writer, completions/shortcuts callbacks, and stop-file watcher."""
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import queue
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import torch
 from transformers import TrainerCallback
 
-from actuator.adapters._time_left import _EMA, MININTERVAL, SMOOTHING, TimeLeft
+from actuator.adapters._time_left import TimeLeft
+from actuator.recipes.pipeline.types import PHASES_FILE
 
-__all__ = [
-    "COMPLETIONS_FILE",
-    "MININTERVAL",
-    "ROWS",
-    "SMOOTHING",
-    "STOP_FILE",
-    "_EMA",
-    "CompletionsCallback",
-    "ProgressCallback",
-    "RowsCallback",
-    "ShortcutsCallback",
-    "StopFileCallback",
-    "TimeLeft",
-]
-
+logger = logging.getLogger(__name__)
 GIB = 1024**3
-
 COMPLETIONS_FILE = "completions.jsonl"
-"""TRL's sampled completions with their rewards, one JSON row per completion."""
-
 STOP_FILE = "stop"
-"""The file ``actuator stop RUN`` writes in the run directory: the run stops at the end of the first
-optimizer step that ends once the file has been seen (:data:`STOP_POLL_SECONDS`), and keeps the
-model it has."""
-
+EXTRA = "The spend limit stops training; scoring and saving the model after that cost extra."
 STOP_POLL_SECONDS = 1.0
-"""How often the stop file is looked for: the interval of watchdog's polling observer (7.1.1
-``observers/api.py:22-23``). It is seen at most this long after it appears, plus the time two looks
-at the run folder take (the look under way when it appeared may miss it): about a second on a local
-disk."""
+_ROW_KEYS = frozenset({"loss", "learning_rate", "grad_norm", "eval_loss", "reward", "epoch"})
 
 
 class _Appender:
-    """Appends text to files from one thread of its own, in the order it is given, each piece with
-    one write: TensorBoard's ``_AsyncWriter`` and ``_AsyncWriterThread`` (``:137-292``), a queue and
-    a daemon thread, and the thread's failure raised in the caller at its next call (``:206-212``).
-    Unlike TensorBoard's, each piece is written and closed as it arrives, since the app and the
-    run's terminal (``cli/live.ProgressView``) read the files live. :meth:`flush` waits until every
-    piece given is written:
-    at the end of training, and wherever training ends otherwise (``appliance.discard_scratch``),
-    before Ctrl-C and SIGTERM end the process without exit handlers
-    (``cli/_main._end_by_ctrl_c``, ``cli/launch.stops_on_sigterm``)."""
+    """Async single-writer queue for JSONL logs."""
 
     def __init__(self) -> None:
         self.pieces: queue.Queue[tuple[Path, str]] = queue.Queue()
@@ -89,14 +43,13 @@ class _Appender:
         self.pieces.put((path, text))
 
     def flush(self) -> None:
-        """Wait until every piece given is written; the first failure is raised by :meth:`check`."""
         self.pieces.join()
 
     def check(self) -> None:
-        if self.error is not None:
-            error = self.error
+        err = self.error
+        if err is not None:
             self.error = None
-            raise error
+            raise err
 
     def _write(self) -> None:
         while True:
@@ -104,99 +57,67 @@ class _Appender:
             try:
                 with path.open("a", encoding="utf-8") as stream:
                     stream.write(text)
-            except Exception as error:  # noqa: BLE001 - raised in the caller, as TensorBoard does
+            except Exception as error:
                 self.error = self.error or error
             finally:
                 self.pieces.task_done()
 
 
 ROWS = _Appender()
-"""The one writer of ``metrics.jsonl``, ``completions.jsonl`` and ``probe-scores.jsonl``
-(``appliance.probe_score_callback``) in this process."""
 
 
 class RowsCallback(TrainerCallback):
-    """A callback whose rows go through :data:`ROWS`: at the end of training it waits until they
-    are written, and raises a failure to write them."""
-
-    def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+    def on_train_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
         ROWS.flush()
         ROWS.check()
 
 
-_ROW_KEYS = frozenset({"loss", "learning_rate", "grad_norm", "eval_loss", "reward", "epoch"})
-"""The log keys a row's own fields already carry, as logged; every other number goes to ``extra``.
-``num_tokens`` stays in ``extra`` too: the row carries its rate, not the running total."""
-
-
 class ProgressCallback(RowsCallback):
-    """Appends one row to ``path`` per log event (``logging_steps``, each evaluation, the end).
-
-    ``tokens_per_second`` is TRL's own count, ``num_tokens`` in the logged metrics (every
-    token the step processed, gathered over the processes: TRL 1.14.2 ``sft_trainer.py:1905``,
-    ``dpo_trainer.py:1659``, ``kto_trainer.py:1641``, ``grpo_trainer.py:2356``), over the time
-    since the last row that carried one. ``memory_gib`` is the device's peak allocated memory
-    on CUDA (``torch.cuda.max_memory_allocated``); torch 2.13 keeps no peak on MPS, so there it
-    is the largest ``torch.mps.driver_allocated_memory`` seen at a log event, the process's whole
-    Metal footprint; ``null`` on the CPU. ``extra`` holds every other numeric key the event
-    passes (TRL's metrics, transformers' end-of-run totals), each a finite number or ``null``.
-
-    ``eta_s``, the time left, is :class:`TimeLeft`'s, sampled at each step's end."""
-
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.started: float | None = None
-        self.counted: tuple[float, float] | None = None  # (tokens, time) at the last count
+        self.counted: tuple[float, float] | None = None
         self.mps_peak = 0
         self.time_left: TimeLeft | None = None
 
-    def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
         self.started = time.monotonic()
-        # A resumed run's state is its checkpoint's by now, step included (transformers 5.15.1
-        # ``trainer.py:1568``, called at ``:1485``, before ``on_train_begin`` at ``:1524``); a
-        # fresh run's step is 0.
-        self.time_left = TimeLeft(state.global_step, self.started)
+        self.time_left = TimeLeft(state.global_step)
 
-    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+    def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
         if state.is_world_process_zero and self.time_left is not None:
-            self.time_left.update(state.global_step, time.monotonic())
+            self.time_left.update(state.global_step)
 
-    def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **kwargs: Any) -> None:
+    def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **kw: Any) -> None:
         if not state.is_world_process_zero:
             return
         logs = logs or {}
         now = time.monotonic()
-        elapsed = now - (now if self.started is None else self.started)
         step = state.global_step
         total = state.max_steps
         row = {
             "step": step,
             "max_steps": total or None,
             "epoch": _finite(state.epoch),
-            "loss": _finite(logs.get("loss")),
-            "learning_rate": _finite(logs.get("learning_rate")),
-            "grad_norm": _finite(logs.get("grad_norm")),
-            "tokens_per_second": self._rate(logs.get("num_tokens"), now),
-            "elapsed_s": round(elapsed, 3),
-            "eta_s": None if self.time_left is None else self.time_left.eta(step, total, now),
-            "memory_gib": self._memory(args.device),
-            "eval_loss": _finite(logs.get("eval_loss")),
-            "reward": _finite(logs.get("reward")),
-            "extra": {
-                key: _finite(value)
-                for key, value in logs.items()
-                if key not in _ROW_KEYS and _numeric(value)
+            **{
+                k: _finite(logs.get(k))
+                for k in ("loss", "learning_rate", "grad_norm", "eval_loss", "reward")
             },
+            "tokens_per_second": self._rate(logs.get("num_tokens"), now),
+            "elapsed_s": round(now - (now if self.started is None else self.started), 3),
+            "eta_s": None if self.time_left is None else self.time_left.eta(step, total),
+            "memory_gib": self._memory(args.device),
+            "extra": {k: _finite(v) for k, v in logs.items() if k not in _ROW_KEYS and _numeric(v)},
         }
-        ROWS.put(self.path, json.dumps(row) + "\n")  # one write: the row lands whole
+        ROWS.put(self.path, json.dumps(row) + "\n")
 
     def _rate(self, tokens: Any, now: float) -> float | None:
         if _finite(tokens) is None or self.started is None:
             return None
         before, then = self.counted or (0.0, self.started)
         self.counted = (float(tokens), now)
-        seconds = now - then
-        return round((tokens - before) / seconds, 1) if seconds > 0 and tokens >= before else None
+        secs = now - then
+        return round((tokens - before) / secs, 1) if secs > 0 and tokens >= before else None
 
     def _memory(self, device: Any) -> float | None:
         if device.type == "cuda":
@@ -208,116 +129,78 @@ class ProgressCallback(RowsCallback):
 
 
 class CompletionsCallback(RowsCallback):
-    """Appends TRL's sampled completions to ``path``, one row per completion, at each log event
-    that follows new training steps.
-
-    The rows are the ones TRL's own completions table is built from (``log_completions``,
-    TRL 1.14.2 ``grpo_trainer.py:3409-3418``): the trainer's buffer of the latest generation
-    batch, which GRPO fills on every step whether or not ``log_completions`` is on
-    (``:1061-1068``, ``:2899-2910``), gathered over the processes. Read here rather than through
-    ``log_completions``, which prints every sample to the console (``:3394-3404``) that the
-    appliance keeps quiet. Each row: ``step``, ``prompt``, ``completion``, ``rewards`` (each
-    reward function's score by TRL's name for it, ``null`` where it gave none), ``advantage``,
-    and ``extra`` where a reward function logged columns of its own. A trainer with no such
-    buffer, or an empty one (the distillation trainer fills it only under ``log_completions``),
-    writes nothing. Only the main process writes."""
-
     def __init__(self, trainer: Any, path: str | Path) -> None:
         self.trainer = trainer
         self.path = Path(path)
-        self.written: int | None = None  # the step whose batch was written last
+        self.written: int | None = None
 
-    def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **kwargs: Any) -> None:
-        if not state.is_world_process_zero or state.global_step == self.written:
-            return  # an evaluation's or the end's row repeats the step's batch
-        buffer = getattr(self.trainer, "_logs", None)
-        if not isinstance(buffer, dict) or not buffer.get("completion"):
+    def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **kw: Any) -> None:
+        buf = getattr(self.trainer, "_logs", None)
+        if (
+            not state.is_world_process_zero
+            or state.global_step == self.written
+            or not isinstance(buf, dict)
+            or not buf.get("completion")
+        ):
             return
         self.written = state.global_step
-        rewards = {name: list(scores) for name, scores in dict(buffer.get("rewards", {})).items()}
-        advantages = list(buffer.get("advantages") or ())
-        extra = {name: list(values) for name, values in dict(buffer.get("extra", {})).items()}
+        rewards = {n: list(s) for n, s in dict(buf.get("rewards", {})).items()}
+        adv = list(buf.get("advantages") or ())
+        extra = {n: list(v) for n, v in dict(buf.get("extra", {})).items()}
         lines = []
-        for i, (prompt, completion) in enumerate(zip(buffer["prompt"], buffer["completion"])):
-            row: dict[str, Any] = {
+        for i, (p, c) in enumerate(zip(buf["prompt"], buf["completion"])):
+            rec: dict[str, Any] = {
                 "step": state.global_step,
-                "prompt": prompt,
-                "completion": completion,
-                "rewards": {name: _finite(_at(scores, i)) for name, scores in rewards.items()},
-                "advantage": _finite(_at(advantages, i)),
+                "prompt": p,
+                "completion": c,
+                "rewards": {n: _finite(_at(s, i)) for n, s in rewards.items()},
+                "advantage": _finite(_at(adv, i)),
             }
             if extra:
-                row["extra"] = {name: _at(values, i) for name, values in extra.items()}
-            # `default=str`: a reward function's own logged column may hold any object.
-            lines.append(json.dumps(row, default=str) + "\n")
+                rec["extra"] = {n: _at(v, i) for n, v in extra.items()}
+            lines.append(json.dumps(rec, default=str) + "\n")
         ROWS.put(self.path, "".join(lines))
 
 
 class ShortcutsCallback(TrainerCallback):
-    """Hands each new batch of answers GRPO scored to the run's watch for shortcuts
-    (``probes.integrity.OnlineShortcutMonitor``, stamped on the trainer as
-    ``actuator_shortcuts``, whose summary ``readback.read_back`` writes in the receipt), and
-    prints each warning as a plain line in the run's log.
-
-    The batch is the buffer :class:`CompletionsCallback` reads (TRL's ``_logs``: the latest
-    generation batch, gathered over the processes, refilled whole at each generation), read at
-    every optimizer step's end rather than at each log event, so the watch sees every batch, not
-    one in ``logging_steps``; a batch still in the buffer (several steps per generation) is seen
-    once. Each answer's reward is TRL's total, the reward functions' weighted sum where any
-    scored it (``GRPOTrainer._generate_and_score_completions``), unscored where none did. Only the
-    main process watches. The asynchronous trainer watches its own episodes instead
-    (``async_grpo.AsyncAgenticGRPOTrainer._watch_shortcuts``)."""
-
     def __init__(self, trainer: Any) -> None:
         from actuator.probes.integrity import OnlineShortcutMonitor
 
         self.trainer = trainer
         self.monitor = trainer.actuator_shortcuts = OnlineShortcutMonitor()
-        self.seen: tuple[int, ...] = ()  # the answers of the batch last watched, by identity
+        self.seen: tuple[int, ...] = ()
 
-    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
-        if not state.is_world_process_zero:
+    def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+        buf = getattr(self.trainer, "_logs", None)
+        if (
+            not state.is_world_process_zero
+            or not isinstance(buf, dict)
+            or not buf.get("completion")
+        ):
             return
-        buffer = getattr(self.trainer, "_logs", None)
-        if not isinstance(buffer, dict) or not buffer.get("completion"):
-            return
-        completions = list(buffer["completion"])
-        batch = tuple(map(id, completions))
+        comps = list(buf["completion"])
+        batch = tuple(map(id, comps))
         if batch == self.seen:
             return
         self.seen = batch
-        scores = dict(buffer.get("rewards", {}))
+        scores = dict(buf.get("rewards", {}))
         names = list(getattr(self.trainer, "reward_func_names", None) or scores)
-        weights = getattr(self.trainer, "reward_weights", None)
-        weights = (
-            [float(w) for w in weights.tolist()] if weights is not None else [1.0] * len(names)
-        )
-        columns = [(list(scores.get(name) or ()), weight) for name, weight in zip(names, weights)]
-        rewards: list[float | None] = []
-        for i in range(len(completions)):
-            given = [(_finite(_at(column, i)), weight) for column, weight in columns]
-            given = [(value, weight) for value, weight in given if value is not None]
-            rewards.append(sum(value * weight for value, weight in given) if given else None)
-        for alert in self.monitor.observe(rewards, step=state.global_step, completions=completions):
+        w_raw = getattr(self.trainer, "reward_weights", None)
+        ws = [float(w) for w in w_raw.tolist()] if w_raw is not None else [1.0] * len(names)
+        cols = [(list(scores.get(n) or ()), w) for n, w in zip(names, ws)]
+        rewards = []
+        for i in range(len(comps)):
+            weighted = []
+            for column, weight in cols:
+                value = _finite(_at(column, i))
+                if value is not None:
+                    weighted.append((value, weight))
+            rewards.append(sum(v * w for v, w in weighted) if weighted else None)
+        for alert in self.monitor.observe(rewards, step=state.global_step, completions=comps):
             print(alert.line(), flush=True)
 
 
 class StopFileCallback(TrainerCallback):
-    """Stops training at the end of the first optimizer step that ends once ``path`` has been seen,
-    and keeps the model:
-    ``TrainerControl.should_training_stop``, the flag transformers' own early stopping sets
-    (``trainer_callback.py:769-770``), so ``train()`` returns as at its last step, loads the best
-    checkpoint where ``training.select_best`` asks, and the run goes on to its judged export.
-
-    Several processes stop on one step together: the writer, the one process that knows the run
-    directory, raises accelerate's trigger, and every process reads it
-    (``Accelerator.set_trigger`` and ``check_trigger``, accelerate 1.14.0
-    ``accelerator.py:2852-2909``, a reduction across the processes), so no process waits on a
-    peer that stopped. ``stopped_at`` is the step it stopped at, for the receipt.
-
-    The file is looked for every :data:`STOP_POLL_SECONDS` by a thread of its own, which sets a
-    ``threading.Event`` the step's end reads, so the training thread never waits on the folder."""
-
     def __init__(self, path: str | Path | None, accelerator: Any) -> None:
         self.path = None if path is None else Path(path)
         self.accelerator = accelerator
@@ -327,13 +210,13 @@ class StopFileCallback(TrainerCallback):
         self.watcher: threading.Thread | None = None
         self.failed: OSError | None = None
 
-    def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
         if self.path is not None and (self.watcher is None or not self.watcher.is_alive()):
             self.ended.clear()
             self.watcher = threading.Thread(target=self._watch, name="stop-file", daemon=True)
             self.watcher.start()
 
-    def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+    def on_train_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
         self.ended.set()
 
     def _watch(self) -> None:
@@ -341,22 +224,112 @@ class StopFileCallback(TrainerCallback):
             while not self.path.exists():
                 if self.ended.wait(STOP_POLL_SECONDS):
                     return
-        except OSError as error:  # a folder that cannot be read: raised at the step's end
+        except OSError as error:
             self.failed = error
         self.asked.set()
 
-    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
-        asked = self.asked.is_set()
+    def ends_now(self, step: int) -> str | None:
+        """Why a step that still waits for its data should not wait on."""
+        if not self.asked.is_set():
+            return None
+        self.stopped_at = step
+        return "The run was asked to stop."
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
         if self.failed is not None:
             raise self.failed
-        if self.accelerator.num_processes > 1:
-            if asked:
-                self.accelerator.set_trigger()
-            asked = self.accelerator.check_trigger()
-        if asked:
+        if _on_any_process(self.accelerator, self.asked.is_set()):
             control.should_training_stop = True
             self.stopped_at = int(state.global_step)
         return control
+
+
+class RouterConfigCallback(TrainerCallback):
+    """Puts back what TRL changes in an expert model's config to read its router."""
+
+    def __init__(self, model: Any) -> None:
+        self.config = model.config.get_text_config()
+        names = ("output_router_logits", "router_aux_loss_coef")
+        self.loaded = {n: getattr(self.config, n) for n in names if hasattr(self.config, n)}
+
+    def settle(self) -> None:
+        """Keep router outputs off after the trainer is built, unless the model loaded with them."""
+        if "output_router_logits" in self.loaded and not self.loaded["output_router_logits"]:
+            self.config.output_router_logits = False
+
+    def on_train_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+        for name, value in self.loaded.items():
+            setattr(self.config, name, value)
+
+
+def run_began(run_dir: Path) -> float:
+    """When the run's first phase started, by ``time.time``."""
+    phases = run_dir / PHASES_FILE
+    first = phases.read_text(encoding="utf-8").partition("\n")[0] if phases.is_file() else ""
+    return datetime.fromisoformat(json.loads(first)["at"]).timestamp() if first else time.time()
+
+
+class SpendLimitCallback(TrainerCallback):
+    """Charges the run's GPU time to its ledger, and stops before a step it cannot pay for.
+
+    Time counts from ``began``, so loading and scoring the original model come out of the limit.
+    """
+
+    def __init__(self, ledger: Any, accelerator: Any, began: float) -> None:
+        self.ledger = ledger
+        self.accelerator = accelerator
+        self.charged_to = time.monotonic() - (time.time() - began)
+        self.step_cost = 0.0
+
+    def _charge(self) -> float:
+        """What the time since the last charge cost, over all of the run's GPUs."""
+        now = time.monotonic()
+        seconds = (now - self.charged_to) * self.accelerator.num_processes
+        self.charged_to = now
+        return self.ledger.record_gpu_seconds(seconds, raise_on_exceed=False)
+
+    def _spent(self, ahead: float) -> bool:
+        """Whether the limit does not pay for ``ahead`` more dollars; the first time it says so."""
+        paid = self.ledger.total_usd
+        limit = self.ledger.max_cost_usd
+        if not self.ledger.stopped_budget and limit - paid > ahead:
+            return False
+        self.ledger.mark_stopped_budget()
+        logger.warning("Training stops here: $%.4f is spent of $%.4f. %s", paid, limit, EXTRA)
+        return True
+
+    def ends_now(self, step: int) -> str | None:
+        """Why a step that still waits for its data should not wait on."""
+        self._charge()
+        return "The spend limit is reached." if self._spent(0.0) else None
+
+    def _stop_if_spent(self, control: Any) -> None:
+        asks = self.accelerator.is_main_process and not control.should_training_stop
+        if _on_any_process(self.accelerator, asks and self._spent(self.step_cost)):
+            control.should_training_stop = True
+
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+        if self.accelerator.is_main_process:
+            self._charge()
+        self._stop_if_spent(control)
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+        if self.accelerator.is_main_process:
+            self.step_cost = self._charge()
+        self._stop_if_spent(control)
+
+    def on_log(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+        if self.accelerator.num_processes == 1:  # evaluation and saving take time too
+            self._charge()
+            self._stop_if_spent(control)
+
+
+def _on_any_process(accelerator: Any, asked: bool) -> bool:
+    if accelerator.num_processes > 1:
+        if asked:
+            accelerator.set_trigger()
+        asked = accelerator.check_trigger()
+    return asked
 
 
 def _at(values: list[Any], index: int) -> Any:
@@ -368,7 +341,4 @@ def _numeric(value: Any) -> bool:
 
 
 def _finite(value: Any) -> float | None:
-    """A logged number as a float; ``None`` when absent, not a number, or not finite."""
-    if not _numeric(value):
-        return None
-    return float(value) if math.isfinite(value) else None
+    return float(value) if _numeric(value) and math.isfinite(value) else None

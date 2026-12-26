@@ -1,27 +1,32 @@
-"""Device/dtype/launch inspection, CUDA lever checks, config classes, and passthrough validation."""
+"""What this process trains on: device, precision, launch, and the trainer's argument class."""
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import importlib
+import importlib.util
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Any
 
 from actuator.adapters.trl._appliance_data import coerce_dataclass_scalars
 from actuator.errors import ActuatorRefusal, install_command
-from actuator.recipes.schema import ApplianceRecipe
+from actuator.recipes import hardware
+from actuator.recipes.compat import sharing_for
+from actuator.recipes.pipeline import FlowError
+from actuator.recipes.schema import ApplianceRecipe, run_dtype
 
 logger = logging.getLogger(__name__)
-
 PADDING_FREE_ATTENTION = "kernels-community/flash-attn2@7179d444e21b2879ebb36d9b6b711dfc1f2d2a25"
-"""Pinned Hub FlashAttention 2 kernel used for ``training.padding_free`` on the TRL engine."""
-
+_ALLOCATOR_VARS = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
 _CONFIGS = {
     "sft": ("trl", "SFTConfig"),
     "distill": ("trl", "SFTConfig"),
+    "distill on policy": ("trl", "DistillationConfig"),
     "self_distill": ("trl.experimental.sdft", "SDFTConfig"),
     "sdpo": ("trl.experimental.sdpo", "SDPOConfig"),
     "mopd": ("trl.experimental.async_distillation", "AsyncDistillationConfig"),
@@ -34,423 +39,366 @@ _CONFIGS = {
     "circuit_breaker": ("actuator.adapters.trl.circuit_breaker", "CircuitBreakerConfig"),
 }
 
-_CPU_OFFLOAD_CHECKPOINT_KWARG_KEYS: tuple[str, ...] = (
-    "gradient_checkpointing_kwargs",
-    "activation_checkpointing_kwargs",
-)
-
 
 def appliance_device(recipe: ApplianceRecipe) -> str:
-    """Resolve the run's training device (explicit lane, MPS for MLX, else CUDA or CPU)."""
+    """The device the run trains on: the recipe's, else this machine's best."""
     import torch
 
-    settings = recipe.trainer_settings
-    if settings.device is not None:
-        return settings.device
-    if settings.engine == "mlx":
+    s = recipe.trainer_settings
+    if s.device is not None:
+        return s.device
+    if s.engine == "mlx":
         return "mps" if torch.backends.mps.is_available() else "cpu"
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def appliance_dtype(recipe: ApplianceRecipe) -> str | None:
-    """Resolve ``schema.run_dtype`` on :func:`appliance_device`."""
-    from actuator.recipes.hardware import processor_bfloat16
-    from actuator.recipes.schema import run_dtype
+    """The precision the weights load in, or ``None`` to keep the checkpoint's."""
+    fast = hardware.processor_bfloat16()
+    declared = recipe.trainer_settings.dtype
+    return run_dtype(declared, appliance_device(recipe), fast_bfloat16=fast)
 
-    return run_dtype(
-        recipe.trainer_settings.dtype,
-        appliance_device(recipe),
-        fast_bfloat16=processor_bfloat16(),
-    )
+
+def default_cuda_dtype_name(explicit: str | None = None) -> str:
+    """``explicit``, else the 16-bit type this card computes in (float32 without one)."""
+    import torch
+
+    if explicit is not None or not torch.cuda.is_available():
+        return explicit or "float32"
+    return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+
+
+def expandable_segments_on() -> bool:
+    """Whether torch's CUDA allocator grows its segments."""
+    import torch
+
+    told = torch._C._accelerator_getAllocatorSettings().replace(" ", "").split(",")
+    asked = [part for part in told if part.startswith("expandable_segments")]
+    return bool(asked) and asked[-1] == "expandable_segments:True"
+
+
+def _set_expandable_segments(on: bool) -> None:
+    import torch
+
+    now = next((os.environ[name] for name in _ALLOCATOR_VARS if name in os.environ), "")
+    kept = [p for p in now.split(",") if p.strip() and not p.strip().startswith("expandable")]
+    told = ",".join([*kept, f"expandable_segments:{on}"])
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = told
+    if torch.cuda.is_initialized():
+        torch._C._accelerator_setAllocatorSettings(told)
 
 
 def launched_processes(recipe: ApplianceRecipe) -> tuple[int, int]:
-    """Initialize accelerate ``PartialState`` with ``ddp_timeout`` and return ``(world, rank)``."""
+    """``(processes, this one's rank)``, joining the process group when there is one."""
     from accelerate import PartialState
     from transformers import TrainingArguments
 
-    from actuator.recipes.pipeline import FlowError
-
     try:
-        coerced_args = (
-            coerce_dataclass_scalars(recipe.trainer_args, TrainingArguments)
-            if recipe.trainer_args
-            else {}
-        )
-        state = PartialState(
-            cpu=appliance_device(recipe) == "cpu",
-            timeout=timedelta(
-                seconds=coerced_args.get("ddp_timeout", TrainingArguments.ddp_timeout)
-            ),
-        )
+        told = coerce_dataclass_scalars(recipe.trainer_args, TrainingArguments)
+        waits = timedelta(seconds=told.get("ddp_timeout", TrainingArguments.ddp_timeout))
+        state = PartialState(cpu=appliance_device(recipe) == "cpu", timeout=waits)
     except (ValueError, RuntimeError) as exc:
-        reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        raise FlowError(
-            f"accelerate could not read this launch: {reason}. Run it again as `actuator run "
-            f"RECIPE --gpus N`, which starts the processes itself, or on one GPU (leave out "
-            f"`--gpus`). Nothing was trained."
-        ) from exc
+        reason = (str(exc) or type(exc).__name__).splitlines()[0]
+        raise FlowError(f"accelerate launch error: {reason}. Nothing was trained.") from exc
     return int(state.num_processes), int(state.process_index)
 
 
 def launch_engine() -> str | None:
-    """Return ``"FSDP1"``, ``"FSDP2"``, ``"DEEPSPEED"``, or ``None`` from accelerate env flags."""
+    """How ``accelerate launch`` splits the model: ``FSDP1``, ``FSDP2``, ``DEEPSPEED``."""
     from accelerate.utils import parse_flag_from_env
 
     if parse_flag_from_env("ACCELERATE_USE_FSDP"):
         return f"FSDP{int(os.environ.get('FSDP_VERSION', '1'))}"
-    if parse_flag_from_env("ACCELERATE_USE_DEEPSPEED"):
-        return "DEEPSPEED"
-    return None
-
-
-def fsdp_offloaded() -> bool:
-    """Whether FSDP2 parameter CPU offloading (``--fsdp-offload``) is enabled."""
-    from accelerate.utils import parse_flag_from_env
-
-    return launch_engine() == "FSDP2" and parse_flag_from_env("FSDP_OFFLOAD_PARAMS")
+    return "DEEPSPEED" if parse_flag_from_env("ACCELERATE_USE_DEEPSPEED") else None
 
 
 def rank0_loading() -> bool:
-    """Return transformers' FSDP rank-0 loading state."""
+    """Whether only the first process holds the weights while they load."""
     from transformers.integrations import is_fsdp_enabled
 
     return is_fsdp_enabled()
 
 
 def launch_read_back(trainer: Any) -> dict[str, Any]:
-    """Extract distributed world size, type, FSDP version, GRPO health, and guard stats."""
+    """How the run was launched, and the health its rollouts reported."""
     accelerator = trainer.accelerator
-    out: dict[str, Any] = {
+    record: dict[str, Any] = {
         "world_size": int(accelerator.num_processes),
         "distributed_type": str(accelerator.distributed_type.value),
     }
     plugin = getattr(accelerator.state, "fsdp_plugin", None)
     if plugin is not None:
-        out["fsdp_version"] = int(plugin.fsdp_version)
-    health_monitor = getattr(trainer, "health_monitor", None)
-    if health_monitor is not None and callable(getattr(health_monitor, "summary", None)):
-        out["grpo_health"] = health_monitor.summary()
-    guard_stats_fn = getattr(trainer, "guard_proxy_stats", None)
-    if callable(guard_stats_fn):
-        stats = guard_stats_fn()
-        if stats is not None:
-            out["guard_proxy"] = stats
-    return out
+        record["fsdp_version"] = int(plugin.fsdp_version)
+    if hasattr(trainer, "harness_health"):
+        health = trainer.harness_health()
+        guard = health.pop("guard_proxy")
+        record |= {"grpo_health": health, **({"guard_proxy": guard} if guard else {})}
+    return record
 
 
-def liger_unavailable(
-    model: str, *, read_hub: bool = True, gguf_file: str | None = None, **shared: Any
-) -> str | None:
-    """Return the reason Liger cannot run for ``model`` here, or ``None``."""
-    import torch
-    from transformers import AutoConfig
-    from trl.import_utils import is_liger_kernel_available
-
-    from actuator.adapters.trl._appliance_load import _register_custom_models
-    from actuator.recipes.schema import hub_source, is_gguf_source
-
-    if not torch.cuda.is_available():
-        return "torch sees no CUDA device here"
-    if is_gguf_source(model, gguf_file):
-        return (
-            "Liger kernels do not operate on packed GGUF weights "
-            "(native Triton GGUF kernels run instead)"
-        )
-    if not is_liger_kernel_available():
-        return f"liger-kernel >= 0.8.2 cannot be imported here: {install_command('cuda')}"
-    from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
-
-    _register_custom_models()
-    source, revision = hub_source(model)
-    local_only = {"local_files_only": True} if not read_hub else {}
-    try:
-        model_type = AutoConfig.from_pretrained(
-            source, revision=revision, **local_only, **shared
-        ).model_type
-    except OSError as exc:
-        if not read_hub:
-            return None
-        return f"the model's config cannot be read here ({exc})"
-    if model_type not in MODEL_TYPE_TO_APPLY_LIGER_FN:
-        return (
-            f"Liger has no kernels for model type {model_type!r} (liger-kernel's "
-            f"MODEL_TYPE_TO_APPLY_LIGER_FN), so it would apply nothing while the receipt read "
-            f"the toggle as on"
-        )
-    return None
-
-
-def padding_free_unavailable(
-    *,
-    model: str,
-    engine: str | None = None,
-    read_hub: bool = True,
-    gguf_file: str | None = None,
-    **shared: Any,
-) -> str | None:
-    """Return the reason ``training.padding_free`` cannot run here, or ``None``."""
-    if engine == "actuator":
-        from actuator.adapters.trl.fastpath import attention, attention_model_problem
-
-        why_not = attention.unavailable()
-        if why_not is not None:
-            return (
-                f"padding-free batching on the actuator engine is offered only where Actuator's "
-                f"attention function can run, and it cannot run here: {why_not.rstrip('.')}."
-            )
-        problem = (
-            attention_model_problem(model, gguf_file=gguf_file, **shared)
-            if read_hub
-            else attention_model_problem(model, read_hub=False, gguf_file=gguf_file, **shared)
-        )
-        if problem is not None:
-            return (
-                f"padding-free batching on the actuator engine is offered only for a model "
-                f"Actuator's attention function is built for; {problem}."
-            )
-        return None
-    import torch
-    from huggingface_hub import constants
-    from huggingface_hub.utils import httpx
-    from transformers.integrations.hub_kernels import load_and_register_attn_kernel
-
-    if not torch.cuda.is_available():
-        return "torch sees no CUDA device here"
-    if not read_hub:
-        return None
-    try:
-        load_and_register_attn_kernel(PADDING_FREE_ATTENTION)
-    except (ImportError, ValueError) as exc:
-        if constants.HF_HUB_DISABLE_TELEMETRY and isinstance(
-            exc.__context__, httpx.LocalProtocolError
-        ):
-            return (
-                "padding-free batching needs the Hub's FlashAttention kernel, and with Hugging "
-                "Face telemetry off (DO_NOT_TRACK=1, Actuator's default) kernels 0.16 cannot "
-                "check that kernel's publisher (kernels issue #926, fixed in kernels 0.18, which "
-                "transformers 5.15 does not accept yet). Set DO_NOT_TRACK=0 for the run to turn "
-                "telemetry on and let it load; the unsloth engine's own padding-free batching is "
-                "unaffected."
-            )
-        return f"FlashAttention ({PADDING_FREE_ATTENTION}) cannot be loaded here: {exc}"
-    return None
-
-
-def cuda_levers_unavailable(
-    *,
-    liger: bool,
-    bitsandbytes: bool,
-    model: str,
-    padding_free: bool = False,
-    engine: str | None = None,
-    **shared: Any,
-) -> str | None:
-    """Return why requested CUDA levers cannot run on this machine, or ``None``."""
-    import torch
-    from transformers.utils import is_bitsandbytes_available
-
-    if bitsandbytes:
-        if not torch.cuda.is_available():
-            return "torch sees no CUDA device here"
-        if not is_bitsandbytes_available():
-            return f"bitsandbytes cannot be imported here: {install_command('cuda')}"
-    if padding_free:
-        why_not = padding_free_unavailable(engine=engine, model=model, **shared)
-        if why_not:
-            return why_not
-    return liger_unavailable(model, **shared) if liger else None
-
-
-def resolve_vllm_weight_sharing(
-    recipe: ApplianceRecipe,
-    *,
-    config: Any = None,
-    read_hub: bool = True,
-    gpus: int | None = None,
-) -> Literal["shared", "sleep", "none"]:
-    """Resolve ``training.vllm_weight_sharing`` without importing ``torch`` or initializing CUDA."""
-    settings = recipe.trainer_settings
-    raw = getattr(settings, "vllm_weight_sharing", None)
-    if not settings.use_vllm or raw in (None, "none", "off", False):
-        return "none"
-    world_size = gpus if gpus is not None else max(1, int(os.environ.get("WORLD_SIZE", "1")))
-    if raw == "shared":
-        return "none" if world_size > 1 else "shared"
-    if raw == "sleep":
-        return "none" if world_size > 1 else "sleep"
-    if raw != "auto":
-        return "none"
-    cfg = config
-    if cfg is None:
-        try:
-            from actuator.recipes import memory
-
-            cfg = memory.read_config(recipe.model, read_hub=read_hub, gguf_file=recipe.gguf_file)
-        except Exception as exc:
-            logger.debug("Config read fallback during vLLM weight-sharing resolution: %s", exc)
-            cfg = None
-    from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
-
-    return resolve_vllm_weight_sharing_auto(cfg, recipe, gpus=world_size)
-
-
-def _actgra_config_for(recipe: ApplianceRecipe) -> Any:
-    """Build a validated :class:`ActGRAConfig` carrying the recipe's seed and clip norm."""
-    from actuator.adapters.trl.fastpath.actgra import ActGRAConfig
-
-    trainer_args = recipe.trainer_args if isinstance(recipe.trainer_args, Mapping) else {}
-    raw_clip = trainer_args.get("max_grad_norm")
-    max_grad_norm: float | None = None
-    if raw_clip is not None:
-        try:
-            clip_val = float(raw_clip)
-            if clip_val > 0.0:
-                max_grad_norm = clip_val
-        except (TypeError, ValueError):
-            max_grad_norm = None
-    return ActGRAConfig.from_recipe(recipe, max_grad_norm=max_grad_norm, seed=recipe.run.seed)
+def resolve_vllm_weight_sharing(recipe: ApplianceRecipe) -> str:
+    """Whether vLLM runs on the trainer's own weights, sleeps between rollouts, or neither."""
+    return sharing_for(recipe, gpus=int(os.environ.get("WORLD_SIZE", "1")), read_hub=True)
 
 
 def _config_class(recipe: ApplianceRecipe) -> Any:
+    """TRL's argument class for ``transform.kind``."""
     kind = recipe.transform.kind
-    on_policy = kind == "distill" and recipe.trainer_settings.distill_on_policy
-    module, name = ("trl", "DistillationConfig") if on_policy else _CONFIGS[kind]
-    try:
-        return getattr(importlib.import_module(module), name)
-    except (ImportError, AttributeError):
-        if module.startswith("trl.experimental."):
-            return getattr(importlib.import_module("trl"), name)
-        raise
+    samples = kind == "distill" and recipe.trainer_settings.distill_on_policy
+    module, name = _CONFIGS["distill on policy" if samples else kind]
+    return getattr(importlib.import_module(module), name)
 
 
 def _config_fields(recipe: ApplianceRecipe) -> set[str]:
-    from dataclasses import fields
-
-    return {f.name for f in fields(_config_class(recipe))}
+    return {field.name for field in dataclasses.fields(_config_class(recipe))}
 
 
-def _owned_loading(recipe: ApplianceRecipe) -> dict[str, str]:
-    """Return ``from_pretrained`` keys owned by Actuator for ``recipe``."""
-    owned = {
-        "revision": "model: (owner/repo@revision)",
-        "dtype": "training.dtype",
-        "torch_dtype": "training.dtype",
-        "quantization_config": "quantization:",
-        "device_map": "Actuator, which places the model on the device it trains on",
-    }
-    if recipe.trainer_settings.engine == "actuator":
-        if recipe.engine_args.get("fast_attention", True):
-            owned["attn_implementation"] = (
-                "engine_args.fast_attention (Actuator's attention where it applies; set it to "
-                "false to choose another)"
-            )
-    elif recipe.trainer_settings.padding_free:
-        owned["attn_implementation"] = "training.padding_free (FlashAttention 2)"
-    if recipe.transform.kind == "reward":
-        owned["num_labels"] = "transform.kind: reward (one score per row)"
-    if recipe.trainer_settings.engine == "unsloth":
-        from actuator.adapters.trl.unsloth import _arguments
-
-        loading, _adapting = _arguments(recipe)
-        owned.update({key: "the unsloth engine's loader" for key in loading if key not in owned})
-    return owned
-
-
-def passthrough_problem(recipe: ApplianceRecipe) -> str | None:
-    """Validate ``model_args`` and ``engine_args`` against owned keys."""
-    from actuator.adapters.trl.unsloth import engine_args_problem
-
-    owned = _owned_loading(recipe)
-    problems = [
-        f"model_args.{key}: set by {owned[key]}; set it there (each setting has one home in a "
-        f"recipe)"
-        for key in recipe.model_args
-        if key in owned
-    ]
-    problem = engine_args_problem(recipe)
-    if problem:
-        problems.append(problem)
-    return "; ".join(problems) or None
-
-
-def _normalize_cpu_offload_gc_kwargs(
-    raw_gc_kw: Any, *, key_name: str = "gradient_checkpointing_kwargs"
-) -> dict[str, Any]:
-    """Parse and validate checkpointing kwargs for ``training.cpu_offload_activations``."""
-    if raw_gc_kw is None:
-        parsed: dict[str, Any] = {}
-    elif isinstance(raw_gc_kw, str):
-        try:
-            loaded = json.loads(raw_gc_kw)
-        except ValueError as exc:
-            msg = (
-                f"training.cpu_offload_activations requires trainer_args.{key_name} "
-                f"to be a valid JSON object or mapping, got invalid JSON string ({exc})."
-            )
-            raise ActuatorRefusal(
-                msg,
-                code="incompatible",
-                facts={"cpu_offload_activations": True, "key": key_name, "plain": msg},
-            ) from exc
-        if not isinstance(loaded, Mapping):
-            msg = (
-                f"training.cpu_offload_activations requires trainer_args.{key_name} "
-                f"to decode to a JSON object, got {type(loaded).__name__}."
-            )
-            raise ActuatorRefusal(
-                msg,
-                code="incompatible",
-                facts={"cpu_offload_activations": True, "key": key_name, "plain": msg},
-            )
-        parsed = dict(loaded)
-    elif isinstance(raw_gc_kw, Mapping):
-        parsed = dict(raw_gc_kw)
-    else:
-        msg = (
-            f"training.cpu_offload_activations requires trainer_args.{key_name} "
-            f"to be a mapping or JSON object string, got {type(raw_gc_kw).__name__}."
-        )
+def _checkpoint_kwargs(told: Any, name: str) -> dict[str, Any]:
+    try:
+        read = json.loads(told) if isinstance(told, str) else told or {}
+    except ValueError as exc:
         raise ActuatorRefusal(
-            msg,
+            f"trainer_args.{name} must be valid JSON ({exc}).",
             code="incompatible",
-            facts={"cpu_offload_activations": True, "key": key_name, "plain": msg},
+            facts={"cpu_offload_activations": True, "key": name},
+        ) from exc
+    if not isinstance(read, Mapping) or read.get("use_reentrant") not in (None, False):
+        raise ActuatorRefusal(
+            f"trainer_args.{name} must be a mapping with use_reentrant=False.",
+            code="incompatible",
+            facts={"cpu_offload_activations": True, "key": name},
         )
-
-    if "use_reentrant" not in parsed or parsed["use_reentrant"] is None:
-        parsed["use_reentrant"] = False
-    else:
-        val = parsed["use_reentrant"]
-        if not isinstance(val, bool) or val is True:
-            msg = (
-                "training.cpu_offload_activations requires non-reentrant gradient checkpointing "
-                "(strict boolean use_reentrant=False) and refuses "
-                f"{key_name}['use_reentrant']={val!r}. Remove use_reentrant "
-                "(Actuator auto-forces use_reentrant=False) or disable "
-                "training.cpu_offload_activations."
-            )
-            raise ActuatorRefusal(
-                msg,
-                code="incompatible",
-                facts={
-                    "cpu_offload_activations": True,
-                    "key": key_name,
-                    "use_reentrant": val,
-                    "plain": msg,
-                },
-            )
-    return parsed
+    return {**read, "use_reentrant": False}
 
 
-def _normalize_cpu_offload_checkpoint_args(args_map: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and normalize both ``gradient_checkpointing_kwargs`` and ``activation_checkpointing_kwargs``."""
-    out = dict(args_map)
-    out["gradient_checkpointing_kwargs"] = _normalize_cpu_offload_gc_kwargs(
-        out.get("gradient_checkpointing_kwargs"), key_name="gradient_checkpointing_kwargs"
+def offload_checkpoint_args(args: Mapping[str, Any]) -> dict[str, Any]:
+    """``args`` with checkpointing set the way ``training.cpu_offload_activations`` needs."""
+    names = ["gradient_checkpointing_kwargs"]
+    if "activation_checkpointing_kwargs" in args:
+        names.append("activation_checkpointing_kwargs")
+    return {**args, **{name: _checkpoint_kwargs(args.get(name), name) for name in names}}
+
+
+_BLACKWELL_QAT = frozenset({"nvfp4", "mxfp4", "mxfp8"})
+_STE_QAT = frozenset({"ste-1.58", "ste-2bit"})
+_QAT_BLOCKS = {
+    "int4": 128,
+    "int8": 1,
+    "fp8-int4": 128,
+    "fp8-fp8": 1,
+    "nvfp4": 16,
+    "mxfp4": 32,
+    "mxfp8": 32,
+}
+_LORA_PARTS = frozenset(
+    {"lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B", "lora_magnitude_vector"}
+)
+_HEADS = frozenset({"lm_head", "embed_out", "score"})
+_NOT_QAT = _HEADS | {"embed_tokens", "wte", "wpe", "embed_in"}
+_NOT_FP8 = ("vision", "visual", "mm_projector", "multi_modal_projector", "image_proj", "embed")
+
+
+def min_cuda_sm() -> tuple[int, int] | None:
+    """Lowest NVIDIA compute capability across visible GPUs, or ``None`` if unavailable/ROCm."""
+    import torch
+
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return None
+    count = torch.cuda.device_count()
+    return min((torch.cuda.get_device_capability(i) for i in range(count)), default=None)
+
+
+def _splits_model(recipe: ApplianceRecipe) -> bool:
+    """Whether FSDP splits the model, which fixes its layers before training starts."""
+    told = recipe.trainer_args.get("fsdp") or recipe.trainer_args.get("fsdp_config")
+    return bool(told) or (launch_engine() or "").startswith("FSDP")
+
+
+def _qat_fp8_problem(recipe: ApplianceRecipe) -> str | None:
+    """Why this machine lacks hardware or packages for the recipe's QAT scheme or FP8 mode."""
+    s = recipe.trainer_settings
+    scheme = s.qat_scheme
+    sm = min_cuda_sm()
+    if s.fp8_training is not None:
+        if appliance_device(recipe) != "cuda" or sm is None or sm < (8, 9):
+            return f"training.fp8_training: {s.fp8_training} requires CUDA SM89+"
+        if importlib.util.find_spec("torchao.float8") is None:
+            return f"training.fp8_training needs torchao.float8: {install_command('cuda')}"
+    if scheme is None:
+        return None
+    if s.qat_warmup_steps and _splits_model(recipe):
+        return "training.qat_warmup_steps > 0 cannot run with FSDP/FSDP2"
+    if scheme in _STE_QAT or s.engine == "unsloth":
+        return None
+    if importlib.util.find_spec("torchao") is None:
+        return f"training.qat_scheme needs torchao: {install_command('cuda')}"
+    if scheme in _BLACKWELL_QAT and (
+        appliance_device(recipe) != "cuda" or sm is None or sm < (10, 0)
+    ):
+        found = f"detected SM{sm[0]}.{sm[1]}" if sm else "found no CUDA card"
+        return f"training.qat_scheme: {scheme} requires Blackwell CUDA (SM100+), {found}"
+    return None
+
+
+def _linear_filter(
+    model: Any, skipped: frozenset[str], *, inputs: int, outputs: int = 1, words: tuple = ()
+) -> Callable[[Any, str], bool]:
+    """Which layers torchao may swap: plain ones that divide into its blocks, never the head."""
+    import torch
+
+    head = model.get_output_embeddings()
+    heads = set() if head is None else {id(head), *(id(part) for part in head.modules())}
+
+    def swaps(module: Any, name: str) -> bool:
+        parts = set(name.split("."))
+        if type(module) is not torch.nn.Linear or id(module) in heads:
+            return False
+        if parts & _LORA_PARTS or parts & skipped or any(w in name.lower() for w in words):
+            return False
+        return module.in_features % inputs == 0 and module.out_features % outputs == 0
+
+    return swaps
+
+
+def _repair_blackwell_steps(model: Any) -> None:
+    """Run torchao's Blackwell layers so that all their weights train.
+
+    torchao gives a layer's bias no gradient, so the bias is added outside. Its MX step takes
+    only bf16, so 32-bit weights and inputs go in as bf16 and the result comes back as it was.
+    """
+    import torch
+    from torchao.prototype.qat import mx, nvfp4
+
+    def mx_step(rows: Any, weight: Any, *rest: Any) -> Any:
+        step = mx._MXQuantizedForwardFakeQuantizedBackward.apply
+        return step(rows.to(torch.bfloat16), weight.to(torch.bfloat16), *rest).to(rows.dtype)
+
+    def forward(module: Any, step: Any, x: Any) -> Any:
+        rows = x.reshape(-1, x.shape[-1])
+        made = step(rows, module.weight, None, module.activation_config, module.weight_config)
+        made = made.reshape(*x.shape[:-1], made.shape[-1])
+        return made if module.bias is None else made + module.bias.to(made.dtype)
+
+    nv_step = nvfp4._NVFP4QuantizedForwardFakeQuantizedBackward.apply
+    for module in model.modules():
+        if isinstance(module, mx.MXFakeQuantizedLinear):
+            module.forward = functools.partial(forward, module, mx_step)
+        elif isinstance(module, nvfp4.NVFP4FakeQuantizedLinear) and module.bias is not None:
+            module.forward = functools.partial(forward, module, nv_step)
+
+
+def _fake_quantized(scheme: str) -> Any:
+    """torchao's QAT config for ``scheme``."""
+    import torch
+    from torchao import quantization as ao
+    from torchao.quantization.granularity import PerAxis
+    from torchao.quantization.qat import QATConfig
+
+    if scheme in _BLACKWELL_QAT:
+        from torchao.prototype.qat import MXFakeQuantizeConfig, NVFP4FakeQuantizeConfig
+
+        bits = torch.float4_e2m1fn_x2 if scheme == "mxfp4" else torch.float8_e4m3fn
+        fake = (
+            NVFP4FakeQuantizeConfig()
+            if scheme == "nvfp4"
+            else MXFakeQuantizeConfig(dtype=bits, block_size=32)
+        )
+        return QATConfig(activation_config=fake, weight_config=fake, step="prepare")
+    bases = {
+        "int4": lambda: ao.Int4WeightOnlyConfig(group_size=128),
+        "int8": lambda: ao.IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerAxis(0)),
+        "fp8-int4": ao.Float8DynamicActivationInt4WeightConfig,
+    }
+    base = (
+        bases[scheme]()
+        if scheme in bases
+        else ao.Float8DynamicActivationFloat8WeightConfig(granularity=ao.PerRow())
     )
-    if "activation_checkpointing_kwargs" in out:
-        out["activation_checkpointing_kwargs"] = _normalize_cpu_offload_gc_kwargs(
-            out.get("activation_checkpointing_kwargs"),
-            key_name="activation_checkpointing_kwargs",
+    return QATConfig(base, step="prepare")
+
+
+def _qat_prepare(model: Any, scheme: str) -> None:
+    """Swap ``model``'s linear layers for ones that train against ``scheme``'s rounding."""
+    if scheme in _STE_QAT:
+        from actuator.adapters.trl.fastpath.ste_qat import prepare_ste_qat
+
+        prepare_ste_qat(model, scheme)
+        return
+    from torchao.quantization import quantize_
+
+    swaps = _linear_filter(model, _NOT_QAT, inputs=_QAT_BLOCKS[scheme])
+    quantize_(model, _fake_quantized(scheme), filter_fn=swaps)
+    if scheme in _BLACKWELL_QAT:
+        _repair_blackwell_steps(model)
+
+
+def _qat_callback(recipe: ApplianceRecipe, record: dict[str, Any]) -> Any:
+    """Start fake quantization after the warmup, and put plain layers back at the end."""
+    from transformers import TrainerCallback
+
+    scheme = record["scheme"]
+    if record["warmup_steps"] and _splits_model(recipe):
+        raise ActuatorRefusal(
+            "training.qat_warmup_steps > 0 cannot run with FSDP/FSDP2.",
+            code="compat_conflict",
+            facts={"qat_warmup_steps": record["warmup_steps"], "fsdp": True},
         )
-    return out
+
+    class QuantizedTraining(TrainerCallback):
+        def on_train_begin(self, args, state, control, model=None, **kw):
+            if not record["prepared"] and state.global_step >= record["warmup_steps"]:
+                _qat_prepare(model, scheme)
+                record.update(prepared=True, prepared_at_step=state.global_step)
+
+        on_step_end = on_train_begin
+
+        def on_train_end(self, args, state, control, model=None, **kw):
+            if not record["prepared"] or record["converted"]:
+                return
+            if scheme in _STE_QAT:
+                from actuator.adapters.trl.fastpath.ste_qat import convert_ste_qat
+
+                convert_ste_qat(model)
+            else:
+                from torchao.quantization import quantize_
+                from torchao.quantization.qat import QATConfig
+
+                quantize_(model, QATConfig(step="convert"))
+            record["converted"] = True
+
+    return QuantizedTraining()
+
+
+def _fp8_training_prepare(model: Any, mode: str) -> None:
+    """Swap ``model``'s linear layers for torchao's FP8 training ones."""
+    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+
+    convert_to_float8_training(
+        model,
+        config=Float8LinearConfig.from_recipe_name(mode),
+        module_filter_fn=_linear_filter(model, _HEADS, inputs=16, outputs=16, words=_NOT_FP8),
+    )
+
+
+def _fp8_restore_callback() -> Any:
+    """Put plain linear layers back when FP8 training ends, holding the same weights."""
+    import torch
+    from transformers import TrainerCallback
+
+    from actuator.adapters.trl.fastpath.ste_qat import _over
+
+    class PlainLayers(TrainerCallback):
+        def on_train_end(self, args, state, control, model=None, **kw):
+            from torchao.float8.float8_linear import Float8Linear
+
+            for name, module in list(model.named_modules()):
+                if not isinstance(module, Float8Linear):
+                    continue
+                plain = _over(torch.nn.Linear, module)
+                if hasattr(plain.weight, "_tensor"):
+                    plain.weight = torch.nn.Parameter(
+                        plain.weight._tensor.detach(), requires_grad=plain.weight.requires_grad
+                    )
+                model.set_submodule(name, plain)
+
+    return PlainLayers()

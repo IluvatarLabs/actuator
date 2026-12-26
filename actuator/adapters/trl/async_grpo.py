@@ -1,843 +1,845 @@
-"""GRPO on TRL's own trainer (1-GPU colocated fast path) and decoupled async agentic RL.
-
-Re-exports all public GRPO trainers, off-policy loss primitives, and rollout contracts while
-hosting :class:`AsyncVLLMInferenceClient`, :class:`AsyncRolloutOrchestrator`, and
-:class:`SingleGpuHarnessGRPOTrainer`.
-"""
+"""Unified asynchronous GRPO trainer on TRL's ``AsyncGRPOTrainer`` (envs, agents, harnesses)."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
+import functools
 import json
 import logging
+import math
+import os
 import queue
-import threading
+import secrets
+import shutil
+import signal
+import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from types import SimpleNamespace
+from typing import Any
 
-from accelerate.utils import is_peft_model
-from transformers import Trainer
-from transformers.trainer_utils import TrainOutput
+import numpy as np
+import torch
+from datasets import Dataset
+from transformers import TrainerCallback
+from trl import GRPOConfig
+from trl.trainer.async_grpo_config import AsyncGRPOConfig
+from trl.trainer.async_grpo_trainer import (
+    AsyncGRPOTrainer,
+    AsyncRolloutLoop,
+    DataCollatorForRollout,
+    Rollout,
+    TreeRow,
+    TurnRecord,
+    unpad_tree,
+)
+from trl.trainer.utils import use_adapter
 
-from actuator.adapters.trl._async_grpo_colocate import (
-    ActuatorGRPOTrainer,
-    _FoldingGeneration,
-    _fold_layers,
-    _folded,
-    _keeps_whole_weights,
-    _positive,
-    _positive_count,
-    _random,
-    _routed,
-    _trl_single_turn_returns_sampling_mask,
-    _unfoldable,
+from actuator.adapters.trl import _grpo_shared as _gs
+from actuator.adapters.trl._harbor_sandbox import cleanup_run_containers, stage_trials_dir
+from actuator.adapters.trl._harness_rollout import (
+    HARNESS_ALERTS,
+    HEALTH_FILE,
+    RECENT,
+    ROWS_KEY,
+    HarnessHealth,
+    HarnessPlan,
+    HarnessRolloutPolicy,
+    SleepingVllm,
+    harness_plan,
 )
-from actuator.adapters.trl._async_grpo_harness import (
-    HarnessHealthCallback,
-    _build_harness_training_sequences_with_stats,
-    _extract_harness_backbone_and_head,
-    _harness_sequence_logps,
-    _init_harness_adapter_model,
-    _run_harness_grpo_update,
-    _run_harness_train_loop,
-)
-from actuator.adapters.trl._async_grpo_loss import (
-    OffPolicyLossConfig,
-    _capped_importance_ratio,
-    _collate_trajectories,
-    _huber_k3_loss,
-    _make_dummy_sync_microbatch,
-    _mismatch_kl,
-    _reference_adapter_context,
-    _slice_subbatch,
-    _trim_pad_columns,
-    compute_off_policy_loss,
-    pack_dynamic_microbatches,
-    sync_microbatch_chunk_count,
-)
-from actuator.adapters.trl._async_grpo_orchestrator import (
-    AdvRangeGate,
-    AsyncOrchestratorConfig,
-    OrchestratorMetrics,
-    PolicyVersionTracker,
-    _collect_batch_impl,
-    _resolve_token_roles,
-    _run_agent_episode_impl,
-    _run_group_impl,
-    _run_single_episode_impl,
-    _score_group_with_rewards_impl,
-    _stitch_trajectory_with_roles,
-    assign_segment_token_weights,
-    compute_group_advantages,
-    min_fresh_version,
-)
-from actuator.adapters.trl._async_grpo_train import (
-    ROLLOUTS_FILE,
-    AsyncAgenticGRPOTrainer,
-    _files_sha256,
-    _WeightSyncJoinCallback,
-)
-from actuator.adapters.trl._grpo_shared import (
-    GenerateFn,
-    GenerationOutput,
-    RolloutBatch,
-    Trajectory,
-    TurnSegment,
-    _encode_no_special,
-    _episode_buckets,
-    _is_valid_episode,
-    _normalize_messages,
-    _parse_vllm_choice,
-    _special_token_ids,
-    _tokenize_observation,
-    _tokenize_prompt,
-    save_active_adapter_only,
-)
-from actuator.adapters.trl.rl_stability import apply_cache_salt
+from actuator.adapters.trl._methods_rewards import none_scored
+from actuator.adapters.trl.tito_proxy import AgentProxy
+from actuator.cli.live import AGENT_ADDRESS_FILE
 from actuator.errors import ActuatorRefusal
-from actuator.probes.envs.base import RolloutEnvironment
-
-if TYPE_CHECKING:
-    from actuator.adapters.trl.tito_proxy import ExternalAgentTitoProxy
+from actuator.io.atomic import atomic_write_json
+from actuator.probes.envs.tool_call import parse_tool_calls
+from actuator.probes.integrity import OnlineShortcutMonitor
+from actuator.probes.reward import _run_file
+from actuator.recipes.schema import ASYNC_DEFAULT_LOSS, ASYNC_IMPORTANCE_SAMPLING_MODE
+from actuator.runtime.launch import TRAINING_LOG
+from actuator.runtime.vllm_server import VllmControl
 
 logger = logging.getLogger(__name__)
-
-__all__ = [
-    "ActuatorGRPOTrainer",
-    "AdvRangeGate",
-    "AsyncAgenticGRPOTrainer",
-    "AsyncOrchestratorConfig",
-    "AsyncRolloutOrchestrator",
-    "AsyncVLLMInferenceClient",
-    "GenerationOutput",
-    "HarnessHealthCallback",
-    "OffPolicyLossConfig",
-    "OrchestratorMetrics",
-    "PolicyVersionTracker",
-    "RolloutBatch",
-    "SingleGpuHarnessGRPOTrainer",
-    "Trajectory",
-    "TurnSegment",
-    "assign_segment_token_weights",
-    "compute_group_advantages",
-    "compute_off_policy_loss",
-    "min_fresh_version",
-    "pack_dynamic_microbatches",
-    "sync_microbatch_chunk_count",
-]
-
-# Keep compatibility re-exports visibly referenced for static analysis.
-_COMPAT_REEXPORTS = (
-    ROLLOUTS_FILE,
-    _FoldingGeneration,
-    _WeightSyncJoinCallback,
-    _capped_importance_ratio,
-    _collate_trajectories,
-    _encode_no_special,
-    _episode_buckets,
-    _extract_harness_backbone_and_head,
-    _files_sha256,
-    _fold_layers,
-    _folded,
-    _harness_sequence_logps,
-    _huber_k3_loss,
-    _is_valid_episode,
-    _keeps_whole_weights,
-    _make_dummy_sync_microbatch,
-    _mismatch_kl,
-    _normalize_messages,
-    _positive,
-    _positive_count,
-    _random,
-    _reference_adapter_context,
-    _resolve_token_roles,
-    _routed,
-    _slice_subbatch,
-    _special_token_ids,
-    _stitch_trajectory_with_roles,
-    _tokenize_observation,
-    _tokenize_prompt,
-    _trim_pad_columns,
-    _trl_single_turn_returns_sampling_mask,
-    _unfoldable,
-    is_peft_model,
+ROLLOUTS_FILE = "rollouts.jsonl"
+SHORTCUTS_FILE = ".rollout-shortcuts.json"
+_SAMPLE_FIELDS = (
+    "input_ids",
+    "completion_mask",
+    "old_log_probs",
+    "sampling_mask",
+    "sampler_ids",
+    "sampler_log_probs",
+    "advantage",
+    "group_id",
+    "metrics",
 )
 
 
-class AsyncVLLMInferenceClient:
-    """Async HTTP client for a vLLM OpenAI-compatible inference server (stdlib HTTP)."""
+@dataclasses.dataclass(frozen=True)
+class RolloutSource:
+    """How the rollout process builds the environment that plays and scores its episodes."""
 
-    def __init__(
-        self,
-        base_url: str,
-        *,
-        model: str | None = None,
-        api_key: str | None = None,
-        timeout: float = 120.0,
-        tokenizer: Any = None,
-        generate_fn: GenerateFn | None = None,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.api_key = api_key
-        self.timeout = timeout
-        self.tokenizer = tokenizer
-        self._generate_fn = generate_fn
-        self._resolved_model: str | None = model
-        self._model_lock = threading.Lock()
-        self._cache_salt_supported = True
+    build: Callable[[], Any]
+    disable_thinking: bool | None = None
 
-    def set_model(self, model_name: str) -> None:
-        name = str(model_name).strip()
-        if not name:
-            raise ValueError("model_name must be a non-empty string")
-        with self._model_lock:
-            self.model = name
-            self._resolved_model = name
 
-    def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
+@dataclasses.dataclass(frozen=True)
+class AsyncOptions:
+    """Options beyond TRL's own arguments for async GRPO and agent harnesses."""
 
-    def _resolve_model_sync(self) -> str:
-        with self._model_lock:
-            if self._resolved_model:
-                return self._resolved_model
-        req = urllib.request.Request(
-            f"{self.base_url}/v1/models", headers=self._headers(), method="GET"
+    source: RolloutSource | None = None
+    loss_type: str = "icepop"
+    vllm_sync: str | None = None
+    microbatch_tokens: int | None = None
+    reward_uses_gpu: bool = False
+    seq_veto_threshold: float = 1e-4
+    more: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    plan: HarnessPlan | None = None
+    server: SleepingVllm | None = None
+
+
+def async_config(args: Any, options: AsyncOptions) -> AsyncGRPOConfig:
+    """``GRPOConfig`` arguments as TRL's ``AsyncGRPOConfig``."""
+    if not getattr(args, "vllm_importance_sampling_correction", True):
+        raise ActuatorRefusal(
+            "vllm_importance_sampling_correction: false cannot run with vllm_mode: async.",
+            code="refused",
         )
-        with urllib.request.urlopen(req, timeout=min(self.timeout, 15.0)) as resp:
-            entries = json.loads(resp.read().decode("utf-8")).get("data") or []
-        if not entries:
-            raise RuntimeError(f"vLLM server at {self.base_url} reported no loaded models")
-        resolved = str(entries[0]["id"])
-        with self._model_lock:
-            if self._resolved_model is None:
-                self._resolved_model = resolved
-            return self._resolved_model
+    mode = getattr(args, "vllm_importance_sampling_mode", None) or "token_truncate"
+    if mode != "token_truncate":
+        raise ActuatorRefusal(
+            f"vllm_importance_sampling_mode: {mode} requires token_truncate for async.",
+            code="refused",
+        )
+    known = {field.name for field in dataclasses.fields(AsyncGRPOConfig)}
+    values = {f.name: getattr(args, f.name) for f in dataclasses.fields(args) if f.name in known}
+    for bound in ("vllm_importance_sampling_clip_min", "vllm_importance_sampling_clip_max"):
+        if values.get(bound) is None:
+            values.pop(bound, None)
+    if not getattr(args, "vllm_server_base_url", None):
+        host = getattr(args, "vllm_server_host", None) or "127.0.0.1"
+        port = getattr(args, "vllm_server_port", 8000)
+        values["vllm_server_base_url"] = f"http://{host}:{port}"
+    load = dict(values.get("model_init_kwargs") or {})
+    load.pop("attn_implementation", None)
+    values.update(use_liger_kernel=False, score_centering=False, model_init_kwargs=load or None)
+    if options.microbatch_tokens is not None:
+        values["token_budget"] = options.microbatch_tokens
+    return AsyncGRPOConfig(**{**values, **options.more})
 
-    def _post_completions_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        url = f"{self.base_url}/v1/completions"
-        send_payload: Mapping[str, Any] = (
-            {k: v for k, v in payload.items() if k != "cache_salt"}
-            if ("cache_salt" in payload and not self._cache_salt_supported)
-            else payload
-        )
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(send_payload).encode("utf-8"),
-            headers=self._headers(),
-            method="POST",
-        )
+
+class _Weighted:
+    def __init__(self, func: Callable[..., Any], weight: float) -> None:
+        self.func = func
+        self.weight = weight
+        self.__name__ = getattr(func, "__name__", type(func).__name__)
+
+    def __call__(self, **kwargs: Any) -> list[float | None]:
+        values = _gs.run_async(self.func(**kwargs))
+        return [None if value is None else self.weight * value for value in values]
+
+
+class _WithFiles:
+    def __init__(self, loop: type[AsyncRolloutLoop], modules: Mapping[str, Any]) -> None:
+        self.loop = loop
+        self.files = [Path(module.__file__) for module in modules.values()]
+
+    def __reduce__(self) -> Any:
+        return _with_files, (self.loop, self.files)
+
+
+def _with_files(loop: type[AsyncRolloutLoop], files: list[Path]) -> type[AsyncRolloutLoop]:
+    for file in files:
+        _run_file(file)
+    return loop
+
+
+class RolloutsEnded(Exception):
+    """Why no step after this one can be trained, in words for the user."""
+
+
+class _Rollouts:
+    def __init__(self, stream: Any, trainer: Any) -> None:
+        self.stream = stream
+        self.trainer = trainer
+
+    def __iter__(self) -> Iterator[Any]:
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code in (400, 422) and "cache_salt" in send_payload:
-                with self._model_lock:
-                    first = self._cache_salt_supported
-                    self._cache_salt_supported = False
-                if first:
-                    logger.warning(
-                        (
-                            "vLLM server at %s rejected cache_salt (HTTP %d); disabling "
-                            "cache_salt and retrying."
-                        ),
-                        self.base_url,
-                        exc.code,
-                    )
-                fallback = {k: v for k, v in send_payload.items() if k != "cache_salt"}
-                retry_req = urllib.request.Request(
-                    url,
-                    data=json.dumps(fallback).encode("utf-8"),
-                    headers=self._headers(),
-                    method="POST",
-                )
-                with urllib.request.urlopen(retry_req, timeout=self.timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            raise
-
-    async def generate(
-        self,
-        prompt_token_ids: Sequence[int],
-        *,
-        n: int = 1,
-        max_tokens: int = 512,
-        temperature: float = 1.0,
-        top_p: float = 1.0,
-        top_k: int = -1,
-        min_p: float = 0.0,
-        repetition_penalty: float = 1.0,
-        stop: Sequence[str] | None = None,
-        cache_salt: str | None = None,
-        extra_body: Mapping[str, Any] | None = None,
-    ) -> list[GenerationOutput]:
-        if self._generate_fn is not None:
-            return await self._generate_fn(
-                list(prompt_token_ids),
-                n=n,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=list(stop) if stop else None,
-            )
-        model = await asyncio.to_thread(self._resolve_model_sync)
-        payload: dict[str, Any] = {
-            "model": model,
-            "prompt": list(prompt_token_ids),
-            "n": int(n),
-            "max_tokens": int(max_tokens),
-            "temperature": float(temperature),
-            "top_p": float(top_p),
-            "repetition_penalty": float(repetition_penalty),
-            "logprobs": 0,
-            "return_token_ids": True,
-            "return_tokens_as_token_ids": True,
-        }
-        if top_k is not None:
-            payload["top_k"] = int(top_k)
-        if min_p and min_p > 0.0:
-            payload["min_p"] = float(min_p)
-        if stop:
-            payload["stop"] = list(stop)
-        if cache_salt is not None and self._cache_salt_supported:
-            payload["cache_salt"] = str(cache_salt)
-        if extra_body:
-            payload.update(extra_body)
-        response = await asyncio.to_thread(self._post_completions_sync, payload)
-        return [
-            _parse_vllm_choice(choice, prompt_token_ids, tokenizer=self.tokenizer)
-            for choice in (response.get("choices") or ())
-        ]
+            yield from self.stream
+        except RolloutsEnded as why:
+            self.trainer.rollouts_ended = str(why)
 
 
-class AsyncRolloutOrchestrator:
-    """Decoupled ``asyncio`` multi-turn rollout orchestrator with AdvRangeGate & bounded staleness."""
+class _OneEpoch(TrainerCallback):
+    def on_epoch_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+        control.should_training_stop = True
+
+
+def _leave_to_the_trainer(*_: Any) -> None:
+    """Ctrl-C reaches the trainer too, which stops this process cleanly."""
+
+
+class ActuatorRolloutLoop(AsyncRolloutLoop):
+    """Unified rollout loop for Actuator envs, external agents, and Harbor coding harnesses."""
 
     def __init__(
         self,
         *,
-        config: AsyncOrchestratorConfig,
-        tokenizer: Any,
-        prompt_rows: Sequence[Mapping[str, Any]],
-        inference_client: AsyncVLLMInferenceClient | None = None,
-        reward_funcs: Sequence[Callable[..., Any]] | None = None,
-        reward_weights: Sequence[float] | None = None,
-        environment: RolloutEnvironment | None = None,
-        env_reward_transform: Any | None = None,
-        tools: Sequence[Callable[..., Any]] | None = None,
-        rollout_func: Callable[..., Any] | None = None,
-        version_tracker: PolicyVersionTracker | None = None,
-        run_id: str | None = None,
+        source: RolloutSource | None = None,
+        scale_rewards: str = "group",
+        first_step: int = 0,
+        run_dir: str | None = None,
+        visible_gpus: str | None = None,
+        plan: HarnessPlan | None = None,
+        session: str | None = None,
+        folder: Path | None = None,
+        **kwargs: Any,
     ) -> None:
-        self.config = config
-        self.run_id = (
-            str(run_id).strip()
-            if (run_id is not None and str(run_id).strip())
-            else f"grpo-{uuid.uuid4().hex[:12]}"
-        )
-        self.tokenizer = tokenizer
-        self.prompt_rows = [dict(row) for row in prompt_rows]
-        if not self.prompt_rows:
-            raise ValueError("AsyncRolloutOrchestrator requires at least one prompt row")
-        self.client = inference_client or AsyncVLLMInferenceClient(
-            config.vllm_base_url,
-            model=config.model_name,
-            timeout=config.request_timeout,
-            tokenizer=tokenizer,
-        )
-        self.reward_funcs = list(reward_funcs or ())
-        self.reward_weights = (
-            [float(w) for w in reward_weights]
-            if reward_weights is not None
-            else [1.0] * len(self.reward_funcs)
-        )
-        self.environment = environment
-        self.env_reward_transform = env_reward_transform
-        self.tools = {fn.__name__: fn for fn in (tools or ())}
-        self.rollout_func = rollout_func
-        self.version_tracker = version_tracker or PolicyVersionTracker(0)
-        self.adv_gate = config.adv_gate
-        self.metrics = OrchestratorMetrics()
-        self.agent_proxy: ExternalAgentTitoProxy | None = None
-
-        self._row_cursor = 0
-        self._cursor_lock = threading.Lock()
-        self._ready_queue: queue.Queue[RolloutBatch] = queue.Queue(
-            maxsize=max(1, config.queue_maxsize)
-        )
-        self._stop_event = threading.Event()
-        self._sync_pause_event = threading.Event()
-        self._sync_pause_event.set()
-        self._inflight_cond = threading.Condition()
-        self._inflight_generates = 0
-        self._worker_error: BaseException | None = None
-        self._thread: threading.Thread | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-
-    def _next_prompt_row(self) -> dict[str, Any]:
-        with self._cursor_lock:
-            row = self.prompt_rows[self._row_cursor % len(self.prompt_rows)]
-            self._row_cursor += 1
-            return dict(row)
-
-    def notify_policy_version(self, new_version: int) -> int:
-        version = self.version_tracker.advance(new_version)
-        self._sweep_ready_queue()
-        return version
-
-    def _sweep_ready_queue(self) -> int:
-        kept: list[RolloutBatch] = []
-        dropped = 0
-        while True:
-            try:
-                batch = self._ready_queue.get_nowait()
-            except queue.Empty:
-                break
-            if self.version_tracker.is_stale(
-                batch.min_policy_version(), self.config.max_off_policy_steps
-            ):
-                dropped += 1
-            else:
-                kept.append(batch)
-        for batch in kept:
-            try:
-                self._ready_queue.put_nowait(batch)
-            except queue.Full:
-                break
-        if dropped:
-            with self.metrics._lock:
-                self.metrics.groups_dropped_stale += dropped * self.config.groups_per_batch
-        return dropped
-
-    @contextmanager
-    def pause_for_weight_sync(self) -> Iterator[None]:
-        with self._inflight_cond:
-            self._sync_pause_event.clear()
-            deadline = time.monotonic() + self.config.request_timeout
-            while self._inflight_generates > 0 and not self._stop_event.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    logger.warning(
-                        "Timed out waiting for %d in-flight generation(s) before weight sync.",
-                        self._inflight_generates,
-                    )
-                    break
-                self._inflight_cond.wait(timeout=remaining)
-        try:
-            yield
-        finally:
-            with self._inflight_cond:
-                self._sync_pause_event.set()
-                self._inflight_cond.notify_all()
-
-    async def _wait_sync_clear(self) -> bool:
-        deadline = time.monotonic() + self.config.request_timeout
-        while not self._sync_pause_event.is_set() and not self._stop_event.is_set():
-            if time.monotonic() >= deadline:
-                return False
-            await asyncio.sleep(0.005)
-        return self._sync_pause_event.is_set() and not self._stop_event.is_set()
-
-    def _try_acquire_generate_slot(self) -> bool:
-        with self._inflight_cond:
-            if not self._sync_pause_event.is_set() or self._stop_event.is_set():
-                return False
-            self._inflight_generates += 1
-            return True
-
-    def wait_generate_slot(self) -> bool:
-        deadline = time.monotonic() + self.config.request_timeout
-        while not self._stop_event.is_set() and time.monotonic() < deadline:
-            if self._try_acquire_generate_slot():
-                return True
-            time.sleep(0.005)
-        return False
-
-    def _release_generate_slot_sync(self) -> None:
-        with self._inflight_cond:
-            self._inflight_generates = max(0, self._inflight_generates - 1)
-            if self._inflight_generates == 0:
-                self._inflight_cond.notify_all()
-
-    async def _generate_guarded(self, *args: Any, **kwargs: Any) -> list[GenerationOutput]:
-        deadline = time.monotonic() + self.config.request_timeout
-        acquired = False
-        while not acquired:
-            if self._stop_event.is_set() or time.monotonic() >= deadline:
-                return []
-            if self._try_acquire_generate_slot():
-                acquired = True
-                break
-            await asyncio.sleep(0.005)
-        try:
-            call_kwargs = (
-                apply_cache_salt(
-                    kwargs, run_id=self.run_id, policy_version=self.version_tracker.version
-                )
-                if kwargs.get("cache_salt") is None
-                else kwargs
+        if visible_gpus is not None:
+            os.environ["CUDA_VISIBLE_DEVICES"] = visible_gpus
+        super().__init__(**kwargs)
+        signal.signal(signal.SIGINT, _leave_to_the_trainer)
+        self._source = source
+        self._scale = scale_rewards
+        self._first_step = first_step
+        self._run_dir = Path(run_dir or self.config.output_dir)
+        self._env: Any = None
+        self._proxy: Any = None
+        self._rows: dict[int, dict[str, Any]] = {}
+        self._changed: dict[str, int] = {}
+        self._harness: HarnessRolloutPolicy | None = (
+            HarnessRolloutPolicy(
+                self, plan, session or "", folder or self._run_dir, kwargs["dataset_start_index"]
             )
-            return await self.client.generate(*args, **call_kwargs)
-        finally:
-            if acquired:
-                self._release_generate_slot_sync()
+            if plan is not None
+            else None
+        )
 
-    async def _run_single_episode(
-        self, row: Mapping[str, Any], prompt_id: str, sem: asyncio.Semaphore
-    ) -> list[Trajectory]:
-        return await _run_single_episode_impl(self, row, prompt_id, sem)
+    async def _run_loops(self, stop_event: asyncio.Event) -> None:
+        try:
+            await super()._run_loops(stop_event=stop_event)
+        except ActuatorRefusal as why:
+            left = asyncio.all_tasks() - {asyncio.current_task()}
+            for task in left:
+                task.cancel()
+            await asyncio.gather(*left, return_exceptions=True)
+            self._exception_info_queue.put_nowait((ActuatorRefusal.__name__, str(why), ""))
+            self._failed_event.set()
 
-    async def _run_agent_episode(
-        self, row: Mapping[str, Any], prompt_id: str, sem: asyncio.Semaphore
-    ) -> list[Trajectory]:
-        return await _run_agent_episode_impl(self, row, prompt_id, sem)
-
-    async def _score_group_with_rewards(
-        self, row: Mapping[str, Any], group: list[Trajectory]
-    ) -> None:
-        await _score_group_with_rewards_impl(self, row, group)
-
-    async def _run_group(self, row: Mapping[str, Any], sem: asyncio.Semaphore) -> list[Trajectory]:
-        return await _run_group_impl(self, row, sem)
-
-    async def collect_batch(self) -> RolloutBatch:
-        return await _collect_batch_impl(self)
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+    async def setup(self) -> None:
+        await super().setup()
+        self._shortcuts = OnlineShortcutMonitor()
+        self._unscored = 0
+        self._any_scored = False
+        if self._harness is not None:
+            await self._harness.setup()
             return
-        self._stop_event.clear()
-        self._worker_error = None
-        self._thread = threading.Thread(
-            target=self._run_background_loop, name="actuator-async-rl-orchestrator", daemon=True
+        if self._source is None:
+            return
+        self._env = self._source.build()
+        bind = getattr(self._env, "bind_runtime", None)
+        if bind is not None and getattr(self._env, "tokenizer", None) is None:
+            bind(tokenizer=self.tokenizer, disable_thinking=self._source.disable_thinking)
+        if getattr(self._env, "runs_agent", False):
+            self._start_agent_proxy()
+
+    def _start_agent_proxy(self) -> None:
+        config = self.config
+        self._run_dir.mkdir(parents=True, exist_ok=True)
+        self._proxy = AgentProxy(
+            self.vllm_server_url,
+            model=self._request_model,
+            sampling={
+                "temperature": config.temperature,
+                "top_p": config.top_p,
+                "top_k": config.top_k,
+                "min_p": config.min_p,
+            },
+            max_completion_tokens=config.max_completion_length,
+            run_id=str(config.run_name or f"grpo-{uuid.uuid4().hex[:8]}"),
+            policy_version=lambda: self.model_version,
+            timeout=float(config.vllm_server_timeout),
         )
-        self._thread.start()
+        self._proxy.start()
+        (self._run_dir / AGENT_ADDRESS_FILE).write_text(f"{self._proxy.url}/v1\n", encoding="utf-8")
 
-    def _run_background_loop(self) -> None:
-        loop = asyncio.new_event_loop()
-        self._loop = loop
-        asyncio.set_event_loop(loop)
+    async def close(self) -> None:
+        if self._harness is not None:
+            await self._harness.close()
+        if self._proxy is not None:
+            self._proxy.stop()
+            (self._run_dir / AGENT_ADDRESS_FILE).unlink(missing_ok=True)
+        close = getattr(self._env, "close", None)
+        if close is not None:
+            close()
+        for unread in (self.rollout_buffer, self._metrics_queue):
+            unread.cancel_join_thread()
+        await super().close()
+
+    def _fits_token_allowance(self) -> bool:
+        if self._harness is not None and self._harness.plan.by_step:
+            return self._harness.fits_token_allowance()
+        return super()._fits_token_allowance()
+
+    def _repeat_iterator(self) -> Any:
+        for group_id, row_index, row in super()._repeat_iterator():
+            if row is not None:
+                self._rows[group_id] = row
+            yield group_id, row_index, row
+
+    async def generate_one(self, prompt: Any, tools: list[Any], group_id: int = 0) -> Rollout:
+        if self._harness is not None:
+            return await self._harness.generate_one(group_id)
+        if self._env is None:
+            return await super().generate_one(prompt, tools, group_id=group_id)
+        row = self._rows.get(group_id, {"prompt": prompt})
+        if self._proxy is not None:
+            return await self._play_agent(row, group_id)
+        state = await asyncio.to_thread(self._env.reset, row)
         try:
-            loop.run_until_complete(self._producer_loop())
-        except BaseException as exc:
-            self._worker_error = exc
+            return await self._play_turns(state, prompt, row)
         finally:
-            try:
-                loop.close()
-            except Exception as exc:
-                logger.debug("Orchestrator event loop close error: %s", exc)
-            self._loop = None
+            await asyncio.to_thread(self._env.close_episode, state)
 
-    async def _producer_loop(self) -> None:
-        while not self._stop_event.is_set():
-            batch = await self.collect_batch()
-            if self._stop_event.is_set():
+    async def _play_agent(self, row: Mapping[str, Any], group_id: int) -> Rollout:
+        episode = f"g{group_id}-{uuid.uuid4().hex[:8]}"
+        self._proxy.model = self._request_model
+        key = self._proxy.open_session(episode)
+        try:
+            ended = await asyncio.to_thread(
+                self._env.run_episode,
+                row,
+                episode_id=episode,
+                base_url=f"{self._proxy.url}/v1",
+                api_key=key,
+                model=self._proxy.model,
+            )
+        finally:
+            played = self._proxy.close_session(episode)
+        if ended.unscored is not None:
+            logger.warning("Episode %s has no reward: %s", episode, ended.unscored)
+        self._changed[episode] = ended.changed_bytes
+        reward = ended.reward if played.trained and math.isfinite(ended.reward) else None
+        record = played.record(row.get("task_id"), reward)
+        with (self._run_dir / ROLLOUTS_FILE).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+        turns = [TurnRecord(t.prompt_ids, t.output_ids, t.logprobs) for t in played.trained]
+        return Rollout(
+            completion=[{"role": "assistant", "content": played.last_text}],
+            completion_ids=[token for turn in turns for token in turn.output_ids],
+            turns=turns,
+            reward=reward,
+            rollout_id=episode,
+        )
+
+    async def _play_turns(self, state: Any, prompt: Any, row: Mapping[str, Any]) -> Rollout:
+        env = self._env
+        messages = state.get("initial_messages") if isinstance(state, Mapping) else None
+        messages = messages or prompt
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        messages = list(messages)
+        multi_turn = getattr(env, "multi_turn", False)
+        turns = []
+        text = ""
+        reward = None
+        for _ in range(max(1, getattr(env, "max_turns", 6)) if multi_turn else 1):
+            ids = self.tokenizer.apply_chat_template(
+                messages,
+                return_dict=False,
+                add_generation_prompt=True,
+                tools=getattr(env, "tools_schema", None) or None,
+                chat_template=self.chat_template,
+                **self.chat_template_kwargs,
+            )
+            turns.append(await self.generate_one_turn(ids))
+            text = self.tokenizer.decode(turns[-1].output_ids, skip_special_tokens=True)
+            if not multi_turn:
                 break
-            while not self._stop_event.is_set():
-                if self.version_tracker.is_stale(
-                    batch.min_policy_version(), self.config.max_off_policy_steps
-                ):
-                    with self.metrics._lock:
-                        self.metrics.groups_dropped_stale += self.config.groups_per_batch
-                    break
-                try:
-                    self._ready_queue.put(batch, timeout=0.1)
-                    break
-                except queue.Full:
-                    await asyncio.sleep(0.02)
-
-    def take_batch(self, *, timeout: float | None = None) -> RolloutBatch:
-        if self._thread is None or not self._thread.is_alive():
-            if self._worker_error is not None:
-                raise self._worker_error
-            self.start()
-        deadline = None if timeout is None else (time.monotonic() + timeout)
-        while True:
-            if self._worker_error is not None:
-                raise self._worker_error
-            self._sweep_ready_queue()
-            wait_s = 0.25 if deadline is None else max(0.01, min(0.25, deadline - time.monotonic()))
-            try:
-                batch = self._ready_queue.get(timeout=wait_s)
-            except queue.Empty:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("Timed out waiting for async rollout batch") from None
-                continue
-            if self.version_tracker.is_stale(
-                batch.min_policy_version(), self.config.max_off_policy_steps
-            ):
-                with self.metrics._lock:
-                    self.metrics.groups_dropped_stale += self.config.groups_per_batch
-                continue
-            return batch
-
-    def stop(self, *, timeout: float = 5.0) -> None:
-        with self._inflight_cond:
-            self._stop_event.set()
-            self._sync_pause_event.set()
-            self._inflight_cond.notify_all()
-        while True:
-            try:
-                self._ready_queue.get_nowait()
-            except queue.Empty:
+            step = await asyncio.to_thread(env.step, state, text, parse_tool_calls(text) or None)
+            if step.done:
+                reward = float(step.reward)
                 break
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
-        self._thread = None
+            info = step.info or {}
+            messages.append({"role": "assistant", "content": text})
+            messages.append(
+                {"role": info.get("observation_role") or "tool", "content": step.observation}
+            )
+            if info.get("context_reset"):
+                messages = list(info["context_reset"])
+        if reward is None:
+            reward = float(await asyncio.to_thread(env.score, state, text, row))
+        return Rollout(
+            completion=[{"role": "assistant", "content": text}],
+            completion_ids=[token for turn in turns for token in turn.output_ids],
+            turns=turns,
+            reward=reward if math.isfinite(reward) else None,
+        )
 
-    def close(self) -> None:
-        self.stop()
+    async def _calculate_rewards(self, group: Any) -> Any:
+        rewards = await super()._calculate_rewards(group)
+        if self._env is not None:
+            rewards[:, np.array([reward is None for reward in group.rollout_rewards])] = np.nan
+        return rewards
 
-    def __enter__(self) -> Self:
-        self.start()
-        return self
+    def compute_advantages(self, group: Any) -> Any:
+        advantages = np.asarray(_gs.group_advantages(group.rewards, scale=self._scale), dtype=float)
+        if self._harness is not None:
+            return self._harness.adjust_advantages(group, advantages)
+        return advantages
 
-    def __exit__(self, *_: object) -> None:
-        self.stop()
+    async def _score_group_base(self, group: Any) -> list[Any]:
+        samples = await super()._score_group(group)
+        scored = bool(np.isfinite(group.rewards).any())
+        self._unscored = 0 if scored else self._unscored + 1
+        self._any_scored = self._any_scored or scored
+        causes = getattr(self._env, "causes", None)
+        played = self._unscored * len(group.rewards)
+        if causes and not self._any_scored and played >= self._first_step:
+            raise none_scored(self._env.name, played, causes, self._env.advice)
+        most = self._max_dropped_groups
+        if self._unscored and self._unscored == most:
+            raise ActuatorRefusal(
+                f"In the last {most} groups no answer could be scored; the warnings above say why."
+            )
+        if not samples and self._dropped_in_a_row + 1 == most:
+            raise ActuatorRefusal(
+                f"In each of the last {most} groups all answers scored the same, so there is "
+                "nothing left to learn from: the tasks are too easy or too hard for this model, "
+                "or their score has too few steps."
+            )
+        self._rows.pop(group.group_id, None)
+        changed = [
+            self._changed.pop(rows[0].rollout_id, None) if rows else None
+            for rows in group.completions_sequences
+        ]
+        for alert in self._shortcuts.observe(
+            group.rewards.tolist(),
+            step=self.model_version,
+            completions=group.completions,
+            diff_sizes=changed,
+        ):
+            print(alert.line(), flush=True)
+        atomic_write_json(self._run_dir / SHORTCUTS_FILE, self._shortcuts.summary())
+        return samples
+
+    async def _score_group(self, group: Any) -> list[Any]:
+        if self._harness is not None:
+            return await self._harness.score_group(group, self._score_group_base)
+        return await self._score_group_base(group)
 
 
-class SingleGpuHarnessGRPOTrainer(Trainer):
-    """Single-GPU sleep/wake GRPO trainer for loop-owning external harnesses."""
+class AsyncAgenticGRPOTrainer(AsyncGRPOTrainer):
+    """Canonical async GRPO trainer: environments, external agents, and coding-agent harnesses."""
+
+    loop_cls = ActuatorRolloutLoop
+    actuator_vllm_mode = "async"
+    run_dir: Path | None = None
+    rollouts_ended: str | None = None
 
     def __init__(
         self,
         *,
         model: Any,
         args: Any,
-        processing_class: Any,
-        bridge: Any,
-        task_dirs: Sequence[Any],
-        targets: Sequence[Any],
-        base_model_name: str,
-        vllm_base_url: str | None = None,
-        vllm_lora_name: str = "actuator-harness",
-        sleep_level: int = 1,
-        num_generations: int = 4,
-        beta: float = 0.0,
-        token_weight_mode: str = "uniform",
-        efficiency_shaper: Any | None = None,
-        family_tool_budgets: Mapping[str, float] | None = None,
-        guard_enabled: bool = False,
-        guard_plugins: Sequence[str] = (),
-        health_monitor: Any | None = None,
-        harness_patch_dir: Any | None = None,
-        init_adapter_path: Any | None = None,
-        peft_config: Any | None = None,
-        chunk_size: int = 1024,
-        max_model_len: int = 16384,
-        max_lora_rank: int = 32,
-        gpu_memory_utilization: float = 0.85,
-        coordinator: Any | None = None,
-        graceful_abstention: bool = False,
-        max_importance_ratio: float | None = None,
-    ) -> None:
-        from actuator.adapters.trl.grpo_health import GrpoHealthMonitor
-
-        if not task_dirs:
-            raise ValueError("SingleGpuHarnessGRPOTrainer requires at least one task directory")
-        if not targets:
-            raise ValueError("SingleGpuHarnessGRPOTrainer requires at least one HarnessTarget")
-        self._refuse_if_resume(getattr(args, "resume_from_checkpoint", None))
-        model, resolved_init = _init_harness_adapter_model(
-            model, init_adapter_path, peft_config, beta
-        )
-        super().__init__(model=model, args=args, processing_class=processing_class)
-
-        self.bridge = bridge
-        self.task_dirs = [Path(p) for p in task_dirs]
-        self.targets_by_name = {str(t.name): t for t in targets}
-        self.harness_order = tuple(self.targets_by_name.keys())
-        self.base_model_name = str(base_model_name)
-        self.vllm_base_url = str(vllm_base_url).rstrip("/") if vllm_base_url else None
-        self.vllm_lora_name = str(vllm_lora_name).strip() or "actuator-harness"
-        self.sleep_level = int(sleep_level)
-        self.num_generations = max(2, int(num_generations))
-        self.beta = float(beta)
-        self.token_weight_mode = str(token_weight_mode or "uniform").strip().lower()
-        self.efficiency_shaper = efficiency_shaper
-        self.family_tool_budgets = dict(family_tool_budgets or {})
-        self.guard_enabled = bool(guard_enabled)
-        self.guard_plugins = tuple(guard_plugins)
-        self.health_monitor = health_monitor or GrpoHealthMonitor()
-        self.harness_patch_dir = Path(harness_patch_dir) if harness_patch_dir else None
-        self.init_adapter_path = resolved_init
-        self.chunk_size = max(1, int(chunk_size))
-        self.max_model_len = max(256, int(max_model_len))
-        self.max_lora_rank = max(8, int(max_lora_rank))
-        self.gpu_memory_utilization = float(gpu_memory_utilization)
-        self.graceful_abstention = bool(graceful_abstention)
-        self.temperature = float(getattr(args, "temperature", 1.0) or 1.0)
-        self.clip_eps = float(getattr(args, "epsilon", 0.2) or 0.2)
-        raw_cap = (
-            max_importance_ratio
-            if max_importance_ratio is not None
-            else (
-                getattr(args, "delta", None)
-                or getattr(args, "vllm_importance_sampling_cap", None)
-                or getattr(args, "vllm_importance_sampling_clip_max", None)
-            )
-        )
-        self.max_importance_ratio = (
-            max(1.0, float(raw_cap)) if (raw_cap is not None and float(raw_cap) > 0.0) else 10.0
-        )
-        self.max_completion_length = max(
-            1, int(getattr(args, "max_completion_length", 1024) or 1024)
-        )
-        self._coordinator = coordinator
-        self._owns_vllm_server = False
-        self._guard_server = None
-        self._group_seq = self._tokens_seen = 0
-
-    def guard_proxy_stats(self) -> dict[str, Any] | None:
-        return self._guard_server.stats() if self._guard_server is not None else None
-
-    def _get_coordinator(self) -> Any:
-        if self._coordinator is not None:
-            return self._coordinator
-        from actuator.adapters.trl.harness_grpo import (
-            SingleGpuSleepWakeCoordinator,
-            SleepWakeConfig,
-        )
-
-        cfg = SleepWakeConfig(
-            vllm_base_url=self.vllm_base_url or "http://127.0.0.1:0",
-            lora_name=self.vllm_lora_name,
-            lora_dir=Path(self.args.output_dir) / "_vllm_lora",
-            sleep_level=self.sleep_level,
-        )
-        self._coordinator = SingleGpuSleepWakeCoordinator(cfg)
-        return self._coordinator
-
-    def _ensure_vllm_server(self, coordinator: Any) -> str:
-        if coordinator.health_check():
-            self.vllm_base_url = coordinator.base_url
-            return coordinator.base_url
-        url = coordinator.start_server(
-            self.base_model_name,
-            max_model_len=self.max_model_len,
-            max_lora_rank=self.max_lora_rank,
-            gpu_memory_utilization=self.gpu_memory_utilization,
-        )
-        self._owns_vllm_server = True
-        self.vllm_base_url = url
-        return url
-
-    def _save_lora_dir(self, target_dir: Any) -> Any:
-        return save_active_adapter_only(self.accelerator.unwrap_model(self.model), target_dir)
-
-    def _build_training_sequences_with_stats(
-        self,
-        normalized: Sequence[Any],
-        rewards: Sequence[float],
-        advantages: Sequence[float],
-        group_id: str,
-        *,
-        record_drops_in_monitor: bool = False,
-    ) -> tuple[list[tuple[list[int], list[int], list[float], float]], int, int]:
-        return _build_harness_training_sequences_with_stats(
-            self,
-            normalized,
-            rewards,
-            advantages,
-            group_id,
-            record_drops_in_monitor=record_drops_in_monitor,
-        )
-
-    def _build_training_sequences(
-        self,
-        normalized: Sequence[Any],
-        rewards: Sequence[float],
-        advantages: Sequence[float],
-        group_id: str,
-    ) -> list[tuple[list[int], list[int], list[float], float]]:
-        seqs, dropped, eligible = self._build_training_sequences_with_stats(
-            normalized, rewards, advantages, group_id, record_drops_in_monitor=True
-        )
-        if eligible > 0 and (dropped / eligible) > 0.5:
-            raise RuntimeError(
-                f"Dropped {dropped}/{eligible} ({100.0 * dropped / eligible:.1f}%) episodes in group {group_id!r} "
-                "due to missing or mismatched per-token logprobs; refusing to fabricate 0.0 logprobs."
-            )
-        return seqs
-
-    def _run_grpo_update(
-        self, group_bundles: Sequence[tuple[str, list[Any], list[float], list[float]]]
-    ) -> tuple[float, int]:
-        return _run_harness_grpo_update(self, group_bundles)
-
-    def close(self) -> None:
-        server = self._guard_server
-        if server is not None:
-            self._guard_server = None
-            try:
-                server.stop()
-            except Exception as exc:
-                logger.debug("GuardProxyServer stop ignored error: %s", exc)
-        if self._owns_vllm_server and self._coordinator is not None:
-            try:
-                self._coordinator.stop_server()
-            except Exception as exc:
-                logger.debug("Sleep-mode vLLM stop ignored error: %s", exc)
-            self._owns_vllm_server = False
-        elif self._coordinator is not None and hasattr(self._coordinator, "unload_all_loras"):
-            try:
-                self._coordinator.unload_all_loras()
-            except Exception as exc:
-                logger.debug("Sleep-mode vLLM LoRA unload ignored error: %s", exc)
-        req_cancel = getattr(self.bridge, "request_cancel", None)
-        if callable(req_cancel):
-            try:
-                req_cancel()
-            except Exception as exc:
-                logger.debug("Harbor bridge request_cancel ignored error: %s", exc)
-        cleanup_active = getattr(self.bridge, "cleanup_active_batches", None)
-        if callable(cleanup_active):
-            try:
-                cleanup_active()
-            except Exception as exc:
-                logger.debug("Harbor active batch cleanup ignored error: %s", exc)
-            return
-        run_id = getattr(self.bridge, "run_id", None)
-        if run_id:
-            try:
-                from actuator.adapters.trl.harbor_openenv import cleanup_run_containers
-
-                cleanup_run_containers(str(run_id))
-            except Exception as exc:
-                logger.debug("Harbor container cleanup ignored error: %s", exc)
-
-    @staticmethod
-    def _refuse_if_resume(resume_from_checkpoint: str | bool | Path | None) -> None:
-        if resume_from_checkpoint is True or (
-            isinstance(resume_from_checkpoint, (str, Path)) and str(resume_from_checkpoint).strip()
-        ):
-            raise ActuatorRefusal(
-                "SingleGpuHarnessGRPOTrainer does not support resume_from_checkpoint because "
-                "sleep/wake harness checkpoints save weights only without optimizer, scheduler, or "
-                "rollout state; pass init_adapter_path to warm-start from a saved adapter instead.",
-                code="resume_unsupported",
-                facts={"resume_from_checkpoint": str(resume_from_checkpoint)},
-            )
-
-    def train(
-        self,
-        resume_from_checkpoint: str | bool | None = None,
-        trial: Any = None,
-        ignore_keys_for_eval: list[str] | None = None,
+        reward_funcs: Any = (),
+        eval_dataset: Any = None,
+        peft_config: Any = None,
+        async_options: AsyncOptions = AsyncOptions(),
         **kwargs: Any,
-    ) -> TrainOutput:
-        self._refuse_if_resume(
-            resume_from_checkpoint
-            if (resume_from_checkpoint is not None and resume_from_checkpoint is not False)
-            else getattr(self.args, "resume_from_checkpoint", None)
+    ) -> None:
+        self.plan = async_options.plan
+        self.server = async_options.server
+        self._step_groups = args.per_device_train_batch_size * args.gradient_accumulation_steps
+        if self.server is not None:
+            args.gradient_accumulation_steps = 1
+            self.actuator_vllm_mode = "server"
+        self._loss_cfg = _gs.build_off_policy_loss_config(
+            args,
+            async_options.loss_type,
+            seq_veto_threshold=async_options.seq_veto_threshold,
         )
-        return _run_harness_train_loop(self)
+        self.beta = self._loss_cfg.beta
+        self._vllm_sync = async_options.vllm_sync
+        self.eval_dataset = eval_dataset
+        self.actuator_shortcuts = SimpleNamespace(summary=self._shortcuts_summary)
+        weights = args.reward_weights or [1.0] * len(reward_funcs)
+        self.dr_grpo = (
+            self.plan.token_weight_mode == "dr_grpo"
+            if self.plan is not None
+            else async_options.loss_type == "dr_grpo"
+        )
+        plain = self.dr_grpo or args.scale_rewards in (False, "none")
+        gpus = os.environ.get(
+            "CUDA_VISIBLE_DEVICES", ",".join(str(i) for i in range(torch.cuda.device_count()))
+        )
+        step = args.per_device_train_batch_size * args.gradient_accumulation_steps * args.world_size
+        self._rollout_loop_kwargs: dict[str, Any] = {
+            "source": async_options.source,
+            "scale_rewards": "none" if plain else "group",
+            "first_step": step,
+            "visible_gpus": gpus if async_options.reward_uses_gpu else None,
+        }
+        super().__init__(
+            model=model,
+            args=async_config(args, async_options),
+            reward_funcs=[
+                func if weight == 1.0 else _Weighted(func, float(weight))
+                for func, weight in zip(reward_funcs, weights, strict=True)
+            ],
+            peft_config=None if hasattr(model, "peft_config") else peft_config,
+            **kwargs,
+        )
+        self.add_callback(_OneEpoch())
+        ran = [name for name in sys.modules if name.startswith("actuator_reward_")]
+        self._user_modules = {name: sys.modules[name] for name in ran}
+        if self.rollout_worker is not None and self._num_prompts:
+            self.rollout_worker._loop_kwargs["max_dropped_groups"] = max(RECENT, self._num_prompts)
+        if self.plan is not None:
+            self._lora_name = self.plan.lora_name
+            if self.accelerator.is_main_process:
+                self.rollout_worker._loop_kwargs.update(
+                    plan=self.plan,
+                    lora_name=self.plan.lora_name if self._lora_sync else None,
+                    **({"scale_rewards": "none"} if self.dr_grpo else {}),
+                )
+        elif self.rollout_worker is not None and self._lora_sync:
+            self._lora_name += f"-{secrets.token_hex(4)}"
+            self.rollout_worker._loop_kwargs["lora_name"] = self._lora_name
+        if self.vllm_client is not None and self.server is None:
+            loader = (
+                VllmControl(self.args.vllm_server_base_url, timeout=120.0).load_lora
+                if self.plan is not None and self.accelerator.is_main_process
+                else self.vllm_client.load_lora_adapter
+            )
+            self.vllm_client.load_lora_adapter = functools.partial(
+                _gs.load_checked_lora_adapter, loader
+            )
+
+    @property
+    def shown_in(self) -> Path:
+        return Path(self.run_dir or self.args.output_dir)
+
+    def _shortcuts_summary(self) -> dict[str, Any]:
+        path = self.shown_in / SHORTCUTS_FILE
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    def _init_lora_sync(self, model: Any) -> bool:
+        if self.server is not None:
+            return True
+        if self._vllm_sync == "merged":
+            if self.vllm_client is not None:
+                try:
+                    self.vllm_client.get_world_size()
+                except Exception as exc:
+                    raise ActuatorRefusal(
+                        "training.vllm_sync: merged requires a TRL vLLM server with weight-sync "
+                        f"endpoints (`trl vllm-serve`); this server rejected weight sync ({exc}). "
+                        "Use vllm_sync: adapter with --enable-lora or start `trl vllm-serve`.",
+                        code="refused",
+                    ) from exc
+            return False
+        try:
+            adapter = super()._init_lora_sync(model)
+        except Exception as exc:
+            self.vllm_client.wait_for_server_ready()
+            logger.warning("vLLM /server_info failed (%s); syncing the LoRA adapter.", exc)
+            return True
+        if self._vllm_sync in ("adapter", "lora") and not adapter:
+            raise ActuatorRefusal(
+                "training.vllm_sync: adapter needs vLLM --enable-lora.", code="refused"
+            )
+        return adapter
+
+    def _sync_weight(self) -> None:
+        if self.server is None:
+            super()._sync_weight()
+        else:
+            self.model_version += 1
+            self.rollout_worker.update_model_version(self.model_version)
+
+    def harness_health(self) -> dict[str, Any]:
+        logged = (row.get("batch/groups_per_step") for row in self.state.log_history)
+        steps = [groups for groups in logged if groups is not None]
+        return HarnessHealth(self.shown_in / HEALTH_FILE).summary(steps[-RECENT:])
+
+    def train(self, *args: Any, **kwargs: Any) -> Any:
+        if self.rollout_worker is not None:
+            self.rollout_worker._loop_kwargs["run_dir"] = str(self.shown_in)
+            self.rollout_worker._loop_cls = _WithFiles(self.loop_cls, self._user_modules)
+            sys.modules.update(self._user_modules)
+        if self.server is None:
+            return super().train(*args, **kwargs)
+        rank = _gs.validate_lora_for_vllm(self.accelerator.unwrap_model(self.model))
+        with self.server.running(rank, self.shown_in / TRAINING_LOG) as url:
+            self.args.vllm_server_base_url = url
+            return super().train(*args, **kwargs)
+
+    def get_train_dataloader(self) -> Any:
+        if self.server is not None:
+            self._rollout_dataset = SimpleNamespace(wait_s=0.0, step_tokens=0)
+            self.rollout_worker.token_allowance.value = 0
+            return _Rollouts(iter(self._play_round, None), self)
+        loader = super().get_train_dataloader()
+        if self.accelerator.is_main_process:
+            self._rollout_dataset.check_health_fn = self._still_coming
+            batches = loader.dataset
+            batches.dataset = _Rollouts(self._rollout_dataset, self)
+            place = batches._place
+            most = self.args.per_device_train_batch_size
+
+            def within_batch(rows: list[Any], sample: Any) -> Any:
+                free = [row for row in rows if len(row.samples) < most]
+                return place(free, sample) if free else None
+
+            batches._place = within_batch
+        return loader
+
+    def _next_groups(self, count: int) -> list[Any]:
+        self.rollout_worker.token_allowance.value += count
+        rows: list[Any] = []
+        while count:
+            try:
+                row = self.rollout_queue.get(timeout=5.0)
+            except queue.Empty:
+                self._still_coming(self.args.rollout_worker_timeout)
+                continue
+            if isinstance(row, int):
+                self._dropped_groups.add(row)
+                count -= 1
+                continue
+            size = row.metrics.pop(ROWS_KEY)
+            rows.append(row)
+            count -= size == sum(other.group_id == row.group_id for other in rows)
+        return rows
+
+    def _play_round(self) -> list[dict[str, Any]]:
+        started = time.perf_counter()
+        folder = Path(self._lora_dir, f"{self._lora_name}-v{self.model_version}")
+        rows: list[Any] = []
+        with self.server.awake(self.accelerator.unwrap_model(self.model), folder):
+            while not rows:
+                rows = self._next_groups(self._step_groups)
+        self._rollout_dataset.wait_s += time.perf_counter() - started
+        packed = [TreeRow()]
+        for row in rows:
+            sample = {name: getattr(row, name) for name in _SAMPLE_FIELDS}
+            if not packed[-1].fits(sample, self.args.token_budget):
+                packed.append(TreeRow())
+            packed[-1].add(sample)
+        collate = DataCollatorForRollout(
+            self.processing_class.pad_token_id,
+            groups_trained=self._trained_groups,
+            metrics=self._metrics["train"],
+        )
+        batches = [collate([[row]]) for row in packed]
+        if self.dr_grpo:
+            normalizer = float(
+                sum(np.sum(np.diff(r.completion_mask, prepend=0) == 1) for r in rows)
+                * self.args.max_completion_length
+            )
+        else:
+            normalizer = float(sum(batch["global_n_tokens"][0] for batch in batches))
+        return [{**batch, "normalizer": normalizer} for batch in batches]
+
+    def training_step(self, model: Any, inputs: Any, num_items_in_batch: Any = None) -> Any:
+        step = super().training_step
+        if self.server is None:
+            return step(model, inputs, num_items_in_batch)
+        return sum(step(model, batch, num_items_in_batch) for batch in inputs)
+
+    def _still_coming(self, stale_after_s: float) -> None:
+        for callback in self.callback_handler.callbacks:
+            if hasattr(callback, "ends_now"):
+                why = callback.ends_now(self.state.global_step)
+                if why:
+                    raise RolloutsEnded(why)
+        try:
+            self.rollout_worker.check_health(stale_after_s)
+        except RuntimeError as exc:
+            kind, _, told = str(exc.__cause__).partition(": ")
+            if kind != ActuatorRefusal.__name__:
+                raise
+            why = told.strip()
+            logger.warning("Training stops here. %s", why)
+            raise RolloutsEnded(why) from exc
+
+    def _save_checkpoint(self, model: Any, trial: Any) -> None:
+        if self.plan is not None and self.accelerator.is_main_process:
+            if self.control.should_training_stop:
+                self.rollout_worker.stop()
+            folder = Path(self._get_output_dir(trial=trial), f"checkpoint-{self.state.global_step}")
+            folder.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                shutil.copy(self.shown_in / HEALTH_FILE, folder)
+        super()._save_checkpoint(model, trial)
+
+    def _inner_training_loop(self, *args: Any, **kwargs: Any) -> Any:
+        self.rollouts_ended = None
+        session = folder = None
+        if self.plan is not None and self.accelerator.is_main_process:
+            counted = self.shown_in / HEALTH_FILE
+            counted.unlink(missing_ok=True)
+            resumed = kwargs.get("resume_from_checkpoint")
+            if resumed:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.copy(Path(resumed, HEALTH_FILE), counted)
+            session = f"{self.plan.run_id[:48]}-{secrets.token_hex(4)}"
+            folder = stage_trials_dir(session)
+            self.rollout_worker._loop_kwargs.update(session=session, folder=folder)
+        try:
+            done = super()._inner_training_loop(*args, **kwargs)
+        except ValueError:
+            if self.rollouts_ended is None or self._trained_groups:
+                raise
+            done = self._finalize_training(kwargs.get("trial"), 0, time.time())
+        finally:
+            if self.rollout_worker is not None and self._lora_sync and self.server is None:
+                oldest = max(1, self.model_version - self.args.max_staleness)
+                for version in range(oldest, self.model_version + 1):
+                    try:
+                        self.vllm_client.unload_lora_adapter(f"{self._lora_name}-v{version}")
+                    except Exception as exc:
+                        logger.debug("%s-v%d not unloaded: %s", self._lora_name, version, exc)
+            if session is not None and folder is not None:
+                cleanup_run_containers(session, folder)
+                shutil.rmtree(folder, ignore_errors=True)
+        if self.rollouts_ended is not None and not self.state.global_step:
+            raise ActuatorRefusal(f"{self.rollouts_ended} No step was trained.", code="refused")
+        return done
+
+    def log(self, logs: dict[str, float], *args: Any, **kwargs: Any) -> None:
+        if self.accelerator.is_main_process:
+            if self.plan is not None:
+                told = self.harness_health()
+                logs.update(
+                    {f"harness/{name}": float(told[name]) for name in ("healthy", *HARNESS_ALERTS)}
+                )
+            trained = len(self._trained_groups)
+            logs["groups/played"] = float(trained + len(self._dropped_groups))
+            logs["groups/trained"] = float(trained)
+        super().log(logs, *args, **kwargs)
+
+    def compute_loss(
+        self, model: Any, inputs: Any, return_outputs: bool = False, num_items_in_batch: Any = None
+    ) -> Any:
+        present = inputs["attention_mask"].bool()
+        trained = inputs["token_index"] >= 0
+        index = inputs["token_index"][trained]
+        rows = {
+            name: inputs[name][present].unsqueeze(0)
+            for name in ("input_ids", "position_ids", "shift_labels")
+        }
+        rows.update(fused_lm_head=True, **unpad_tree(inputs))
+        started = time.time()
+        out = model(**rows, **({"output_router_logits": True} if self.aux_loss_enabled else {}))
+        self._last_forward_time_s = time.time() - started
+        seg = inputs["segment_id"][trained]
+        sizes = torch.bincount(seg)
+        order = torch.argsort(seg, stable=True)
+        s_rows = seg[order]
+        cols = torch.arange(len(order), device=order.device) - (sizes.cumsum(0) - sizes)[s_rows]
+        shape = (len(sizes), int(sizes.max()))
+
+        def lay(flat: Any) -> Any:
+            return flat.new_zeros(shape).index_put((s_rows, cols), flat[order])
+
+        mask = lay(torch.ones_like(seg)).bool()
+        reference = None
+        if self.beta > 0.0:
+            unwrapped = self.accelerator.unwrap_model(model)
+            name = "reference" if "reference" in unwrapped.peft_config else None
+            with torch.no_grad(), use_adapter(unwrapped, name):
+                reference = lay(model(**rows).log_probs.flatten()[index])
+        tokens = inputs["global_n_tokens"][0]
+        normalizer = inputs.get("normalizer")
+        if normalizer is None:
+            normalizer = (
+                float(len(mask) * self.args.max_completion_length)
+                if self.dr_grpo
+                else (tokens / self.accelerator.num_processes).clamp(min=1.0).float()
+            )
+        loss, metrics = _gs.compute_off_policy_loss(
+            lay(out.log_probs.flatten()[index]),
+            lay(inputs["old_log_probs"][trained]),
+            lay(inputs["advantages"][trained])[:, 0],
+            mask,
+            dataclasses.replace(self._loss_cfg, beta=self.beta),
+            normalizer=normalizer,
+            ref_logps=reference,
+        )
+        if self.aux_loss_enabled:
+            loss = loss + self.router_aux_loss_coef * out.aux_loss
+        logged = self._metrics["train"]
+        logged["entropy"].append(out.entropy.detach().flatten()[index].mean().item())
+        _gs.record_off_policy_metrics(logged, metrics)
+        forward_tokens = float(inputs["global_n_forward_tokens"][0])
+        mean_length = float(inputs["mean_seq_len"][0])
+        self._step_forward_tokens += forward_tokens
+        self._step_trained_tokens += float(tokens)
+        self._step_seq_len_weighted += mean_length * forward_tokens
+        self._step_samples += forward_tokens / mean_length
+        self._step_forward_s += self._last_forward_time_s
+        loss = loss / self.current_gradient_accumulation_steps
+        return (loss, out) if return_outputs else loss
+
+
+def harness_grpo(job: Any) -> type[AsyncAgenticGRPOTrainer]:
+    """Fill ``job`` for a policy played by a coding-agent harness on ``AsyncAgenticGRPOTrainer``."""
+    recipe = job.recipe
+    args = job.args
+    told = recipe.trainer_args
+    settings = recipe.trainer_settings
+    url = told.get("vllm_server_base_url") or os.environ.get("ACTUATOR_VLLM_SERVER")
+    url = str(url).rstrip("/") if url else None
+    generations = max(2, int(told.get("num_generations") or 4))
+    plan = harness_plan(recipe)
+    known = {field.name for field in dataclasses.fields(GRPOConfig)}
+    more = {name: args.pop(name) for name in set(args) - known}
+    asked = _gs.resolve_off_policy_loss_type(args, "ppo" if plan.by_step else ASYNC_DEFAULT_LOSS)
+    step = int(args.get("per_device_train_batch_size") or 1) * int(
+        args.get("gradient_accumulation_steps") or 1
+    )
+    if not {"generation_batch_size", "steps_per_generation"} & set(args) and step % generations:
+        args["generation_batch_size"] = math.lcm(step, generations)
+    args.update(
+        num_generations=generations,
+        max_completion_length=plan.max_output_tokens,
+        vllm_importance_sampling_mode=ASYNC_IMPORTANCE_SAMPLING_MODE,
+    )
+    longest = int(told.get("vllm_max_model_length") or settings.max_length or 16384)
+    server = None
+    if plan.by_step:
+        server = SleepingVllm(
+            recipe.model,
+            url,
+            level=recipe.transform.vllm_sleep_level or 1,
+            gpu_memory_utilization=float(told.get("vllm_gpu_memory_utilization") or 0.85),
+            max_model_len=longest,
+            tool_call_parser=told.get("vllm_tool_call_parser"),
+        )
+    elif url:
+        args["vllm_server_base_url"] = url
+    else:
+        raise ActuatorRefusal(
+            "Harness GRPO needs vLLM server (vllm_server_base_url or ACTUATOR_VLLM_SERVER).",
+            code="refused",
+        )
+    job.rows = Dataset.from_list(
+        [{"prompt": [{"role": "user", "content": task.name}]} for task in plan.tasks]
+    )
+    job.given["async_options"] = AsyncOptions(
+        loss_type=asked,
+        vllm_sync=settings.vllm_sync,
+        microbatch_tokens=settings.microbatch_tokens or (longest if server else None),
+        seq_veto_threshold=1e-4 if server is None else 0.0,
+        more={"rollout_worker_timeout": 600.0, **more, "max_concurrent_rollouts": plan.containers},
+        plan=plan,
+        server=server,
+    )
+    return AsyncAgenticGRPOTrainer

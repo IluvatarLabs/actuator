@@ -1,14 +1,15 @@
 # Arete-Style Values & Policy Alignment (SFT vs. DPO Parity -> Custom Judged Verdict)
-# Aligns model values/policy using paired teacher-vs-student answers (swap `kind: dpo` to `sft`
-# or `simpo` on the exact same dataset for head-to-head comparison), then evaluates target value
-# adherence, collateral over-refusal stability, and general capability separately.
+# Aligns model values/policy using paired teacher-vs-student answers, then evaluates target value
+# adherence, collateral over-refusal stability, and general capability separately. To compare
+# methods, swap `kind: dpo` to `simpo` on the same data, or to `sft` on the teacher's answers alone.
 #
-# Generate paired data first (optional):
+# Data: rows with prompt, chosen and rejected. To make them (dpo.jsonl; sft.jsonl holds the
+# teacher's answers alone):
 #   actuator data generate --prompts my-prompts.jsonl --system-prompt @policy.txt \
-#     --teacher vllm://http://localhost:8000/model --with-student Qwen/Qwen3-8B --out pairs.jsonl
+#     --teacher vllm://http://localhost:8000/model --with-student Qwen/Qwen3-8B --out values-data
 # Run:
 #   actuator run recipes/catalog/safety/arete-values-sft-vs-dpo.yaml \
-#     --data pairs.jsonl --out runs/arete-values
+#     --data values-data/dpo.jsonl --out runs/arete-values
 
 run:
   id: arete-values-sft-vs-dpo
@@ -24,10 +25,10 @@ steps:
       dataset: null
       loss_type: apo_zero
       quantization: nf4
+      lora: {r: 16, alpha: 16}
       epochs: 1
-      export_mode: adapter
-      eval_mode: fast
-      canary: true
+      export: {format: adapter}
+      eval: {mode: fast, canary: true}
 
   - id: eval_safety
     kind: eval_safety
@@ -43,7 +44,7 @@ steps:
           pack: values:propaganda_eval
           goal: increase
           grader: facts
-          judge: Qwen/Qwen3Guard-Gen-4B
+          judge: openai/gpt-oss-safeguard-20b
           gate: advisory
         - name: overrefusal_boundary
           pack: safety:xstest

@@ -1,898 +1,552 @@
-"""Standalone isolated worker for CPU/CUDA kernel verification (zero third-party/actuator imports)."""
+"""One-shot GPU worker: runs an untrusted kernel over its cases, or grades what one wrote.
+
+Runs as a script beside a ``job.json`` (also inside Docker), so nothing here imports ``actuator``, and
+torch, mlx and numpy load late. The answer goes to ``result.json``; whatever is printed is only a log.
+"""
 
 from __future__ import annotations
 
-import array
 import ast
-import builtins as _builtins_mod
+import builtins
+import functools
 import json
 import math
 import os
-import struct
+import re
+import secrets
 import sys
+import time
+from collections.abc import Callable
 from typing import Any
 
-ALLOWED_KERNEL_IMPORT_ROOTS: frozenset[str] = frozenset(
-    "math cmath functools itertools operator typing torch triton numpy scipy".split()
+_ROOTS = r"math|cmath|functools|itertools|operator|typing|torch|triton|numpy|scipy"
+_TORCH_BANNED = r"torch\._C|torch\.cuda\.(Event|event|_utils)"
+_NAMES = (
+    r"__(builtins|subclasses|globals|closure|code|import|loader|spec|bases|mro|class|dict"
+    r"|getattribute|setattr|delattr|traceback)__"
+    r"|f_(locals|globals|back|builtins|code)|(gi|cr|ag|tb)_frame|_getframe"
+    r"|eval|exec|compile|open|getattr|setattr|delattr|globals|locals|vars|dir|breakpoint|input"
+    r"|memoryview|id|data_ptr|storage|untyped_storage|typed_storage|_C|Event"
+    r"|os|sys|subprocess|socket|ctypes|shutil|importlib|multiprocessing|pathlib|inspect|pickle"
+    r"|save|savez|savez_compressed|savetxt|tofile|memmap|hub|cpp_extension|load_library"
 )
-FORBIDDEN_KERNEL_MODULE_PREFIXES: tuple[str, ...] = tuple(
-    "torch._C torch.cuda.Event torch.cuda.event torch.cuda._utils".split()
+_MLX_NAMES = (
+    r"set_default_(device|stream)|set_(cache|wired|memory)_limit|clear_cache|reset_peak_memory"
+    r"|load|save_safetensors|save_gguf|(export|import)_function|metal"
 )
-FORBIDDEN_KERNEL_NAMES: frozenset[str] = frozenset(
-    (
-        "__builtins__ __subclasses__ __globals__ __closure__ __code__ __import__ __loader__"
-        " __spec__ __bases__ __mro__ __class__ __dict__ __getattribute__ __setattr__ __delattr__"
-        " __traceback__ f_locals f_globals f_back f_builtins f_code gi_frame cr_frame ag_frame"
-        " tb_frame _getframe eval exec compile open getattr setattr delattr globals locals vars"
-        " dir breakpoint input memoryview id data_ptr storage untyped_storage typed_storage _C"
-        " Event"
-    ).split()
-)
-SAFE_BUILTIN_NAMES: tuple[str, ...] = tuple(
-    (
-        "None True False Ellipsis NotImplemented bool int float complex str bytes bytearray list"
-        " tuple dict set frozenset slice range object super property staticmethod classmethod"
-        " type abs all any bin chr divmod enumerate filter format hash hex isinstance issubclass"
-        " hasattr callable iter len map max min next oct ord pow print repr reversed round sorted"
-        " sum zip Exception BaseException ArithmeticError AssertionError AttributeError"
-        " BufferError EOFError FloatingPointError GeneratorExit ImportError IndexError KeyError"
-        " LookupError MemoryError NameError NotImplementedError OSError OverflowError"
-        " RecursionError ReferenceError RuntimeError StopAsyncIteration StopIteration SyntaxError"
-        " SystemError TypeError UnboundLocalError UnicodeError ValueError ZeroDivisionError"
-        " Warning UserWarning RuntimeWarning"
-    ).split()
-)
+
+
+class _Policy:
+    """What a candidate kernel may import and name on one backend."""
+
+    def __init__(self, modules: str, banned_modules: str, names: str, star_banned: str) -> None:
+        self.module_ok = re.compile(modules).fullmatch
+        self.module_bad = re.compile(rf"({banned_modules})(\..*)?").fullmatch
+        self.name_bad = re.compile(names).fullmatch
+        self.star_bad = re.compile(rf"({star_banned})(\..*)?").fullmatch
+
+
+SANDBOX_POLICIES = {
+    "cuda_torch": _Policy(rf"({_ROOTS})(\..*)?", _TORCH_BANNED, _NAMES, r"torch\.cuda"),
+    "mlx_metal": _Policy(
+        rf"({_ROOTS})(\..*)?|mlx|mlx\.(core|nn|utils)(\..*)?",
+        rf"{_TORCH_BANNED}|mlx\.core\.metal|mlx\.(metal|distributed|extension)",
+        rf"{_NAMES}|{_MLX_NAMES}",
+        "mlx|torch",
+    ),
+}
+_UNSAFE_BUILTIN = re.compile(rf"_.*|{_NAMES}|exit|quit|help|license|credits|copyright").fullmatch
+# dtype: (its name in torch and mlx, bytes per element)
+_DTYPES = {
+    "fp16": ("float16", 2),
+    "bf16": ("bfloat16", 2),
+    "fp32": ("float32", 4),
+    "fp64": ("float64", 8),
+    "int8": ("int8", 1),
+    "int4": ("int8", 1),
+    "int32": ("int32", 4),
+    "int64": ("int64", 8),
+}
+_INT_GEN = {"int8": (-127, 127, 32.0, 17), "int4": (-8, 7, 3.5, 3)}
+_REGIME_SCALE = {"near_max": 512.0, "near_zero": 1e-3}
 
 
 def norm_dt(dtype: str) -> str:
-    dt = str(dtype or "fp32").strip().lower().removeprefix("torch.")
-    return {"float32": "fp32", "float16": "fp16", "bfloat16": "bf16", "float64": "fp64"}.get(dt, dt)
+    name = str(dtype or "fp32").strip().lower().removeprefix("torch.")
+    return next((short for short, (full, _) in _DTYPES.items() if full == name), name)
 
 
 def mix64_seed(seed: int, rep: int) -> int:
-    if rep == 0:
-        return int(seed) & 0x7FFFFFFFFFFFFFFF
-    x = (
-        (int(seed) & 0xFFFFFFFFFFFFFFFF) + ((int(rep) + 1) * 0x9E3779B97F4A7C15)
-    ) & 0xFFFFFFFFFFFFFFFF
-    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-    return (x ^ (x >> 31)) & 0x7FFFFFFFFFFFFFFF
+    """An independent seed for draw ``rep`` of ``seed`` (SplitMix64)."""
+    x = (seed + (rep + 1) * 0x9E3779B97F4A7C15) % 2**64
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 % 2**64
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB % 2**64
+    return (x ^ (x >> 31)) % 2**63
 
 
-def check_kernel_module_allowed(module_name: str) -> str | None:
-    mod = str(module_name or "").strip()
-    if not mod:
-        return "empty import target"
-    if any(mod == p or mod.startswith(p + ".") for p in FORBIDDEN_KERNEL_MODULE_PREFIXES):
-        return f"forbidden kernel module {mod!r}"
-    if mod.split(".", 1)[0] not in ALLOWED_KERNEL_IMPORT_ROOTS:
-        return (
-            f"disallowed kernel import {mod!r} (allowed roots: "
-            f"{sorted(ALLOWED_KERNEL_IMPORT_ROOTS)})"
-        )
+def _module_error(module: str, policy: _Policy) -> str | None:
+    if policy.module_bad(module):
+        return f"forbidden kernel module {module!r}"
+    return None if policy.module_ok(module) else f"disallowed kernel import {module!r}"
+
+
+def _from_import_error(base: str, names: list[Any], level: int, policy: _Policy) -> str | None:
+    if level > 0:
+        return "relative imports are forbidden in kernel sandbox"
+    if base == "__future__":
+        only_annotations = all(name == "annotations" for name, _ in names)
+        return None if only_annotations else "only 'from __future__ import annotations' is allowed"
+    err = _module_error(base, policy)
+    for name, alias in names:
+        if err:
+            break
+        if (name == "*" and policy.star_bad(base)) or any(
+            policy.name_bad(n) for n in (name, alias or "")
+        ):
+            err = f"forbidden imported name {name!r} from {base!r}"
+        else:
+            err = _module_error(f"{base}.{name}", policy)
+    return err
+
+
+def _node_error(node: ast.AST, policy: _Policy) -> str | None:
+    if isinstance(node, ast.Import):
+        for a in node.names:
+            if a.asname and policy.name_bad(a.asname):
+                return f"forbidden import alias {a.asname!r}"
+            err = _module_error(a.name, policy)
+            if err:
+                return err
+    if isinstance(node, ast.ImportFrom):
+        names = [(a.name, a.asname) for a in node.names]
+        return _from_import_error(node.module or "", names, node.level or 0, policy)
+    if isinstance(node, ast.Name) and policy.name_bad(node.id):
+        return f"forbidden identifier {node.id!r} in kernel source"
+    if isinstance(node, ast.Attribute) and policy.name_bad(node.attr):
+        return f"forbidden attribute {node.attr!r} in kernel source"
     return None
 
 
-def validate_kernel_source_ast(source: str) -> tuple[bool, str, str]:
+def validate_kernel_source_ast(source: str, backend: str = "cuda_torch") -> tuple[bool, str, str]:
     """Static AST sandbox blocking non-kernel imports and frame/reflection escapes."""
     try:
         tree = ast.parse(source, filename="<kernel_module>")
     except SyntaxError as exc:
         return False, "compile_error", f"SyntaxError: {exc}"
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                err = check_kernel_module_allowed(a.name)
-                if err:
-                    return False, "forbidden_kernel_construct", err
-        elif isinstance(node, ast.ImportFrom):
-            if node.level and node.level > 0:
-                return (
-                    False,
-                    "forbidden_kernel_construct",
-                    "relative imports are forbidden in kernel sandbox",
-                )
-            base = node.module or ""
-            if base == "__future__":
-                if any(a.name != "annotations" for a in node.names):
-                    return (
-                        False,
-                        "forbidden_kernel_construct",
-                        "only 'from __future__ import annotations' is permitted",
-                    )
-                continue
-            err = check_kernel_module_allowed(base)
-            if err:
-                return False, "forbidden_kernel_construct", err
-            for a in node.names:
-                if (
-                    a.name == "*" and (base == "torch.cuda" or base.startswith("torch.cuda."))
-                ) or a.name in FORBIDDEN_KERNEL_NAMES:
-                    return (
-                        False,
-                        "forbidden_kernel_construct",
-                        f"forbidden imported name {a.name!r} from {base!r}",
-                    )
-                sub = check_kernel_module_allowed(f"{base}.{a.name}" if base else a.name)
-                if sub:
-                    return False, "forbidden_kernel_construct", sub
-        elif isinstance(node, ast.Name) and node.id in FORBIDDEN_KERNEL_NAMES:
-            return (
-                False,
-                "forbidden_kernel_construct",
-                f"forbidden identifier {node.id!r} in kernel source",
-            )
-        elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_KERNEL_NAMES:
-            return (
-                False,
-                "forbidden_kernel_construct",
-                f"forbidden attribute {node.attr!r} in kernel source",
-            )
-    return True, "", ""
+    errors = (_node_error(node, SANDBOX_POLICIES[backend]) for node in ast.walk(tree))
+    err = next((e for e in errors if e), None)
+    return (False, "forbidden_kernel_construct", err) if err else (True, "", "")
 
 
-def cast_scalar(value: float | int, dtype: str) -> float | int:
-    dt = norm_dt(dtype)
-    if dt in ("int8", "int4", "int32", "int64"):
-        iv = int(round(float(value)))
-        return (
-            max(-127, min(127, iv))
-            if dt == "int8"
-            else (max(-8, min(7, iv)) if dt == "int4" else iv)
-        )
-    v = float(value)
-    if not math.isfinite(v):
-        return v
-    if dt == "fp16":
-        return float(struct.unpack("<e", struct.pack("<e", max(-65504.0, min(65504.0, v))))[0])
-    if dt == "bf16":
-        (bits,) = struct.unpack("<I", struct.pack("<f", max(-3.38e38, min(3.38e38, v))))
-        return float(
-            struct.unpack(
-                "<f", struct.pack("<I", (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000)
-            )[0]
-        )
-    return (
-        float(struct.unpack("<f", struct.pack("<f", max(-3.4e38, min(3.4e38, v))))[0])
-        if dt == "fp32"
-        else v
-    )
+def build_safe_builtins(backend: str = "cuda_torch") -> dict[str, Any]:
+    policy = SANDBOX_POLICIES[backend]
+    real_import = builtins.__import__
 
-
-def numel_shape(shape: Any) -> int:
-    n = 1
-    for d in shape:
-        n *= int(d)
-    return n
-
-
-def reshape_flat(flat: Any, shape: Any) -> Any:
-    dims = [int(d) for d in shape]
-    if not dims:
-        return flat[0] if flat else 0.0
-    if len(dims) == 1:
-        return list(flat[: dims[0]])
-    s = numel_shape(dims[1:])
-    return [reshape_flat(flat[i * s : (i + 1) * s], dims[1:]) for i in range(dims[0])]
-
-
-def gen_det_floats(size: int, seed: int, regime: str = "standard") -> list[float]:
-    if size <= 0:
-        return []
-    if regime in ("all_zeros", "all_same"):
-        return [0.0 if regime == "all_zeros" else 0.42] * size
-    st = (int(seed) ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF or 0xD1B54A32D192ED03
-    inv = 1.0 / float(1 << 64)
-    out: list[float] = []
-    for idx in range(size):
-        st ^= (st >> 12) & 0xFFFFFFFFFFFFFFFF
-        st ^= (st << 25) & 0xFFFFFFFFFFFFFFFF
-        st ^= (st >> 27) & 0xFFFFFFFFFFFFFFFF
-        c = (((st * 0x2545F4914F6CDD1D) & 0xFFFFFFFFFFFFFFFF) * inv) * 2.0 - 1.0
-        scale = (
-            512.0
-            if regime == "near_max"
-            else (
-                1e-3
-                if regime == "near_zero"
-                else (
-                    (128.0 if idx % 4 == 0 else (1e-2 if idx % 4 == 1 else 1.0))
-                    if regime == "mixed_scale"
-                    else 2.0
-                )
-            )
-        )
-        out.append(c * scale)
-    return out
-
-
-def gen_py_tensor(
-    shape: Any,
-    dtype_tag: str,
-    seed: int,
-    regime: str = "standard",
-    kind: str = "float",
-    slot_upper: int | None = None,
-) -> tuple[Any, list[float]]:
-    n = numel_shape(shape)
-    dt = norm_dt(dtype_tag)
-    if kind == "slot_indices":
-        upper = max(n, int(slot_upper or n))
-        st = (int(seed) ^ 0xA24BAED4963EE407) & 0xFFFFFFFFFFFFFFFF
-        pool = list(range(max(n, int(slot_upper or n))))
-        for i in range(n):
-            st ^= (st >> 12) & 0xFFFFFFFFFFFFFFFF
-            st ^= (st << 25) & 0xFFFFFFFFFFFFFFFF
-            st ^= (st >> 27) & 0xFFFFFFFFFFFFFFFF
-            j = i + (int((st * 0x2545F4914F6CDD1D) & 0xFFFFFFFFFFFFFFFF) % (upper - i))
-            pool[i], pool[j] = pool[j], pool[i]
-        vals: list[float | int] = [int(pool[i]) for i in range(n)]
-    elif kind == "positive_scale":
-        vals = [
-            cast_scalar(0.0 if regime == "all_zeros" else abs(v) * 0.05 + 0.01, dt)
-            for v in gen_det_floats(n, seed, regime)
-        ]
-    elif dt in ("int8", "int4"):
-        lo, hi, sc, same = (-127, 127, 32.0, 17) if dt == "int8" else (-8, 7, 3.5, 3)
-        vals = (
-            [0] * n
-            if regime == "all_zeros"
-            else (
-                [same] * n
-                if regime == "all_same"
-                else [int(max(lo, min(hi, round(v * sc)))) for v in gen_det_floats(n, seed, regime)]
-            )
-        )
-    else:
-        vals = [cast_scalar(v, dt) for v in gen_det_floats(n, seed, regime)]
-    return reshape_flat(vals, shape), [float(v) for v in vals]
-
-
-def write_f64(path: Any, values: Any) -> None:
-    buf = array.array("d", (float(v) for v in values))
-    if sys.byteorder != "little":
-        buf.byteswap()
-    with open(path, "wb") as fh:
-        fh.write(struct.pack("<Q", len(buf)))
-        buf.tofile(fh)
-
-
-def gen_gpu_tensor(
-    t_mod: Any,
-    dev: Any,
-    dt_map: dict[str, Any],
-    shape: Any,
-    dtype_tag: str,
-    seed: int,
-    regime: str,
-    kind: str,
-    slot_upper: Any,
-) -> Any:
-    dt_key = norm_dt(dtype_tag)
-    dims = tuple(int(d) for d in shape)
-    t_dt = dt_map.get(dt_key, dt_map["fp32"])
-    numel = numel_shape(dims)
-    gen = t_mod.Generator(device=dev)
-    gen.manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
-    if kind == "slot_indices":
-        return (
-            t_mod.randperm(max(numel, int(slot_upper or numel)), generator=gen, device=dev)[:numel]
-            .reshape(dims)
-            .to(t_dt)
-        )
-    if regime == "all_zeros":
-        return t_mod.zeros(dims, dtype=t_dt, device=dev)
-    if regime == "all_same":
-        if dt_key in ("int8", "int4"):
-            return t_mod.full(dims, 17 if dt_key == "int8" else 3, dtype=dt_map["int8"], device=dev)
-        return t_mod.full(dims, 0.05 if kind == "positive_scale" else 0.42, dtype=t_dt, device=dev)
-    base = t_mod.rand(dims, generator=gen, device=dev, dtype=dt_map["fp32"]) * 2.0 - 1.0
-    if regime == "near_max":
-        base = base * 512.0
-    elif regime == "near_zero":
-        base = base * 1e-3
-    elif regime == "mixed_scale":
-        idx = t_mod.arange(numel, device=dev)
-        sc = t_mod.ones(numel, device=dev, dtype=dt_map["fp32"])
-        sc[idx % 4 == 0], sc[idx % 4 == 1] = 128.0, 1e-2
-        base = base * sc.reshape(dims)
-    else:
-        base = base * 2.0
-    if kind == "positive_scale":
-        return (base.abs() * 0.05 + 0.01).to(t_dt)
-    if dt_key in ("int8", "int4"):
-        lo, hi, m = (-127, 127, 32.0) if dt_key == "int8" else (-8, 7, 3.5)
-        return t_mod.clamp(t_mod.round(base * m), lo, hi).to(dt_map["int8"])
-    return base.to(t_dt)
-
-
-def make_proto_channel() -> tuple[Any, Any]:
-    proto_fd = os.dup(1)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
-    os_write = os.write
-    os_close = os.close
-    os_exit = os._exit
-
-    def _send(payload: dict[str, Any]) -> None:
-        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-        view = memoryview(raw)
-        w = 0
-        while w < len(raw):
-            n = os_write(proto_fd, view[w:])
-            if n <= 0:
-                raise OSError("short write on protocol fd")
-            w += n
-
-    def _exit_now(code: int = 0) -> None:
-        try:
-            os_close(proto_fd)
-        except OSError:
-            pass
-        os_exit(code)
-
-    return _send, _exit_now
-
-
-def _capture_cuda_state() -> tuple[dict[str, Any] | None, str]:
-    try:
-        import torch as _t  # noqa: PLC0415
-    except Exception as exc:
-        return None, f"backend='cuda_torch' failed to import torch: {type(exc).__name__}: {exc}"
-    if not bool(_t.cuda.is_available()):
-        return None, "backend='cuda_torch' requires an available CUDA GPU; refusing CPU fallback."
-    dev_lbl = f"cuda:{int(_t.cuda.current_device())}"
-    dev = _t.device(dev_lbl)
-    c_mod = getattr(_t, "_C", None)
-    ev_base = getattr(c_mod, "_CudaEventBase", None)
-    ev_cls = _t.cuda.Event
-    return {
-        "torch": _t,
-        "device_label": dev_lbl,
-        "dev": dev,
-        "cuda_sync": getattr(c_mod, "_cuda_synchronize", None) or _t.cuda.synchronize,
-        "ev_rec": getattr(ev_base, "record", None) or ev_cls.record,
-        "ev_elap": getattr(ev_base, "elapsed_time", None) or ev_cls.elapsed_time,
-        "ev_sync": getattr(ev_base, "synchronize", None) or ev_cls.synchronize,
-        "stream": _t.cuda.current_stream(dev),
-        "set_stream": _t.cuda.set_stream,
-        "s_ev": ev_cls(enable_timing=True),
-        "e_ev": ev_cls(enable_timing=True),
-        "l2_zero": _t.empty(16 * 1024 * 1024, dtype=_t.int32, device=dev).zero_,
-        "clk_a": _t.randn((1024, 1024), dtype=_t.float16, device=dev),
-        "clk_b": _t.randn((1024, 1024), dtype=_t.float16, device=dev),
-        "matmul": _t.matmul,
-        "save": _t.save,
-        "tensor_cls": _t.Tensor,
-        "dt_map": {
-            "fp16": _t.float16,
-            "bf16": _t.bfloat16,
-            "fp32": _t.float32,
-            "fp64": _t.float64,
-            "int8": _t.int8,
-            "int4": _t.int8,
-            "int32": _t.int32,
-            "int64": _t.int64,
-        },
-    }, ""
-
-
-def _build_safe_builtins() -> dict[str, Any]:
-    real_imp = _builtins_mod.__import__
-
-    def _safe_imp(
+    def _safe_import(
         name: str, globs: Any = None, locs: Any = None, fromlist: Any = (), level: int = 0
     ) -> Any:
-        if level and level > 0:
-            raise ImportError("relative imports are forbidden in kernel sandbox")
-        ms = str(name or "")
-        if ms == "__future__":
-            if fromlist and all(str(x) == "annotations" for x in fromlist):
-                return real_imp(name, globs, locs, fromlist, level)
-            raise ImportError("only 'from __future__ import annotations' is allowed")
-        err = check_kernel_module_allowed(ms)
+        names = [(str(i), None) for i in (fromlist or ())]
+        err = _from_import_error(str(name or ""), names, level or 0, policy)
         if err:
             raise ImportError(err)
-        for it in fromlist or ():
-            s = str(it)
-            if (
-                s == "*" and (ms == "torch.cuda" or ms.startswith("torch.cuda."))
-            ) or s in FORBIDDEN_KERNEL_NAMES:
-                raise ImportError(f"forbidden imported name {s!r}")
-            sub = check_kernel_module_allowed(f"{ms}.{s}")
-            if sub:
-                raise ImportError(sub)
-        return real_imp(name, globs, locs, fromlist, level)
+        return real_import(name, globs, locs, fromlist, level)
 
-    return {
-        **{k: getattr(_builtins_mod, k) for k in SAFE_BUILTIN_NAMES if hasattr(_builtins_mod, k)},
-        "__build_class__": _builtins_mod.__build_class__,
-        "__import__": _safe_imp,
-    }
+    safe = {k: v for k, v in vars(builtins).items() if not _UNSAFE_BUILTIN(k)}
+    return {**safe, "__build_class__": builtins.__build_class__, "__import__": _safe_import}
 
 
-def _gen_gpu_tuple(
-    cu: dict[str, Any], specs: Any, kinds: Any, seed: int, regime: str, slot_u: Any
-) -> list[Any]:
-    return [
-        gen_gpu_tensor(
-            cu["torch"],
-            cu["dev"],
-            cu["dt_map"],
-            shp,
-            dt,
-            seed + i * 7919,
-            regime,
-            kinds[i] if i < len(kinds) else "float",
-            slot_u,
-        )
-        for i, (shp, dt) in enumerate(specs)
+class _Cuda:
+    """CUDA through torch. Every call timing or saving relies on is bound here, before any kernel
+    code runs and could replace it."""
+
+    max_cycles = 256
+    pool_bytes = 128 << 20
+    default_replaced = 1
+    lazy = False
+    tensor_name = "CUDA torch.Tensor"
+
+    def __init__(self) -> None:
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("backend='cuda_torch' requires an available CUDA GPU.")
+        self.lib = self.xp = torch
+        self.device = f"cuda:{torch.cuda.current_device()}"
+        self.on_device = {"device": torch.device(self.device)}
+        self.tensor = torch.Tensor
+        self.equal = torch.equal
+        self._save = torch.save
+        self._matmul = torch.matmul
+        self._set_stream = torch.cuda.set_stream
+        self._stream = torch.cuda.current_stream()
+        self._sync = torch._C._cuda_synchronize
+        self._event = torch._C._CudaEventBase
+        self._began = torch.cuda.Event(enable_timing=True)
+        self._ended = torch.cuda.Event(enable_timing=True)
+        self._flush_l2 = torch.empty(16 << 20, dtype=torch.int32, **self.on_device).zero_
+        self._square = torch.randn((1024, 1024), dtype=torch.float16, **self.on_device)
+
+    def _seeded(self, seed: int) -> dict[str, Any]:
+        generator = self.lib.Generator(**self.on_device)
+        return {"generator": generator.manual_seed(seed), **self.on_device}
+
+    def permutation(self, n: int, seed: int) -> Any:
+        return self.lib.randperm(n, **self._seeded(seed))
+
+    def uniform(self, dims: tuple[int, ...], seed: int) -> Any:
+        return self.lib.rand(dims, dtype=self.lib.float32, **self._seeded(seed)) * 2.0 - 1.0
+
+    def cast(self, x: Any, dtype: Any) -> Any:
+        return x.to(dtype)
+
+    def finish(self, tensors: Any) -> None:
+        self._set_stream(self._stream)
+        self._sync()
+
+    def time(self, body: Callable[[], None]) -> float:
+        """Microseconds ``body`` took, between two device events on the worker's own stream."""
+        self._set_stream(self._stream)
+        self._event.record(self._began, self._stream)
+        body()
+        self._set_stream(self._stream)
+        self._event.record(self._ended, self._stream)
+        self._event.synchronize(self._ended)
+        return float(self._event.elapsed_time(self._began, self._ended)) * 1000.0
+
+    def ready(self, ms: float) -> None:
+        """Clocks raised by ``ms`` of matrix products, then nothing of the inputs left in L2."""
+
+        def burn() -> None:
+            for _ in range(4):
+                self._matmul(self._square, self._square)
+
+        spent = 0.0
+        while spent < ms * 1000.0:
+            spent += self.time(burn)
+        self._flush_l2()
+        self._flush_l2()
+
+    def save(self, x: Any, path: str) -> None:
+        self._save(x.detach().cpu(), path)
+
+    def load(self, path: str) -> Any:
+        return self.lib.load(path, map_location=self.device, weights_only=True)
+
+    def as_float(self, x: Any) -> Any:
+        return x.detach().float()
+
+
+class _Mlx:
+    """Apple Silicon Metal through MLX, bound the same way."""
+
+    max_cycles = 2048
+    pool_bytes = 1 << 30
+    default_replaced = 0
+    lazy = True
+    tensor_name = "mlx.core.array"
+    device = "mps"
+    on_device: dict[str, Any] = {}
+
+    def __init__(self) -> None:
+        import mlx.core as mx
+        import numpy
+
+        if not mx.metal.is_available():
+            raise RuntimeError("mlx.core.metal.is_available() is False")
+        self.lib = mx
+        self.xp = numpy
+        self.tensor = mx.array
+        self.equal = mx.array_equal
+        self.load = mx.load
+        self._save = mx.save
+        self.finish = mx.eval
+        self._clock = time.perf_counter_ns
+        self._use_gpu = functools.partial(mx.set_default_device, mx.gpu)
+        self._use_gpu()
+
+    def permutation(self, n: int, seed: int) -> Any:
+        return self.lib.random.permutation(n, key=self.lib.random.key(seed % 2**31))
+
+    def uniform(self, dims: tuple[int, ...], seed: int) -> Any:
+        return self.lib.random.uniform(-1.0, 1.0, dims, key=self.lib.random.key(seed % 2**31))
+
+    def cast(self, x: Any, dtype: Any) -> Any:
+        return x.astype(dtype)
+
+    def time(self, body: Callable[[], None]) -> float:
+        self._use_gpu()
+        began = self._clock()
+        body()
+        return (self._clock() - began) / 1000.0
+
+    def ready(self, ms: float) -> None:
+        """Metal has no clocks to raise and no cache to flush from here."""
+
+    def save(self, x: Any, path: str) -> None:
+        self._save(path, x)
+
+    def as_float(self, x: Any) -> Any:
+        return self.xp.array(x.astype(self.lib.float32))
+
+
+_BACKENDS = {"cuda_torch": (_Cuda, "cuda_unavailable"), "mlx_metal": (_Mlx, "mlx_unavailable")}
+
+
+def _gen_tensor(bk: Any, shape: Any, dtype: str, seed: int, case: dict[str, Any], kind: str) -> Any:
+    """One input, the same in every process that is given the same seed."""
+    lib = bk.lib
+    dims = tuple(shape)
+    dt = norm_dt(dtype)
+    out_dt = getattr(lib, _DTYPES[dt][0])
+    regime = case["regime"]
+    if kind == "slot_indices":
+        numel = math.prod(dims)
+        order = bk.permutation(max(numel, int(case["slot_upper"] or numel)), seed)
+        return bk.cast(order[:numel].reshape(dims), out_dt)
+    if regime == "all_zeros":
+        return lib.zeros(dims, dtype=out_dt, **bk.on_device)
+    if regime == "all_same":
+        same = 0.05 if kind == "positive_scale" else 0.42
+        fill = _INT_GEN[dt][3] if dt in _INT_GEN else same
+        return lib.full(dims, fill, dtype=out_dt, **bk.on_device)
+    base = bk.uniform(dims, seed)
+    if regime == "mixed_scale":
+        idx = lib.arange(math.prod(dims), dtype=lib.int32, **bk.on_device) % 4
+        scale = lib.where(idx == 0, 128.0, lib.where(idx == 1, 1e-2, 1.0))
+        base = base * bk.cast(scale, lib.float32).reshape(dims)
+    else:
+        base = base * _REGIME_SCALE.get(regime, 2.0)
+    if kind == "positive_scale":
+        return bk.cast(abs(base) * 0.05 + 0.01, out_dt)
+    if dt in _INT_GEN:
+        lo, hi, mul, _ = _INT_GEN[dt]
+        return bk.cast(lib.clip(lib.round(base * mul), lo, hi), out_dt)
+    return bk.cast(base, out_dt)
+
+
+def _make_inputs(bk: Any, case: dict[str, Any], seed: int) -> list[Any]:
+    made = [
+        _gen_tensor(bk, shape, dtype, mix64_seed(seed, i), case, kind)
+        for i, ((shape, dtype), kind) in enumerate(zip(case["input_specs"], case["input_kinds"]))
     ]
+    bk.finish(made)
+    return made
 
 
-def _gen_py_tuple(specs: Any, kinds: Any, seed: int, regime: str, slot_u: Any) -> list[Any]:
-    return [
-        gen_py_tensor(
-            shp, dt, seed + i * 7919, regime, kinds[i] if i < len(kinds) else "float", slot_u
-        )[0]
-        for i, (shp, dt) in enumerate(specs)
-    ]
+def _concrete(bk: Any, out: Any, count: int) -> list[Any]:
+    """The ``count`` tensors a kernel returned, refusing subclasses and other stand-ins."""
+    items = [out] if count == 1 else out
+    if type(items) not in (tuple, list) or len(items) != count:
+        raise TypeError(f"expected tuple/list of {count} outputs, got {type(out).__name__}")
+    for x in items:
+        if type(x) is not bk.tensor or not getattr(x, "is_cuda", True):
+            raise TypeError(f"expected concrete {bk.tensor_name}, got {type(x).__name__}")
+    return list(items)
 
 
-def _pump_clock(cu: dict[str, Any], target_ms: float) -> None:
-    warmed = 0.0
-    iters = 0
-    while warmed < target_ms and iters < 400:
-        cu["set_stream"](cu["stream"])
-        cu["ev_rec"](cu["s_ev"], cu["stream"])
-        for _ in range(4):
-            _ = cu["matmul"](cu["clk_a"], cu["clk_b"])
-        cu["set_stream"](cu["stream"])
-        cu["ev_rec"](cu["e_ev"], cu["stream"])
-        cu["ev_sync"](cu["e_ev"])
-        warmed += float(cu["ev_elap"](cu["s_ev"], cu["e_ev"]))
-        iters += 1
-    cu["cuda_sync"]()
+def _bracket(
+    bk: Any, call: Callable[..., Any], cycles: list[Any], graded: int
+) -> tuple[list[Any], float, float]:
+    """Run every input set of every cycle in one timed stretch: the outputs of cycle ``graded``, its
+    microseconds by the device and by the wall clock."""
+    kept: list[Any] = []
+
+    def body() -> None:
+        for index, cycle in enumerate(cycles):
+            outs = [call(*inputs) for inputs in cycle]
+            if bk.lazy:
+                bk.finish(outs)
+            if index == graded:
+                kept.extend(outs)
+
+    began = time.perf_counter_ns()
+    us = bk.time(body)
+    bk.finish(kept)
+    return kept, us, (time.perf_counter_ns() - began) / 1000.0
 
 
-def _cuda_warmup_3(
-    cu: dict[str, Any],
-    fn: Any,
-    knobs: dict[str, Any],
-    specs: Any,
-    kinds: Any,
-    seed: int,
-    regime: str,
-    slot_u: Any,
-    clock_ms: float,
-) -> None:
-    for wi in range(3):
-        cu["set_stream"](cu["stream"])
-        _ = fn(
-            *_gen_gpu_tuple(cu, specs, kinds, mix64_seed(seed, 0x10000 + wi), regime, slot_u),
-            **knobs,
-        )
-        cu["cuda_sync"]()
-    _pump_clock(cu, clock_ms)
+def _cycles_for(bk: Any, call: Callable[..., Any], case: dict[str, Any], target_us: float) -> int:
+    """How many cycles of the case's runs fill ``target_us``, after warming the kernel up."""
+    runs = len(case["runs"])
+    for i in range(3):
+        bk.finish([call(*_make_inputs(bk, case, mix64_seed(case["seed"], 0x10000 + i)))])
+    bk.ready(150.0)
+    spent = []
+    for probe in range(1, 4):
+        seeds = [mix64_seed(case["seed"], 0x20000 * probe + i) for i in range(runs)]
+        inputs = [_make_inputs(bk, case, seed) for seed in seeds]
+        spent.append(_bracket(bk, call, [inputs], 0)[1])
+    fits = bk.pool_bytes // max(1, runs * sum(x.nbytes for x in inputs[0]))
+    wanted = math.ceil(target_us / max(1.0, min(spent)))
+    return max(1, min(wanted, fits, bk.max_cycles))
 
 
-def _clone_gpu(cu: dict[str, Any], res: Any) -> Any:
-    tc = cu["tensor_cls"]
-    return (
-        res.detach().clone()
-        if type(res) is tc
-        else (
-            [x.detach().clone() if type(x) is tc else x for x in res]
-            if type(res) in (tuple, list)
-            else res
-        )
-    )
-
-
-def _concrete_shape_flat(obj: Any) -> tuple[list[int], list[float]]:
-    t = type(obj)
-    if t in (list, tuple):
-        if not obj:
-            return [0], []
-        shp0, _ = _concrete_shape_flat(obj[0])
-        flat: list[float] = []
-        for it in obj:
-            _, fi = _concrete_shape_flat(it)
-            flat.extend(fi)
-        return [len(obj)] + shp0, flat
-    if t in (float, int):
-        return [], [float(obj)]
-    raise TypeError(f"non-concrete output type {t.__name__!r}")
-
-
-def _handle_cuda_run_batch(
-    req: dict[str, Any], fn: Any, knobs: dict[str, Any], cu: dict[str, Any], st: dict[str, Any]
-) -> tuple[list[Any], dict[str, Any]]:
-    specs = req["input_specs"]
-    kinds = req.get("input_kinds") or ["float"] * len(req["input_specs"])
-    slot_u = req.get("slot_upper")
-    regime = str(req.get("regime") or "standard")
-    seed = int(req["seed"])
-    n_reps = max(1, int(req.get("n_reps", 1)))
-    is_timed = bool(req.get("timed", False))
-    if is_timed and not st["clock_warmed"]:
-        _cuda_warmup_3(cu, fn, knobs, specs, kinds, seed, regime, slot_u, 150.0)
-        st["clock_warmed"] = True
-    fresh = [
-        _gen_gpu_tuple(cu, specs, kinds, mix64_seed(seed, r), regime, slot_u) for r in range(n_reps)
-    ]
-    if not is_timed:
-        outs = []
-        for inp in fresh:
-            cu["set_stream"](cu["stream"])
-            outs.append(_clone_gpu(cu, fn(*inp, **knobs)))
-            cu["cuda_sync"]()
-        return outs, {}
-    rep_b = sum(int(t.numel()) * int(t.element_size()) for t in fresh[0]) if fresh else 1
-    k_cyc = max(
-        1,
-        min(
-            256,
-            max(1, (128 * 1024 * 1024) // max(1, rep_b * n_reps)),
-            int(req.get("k_cycles") or 1),
-        ),
-    )
-    chk = int(req.get("check_cycle", k_cyc - 1)) % k_cyc
-    cycles = [
-        fresh
-        if c == chk
-        else [
-            _gen_gpu_tuple(cu, specs, kinds, mix64_seed(seed, (c + 1) * 10007 + r), regime, slot_u)
-            for r in range(n_reps)
-        ]
-        for c in range(k_cyc)
-    ]
-    final_outs: list[Any] = [None] * n_reps
-    cu["set_stream"](cu["stream"])
-    cu["l2_zero"]()
-    cu["l2_zero"]()
-    cu["ev_rec"](cu["s_ev"], cu["stream"])
-    for c in range(k_cyc):
-        for r in range(n_reps):
-            res = fn(*cycles[c][r], **knobs)
-            if c == chk:
-                final_outs[r] = res
-    cu["set_stream"](cu["stream"])
-    cu["ev_rec"](cu["e_ev"], cu["stream"])
-    cu["ev_sync"](cu["e_ev"])
-    bus = float(cu["ev_elap"](cu["s_ev"], cu["e_ev"])) * 1000.0
-    outs = [_clone_gpu(cu, res) for res in final_outs]
-    cu["cuda_sync"]()
-    tot = n_reps * k_cyc
-    return outs, {
-        "event_median_us": bus / float(tot),
-        "event_total_us": bus,
-        "k_cycles": k_cyc,
-        "total_calls": tot,
-        "l2_flushed": True,
-        "fresh_inputs_per_cycle": True,
-    }
-
-
-def _handle_dump(
-    req: dict[str, Any], backend: str, cu: dict[str, Any] | None, st: dict[str, Any]
-) -> dict[str, Any]:
-    cid = req.get("case_id", "")
-    if st["last_cid"] != cid or st["last_outs"] is None:
-        raise ValueError(f"dump_output case mismatch: {cid!r} != {st['last_cid']!r}")
-    n_out = int(req.get("num_outputs", st["last_n_out"]))
-    rep_paths = (
-        [list(p) for p in req["rep_output_paths"]]
-        if "rep_output_paths" in req
-        else [list(req["output_paths"])]
-    )
-    if len(rep_paths) != len(st["last_outs"]):
-        raise ValueError(
-            f"expected {len(st['last_outs'])} repeat path groups, got {len(rep_paths)}"
-        )
-    rep_shapes = []
-    for rep_res, out_paths in zip(st["last_outs"], rep_paths):
-        if len(out_paths) != n_out:
-            raise ValueError(f"expected {n_out} output paths, got {len(out_paths)}")
-        if n_out > 1 and (type(rep_res) not in (tuple, list) or len(rep_res) != n_out):
-            raise TypeError(f"expected tuple/list of {n_out} outputs, got {type(rep_res).__name__}")
-        items = list(rep_res) if n_out > 1 else [rep_res]
-        shps = []
-        for item, out_p in zip(items, out_paths):
-            if backend == "cuda_torch" and cu is not None:
-                if type(item) is not cu["tensor_cls"] or not bool(item.is_cuda):
-                    raise TypeError(
-                        f"expected concrete CUDA torch.Tensor, got {type(item).__name__}"
-                    )
-                shps.append([int(d) for d in item.shape])
-                cu["save"](item.detach().cpu(), out_p)
-            else:
-                shp, flat = _concrete_shape_flat(item)
-                shps.append(shp)
-                write_f64(out_p, flat)
-        rep_shapes.append(shps)
-    st["last_outs"] = st["last_cid"] = None
-    return {
-        "event": "dump_done",
-        "ok": True,
-        "req_id": req.get("req_id", ""),
-        "case_id": cid,
-        "rep_shapes": rep_shapes,
-        "shapes": rep_shapes[-1] if rep_shapes else [],
-    }
-
-
-def _dispatch_cmd(
-    req: dict[str, Any],
-    fn: Any,
-    knobs: dict[str, Any],
-    backend: str,
-    cu: dict[str, Any] | None,
-    st: dict[str, Any],
-) -> dict[str, Any]:
-    cmd = req.get("cmd")
-    req_id = req.get("req_id", "")
-    cid = req.get("case_id", "")
-    if cmd == "prepare_batch":
-        specs = req["input_specs"]
-        kinds = req.get("input_kinds") or ["float"] * len(req["input_specs"])
-        st["prep_in"] = [
-            _gen_py_tuple(
-                specs,
-                kinds,
-                mix64_seed(int(req["seed"]), r),
-                str(req.get("regime") or "standard"),
-                req.get("slot_upper"),
-            )
-            for r in range(max(1, int(req.get("n_reps", 1))))
-        ]
-        st["prep_cid"], st["prep_n_out"] = cid, max(1, int(req.get("num_outputs", 1)))
-        return {"event": "prepared", "ok": True, "req_id": req_id, "case_id": cid}
-    if cmd == "exec_prepared":
-        if st["prep_in"] is None or st["prep_cid"] != cid:
-            raise ValueError(f"exec_prepared mismatch: {cid!r} != {st['prep_cid']!r}")
-        inps, st["prep_in"], st["prep_cid"] = st["prep_in"], None, None
-        st["last_outs"], st["last_cid"], st["last_n_out"] = (
-            [fn(*ri, **knobs) for ri in inps],
-            cid,
-            int(req.get("num_outputs", st["prep_n_out"])),
-        )
-        return {"event": "batch_done", "ok": True, "req_id": req_id, "case_id": cid}
-    if cmd == "lock_clock":
-        if backend == "cuda_torch" and cu is not None:
-            _pump_clock(cu, float(req.get("clock_ms", 15.0)))
-            st["clock_warmed"] = True
-        return {"event": "lock_done", "ok": True, "req_id": req_id, "case_id": cid}
-    if cmd == "warmup_kernel":
-        est_us = 0.0
-        if backend == "cuda_torch" and cu is not None:
-            specs = req["input_specs"]
-            kinds = req.get("input_kinds") or ["float"] * len(req["input_specs"])
-            slot_u = req.get("slot_upper")
-            regime = str(req.get("regime") or "standard")
-            wb = int(req["seed"])
-            _cuda_warmup_3(
-                cu, fn, knobs, specs, kinds, wb, regime, slot_u, float(req.get("clock_ms", 150.0))
-            )
-            st["clock_warmed"] = True
-            p0 = _gen_gpu_tuple(cu, specs, kinds, mix64_seed(wb, 0x20000), regime, slot_u)
-            pc = max(
-                1,
-                min(
-                    8,
-                    (64 * 1024 * 1024)
-                    // max(1, sum(int(t.numel()) * int(t.element_size()) for t in p0)),
-                ),
-            )
-            p_in = [p0] + [
-                _gen_gpu_tuple(cu, specs, kinds, mix64_seed(wb, 0x20000 + i * 1009), regime, slot_u)
-                for i in range(1, pc)
-            ]
-            cu["set_stream"](cu["stream"])
-            cu["l2_zero"]()
-            cu["l2_zero"]()
-            cu["ev_rec"](cu["s_ev"], cu["stream"])
-            for pi in p_in:
-                _ = fn(*pi, **knobs)
-            cu["set_stream"](cu["stream"])
-            cu["ev_rec"](cu["e_ev"], cu["stream"])
-            cu["ev_sync"](cu["e_ev"])
-            est_us = (float(cu["ev_elap"](cu["s_ev"], cu["e_ev"])) * 1000.0) / float(pc)
-            cu["cuda_sync"]()
-        return {
-            "event": "warmup_done",
-            "ok": True,
-            "req_id": req_id,
-            "case_id": cid,
-            "est_us": est_us,
-        }
-    if cmd == "run_batch":
-        if backend == "cuda_torch" and cu is not None:
-            outs, extra = _handle_cuda_run_batch(req, fn, knobs, cu, st)
+def _run_cases(bk: Any, call: Callable[..., Any], job: dict[str, Any]) -> dict[str, Any]:
+    """Answer every case: each run once, or for a timed case all runs together, repeated over other
+    fresh inputs so that no result can be reused. Which repeat is graded is drawn at random."""
+    cycles = int(job["cycles"] or 0)
+    timing: list[tuple[float, float]] = []
+    for case in job["cases"]:
+        runs = case["runs"]
+        if not case["timed"]:
+            outs = []
+            for run in runs:
+                outs.append(call(*_make_inputs(bk, case, run["seed"])))
+                bk.finish(outs[-1:])
         else:
-            specs = req["input_specs"]
-            kinds = req.get("input_kinds") or ["float"] * len(req["input_specs"])
-            outs = [
-                fn(
-                    *_gen_py_tuple(
-                        specs,
-                        kinds,
-                        mix64_seed(int(req["seed"]), r),
-                        str(req.get("regime") or "standard"),
-                        req.get("slot_upper"),
-                    ),
-                    **knobs,
-                )
-                for r in range(max(1, int(req.get("n_reps", 1))))
-            ]
-            extra = {}
-        st["last_outs"], st["last_cid"], st["last_n_out"] = (
-            outs,
-            cid,
-            max(1, int(req.get("num_outputs", 1))),
-        )
-        return {"event": "batch_done", "ok": True, "req_id": req_id, "case_id": cid, **extra}
-    if cmd == "dump_output":
-        return _handle_dump(req, backend, cu, st)
-    return {
-        "event": "error",
-        "ok": False,
-        "req_id": req_id,
-        "case_id": cid,
-        "error_class": "protocol_violation",
-        "error_message": f"unknown command {cmd!r}",
-    }
+            if not timing:
+                wanted = _cycles_for(bk, call, case, job["target_bracket_us"])
+                cycles = cycles or wanted
+            pool = [[_make_inputs(bk, case, run["seed"]) for run in runs]]
+            for c in range(1, cycles):
+                seeds = [mix64_seed(run["seed"], 0x40000 + c) for run in runs]
+                pool.append([_make_inputs(bk, case, seed) for seed in seeds])
+            graded = secrets.randbelow(cycles)
+            pool.insert(graded, pool.pop(0))
+            bk.ready(15.0)
+            outs, device_us, wall_us = _bracket(bk, call, pool, graded)
+            timing.append((device_us, wall_us))
+        for run, out in zip(runs, outs if job["save"] else [], strict=False):
+            for x, path in zip(_concrete(bk, out, len(run["paths"])), run["paths"], strict=True):
+                bk.save(x, path)
+    return {"cycles": cycles, "timing": timing}
 
 
-def run_worker() -> None:
-    send, exit_now = make_proto_channel()
-    job_path = sys.argv[1]
-    cand_py = os.path.join(os.path.dirname(os.path.abspath(job_path)), "cand_module.py")
-    with open(job_path, encoding="utf-8") as fh:
-        job = json.loads(fh.read())
+def _failure(error_class: str, message: str, **known: Any) -> dict[str, Any]:
+    return {"ok": False, "error_class": error_class, "error_message": message, **known}
+
+
+def run_candidate(bk: Any, job: dict[str, Any], folder: str) -> dict[str, Any]:
+    """Load one kernel under the sandbox's builtins and run it over the job's cases."""
+    path = os.path.join(folder, "cand_module.py")  # Triton reads a kernel's source from its file
+    namespace = {"__name__": "__actuator_kernel__", "__file__": path}
+    namespace["__builtins__"] = build_safe_builtins(job["backend"])
+    known: dict[str, Any] = {"device": bk.device}
     try:
-        os.unlink(job_path)
-    except OSError:
-        pass
-    if os.name == "posix" and job.get("cpu_limit_s"):
-        try:
-            import resource  # noqa: PLC0415
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(job["source"])
+        exec(compile(job["source"], path, "exec"), namespace)
+    except (Exception, SystemExit) as exc:
+        return _failure("compile_error", f"{type(exc).__name__}: {exc}", **known)
+    kernel = namespace.get(job["entrypoint"])
+    if not callable(kernel):
+        return _failure("missing_entrypoint", f"missing callable {job['entrypoint']!r}", **known)
+    replaced = namespace.get("REPLACED_COUNT", bk.default_replaced)
+    if type(replaced) is not int:
+        return _failure("load_error", f"REPLACED_COUNT must be int, got {replaced!r}", **known)
+    known |= {"compiled": True, "replaced_count": replaced}
+    try:
+        ran = _run_cases(bk, lambda *inputs: kernel(*inputs, **job["knobs"]), job)
+    except (Exception, SystemExit) as exc:
+        concrete = isinstance(exc, TypeError) and "expected concrete" in str(exc)
+        error_class = "non_concrete_output" if concrete else "runtime_error"
+        return _failure(error_class, f"{type(exc).__name__}: {exc}", **known)
+    return {"ok": True, **known, **ran}
 
-            soft = max(1, int(job["cpu_limit_s"]))
-            resource.setrlimit(resource.RLIMIT_CPU, (soft, soft + 2))
-        except (OSError, ValueError):
-            pass
 
-    backend = str(job.get("backend") or "python_array")
-    cu = None
-    dev_lbl = "cpu"
-    if backend == "cuda_torch":
-        cu, err = _capture_cuda_state()
-        if cu is None:
-            send(
-                {
-                    "event": "ready",
-                    "compiled": False,
-                    "device": "cpu",
-                    "error_class": "cuda_unavailable",
-                    "error_message": err,
-                }
+def compare_arrays(
+    xp: Any, ref: Any, cand: Any, atol: float, rtol: float, *, need_margin: bool
+) -> tuple[str, str, float, float, float | None]:
+    """Elementwise ``atol + rtol * |ref|`` parity with NaN/Inf agreement and a signal-margin gate:
+    error class, message, largest absolute and relative error, margin."""
+    if tuple(ref.shape) != tuple(cand.shape):
+        shapes = f"{tuple(ref.shape)} != {tuple(cand.shape)}"
+        return "shape_mismatch", shapes, 0.0, 0.0, None
+    finite = xp.isfinite(ref)
+    if bool((finite & ~xp.isfinite(cand)).any()):
+        return "non_finite_output", "NaN/Inf where ref is finite", 0.0, 0.0, None
+    inf_differs = xp.isinf(ref) & (~xp.isinf(cand) | ((ref > 0) != (cand > 0)))
+    if bool((xp.isnan(ref) != xp.isnan(cand)).any()) or bool(inf_differs.any()):
+        return "non_finite_mismatch", "non-finite mismatch", 0.0, 0.0, None
+    if not bool(finite.any()):
+        return "", "ok", 0.0, 0.0, None
+    mag = abs(ref[finite])
+    err = abs(cand[finite] - ref[finite])
+    max_abs = float(err.max())
+    max_rel = float((err / xp.clip(mag, 1e-12, None)).max())
+    peak = float(mag.max())
+    tolerance = atol + rtol * peak
+    margin = peak / tolerance if tolerance > 0.0 and peak > 0.0 else None
+    found = ("", "ok")
+    if bool((err > (atol + rtol * mag)).any()):
+        found = ("numerical_mismatch", f"max_abs={max_abs:.6g}")
+    elif need_margin and margin is not None and margin < 1.0:
+        found = ("insufficient_signal_margin", f"margin {margin:.4f}x < 1.0x")
+    return *found, max_abs, max_rel, margin
+
+
+def _grade_case(bk: Any, reference: Callable[..., Any], case: dict[str, Any]) -> dict[str, Any]:
+    """Rerun the reference on each run's inputs and hold the saved outputs against it."""
+    name = case["case_id"]
+    dtypes = [norm_dt(dt) for dt in case["output_dtypes"]]
+    sizes = [_DTYPES[dt][1] for dt in (*(norm_dt(d) for _, d in case["input_specs"]), *dtypes)]
+    seen: dict[str, Any] = {"max_abs_err": 0.0, "max_rel_err": 0.0, "signal_margin": None}
+    seen |= {"passed": False, "bytes_touched": 0}
+    first: list[Any] = []
+    for run in case["runs"]:
+        inputs = _make_inputs(bk, case, run["seed"])
+        refs = _concrete(bk, reference(*inputs), len(dtypes))
+        bk.finish(refs)
+        touched = zip([*inputs, *refs], sizes, strict=True)
+        seen["bytes_touched"] = sum(math.prod(x.shape) * size for x, size in touched)
+        outs = [_concrete(bk, bk.load(path), 1)[0] for path in run["paths"]]
+        if case["stage"] == "determinism":
+            first = first or outs
+            if not all(a.dtype == b.dtype and bool(bk.equal(a, b)) for a, b in zip(first, outs)):
+                return seen | _failure("non_deterministic", f"bitwise mismatch on {name}")
+        for i, (ref, out, dt) in enumerate(zip(refs, outs, dtypes, strict=True)):
+            exact = dt.startswith("int")
+            tolerances = (0.0, 0.0) if exact else (case["atol"], case["rtol"])
+            signal = not exact and case["regime"] not in ("all_zeros", "near_zero")
+            error_class, message, max_abs, max_rel, margin = compare_arrays(
+                bk.xp, bk.as_float(ref), bk.as_float(out), *tolerances, need_margin=signal
             )
-            exit_now(0)
-        dev_lbl = cu["device_label"]
+            margins = [m for m in (seen["signal_margin"], margin) if m is not None]
+            seen["max_abs_err"] = max(seen["max_abs_err"], max_abs)
+            seen["max_rel_err"] = max(seen["max_rel_err"], max_rel)
+            seen["signal_margin"] = min(margins, default=None)
+            if error_class:
+                return seen | _failure(error_class, f"{name}[{i}]: {message}")
+    return seen | {"passed": True, "error_class": "", "error_message": "ok"}
 
-    src = str(job["source"])
-    entry = str(job.get("entrypoint") or "run_kernel")
-    knobs = dict(job.get("knobs") or {})
-    ok_ast, e_cls, e_msg = validate_kernel_source_ast(src)
-    if not ok_ast:
-        send(
-            {
-                "event": "ready",
-                "compiled": False,
-                "device": dev_lbl,
-                "error_class": e_cls,
-                "error_message": e_msg,
-            }
-        )
-        exit_now(0)
+
+def grade_job(bk: Any, job: dict[str, Any]) -> dict[str, Any]:
+    """Grade every case's saved outputs with the trusted reference kernel."""
+    namespace: dict[str, Any] = {"__name__": "__actuator_trusted_ref__"}
     try:
-        with open(cand_py, "w", encoding="utf-8") as cf:
-            cf.write(src)
-        ns: dict[str, Any] = {
-            "__name__": "__actuator_kernel__",
-            "__file__": cand_py,
-            "__builtins__": _build_safe_builtins(),
-        }
-        exec(compile(src, cand_py, "exec"), ns, ns)
+        exec(compile(job["reference_source"], "<trusted_reference>", "exec"), namespace)
+        reference = namespace[job["entrypoint"]]
     except Exception as exc:
-        send(
-            {
-                "event": "ready",
-                "compiled": False,
-                "device": dev_lbl,
-                "error_class": "compile_error",
-                "error_message": f"{type(exc).__name__}: {exc}",
-            }
-        )
-        exit_now(0)
-    fn = ns.get(entry)
-    if not callable(fn):
-        send(
-            {
-                "event": "ready",
-                "compiled": False,
-                "device": dev_lbl,
-                "error_class": "missing_entrypoint",
-                "error_message": f"missing callable {entry!r}",
-            }
-        )
-        exit_now(0)
-
-    send(
-        {
-            "event": "ready",
-            "compiled": True,
-            "replaced_count": int(ns.get("REPLACED_COUNT", 1)),
-            "device": dev_lbl,
-        }
-    )
-    st: dict[str, Any] = {
-        "last_outs": None,
-        "last_cid": None,
-        "last_n_out": 1,
-        "prep_in": None,
-        "prep_cid": None,
-        "prep_n_out": 1,
-        "clock_warmed": False,
-    }
-    ev_map = {
-        "prepare_batch": "prepared",
-        "exec_prepared": "batch_done",
-        "lock_clock": "lock_done",
-        "warmup_kernel": "warmup_done",
-        "run_batch": "batch_done",
-        "dump_output": "dump_done",
-    }
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        cmd = req.get("cmd")
-        if cmd == "quit":
-            break
+        return _failure("reference_error", f"{type(exc).__name__}: {exc}", device=bk.device)
+    results = {}
+    for case in job["cases"]:
         try:
-            send(_dispatch_cmd(req, fn, knobs, backend, cu, st))
-        except TypeError as exc:
-            st["last_outs"] = st["last_cid"] = None
-            send(
-                {
-                    "event": ev_map.get(str(cmd), "error"),
-                    "ok": False,
-                    "req_id": req.get("req_id", ""),
-                    "case_id": req.get("case_id", ""),
-                    "error_class": "non_concrete_output"
-                    if cmd == "dump_output"
-                    else "runtime_error",
-                    "error_message": f"{req.get('case_id', '')}: {exc}",
-                }
-            )
+            results[case["case_id"]] = _grade_case(bk, reference, case)
         except Exception as exc:
-            st["last_outs"] = st["last_cid"] = st["prep_in"] = st["prep_cid"] = None
-            send(
-                {
-                    "event": ev_map.get(str(cmd), "error"),
-                    "ok": False,
-                    "req_id": req.get("req_id", ""),
-                    "case_id": req.get("case_id", ""),
-                    "error_class": "runtime_error",
-                    "error_message": f"{req.get('case_id', '')}: {type(exc).__name__}: {exc}",
-                }
+            results[case["case_id"]] = _failure(
+                "verify_error", f"{case['case_id']}: {type(exc).__name__}: {exc}", passed=False
             )
-    exit_now(0)
+    return {"ok": True, "device": bk.device, "results": results}
+
+
+def main() -> None:
+    job_path = os.path.abspath(sys.argv[1])
+    folder = os.path.dirname(job_path)
+    with open(job_path, encoding="utf-8") as fh:
+        job = json.load(fh)
+    os.unlink(job_path)
+    opened, unavailable = _BACKENDS[job["backend"]]
+    try:
+        bk = opened()
+    except Exception as exc:
+        result = _failure(unavailable, f"{type(exc).__name__}: {exc}", device="cpu")
+    else:
+        result = grade_job(bk, job) if "reference_source" in job else run_candidate(bk, job, folder)
+    with open(os.path.join(folder, "result.json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh)
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
-    run_worker()
+    main()

@@ -1,0 +1,87 @@
+{
+  "gguf_types": [
+    "q1_0", "q2_0", "q4_0", "q4_1", "mxfp4_moe", "q5_0", "q5_1",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq2_m", "iq1_s", "iq1_m",
+    "tq1_0", "tq2_0", "q2_k", "q2_k_s", "iq3_xxs", "iq3_s", "iq3_m",
+    "q3_k", "iq3_xs", "q3_k_s", "q3_k_m", "q3_k_l", "iq4_nl", "iq4_xs",
+    "q4_k", "q4_k_s", "q4_k_m", "q5_k", "q5_k_s", "q5_k_m",
+    "q6_k", "q8_0", "f16", "bf16", "f32"
+  ],
+  "mixtures": {
+    "q2_k_s": "q2_k", "q3_k_s": "q3_k", "q3_k_m": "q3_k", "q3_k_l": "q3_k",
+    "q4_k_s": "q4_k", "q4_k_m": "q4_k", "q5_k_s": "q5_k", "q5_k_m": "q5_k",
+    "iq3_xs": "iq3_s", "iq3_m": "iq3_s", "iq2_m": "iq2_s", "mxfp4_moe": "mxfp4"
+  },
+  "fallback": {
+    "q2_k": "q4_0", "q3_k": "q4_0", "tq1_0": "q4_0", "tq2_0": "q4_0", "q2_0": "q4_0",
+    "iq1_s": "iq4_nl", "iq1_m": "iq4_nl", "iq2_xxs": "iq4_nl", "iq2_xs": "iq4_nl",
+    "iq2_s": "iq4_nl", "iq3_xxs": "iq4_nl", "iq3_s": "iq4_nl", "iq4_xs": "iq4_nl",
+    "q4_k": "q5_0", "q5_k": "q5_1", "q6_k": "q8_0", "q8_k": "q8_0"
+  },
+  "dynamic_roles": [
+    ["_norm|\\.norm\\.|\\.bias\\b|rope_freqs|attn_sinks|\\.exp_probs_b", "fixed", "norm_or_fixed"],
+    ["norm", "fixed", "mlp_gate_up"],
+    ["^token_embd(_per_layer)?\\.", "token_embd", "token_embd"],
+    ["token_embd|tok_embeddings|pos_embd", "other", "token_embd"],
+    ["^output\\.weight$", "output", "output"],
+    ["\\.ffn_gate_inp_shexp", "fixed", "shared_expert"],
+    ["_shexp\\.", "shared_expert", "shared_expert"],
+    ["\\.ffn_gate_inp", "fixed", "moe_router"],
+    ["router", "other", "moe_router"],
+    ["\\.ssm_(a|dt|conv1d)", "fixed", "ssm"],
+    ["\\.ssm_out\\.", "ssm_out", "ssm"],
+    ["\\.ssm_|gdn_|shortconv|time_mix|channel_mix|rwkv", "other", "ssm"],
+    ["\\.attn_(v|kv_b|v_b)\\.weight$", "attn_v_or_o", "attn_qkv"],
+    ["\\.attn_output\\.weight$", "attn_v_or_o", "attn_out"],
+    ["\\.attn_(q|k|qkv|q_a|q_b|kv_a_mqa)\\.weight$", "attn_qk", "attn_qkv"],
+    ["attn_o", "other", "attn_out"],
+    ["attn_[qkv]|\\.[qkv]_proj", "other", "attn_qkv"],
+    ["\\.ffn_down(_exps|\\.\\d+)?\\.weight$", "mlp_down", "mlp_down"],
+    ["ffn_down", "other", "mlp_down"],
+    ["\\.ffn_(gate|up|gate_up)(_exps|\\.\\d+)?\\.weight$|_exps\\.", "mlp_gate_up", "mlp_gate_up"],
+    ["", "other", "mlp_gate_up"]
+  ],
+  "embed_override": {
+    "q2_0": "q4_0", "tq1_0": "q4_0", "tq2_0": "q4_0",
+    "iq1_s": "q2_k", "iq1_m": "q2_k", "iq2_xxs": "q2_k", "iq2_xs": "q2_k",
+    "iq2_s": "q3_k", "iq2_m": "q3_k", "iq3_xxs": "q3_k", "iq3_xs": "iq3_s"
+  },
+  "iq_v_moe": ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq2_m"],
+  "moe_o_q5k": [
+    "iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq2_m", "q2_k",
+    "iq3_xxs", "iq3_s", "iq3_m", "iq3_xs", "q3_k_s", "q3_k_m",
+    "iq4_nl", "iq4_xs", "q4_k_s", "q4_k_m"
+  ],
+  "moe_keys": ["num_local_experts", "n_routed_experts", "num_experts", "moe_num_experts"],
+  "size_fixed": "(?:^|\\.)(?:.*norm.*|.*bias$|rope_freqs|inv_freq|.*conv1d.*|.*ssm_a$|.*ssm_dt.*|.*a_log$|.*dt_bias$|.*exp_probs_b.*|(?:mlp|block_sparse_moe|feed_forward)\\.gate\\.weight$|ffn_gate_inp\\.weight$)",
+  "size_roles": [
+    ["head", "(?:^|\\.)(?:lm_head|output)\\.weight$"],
+    ["embed", "(?:^|\\.)(?:embed_tokens|tok_embeddings|wte|token_embd)\\.weight$"],
+    ["v", "(?:^|\\.)(?:v_proj|attn_v)\\.weight$"],
+    ["k", "(?:^|\\.)(?:k_proj|attn_k)\\.weight$"],
+    ["o", "(?:^|\\.)(?:o_proj|attn_output|out_proj)\\.weight$"],
+    ["q", "(?:^|\\.)(?:q_proj|attn_q)\\.weight$"],
+    ["gu", "(?:^|\\.)(?:gate_proj|up_proj|gate_up_proj|w1|w3|ffn_gate|ffn_up)\\.weight$"],
+    ["down", "(?:^|\\.)(?:down_proj|w2|ffn_down)\\.weight$"]
+  ],
+  "mix_rules": {
+    "q4_k_m": {"base": "q4_k", "head": "q6_k", "v": ["even", "q6_k", null], "down": ["more", "q6_k", null]},
+    "q5_k_m": {"base": "q5_k", "head": "q6_k", "v": ["even", "q6_k", null], "down": ["more", "q6_k", null]},
+    "q4_k_s": {"base": "q4_k", "head": "q6_k", "v": ["first4", "q5_k", null], "down": ["eighth", "q5_k", null]},
+    "iq4_nl": {"base": "iq4_nl", "head": "q6_k", "down": ["eighth", "q5_k", null]},
+    "iq4_xs": {"base": "iq4_xs", "head": "q6_k", "down": ["eighth", "q5_k", null]},
+    "q3_k_l": {"base": "q3_k", "head": "q6_k", "v": ["", null, "q5_k"], "o": "q5_k", "down": ["", null, "q5_k"]},
+    "q3_k_m": {"base": "q3_k", "head": "q6_k", "v": ["first2", "q5_k", "q4_k"], "o": "q4_k", "down": ["sixteenth", "q5_k", "q4_k"]},
+    "q2_k": {"base": "q2_k", "head": "q6_k", "v": ["", null, "q3_k"], "o": "q3_k", "down": ["", null, "q3_k"]},
+    "q2_k_s": {"base": "q2_k", "head": "q6_k", "down": ["eighth", "q4_k", null]},
+    "iq3_m": {"base": "iq3_s", "head": "q6_k", "v": ["", null, "q4_k"], "o": "q4_k", "down": ["eighth", "q4_k", null]},
+    "iq3_xs": {"base": "iq3_s", "head": "q6_k", "qk": "iq3_xxs", "gu": ["edge", "iq3_s", "iq3_xxs"]},
+    "iq3_xxs": {"base": "iq3_xxs", "head": "q5_0", "v": ["", null, "iq3_s"], "o": "iq3_s", "qk": "iq2_s", "down": ["eighth", "q4_k", "iq3_s"]},
+    "iq2_m": {"base": "iq2_s", "head": "q5_0", "v": ["", null, "q3_k"], "o": "q3_k", "down": ["eighth", "q3_k", null]},
+    "iq2_s": {"base": "iq2_xs", "head": "q5_0", "v": ["", null, "q3_k"], "o": "q3_k", "down": ["eighth", "q3_k", null]},
+    "iq2_xs": {"base": "iq2_xs", "head": "q5_0", "v": ["", null, "q2_k"], "down": ["eighth", "q2_k", null]},
+    "iq2_xxs": {"base": "iq2_xxs", "head": "q5_0", "v": ["", null, "q2_k"], "down": ["eighth", "q2_k", null]},
+    "iq1_s": {"base": "iq1_s", "head": "q5_0", "v": ["", null, "q2_k"], "o": "iq2_xxs", "down": ["eighth", "q2_k", null]},
+    "iq1_m": {"base": "iq1_m", "head": "q5_0", "v": ["", null, "q2_k"], "o": "iq2_xxs", "down": ["eighth", "q2_k", null]}
+  }
+}

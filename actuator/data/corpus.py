@@ -1,341 +1,232 @@
-"""Unified Corpus orchestrator: Vibe-Corpus drafting, trace pulling, and SHA-256 inspection.
-
-Pure Python standard library + Pydantic/YAML spec models (zero PyTorch imports).
-"""
+"""A training corpus from traces or from a topic: drafting its spec, pulling it, and checking it."""
 
 from __future__ import annotations
 
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
-from actuator.data._synth import pop_known_options, sha256_file, write_json_safe, write_jsonl_safe
-from actuator.data.concept import plan_concept_dataset
+from actuator.data.concept import SFT_COLUMNS, plan_concept_dataset
 from actuator.data.connectors import (
-    CANONICAL_SHAPES,
-    CONNECTORS,
-    TraceFilters,
-    coerce_messages,
-    coerce_scores,
-    create_connector,
+    SITREP_STREAM_NOTE,
+    connector_named,
     list_connectors,
-    parse_connector_source,
-    shape_records,
+    pull_records,
 )
-from actuator.data.jsonl import iter_jsonl_lines
-from actuator.data.rows import DataRefusal
-from actuator.io.atomic import iter_jsonl_lines as iter_jsonl_file_lines
-
-if TYPE_CHECKING:
-    from actuator.recipes.data import VarietyAxis
-
-__all__ = [
-    "CORPUS_SCHEMA",
-    "draft_vibe_concept_spec",
-    "estimate_tokens",
-    "extract_row_spans",
-    "format_row_previews",
-    "inspect_corpus",
-    "preview_rows",
-    "pull_trace_corpus",
-]
+from actuator.data.rows.media import iter_rows
+from actuator.data.rows.types import DataRefusal
+from actuator.data.traces import CANONICAL_SHAPES, TraceFilters, as_map, local_record, shape_records
+from actuator.errors import ActuatorRefusal
+from actuator.harness import _traces_records as _tr
+from actuator.io.atomic import atomic_write_json, atomic_write_jsonl, iter_jsonl_lines
+from actuator.io.safe_tree import check_regular_file, sha256_file
+from actuator.recipes.data import ColumnSpec, ConceptDataSpec
 
 CORPUS_SCHEMA = "actuator.corpus/v1"
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
-_VALID_VIBE_METHODS = ("sft", "dpo", "grpo", "kto")
-_DRAFT_OPTION_DEFAULTS: dict[str, Any] = {
-    "chat_history": (),
-    "examples": (),
-    "mask_pii": False,
-    "verifier": None,
-    "assistant_provider": None,
-    "complete_fn": None,
+
+# --- Drafting a concept spec from a topic --------------------------------------------------------
+
+_SCENARIOS = (
+    (
+        ("code", "python", "sql", "bug", "debug", "refactor", "api"),
+        ("bug_fix", "implementation", "code_review", "edge_case"),
+    ),
+    (
+        ("support", "ticket", "customer", "billing", "refund", "triage"),
+        ("routine_request", "policy_exception", "missing_details", "escalation"),
+    ),
+    (
+        ("math", "proof", "logic", "reason", "verify", "science"),
+        ("direct_derivation", "multi_step", "boundary_case", "counterexample"),
+    ),
+    (
+        ("safety", "injection", "security", "compliance", "policy"),
+        ("benign_similar", "subtle_violation", "direct_attack", "ambiguous_context"),
+    ),
+    ((), ("everyday_case", "nuanced_case", "ambiguous_input", "edge_case")),
+)
+_STYLES = {
+    "grpo": ("concise_exact", "structured_steps", "verified_final"),
+    "dpo": ("concise_direct", "thorough_grounded", "clarifying_helpful"),
 }
-_PULL_OPTION_DEFAULTS: dict[str, Any] = {
-    "credentials": None,
-    "redact_pii": True,
-    "strip_reasoning_blobs": True,
-    "allow_insecure_http": False,
-    "allow_loopback": True,
-    "allow_private_lan": False,
-    "allow_env_credentials_on_custom_host": False,
-    "env": None,
-}
+_ASKED_AXES = (
+    (
+        ("edge case", "edge-case", "corner case", "adversarial", "malformed", "tricky"),
+        ("edge_case", ("standard", "adversarial", "malformed_input", "boundary_condition")),
+        "added an edge_case variety axis (adversarial/malformed/boundary)",
+    ),
+    (
+        ("abstain", "abstention", "refuse", "missing info", "missing context", "unanswerable"),
+        ("answerability", ("answerable", "missing_context_abstain", "out_of_scope_abstain")),
+        "added an answerability axis with abstention cases",
+    ),
+    (
+        ("tool call", "function call", "tools"),
+        ("tool_usage", ("no_tool_needed", "single_tool_call", "tool_error_recovery")),
+        "added a tool_usage variety axis",
+    ),
+)
+_JSON_COLUMNS = (*SFT_COLUMNS, ColumnSpec(name="json_valid", kind="code_check", template="json"))
+_REFINED_TOKENS = 1536
+_REFINABLE = ("concept", "system_prompt", "axes", "columns", "count", "heldout_count")
 
 
-def _slugify(text: str) -> str:
-    return _SLUG_RE.sub("-", text.strip().lower()).strip("-")[:48] or "vibe-corpus"
+def _described(spec: ConceptDataSpec, problem: str | None = None) -> dict[str, Any]:
+    written = spec.model_dump(mode="json", exclude_none=True)
+    if not spec.columns:
+        written.pop("columns", None)
+    return {
+        "name": spec.name,
+        "method": spec.method,
+        "spec": written,
+        "yaml": yaml.safe_dump(written, sort_keys=False, allow_unicode=True),
+        "plan": plan_concept_dataset(spec),
+        "assistant_problem": problem,
+    }
 
 
-def _format_examples_block(examples: Sequence[Mapping[str, Any] | str]) -> str:
-    rendered: list[str] = []
-    for idx, ex in enumerate(examples[:5], start=1):
-        if isinstance(ex, str) and ex.strip():
-            rendered.append(f"Example {idx}: {ex.strip()}")
-        elif isinstance(ex, Mapping):
-            rendered.append(f"Example {idx}: {json.dumps(dict(ex), ensure_ascii=False)}")
-    return "\n".join(rendered)
-
-
-def _extract_chat_guidance(chat_history: Sequence[Mapping[str, Any]]) -> list[str]:
-    return [
-        content.strip()
-        for msg in chat_history
-        if isinstance(msg, Mapping)
-        and str(msg.get("role") or "user").strip().lower() == "user"
-        and isinstance(content := msg.get("content"), str)
-        and content.strip()
-    ]
-
-
-def _default_axes_for_vibe(
-    topic: str, method: str, guidance: Sequence[str]
-) -> tuple[VarietyAxis, ...]:
-    from actuator.recipes.data import VarietyAxis
-
-    blob = " ".join([topic, *guidance]).lower()
-    if any(w in blob for w in ("code", "python", "sql", "bug", "debug", "refactor", "api")):
-        scenarios = ("bug_fix", "implementation", "code_review", "edge_case")
-    elif any(w in blob for w in ("support", "ticket", "customer", "billing", "refund", "triage")):
-        scenarios = ("routine_request", "policy_exception", "missing_details", "escalation")
-    elif any(w in blob for w in ("math", "proof", "logic", "reason", "verify", "science")):
-        scenarios = ("direct_derivation", "multi_step", "boundary_case", "counterexample")
-    elif any(w in blob for w in ("safety", "injection", "security", "compliance", "policy")):
-        scenarios = ("benign_similar", "subtle_violation", "direct_attack", "ambiguous_context")
-    else:
-        scenarios = ("everyday_case", "nuanced_case", "ambiguous_input", "edge_case")
-
-    styles = (
-        ("concise_exact", "structured_steps", "verified_final")
-        if method == "grpo"
-        else ("concise_direct", "thorough_grounded", "clarifying_helpful")
-        if method == "dpo"
-        else ("concise", "detailed", "step_by_step")
-    )
-    return (
-        VarietyAxis(name="scenario", values=scenarios),
-        VarietyAxis(name="difficulty", values=("standard", "challenging", "edge_case")),
-        VarietyAxis(name="style", values=styles),
-    )
-
-
-def _try_llm_refine(
-    *,
-    topic: str,
-    method: str,
-    base_concept: str,
-    base_system_prompt: str,
-    base_axes: tuple[VarietyAxis, ...],
-    assistant_provider: str | None,
-    complete_fn: Callable[..., Any] | None,
-) -> tuple[str, str, tuple[VarietyAxis, ...]]:
-    prompt = (
-        "You are designing a synthetic training corpus specification for Actuator.\n"
-        f"Topic: {topic}\nTraining method: {method}\nCurrent concept summary: {base_concept}\n"
-        'Return ONLY valid JSON with keys: "concept" (string), "system_prompt" (string), and '
-        '"axes" (list of {"name": str, "values": [str, ...]} with 2-4 axes of 2-6 values each).'
-    )
+def _fitted(spec: ConceptDataSpec, part: str, value: Any) -> ConceptDataSpec:
     try:
-        if complete_fn is not None:
-            raw = str(complete_fn(prompt))
-        elif assistant_provider:
-            from actuator.eval.providers import complete_text
+        return ConceptDataSpec.model_validate({**spec.model_dump(), part: value})
+    except ValidationError:
+        return spec
 
-            raw = complete_text(assistant_provider, prompt)
-        else:
-            return base_concept, base_system_prompt, base_axes
-        stripped = raw.strip()
-        if "```" in stripped:
-            for chunk in stripped.split("```"):
-                chunk_s = chunk.strip()
-                if chunk_s.startswith("json"):
-                    chunk_s = chunk_s[4:].strip()
-                if chunk_s.startswith("{") and chunk_s.endswith("}"):
-                    stripped = chunk_s
-                    break
-        parsed = json.loads(stripped)
-        if not isinstance(parsed, Mapping):
-            return base_concept, base_system_prompt, base_axes
-        new_concept = str(parsed.get("concept") or base_concept).strip() or base_concept
-        new_sys = (
-            str(parsed.get("system_prompt") or base_system_prompt).strip() or base_system_prompt
+
+def refined_draft(draft: Mapping[str, Any], provider: str, **call: bool) -> dict[str, Any]:
+    """The draft with each part of its spec that ``provider`` improves and that still fits."""
+    from actuator.eval.providers import complete_text
+    from actuator.probes.judge import extract_json_object
+
+    spec = ConceptDataSpec.model_validate(draft["spec"])
+    parts = spec.model_dump(mode="json", include={*_REFINABLE}, exclude_none=True)
+    asked = (
+        "Improve this specification of a synthetic training corpus. Return ONLY a JSON object with "
+        "the keys you change, each in the form it has here, and with 2-4 axes of 2-6 values each.\n"
+        f"Topic: {draft['topic']}\nTraining method: {spec.method}\n{json.dumps(parts, indent=1)}"
+    )
+    problem = f"{provider} gave nothing that fits a corpus spec, so the draft is used as it is."
+    try:
+        reply = as_map(
+            extract_json_object(complete_text(provider, asked, max_tokens=_REFINED_TOKENS, **call))
         )
-        new_axes: list[VarietyAxis] = []
-        raw_axes = parsed.get("axes")
-        if isinstance(raw_axes, list):
-            from actuator.recipes.data import VarietyAxis
-
-            for item in raw_axes[:5]:
-                if (
-                    isinstance(item, Mapping)
-                    and item.get("name")
-                    and isinstance(item.get("values"), list)
-                ):
-                    vals = tuple(str(v).strip() for v in item["values"] if str(v).strip())
-                    if vals:
-                        new_axes.append(VarietyAxis(name=str(item["name"]).strip(), values=vals))
-        return new_concept, new_sys, tuple(new_axes) if new_axes else base_axes
-    except (ValueError, TypeError, KeyError, RuntimeError, OSError, DataRefusal):
-        return base_concept, base_system_prompt, base_axes
+    except ActuatorRefusal:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        reply = {}
+        problem = f"{provider} could not refine the draft, which is used as it is: {exc}"
+    better = spec
+    for part in _REFINABLE:
+        value = reply.get(part)
+        if not value:
+            continue
+        if isinstance(value, list):
+            value = [one for one in value if _fitted(spec, part, [one]) != spec]
+        if value:
+            better = _fitted(better, part, value)
+    return {**draft, **_described(better, problem if better == spec else None)}
 
 
 def draft_vibe_concept_spec(
     topic: str,
     *,
+    guidance: Sequence[str] = (),
+    examples: Sequence[str | Mapping[str, Any]] = (),
     method: str = "sft",
     target_rows: int = 100,
     heldout_rows: int = 20,
     provider: str = "ollama:qwen3:8b",
     name: str | None = None,
-    seed: int = 42,
-    **options: Any,
+    assistant_provider: str | None = None,
+    **fields: Any,
 ) -> dict[str, Any]:
-    """Draft a validated :class:`ConceptDataSpec` YAML and deterministic zero-token plan."""
-    opts = pop_known_options(options, _DRAFT_OPTION_DEFAULTS, "draft_vibe_concept_spec")
-    if not isinstance(topic, str) or not topic.strip():
+    """A checked concept spec for ``topic`` and ``guidance``, as YAML, with its slot plan."""
+    topic = topic.strip()
+    if not topic:
         raise DataRefusal("Topic must be a non-empty string.")
-    cleaned_topic = topic.strip()
-    norm_method = str(method or "sft").strip().lower()
-    if norm_method not in _VALID_VIBE_METHODS:
+    if method not in ("sft", "dpo", "grpo", "kto"):
+        raise DataRefusal(f"method {method!r} is not one of sft, dpo, grpo, kto.")
+    if target_rows < 1 or heldout_rows < 0:
         raise DataRefusal(
-            (
-                f"Unsupported concept method {method!r}; expected one of "
-                f"{', '.join(_VALID_VIBE_METHODS)}."
-            )
+            f"target_rows is 1 or more and heldout_rows 0 or more, not {target_rows!r} and "
+            f"{heldout_rows!r}"
         )
-    if target_rows < 1:
-        raise DataRefusal(f"target_rows must be >= 1, got {target_rows!r}")
-    if heldout_rows < 0:
-        raise DataRefusal(f"heldout_rows must be >= 0, got {heldout_rows!r}")
+    words = " ".join([topic, *guidance]).lower()
 
-    guidance = _extract_chat_guidance(opts["chat_history"])
-    examples_block = _format_examples_block(opts["examples"])
-    parts = [cleaned_topic]
-    if guidance:
-        parts.append("Refinements: " + " | ".join(guidance[-4:]))
-    if examples_block:
-        parts.append("Seed examples:\n" + examples_block)
-    base_concept = "\n".join(parts)
-    base_sys = (
-        f"You are a focused specialist assistant trained for: {cleaned_topic}. "
-        "Be accurate, grounded, and consistent with the requested format."
-    )
-    base_axes = _default_axes_for_vibe(cleaned_topic, norm_method, guidance)
+    def mentions(terms: Sequence[str]) -> bool:
+        return any(term in words for term in terms)
 
-    if opts["assistant_provider"] is not None or opts["complete_fn"] is not None:
-        concept_text, sys_prompt, axes = _try_llm_refine(
-            topic=cleaned_topic,
-            method=norm_method,
-            base_concept=base_concept,
-            base_system_prompt=base_sys,
-            base_axes=base_axes,
-            assistant_provider=opts["assistant_provider"],
-            complete_fn=opts["complete_fn"],
-        )
-    else:
-        concept_text = base_concept
-        sys_prompt = base_sys
-        axes = base_axes
-
-    from actuator.recipes.data import ConceptDataSpec
-
-    spec = ConceptDataSpec.model_validate(
-        {
-            "name": _slugify(name) if name and name.strip() else _slugify(cleaned_topic),
-            "concept": concept_text,
-            "method": norm_method,
-            "provider": provider.strip(),
-            "count": int(target_rows),
-            "heldout_count": int(heldout_rows),
-            "seed": int(seed),
-            "system_prompt": sys_prompt,
-            "axes": [ax.model_dump(mode="python") for ax in axes],
-            "columns": (),
-            "verifier": opts["verifier"],
-            "mask_pii": bool(opts["mask_pii"]),
-        }
-    )
-    plan = plan_concept_dataset(spec)
-    spec_dict = spec.model_dump(mode="json", exclude_none=True)
-    if not spec_dict.get("columns"):
-        spec_dict.pop("columns", None)
-    return {
+    axes = [
+        ("scenario", next(v for terms, v in _SCENARIOS if not terms or mentions(terms))),
+        ("difficulty", ("standard", "challenging", "edge_case")),
+        ("style", _STYLES.get(method, ("concise", "detailed", "step_by_step"))),
+    ]
+    applied = []
+    system = [
+        f"You are a focused specialist assistant trained for: {topic}. Be accurate, "
+        "grounded, and consistent with the requested format."
+    ]
+    for terms, axis, note in _ASKED_AXES:
+        if mentions(terms):
+            axes.append(axis)
+            applied.append(note)
+            if axis[0] == "answerability":
+                system.append(
+                    "When target answerability asks for abstention, clearly abstain instead of "
+                    "guessing."
+                )
+    if mentions(("concise", "brief", "short", "terse")):
+        system.append("Keep assistant responses concise, direct, and free of filler.")
+    wants_json = method in ("sft", "kto") and mentions(("json", "structured", "schema"))
+    if wants_json:
+        applied.append("added a required json_valid code_check column")
+    given = [
+        ex if isinstance(ex, str) else json.dumps(ex, ensure_ascii=False) for ex in examples[:5]
+    ]
+    seeds = [f"Example {i}: {text.strip()}" for i, text in enumerate(given, 1) if text.strip()]
+    said = [f"Refinements: {' | '.join(guidance[-4:])}"] if guidance else []
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower() or topic.lower()).strip("-")
+    draft = {
+        "name": slug[:48] or "vibe-corpus",
+        "concept": "\n".join([topic, *said, *(["Seed examples:", *seeds] if seeds else [])]),
+        "method": method,
+        "provider": provider.strip(),
+        "count": target_rows,
+        "heldout_count": heldout_rows,
+        "system_prompt": " ".join(system),
+        "axes": [{"name": axis, "values": values} for axis, values in axes],
+        "columns": _JSON_COLUMNS if wants_json else (),
+        **fields,
+    }
+    vibe = {
         "schema": CORPUS_SCHEMA,
         "kind": "vibe_draft",
-        "name": spec.name,
-        "topic": cleaned_topic,
-        "method": spec.method,
-        "spec": spec_dict,
-        "yaml": yaml.safe_dump(spec_dict, sort_keys=False, allow_unicode=True),
-        "plan": plan,
+        "topic": topic,
+        "refinements_applied": applied,
+        **_described(ConceptDataSpec.model_validate(draft)),
     }
+    return refined_draft(vibe, assistant_provider) if assistant_provider else vibe
 
 
-def _is_connector_source(source: str) -> bool:
-    cleaned = source.strip().lower()
-    return cleaned in CONNECTORS or any(
-        cleaned.startswith((f"{n}://", f"{n}+http://", f"{n}+https://")) for n in CONNECTORS
-    )
+# --- Pulling traces ------------------------------------------------------------------------------
 
 
-def _normalize_local_trace_record(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize a local trace row into the intermediate connector record schema."""
-    if "state" in raw and "expected_output" in raw:
-        return dict(raw)
-    messages: list[dict[str, Any]] = []
-    if isinstance(raw.get("messages"), list):
-        messages = coerce_messages(raw["messages"], default_role="user")
-    elif "inputs" in raw or "outputs" in raw:
-        inp = raw.get("inputs")
-        messages = coerce_messages(
-            inp.get("messages", inp) if isinstance(inp, Mapping) else inp, default_role="user"
-        )
-        messages += coerce_messages(raw.get("outputs"), default_role="assistant")
-    elif "input" in raw or "output" in raw:
-        messages = coerce_messages(raw.get("input"), default_role="user")
-        messages += coerce_messages(raw.get("output"), default_role="assistant")
-    elif "$ai_input" in raw or isinstance(raw.get("properties"), Mapping):
-        props = raw["properties"] if isinstance(raw.get("properties"), Mapping) else raw
-        messages = coerce_messages(props.get("$ai_input"), default_role="user")
-        messages += coerce_messages(
-            props.get("$ai_output_choices") or props.get("$ai_output"), default_role="assistant"
-        )
-    elif isinstance(raw.get("request"), Mapping):
-        messages = coerce_messages(raw["request"].get("messages"), default_role="user")
-        resp = raw.get("response")
-        if isinstance(resp, Mapping):
-            messages += coerce_messages(
-                resp.get("choices") or resp.get("content"), default_role="assistant"
-            )
-
-    meta = dict(raw["metadata"]) if isinstance(raw.get("metadata"), Mapping) else {}
-    if raw.get("model") and not meta.get("model"):
-        meta["model"] = raw["model"]
-    if raw.get("session_id") and not meta.get("session_id"):
-        meta["session_id"] = str(raw["session_id"])
-
-    out: dict[str, Any] = {
-        "id": str(raw.get("id") or raw.get("trace_id") or raw.get("run_id") or ""),
-        "session_id": str(raw.get("session_id") or meta.get("session_id") or raw.get("id") or ""),
-        "messages": messages,
-        "metadata": meta,
-        "scores": coerce_scores(raw.get("scores") or raw.get("feedback_stats")),
-        "metrics": dict(raw["metrics"]) if isinstance(raw.get("metrics"), Mapping) else {},
-    }
-    ts = raw.get("timestamp") or raw.get("created") or raw.get("start_time")
-    if ts:
-        out["timestamp"] = ts
-    if raw.get("expected_output") is not None:
-        out["expected_output"] = raw["expected_output"]
-    elif raw.get("expected") is not None:
-        out["expected_output"] = raw["expected"]
-    return out
+def _file_records(source: str) -> tuple[str, list[dict[str, Any]], list[str]]:
+    path = Path(source).expanduser()
+    if not path.exists():
+        known = ", ".join(list_connectors())
+        raise DataRefusal(f"{source!r} is no local file and no trace connector ({known}).")
+    held = _tr.load_trace_records(path)
+    if _tr.is_sitrep_stream(held):
+        return f"file:{path.name}", _tr.reconstruct_sitrep_sessions(held), [SITREP_STREAM_NOTE]
+    return f"file:{path.name}", [local_record(record) for record in held], []
 
 
 def pull_trace_corpus(
@@ -347,447 +238,260 @@ def pull_trace_corpus(
     project: str | None = None,
     filters: Mapping[str, Any] | None = None,
     limit: int | None = None,
-    **options: Any,
+    redact_pii: bool = True,
+    strip_reasoning_blobs: bool = True,
+    **allowed: bool,
 ) -> dict[str, Any]:
-    """Pull traces from a connector or local file, shape to canonical JSONL, and write SHA-256 ``corpus.json``."""
-    opts = pop_known_options(options, _PULL_OPTION_DEFAULTS, "pull_trace_corpus")
+    """Write ``train.jsonl`` and ``corpus.json`` from a trace service or a local export."""
     if shape not in CANONICAL_SHAPES:
-        raise DataRefusal(
-            f"Unsupported corpus shape {shape!r}; expected one of {', '.join(CANONICAL_SHAPES)}."
-        )
+        raise DataRefusal(f"shape {shape!r} is not one of {', '.join(CANONICAL_SHAPES)}.")
     if limit is not None and limit < 1:
         raise DataRefusal(f"limit must be >= 1, got {limit!r}")
-
-    trace_filters = TraceFilters(filters or {})
-    notes: list[str] = []
+    wanted = TraceFilters.of(filters or {})
+    named = connector_named(source)
     truncated = False
-
-    if _is_connector_source(source):
-        connector_name, _ = parse_connector_source(source)
-        connector = create_connector(
-            source,
-            host=host,
-            project=project,
-            credentials=opts["credentials"],
-            allow_loopback=opts["allow_loopback"],
-            allow_private_lan=opts["allow_private_lan"],
-            allow_insecure_http=opts["allow_insecure_http"],
-            allow_env_credentials_on_custom_host=opts["allow_env_credentials_on_custom_host"],
-            env=opts["env"],
-        )
-        res = connector.pull(filters=trace_filters, shape=shape, limit=limit)
-        raw_records = res.records
-        source_label = res.source
-        total_fetched = res.total_fetched
-        filtered_out = res.filtered_out
-        truncated = bool(res.truncated)
-        notes.extend(res.notes)
+    if named is None:
+        connector = "file"
+        label, records, notes = _file_records(source)
     else:
-        local_path = Path(source).expanduser()
-        if not local_path.exists():
-            raise DataRefusal(
-                f"{source!r}: not a known trace connector ({', '.join(list_connectors())}) "
-                "and local file/directory does not exist."
-            )
-        connector_name = "file"
-        source_label = f"file:{local_path.name}"
-        from actuator.data.traces import (
-            is_sitrep_stream,
-            load_trace_records,
-            reconstruct_sitrep_sessions,
+        connector, address = named
+        label, records, pull = pull_records(
+            connector,
+            host=host or address,
+            project=project,
+            filters=wanted,
+            shape=shape,
+            limit=limit,
+            **allowed,
         )
-
-        loaded = load_trace_records(local_path)
-        if is_sitrep_stream(loaded):
-            normalized_all = reconstruct_sitrep_sessions(loaded)
-            notes.append("Reconstructed conversations from raw SITREP NDJSON stream.")
-        else:
-            normalized_all = [_normalize_local_trace_record(r) for r in loaded]
-        total_fetched = len(normalized_all)
-        raw_records = []
-        filtered_out = 0
-        for rec in normalized_all:
-            if not trace_filters.matches_all(rec):
-                filtered_out += 1
-                continue
-            raw_records.append(rec)
-            if limit is not None and len(raw_records) >= limit:
-                break
-
-    shaped_rows, shape_stats = shape_records(
-        raw_records,
+        notes = pull.notes
+        truncated = pull.truncated
+    matched = [r for r in records if wanted.keep(r, undated=connector == "sitrep")]
+    left_out = len(records) - len(matched)
+    rows, unusable, redaction = shape_records(
+        matched[:limit],
         shape=shape,
-        provider_default=connector_name,
-        redact_pii=opts["redact_pii"],
-        strip_reasoning_blobs=opts["strip_reasoning_blobs"],
+        service=connector,
+        redact_pii=redact_pii,
+        strip_reasoning_blobs=strip_reasoning_blobs,
     )
-    if not shaped_rows:
+    if not rows:
         raise DataRefusal(
-            f"{source_label}: 0 usable {shape!r} rows produced from {total_fetched} fetched trace(s) "
-            f"(filtered_out={filtered_out}, skipped_unusable={shape_stats['skipped_unusable']}); "
-            "no corpus files were written."
+            f"{label}: 0 usable {shape!r} rows produced from {len(records)} fetched trace(s) "
+            f"(filtered_out={left_out}, skipped_unusable={unusable}); no corpus files were written."
         )
-
-    out_path = Path(out_dir).expanduser()
-    rows_file = out_path / "train.jsonl"
-    manifest_file = out_path / "corpus.json"
-    write_jsonl_safe(rows_file, shaped_rows)
-    manifest: dict[str, Any] = {
+    out = Path(out_dir).expanduser()
+    written = atomic_write_jsonl(out / "train.jsonl", rows, mode=0o644)
+    manifest = {
         "schema": CORPUS_SCHEMA,
         "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "source": source_label,
-        "connector": connector_name,
+        "source": label,
+        "connector": connector,
         "shape": shape,
-        "row_count": len(shaped_rows),
-        "total_fetched": total_fetched,
-        "filtered_out": filtered_out,
-        "skipped_unusable": shape_stats["skipped_unusable"],
+        "row_count": len(rows),
+        "total_fetched": len(records),
+        "filtered_out": left_out,
+        "skipped_unusable": unusable,
         "truncated": truncated,
-        "redaction": shape_stats["redaction"],
+        "redaction": redaction,
         "files": {
             "train.jsonl": {
-                "sha256": sha256_file(rows_file),
-                "bytes": rows_file.stat().st_size,
-                "rows": len(shaped_rows),
+                "sha256": sha256_file(written),
+                "bytes": written.stat().st_size,
+                "rows": len(rows),
             }
         },
         "notes": notes,
     }
-    write_json_safe(manifest_file, manifest, indent=2, sort_keys=True)
+    saved = atomic_write_json(out / "corpus.json", manifest, mode=0o644)
     return {
         **manifest,
-        "out_dir": str(out_path),
-        "manifest_path": str(manifest_file),
-        "rows_path": str(rows_file),
+        "out_dir": str(out),
+        "manifest_path": str(saved),
+        "rows_path": str(written),
     }
 
 
-def estimate_tokens(text: str) -> int:
-    """Zero-weight character-based token estimate (~4 characters per token)."""
-    return max(1, math.ceil(len(text) / 4.0)) if text else 0
+# --- Showing rows without a tokenizer ------------------------------------------------------------
 
 
-def _truncate_preview(text: str, max_chars: int) -> str:
-    compact = " ".join(text.split())
-    return (
-        compact if len(compact) <= max_chars else compact[: max(0, max_chars - 3)].rstrip() + "..."
-    )
+def _as_text(value: Any) -> str:
+    turns = [as_map(turn) for turn in value] if isinstance(value, list) else []
+    if turns and all("role" in turn for turn in turns):
+        return "\n".join(f"{t['role']}: {_tr.content_text(t.get('content'))}" for t in turns)
+    return _tr.content_text(value)
 
 
-def _flatten_content(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        parts: list[str] = []
-        for item in value:
-            if isinstance(item, Mapping):
-                if "role" in item and "content" in item:
-                    parts.append(f"{item['role']}: {_flatten_content(item['content'])}")
-                elif "text" in item:
-                    parts.append(str(item["text"]))
-                else:
-                    parts.append(json.dumps(dict(item), ensure_ascii=False))
-            else:
-                parts.append(str(item))
-        return "\n".join(p for p in parts if p)
-    return (
-        json.dumps(dict(value), ensure_ascii=False, sort_keys=True)
-        if isinstance(value, Mapping)
-        else str(value)
-    )
-
-
-def extract_row_spans(
-    row: Mapping[str, Any], *, index: int = 0, max_chars: int = 160
-) -> dict[str, Any]:
-    """Split one dataset row into ``context`` vs ``train`` spans with zero model weights."""
-    ctx_parts: list[str] = []
-    trn_parts: list[str] = []
+def _read_and_trained(row: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     if isinstance(row.get("messages"), list):
-        for turn in row["messages"]:
-            if isinstance(turn, Mapping):
-                text = _flatten_content(turn.get("content"))
-                if text:
-                    role = str(turn.get("role") or "user").strip().lower()
-                    (trn_parts if role == "assistant" else ctx_parts).append(
-                        text if role == "assistant" else f"{role}: {text}"
-                    )
-    elif "chosen" in row and "rejected" in row:
-        if row.get("prompt") is not None:
-            ctx_parts.append(_flatten_content(row["prompt"]))
-        ct = _flatten_content(row.get("chosen"))
-        if ct:
-            trn_parts.append(f"[chosen] {ct}")
-        rt = _flatten_content(row.get("rejected"))
-        if rt:
-            trn_parts.append(f"[rejected] {rt}")
-    elif "prompt" in row or "instruction" in row:
-        pval = row["prompt"] if "prompt" in row else row["instruction"]
-        if pval is not None:
-            ctx_parts.append(_flatten_content(pval))
-        if row.get("input"):
-            ctx_parts.append(_flatten_content(row["input"]))
-        for key in ("completion", "output", "response", "answer"):
-            if row.get(key) is not None:
-                trn_parts.append(_flatten_content(row[key]))
-                break
-    elif "state" in row and "expected_output" in row:
-        ctx_parts.append(_flatten_content(row["state"]))
-        trn_parts.append(_flatten_content(row["expected_output"]))
-    else:
-        trn_parts.append(_flatten_content(row.get("text") if "text" in row else row))
-
-    ctx_text = "\n".join(p for p in ctx_parts if p)
-    trn_text = "\n".join(p for p in trn_parts if p)
-    ctx_tok = estimate_tokens(ctx_text)
-    trn_tok = estimate_tokens(trn_text)
-    total_tok = ctx_tok + trn_tok
-    ratio = (trn_tok / total_tok) if total_tok > 0 else 0.0
-    return {
-        "index": index,
-        "estimated_tokens": total_tok,
-        "context_tokens": ctx_tok,
-        "train_tokens": trn_tok,
-        "trained_ratio": round(ratio, 4),
-        "trained_pct": round(ratio * 100.0, 1),
-        "context_preview": _truncate_preview(ctx_text, max_chars),
-        "train_preview": _truncate_preview(trn_text, max_chars),
-    }
+        said = [
+            (str(turn.get("role") or "user").strip().lower(), _as_text(turn.get("content")))
+            for turn in map(as_map, row["messages"])
+        ]
+        said = [(role, text) for role, text in said if text]
+        return (
+            [f"{role}: {text}" for role, text in said if role != "assistant"],
+            [text for role, text in said if role == "assistant"],
+        )
+    if "chosen" in row and "rejected" in row:
+        replies = []
+        for k in ("chosen", "rejected"):
+            v = _as_text(row[k])
+            if v:
+                replies.append(f"[{k}] {v}")
+        return [_as_text(row.get("prompt"))], replies
+    if "prompt" in row or "instruction" in row:
+        asked = ("prompt" if "prompt" in row else "instruction", "input")
+        answer = next(
+            (
+                row[k]
+                for k in ("completion", "output", "response", "answer")
+                if row.get(k) is not None
+            ),
+            None,
+        )
+        return [_as_text(row.get(k)) for k in asked], [_as_text(answer)]
+    if "state" in row and "expected_output" in row:
+        return [_as_text(row["state"])], [_as_text(row["expected_output"])]
+    return [], [_as_text(row.get("text", row))]
 
 
-def preview_rows(
-    rows: Sequence[Mapping[str, Any]], *, limit: int = 5, max_chars: int = 160
-) -> list[dict[str, Any]]:
-    """Build zero-weight previews for up to ``limit`` rows."""
-    if isinstance(limit, bool) or limit < 0:
-        raise DataRefusal(f"preview limit must be >= 0, got {limit!r}")
-    return [
-        extract_row_spans(row, index=i, max_chars=max_chars)
-        for i, row in enumerate(rows[:limit])
-        if isinstance(row, Mapping)
-    ]
+def preview_rows(rows: Sequence[Any], *, limit: int) -> list[dict[str, Any]]:
+    """The first ``limit`` rows, with an estimate of their tokens and how many are trained on."""
+
+    def brief(text: str) -> str:
+        line = " ".join(text.split())
+        return line if len(line) <= 160 else line[:157].rstrip() + "..."
+
+    shown = []
+    for i, row in enumerate(rows[:limit]):
+        if not isinstance(row, Mapping):
+            continue
+        context, trained = ("\n".join(filter(None, part)) for part in _read_and_trained(row))
+        tokens = [math.ceil(len(text) / 4) for text in (context, trained)]
+        share = tokens[1] / (sum(tokens) or 1)
+        shown.append(
+            {
+                "index": i,
+                "estimated_tokens": sum(tokens),
+                "context_tokens": tokens[0],
+                "train_tokens": tokens[1],
+                "trained_ratio": round(share, 4),
+                "trained_pct": round(share * 100, 1),
+                "context_preview": brief(context),
+                "train_preview": brief(trained),
+            }
+        )
+    return shown
 
 
 def format_row_previews(previews: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Render concise single-row summary lines for CLI preview output."""
     return [
-        f"  row {int(it.get('index', 0)) + 1}: ~{int(it.get('estimated_tokens', 0))} est. tokens "
-        f"({float(it.get('trained_pct', 0.0)):.1f}% trained) | "
-        f"context: {json.dumps(str(it.get('context_preview') or ''), ensure_ascii=False)} | "
-        f"train: {json.dumps(str(it.get('train_preview') or ''), ensure_ascii=False)}"
+        f"  row {it['index'] + 1}: ~{it['estimated_tokens']} est. tokens "
+        f"({it['trained_pct']:.1f}% trained) | context: "
+        f"{json.dumps(it['context_preview'], ensure_ascii=False)} | train: "
+        f"{json.dumps(it['train_preview'], ensure_ascii=False)}"
         for it in previews
     ]
 
 
-def _load_preview_rows_from_file(path: Path, limit: int) -> list[dict[str, Any]]:
-    if limit <= 0 or not path.is_file():
-        return []
-    loaded: list[Mapping[str, Any]] = []
-    for line in iter_jsonl_file_lines(path):
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, Mapping):
-            loaded.append(obj)
-            if len(loaded) >= limit:
-                break
-    return preview_rows(loaded, limit=limit)
+# --- Checking a corpus against its manifest ------------------------------------------------------
 
 
-def _verify_manifest_entry(
-    corpus_dir: Path, label: str, raw_rel: str, expected_sha: str, mismatches: list[str]
-) -> tuple[dict[str, Any], int, int]:
-    raw_p = Path(raw_rel)
-    candidate = (raw_p if raw_p.is_absolute() else (corpus_dir / raw_p)).resolve()
-    try:
-        candidate.relative_to(corpus_dir)
-    except ValueError:
-        mismatches.append(f"{label}: path escapes corpus directory")
-        return {"ok": False, "error": "path_escape"}, 0, 0
-    if not candidate.is_file():
-        mismatches.append(f"{label}: missing file {raw_rel}")
-        return {"ok": False, "error": "missing"}, 0, 0
+def _listed_files(
+    manifest: Mapping[str, Any], folder: Path, own: Path
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    digests = as_map(manifest.get("sha256"))
+    listed: dict[str, tuple[str, str]] = {}
+    odd = []
+    used = set()
+    for label, entry in manifest["files"].items():
+        if isinstance(entry, Mapping):
+            listed[label] = (str(entry.get("path") or label), str(entry.get("sha256") or ""))
+        elif isinstance(entry, str) and digests:
+            name = next((k for k in (Path(entry).name, label, entry) if k in digests), None)
+            if name is None and (folder / entry).resolve() == own.resolve():
+                continue
+            used.add(name)
+            listed[label] = (entry, str(digests.get(name) or ""))
+        else:
+            odd.append(label)
+    unlisted = {k: (k, str(v or "")) for k, v in digests.items() if k not in used}
+    return {**unlisted, **listed}, odd
 
-    actual_sha = sha256_file(candidate)
-    actual_bytes = candidate.stat().st_size
-    sha_ok = bool(expected_sha) and actual_sha == expected_sha
-    if not sha_ok:
-        mismatches.append(
-            f"{label}: SHA-256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)"
-        )
 
-    actual_rows: int | None = None
-    decode_error: str | None = None
-    if candidate.suffix.lower() in (".jsonl", ".ndjson"):
-        try:
-            actual_rows = sum(1 for _ in iter_jsonl_lines(candidate.read_text(encoding="utf-8")))
-        except UnicodeDecodeError as exc:
-            decode_error = f"corrupt UTF-8: {exc}"
-            mismatches.append(f"{label}: {decode_error}")
-
+def _checked_file(folder: Path, label: str, path: str, sha256: str) -> tuple[dict[str, Any], str]:
+    file, problem = check_regular_file(folder / path, label=label, within_root=folder)
+    if file is None:
+        return {}, problem or ""
+    found = sha256_file(file)
     entry: dict[str, Any] = {
-        "ok": sha_ok and decode_error is None,
-        "path": str(candidate),
-        "sha256": actual_sha,
-        "expected_sha256": expected_sha,
-        "bytes": actual_bytes,
+        "ok": True,
+        "path": str(file),
+        "sha256": found,
+        "expected_sha256": sha256,
+        "bytes": file.stat().st_size,
     }
-    if actual_rows is not None:
-        entry["rows"] = actual_rows
-    if decode_error is not None:
-        entry["error"] = "corrupt_utf8"
-    return entry, 1, (actual_rows or 0)
+    wrong = (
+        [f"{label}: SHA-256 mismatch (expected {sha256[:12]}..., got {found[:12]}...)"]
+        if found != sha256
+        else []
+    )
+    if file.suffix.lower() in (".jsonl", ".ndjson"):
+        try:
+            entry["rows"] = sum(1 for _ in iter_jsonl_lines(file))
+        except UnicodeDecodeError as exc:
+            wrong.append(f"{label}: corrupt UTF-8: {exc}")
+    return entry, "; ".join(wrong)
 
 
-def inspect_corpus(path: str | Path, *, verify: bool = True, preview: int = 0) -> dict[str, Any]:
-    """Inspect a corpus directory or ``corpus.json`` manifest and verify all SHA-256 digests."""
-    if isinstance(preview, bool) or preview < 0:
+def inspect_corpus(path: str | Path, *, preview: int = 0) -> dict[str, Any]:
+    """Check a corpus folder, or its manifest, against the digests it records, and summarize it."""
+    if preview < 0:
         raise DataRefusal(f"preview must be >= 0, got {preview!r}")
     target = Path(path).expanduser()
-    if target.is_dir():
-        manifest_path = (
-            target / "corpus.json"
-            if (target / "corpus.json").is_file()
-            else target / "manifest.json"
-        )
-        if not manifest_path.is_file():
-            raise DataRefusal(f"{target}: no corpus.json or manifest.json found in directory.")
-    elif target.is_file():
-        manifest_path = target
-    else:
-        raise DataRefusal(f"{target}: corpus path does not exist.")
-
+    folders = [target / "corpus.json", target / "manifest.json"] if target.is_dir() else [target]
+    file = next((f for f in folders if f.is_file()), None)
+    if file is None:
+        raise DataRefusal(f"{target}: corpus manifest not found.")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise DataRefusal(f"{manifest_path}: could not read corpus manifest JSON: {exc}") from None
-    if not isinstance(manifest, Mapping):
-        raise DataRefusal(f"{manifest_path}: corpus manifest must be a JSON object.")
-
-    corpus_dir = manifest_path.parent.resolve()
-    manifest_resolved = manifest_path.resolve()
-    files_meta = manifest.get("files")
-    top_sha256 = manifest.get("sha256")
-    has_top_sha = isinstance(top_sha256, Mapping)
-    if not isinstance(files_meta, Mapping) or not files_meta:
-        raise DataRefusal(f"{manifest_path}: corpus manifest has no 'files' entries to verify.")
-
-    verified_files: dict[str, dict[str, Any]] = {}
-    mismatches: list[str] = []
-    total_rows = files_verified = 0
-    covered_sha_keys: set[str] = set()
-
-    for rel_key, info in files_meta.items():
-        key_str = str(rel_key)
-        if isinstance(info, Mapping):
-            entry, n_ver, n_rows = _verify_manifest_entry(
-                corpus_dir,
-                key_str,
-                str(info.get("path") or key_str),
-                str(info.get("sha256") or ""),
-                mismatches,
-            )
-            verified_files[key_str], files_verified, total_rows = (
-                entry,
-                files_verified + n_ver,
-                total_rows + n_rows,
-            )
-        elif isinstance(info, str) and has_top_sha:
-            assert isinstance(top_sha256, Mapping)
-            raw_p = Path(info)
-            cand = (raw_p if raw_p.is_absolute() else (corpus_dir / raw_p)).resolve()
-            try:
-                cand.relative_to(corpus_dir)
-            except ValueError:
-                mismatches.append(f"{key_str}: path escapes corpus directory")
-                verified_files[key_str] = {"ok": False, "error": "path_escape"}
-                continue
-            sha_key = next((k for k in (cand.name, key_str, info) if k in top_sha256), None)
-            if sha_key is None and key_str == "manifest" and cand == manifest_resolved:
-                continue
-            expected_sha = str(top_sha256.get(sha_key) or "") if sha_key is not None else ""
-            if sha_key is not None:
-                covered_sha_keys.add(sha_key)
-            entry, n_ver, n_rows = _verify_manifest_entry(
-                corpus_dir, key_str, info, expected_sha, mismatches
-            )
-            verified_files[key_str], files_verified, total_rows = (
-                entry,
-                files_verified + n_ver,
-                total_rows + n_rows,
-            )
-        else:
-            mismatches.append(f"{key_str}: unexpected non-mapping file entry in manifest")
-            verified_files[key_str] = {"ok": False, "error": "invalid_entry"}
-
-    if has_top_sha:
-        assert isinstance(top_sha256, Mapping)
-        for sha_name, sha_hex in top_sha256.items():
-            s_key = str(sha_name)
-            if s_key not in covered_sha_keys and s_key not in verified_files:
-                entry, n_ver, n_rows = _verify_manifest_entry(
-                    corpus_dir, s_key, s_key, str(sha_hex or ""), mismatches
-                )
-                verified_files[s_key], files_verified, total_rows = (
-                    entry,
-                    files_verified + n_ver,
-                    total_rows + n_rows,
-                )
-
-    integrity_ok = len(mismatches) == 0 and files_verified > 0
-    if verify and mismatches:
-        raise DataRefusal(
-            f"{manifest_path}: corpus integrity verification failed: {'; '.join(mismatches)}",
-            code="refused",
-        )
-    if files_verified == 0:
-        raise DataRefusal(f"{manifest_path}: corpus manifest verified 0 files.", code="refused")
-
-    row_count = manifest.get("row_count")
-    if row_count is None:
-        counts = manifest.get("counts")
-        row_count = (
-            counts["total"]
-            if (isinstance(counts, Mapping) and isinstance(counts.get("total"), int))
-            else total_rows
-        )
-
-    report: dict[str, Any] = {
+        manifest = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DataRefusal(f"{file}: could not read corpus manifest JSON: {exc}") from None
+    if not as_map(as_map(manifest).get("files")):
+        raise DataRefusal(f"{file}: corpus manifest must be a JSON object with 'files' entries.")
+    folder = file.parent.resolve()
+    listed, odd = _listed_files(manifest, folder, file)
+    files = {}
+    problems = [f"{label}: unexpected non-mapping file entry in manifest" for label in odd]
+    for label, (named, sha256) in listed.items():
+        files[label], problem = _checked_file(folder, label, named, sha256)
+        if problem:
+            problems.append(problem)
+    if problems:
+        raise DataRefusal(f"{file} does not verify: {'; '.join(problems)}", code="refused")
+    read = list(files.values())
+    if not read:
+        raise DataRefusal(f"{file}: corpus manifest verified 0 files.", code="refused")
+    total = as_map(manifest.get("counts")).get("total", sum(e.get("rows", 0) for e in read))
+    report = {
         "schema": str(manifest.get("schema") or CORPUS_SCHEMA),
-        "manifest_path": str(manifest_path),
-        "corpus_dir": str(corpus_dir),
-        "integrity_ok": integrity_ok,
-        "mismatches": mismatches,
+        "manifest_path": str(file),
+        "corpus_dir": str(folder),
+        "integrity_ok": True,
+        "mismatches": [],
         "source": manifest.get("source") or manifest.get("name") or "unknown",
         "connector": manifest.get("connector") or "concept",
         "shape": manifest.get("shape") or manifest.get("method") or "unknown",
-        "row_count": int(row_count),
+        "row_count": int(manifest.get("row_count", total)),
         "redaction": manifest.get("redaction") or {},
-        "files": verified_files,
+        "files": files,
         "created_at": manifest.get("created_at"),
         "notes": list(manifest.get("notes") or ()),
     }
-    if preview > 0:
-        candidates = [
-            verified_files.get("train.jsonl"),
-            verified_files.get("train"),
-            *verified_files.values(),
-        ]
-        target_p = next(
-            (
-                Path(str(e["path"]))
-                for e in candidates
-                if isinstance(e, Mapping)
-                and e.get("ok")
-                and e.get("path")
-                and Path(str(e["path"])).suffix.lower() in (".jsonl", ".ndjson")
-            ),
-            None,
-        )
-        report["preview"] = (
-            _load_preview_rows_from_file(target_p, preview) if target_p is not None else []
-        )
+    if preview:
+        ordered = [files.get("train.jsonl", {}), files.get("train", {}), *read]
+        rows_file = next((Path(e["path"]) for e in ordered if "rows" in e), None)
+        rows = list(islice(iter_rows(rows_file), preview)) if rows_file else []
+        report["preview"] = preview_rows(rows, limit=preview)
     return report

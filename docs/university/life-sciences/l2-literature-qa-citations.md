@@ -74,16 +74,29 @@ Or compose both stages into a single validated `PipelineRecipe` (`lit-qa-provena
 ```yaml
 schema: actuator.pipeline/v1
 model: Qwen/Qwen3-4B
-stages:
-  - kind: train
-    method: sft
-    dataset: qiaojin/PubMedQA/pqa_labeled/train
-  - kind: train
-    method: grpo
-    environment: env:sci-provenance
-  - kind: eval
-    canary: science
-    epistemic: true
+steps:
+  - id: lit_sft
+    kind: sft
+    config:
+      dataset: iluvatarlabs/actuator-pubmedqa-sft   # PubMedQA as prompts and answers
+      quantization: nf4          # with the next line: a small adapter on 4-bit weights
+      lora: {}
+      canary: science
+  - id: provenance_grpo
+    kind: grpo
+    inputs:
+      adapter: $lit_sft.adapter
+    config:
+      environment: env:sci-provenance
+      steps: 200
+      quantization: nf4
+      lora: {}
+      canary: science
+  - id: audit
+    kind: eval_epistemic
+    inputs:
+      adapter: $provenance_grpo.adapter
+deliver: $provenance_grpo.adapter
 ```
 
 ```bash

@@ -1,0 +1,290 @@
+[
+  {
+    "id": "scimath_num_01",
+    "prompt": "Compute the kinetic energy (in joules) of a 4.0 kg mass moving at 5.0 m/s. Reply with only the numeric value in \\boxed{...}.",
+    "answer": "50",
+    "mode": "numeric",
+    "rel_tol": 0.0001
+  },
+  {
+    "id": "scimath_num_02",
+    "prompt": "A solution has hydrogen ion concentration 1.0e-4 mol/L. What is its pH? Put only the number inside \\boxed{...}.",
+    "answer": "4",
+    "mode": "numeric",
+    "rel_tol": 0.0001
+  },
+  {
+    "id": "scimath_num_03",
+    "prompt": "A radioactive isotope has a half-life of 6 hours. What fraction of the original sample remains after 18 hours? Give an exact fraction or decimal in \\boxed{...}.",
+    "answer": "1/8",
+    "mode": "numeric",
+    "rel_tol": 1e-06
+  },
+  {
+    "id": "scimath_num_04",
+    "prompt": "Two resistors of 6 ohms and 3 ohms are connected in parallel. What is their equivalent resistance in ohms? Reply with only the number in \\boxed{...}.",
+    "answer": "2",
+    "mode": "numeric",
+    "rel_tol": 1e-06
+  },
+  {
+    "id": "scimath_num_05",
+    "prompt": "An ideal gas at 300 K and 2.0 atm occupies 6.0 L. If compressed isothermally to 4.0 L, what is the final pressure in atm? Put only the number in \\boxed{...}.",
+    "answer": "3",
+    "mode": "numeric",
+    "rel_tol": 0.0001
+  },
+  {
+    "id": "scimath_num_06",
+    "prompt": "Calculate the molarity (mol/L) of a solution made by dissolving 0.75 mol of solute in 250 mL of total solution. Put only the number in \\boxed{...}.",
+    "answer": "3",
+    "mode": "numeric",
+    "rel_tol": 0.0001
+  },
+  {
+    "id": "scimath_num_07",
+    "prompt": "Using g = 9.81 m/s^2, compute the gravitational potential energy (in joules) of a 2.50 kg block raised by 4.00 m. Give your answer to exactly 3 significant figures inside \\boxed{...}.",
+    "answer": "98.1",
+    "mode": "numeric",
+    "rel_tol": 0.001,
+    "sig_figs": 3
+  },
+  {
+    "id": "scimath_num_08",
+    "prompt": "A laser emits light of wavelength 500 nm (5.00e-7 m). Using c = 3.00e8 m/s, what is the frequency in Hz? Put only the number in \\boxed{...}.",
+    "answer": "6e14",
+    "mode": "numeric",
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_num_09",
+    "prompt": "A sample of density 2.70 g/cm^3 has volume 15.0 cm^3. What is its mass in grams to 3 significant figures? Put only the number in \\boxed{...}.",
+    "answer": "40.5",
+    "mode": "numeric",
+    "rel_tol": 0.001,
+    "sig_figs": 3
+  },
+  {
+    "id": "scimath_num_10",
+    "prompt": "A Carnot heat engine operates between a hot reservoir at 600 K and a cold reservoir at 300 K. What is its maximum theoretical efficiency as a decimal or fraction? Put it in \\boxed{...}.",
+    "answer": "0.5",
+    "mode": "numeric",
+    "rel_tol": 1e-06
+  },
+  {
+    "id": "scimath_num_11",
+    "prompt": "Compute the exact value of the definite integral of 3*x^2 from x = 0 to x = 4. Put only the number in \\boxed{...}.",
+    "answer": "64",
+    "mode": "numeric",
+    "rel_tol": 1e-06
+  },
+  {
+    "id": "scimath_num_12",
+    "prompt": "A dilution lowers a 12.0 mol/L stock solution to 0.60 mol/L in a final volume of 500 mL. How many mL of stock solution are required? Put only the number in \\boxed{...}.",
+    "answer": "25",
+    "mode": "numeric",
+    "rel_tol": 0.0001
+  },
+  {
+    "id": "scimath_sym_01",
+    "prompt": "Differentiate f(x) = x^3 * exp(2*x) with respect to x. Put the simplified expression in \\boxed{...}.",
+    "answer": "(3*x**2 + 2*x**3)*exp(2*x)",
+    "mode": "symbolic",
+    "variables": [
+      "x"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_02",
+    "prompt": "Solve the ideal gas equation P*V = n*R*T for T in terms of P, V, n, and R. Put the expression in \\boxed{...}.",
+    "answer": "P*V/(n*R)",
+    "mode": "symbolic",
+    "variables": [
+      "P",
+      "V",
+      "n",
+      "R"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_03",
+    "prompt": "Compute the partial derivative of U(x, y) = 3*x^2*y + sin(x*y) with respect to x. Put the expression in \\boxed{...}.",
+    "answer": "6*x*y + y*cos(x*y)",
+    "mode": "symbolic",
+    "variables": [
+      "x",
+      "y"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_04",
+    "prompt": "Solve the thin-lens equation 1/f = 1/u + 1/v for the focal length f in terms of u and v. Put the expression in \\boxed{...}.",
+    "answer": "(u*v)/(u + v)",
+    "mode": "symbolic",
+    "variables": [
+      "u",
+      "v"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_05",
+    "prompt": "Simplify the trigonometric expression (sin(x) + cos(x))^2 - 2*sin(x)*cos(x) for real x. Put the simplified result in \\boxed{...}.",
+    "answer": "1",
+    "mode": "symbolic",
+    "variables": [
+      "x"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_06",
+    "prompt": "Express the escape velocity v from a planet of mass M and radius r with gravitational constant G, solving (1/2)*m*v^2 = G*M*m/r for v > 0. Put the expression in \\boxed{...}.",
+    "answer": "sqrt(2*G*M/r)",
+    "mode": "symbolic",
+    "variables": [
+      "G",
+      "M",
+      "r"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_07",
+    "prompt": "Find the derivative with respect to t of the damped oscillation position x(t) = A*exp(-k*t)*cos(w*t). Put the expression in \\boxed{...}.",
+    "answer": "-A*exp(-k*t)*(k*cos(w*t) + w*sin(w*t))",
+    "mode": "symbolic",
+    "variables": [
+      "A",
+      "k",
+      "t",
+      "w"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_08",
+    "prompt": "Compute the indefinite integral of (2*x) / (x^2 + a^2) with respect to x (omit the constant of integration, assume a > 0). Put the expression in \\boxed{...}.",
+    "answer": "log(x**2 + a**2)",
+    "mode": "symbolic",
+    "variables": [
+      "x",
+      "a"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_09",
+    "prompt": "From the first-order kinetic decay N(t) = N_0*exp(-k*t), solve for the half-life t_half where N(t_half) = N_0/2 in terms of k. Put the expression in \\boxed{...}.",
+    "answer": "log(2)/k",
+    "mode": "symbolic",
+    "variables": [
+      "k"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_sym_10",
+    "prompt": "Simplify the algebraic difference of squares fraction (a^2 - b^2)/(a - b) + (a - b) for a != b. Put the simplified expression in \\boxed{...}.",
+    "answer": "2*a",
+    "mode": "symbolic",
+    "variables": [
+      "a",
+      "b"
+    ],
+    "requires_sympy": true
+  },
+  {
+    "id": "scimath_unit_01",
+    "prompt": "Convert a speed of 90 km/h into meters per second (m/s). Include the unit inside \\boxed{...}.",
+    "answer": "25 m/s",
+    "unit": "m/s",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_02",
+    "prompt": "A constant force of 15 N moves an object 4.0 m in the direction of the force. Give the work done with an appropriate energy unit inside \\boxed{...}.",
+    "answer": "60 J",
+    "unit": "J",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_03",
+    "prompt": "Convert a pressure of 2.0 atm into kilopascals (kPa). Include the unit inside \\boxed{...}.",
+    "answer": "202.65 kPa",
+    "unit": "kPa",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_04",
+    "prompt": "Convert a density of 1.25 g/cm^3 into kg/m^3. Include the unit inside \\boxed{...}.",
+    "answer": "1250 kg/m**3",
+    "unit": "kg/m**3",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_05",
+    "prompt": "A heater supplies 1.5 kW of power for 20 seconds. Give the total energy delivered with an energy unit inside \\boxed{...}.",
+    "answer": "30 kJ",
+    "unit": "kJ",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_06",
+    "prompt": "A mass of 3.0 kg accelerates at 4.0 m/s^2. What net force acts on it? Include the unit inside \\boxed{...}.",
+    "answer": "12 N",
+    "unit": "N",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_07",
+    "prompt": "Convert a temperature of 25 degC into kelvin (K). Include the unit inside \\boxed{...}.",
+    "answer": "298.15 K",
+    "unit": "K",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_08",
+    "prompt": "Convert an optical wavelength of 650 nm into micrometers (um). Include the unit inside \\boxed{...}.",
+    "answer": "0.65 um",
+    "unit": "um",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_09",
+    "prompt": "Convert a radio frequency of 2.4 GHz into megahertz (MHz). Include the unit inside \\boxed{...}.",
+    "answer": "2400 MHz",
+    "unit": "MHz",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  },
+  {
+    "id": "scimath_unit_10",
+    "prompt": "Convert a molar concentration of 0.25 mol/L into mmol/L. Include the unit inside \\boxed{...}.",
+    "answer": "250 mmol/L",
+    "unit": "mmol/L",
+    "mode": "quantity",
+    "requires_pint": true,
+    "rel_tol": 0.001
+  }
+]

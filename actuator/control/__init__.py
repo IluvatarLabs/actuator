@@ -1,46 +1,43 @@
-"""ML-native closed-loop training control for Actuator.
-
-Strictly optional (including complete omission), zero calibration passes, and
-composable over any Hugging Face / TRL trainer or standalone training loop.
-"""
+"""ML-native closed-loop training control (strictly optional, zero calibration)."""
 
 from __future__ import annotations
 
+import math
+import sys
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
-from enum import Enum
+from dataclasses import dataclass
 from typing import Any
 
-from actuator.control.adaptive import (
-    AdaptiveControllerConfig,
-    AdaptiveKLController,
-    AdaptiveStep,
-    MultiplicativeDualController,
-)
 from actuator.control.preserve import (
-    PreservationAnchor,
-    PreservationAnchorConfig,
-    apply_agem_step,
-    mix_replay_dataset,
-    project_conflicting_gradients,
+    PreservationAnchor as PreservationAnchor,
+    apply_agem_step as apply_agem_step,
+    mix_replay_dataset as mix_replay_dataset,
+    project_conflicting_gradients as project_conflicting_gradients,
 )
 from actuator.control.safety import (
-    ClipMode,
-    GradientInterlock,
-    GradWalk,
-    NonFiniteReading,
-    NonFiniteSensor,
-    RollbackRequest,
-    SafetyConfig,
-    SafetyGuard,
-    SafetyStepResult,
-    ZClip,
-    ZClipConfig,
-    ZClipResult,
-    is_non_finite,
-    walk_gradients,
+    ClipMode as ClipMode,
+    GradientInterlock as GradientInterlock,
+    GradWalk as GradWalk,
+    NonFiniteReading as NonFiniteReading,
+    NonFiniteSensor as NonFiniteSensor,
+    RollbackRequest as RollbackRequest,
+    SafetyGuard as SafetyGuard,
+    SafetyStepResult as SafetyStepResult,
+    Stateful,
+    ZClip as ZClip,
+    ZClipResult as ZClipResult,
+    _noop_hook,
+    is_non_finite as is_non_finite,
+    walk_gradients as walk_gradients,
 )
 from actuator.errors import ActuatorRefusal
+from actuator.recipes.schema.control import (
+    AdaptiveControllerConfig as AdaptiveControllerConfig,
+    ControlConfig as ControlConfig,
+    PreservationAnchorConfig as PreservationAnchorConfig,
+    SafetyConfig as SafetyConfig,
+    ZClipConfig as ZClipConfig,
+)
 
 __all__ = [
     "AdaptiveControllerConfig",
@@ -71,83 +68,127 @@ __all__ = [
     "walk_gradients",
 ]
 
-_KL_LOG_KEYS = ("kl", "async/kl", "objective/kl", "train/kl")
-_COMPONENTS = ("safety", "preserve", "adaptive_kl")
-
-
-def _noop_hook(args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
-    return control
-
-
-def _coerce_subconfig(value: Any, cls: type[Any]) -> Any:
-    if value is None or isinstance(value, cls):
-        return value
-    if isinstance(value, Mapping):
-        data = dict(value)
-        if cls is SafetyConfig and isinstance(data.get("zclip_config"), Mapping):
-            zc = dict(data["zclip_config"])
-            if "mode" in zc and isinstance(zc["mode"], str):
-                zc["mode"] = ClipMode(zc["mode"])
-            data["zclip_config"] = ZClipConfig(**zc)
-        return cls(**data)
-    raise TypeError(f"expected {cls.__name__} or Mapping, got {type(value).__name__}")
+_KL_KEYS = ("kl", "async/kl", "objective/kl", "train/kl")
+_NO_KL_TERM = {"orpo": "ORPOTrainer", "distill": "DistillationTrainer", "cpo": "CPOTrainer"}
+_NOT_SFT = ("GKDTrainer", "RewardTrainer", "PRMTrainer", "BCOTrainer", *_NO_KL_TERM.values())
 
 
 @dataclass(frozen=True)
-class ControlConfig:
-    """Top-level configuration for optional closed-loop training control."""
+class AdaptiveStep:
+    """Record of one controller update."""
 
-    enabled: bool = True
-    safety: SafetyConfig | None = None
-    preserve: PreservationAnchorConfig | None = None
-    adaptive_kl: AdaptiveControllerConfig | None = None
+    step: int
+    metric: float
+    smoothed: float
+    previous_value: float
+    new_value: float
+    action: str
 
-    @classmethod
-    def none(cls) -> ControlConfig:
-        """Disable all control hooks (complete omission)."""
-        return cls(enabled=False)
 
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any] | None) -> ControlConfig:
-        """Construct from a plain dict or Pydantic ``model_dump()`` payload."""
-        if not data:
-            return cls.none()
-        preserve_raw = data.get("preserve")
-        if (
-            isinstance(preserve_raw, Mapping)
-            and "replay_dataset" not in preserve_raw
-            and data.get("replay_dataset") is not None
-        ):
-            preserve_raw = {**preserve_raw, "replay_dataset": data["replay_dataset"]}
-        return cls(
-            enabled=bool(data.get("enabled", True)),
-            safety=_coerce_subconfig(data.get("safety"), SafetyConfig),
-            preserve=_coerce_subconfig(preserve_raw, PreservationAnchorConfig),
-            adaptive_kl=_coerce_subconfig(data.get("adaptive_kl"), AdaptiveControllerConfig),
-        )
+class AdaptiveKLController(Stateful):
+    """Deadband multiplicative dual controller (direct-acting by default for KL steering)."""
 
-    def to_dict(self) -> dict[str, Any]:
-        def _plain(val: Any) -> Any:
-            if isinstance(val, Enum):
-                return val.value
-            if isinstance(val, dict):
-                return {k: _plain(v) for k, v in val.items()}
-            if isinstance(val, list):
-                return [_plain(v) for v in val]
-            if isinstance(val, tuple):
-                return tuple(_plain(v) for v in val)
-            return val
+    _STATE = ("value", "ema", "steps", "increases", "decreases", "holds")
 
-        return _plain(asdict(self))
+    def __init__(
+        self,
+        config: AdaptiveControllerConfig | None = None,
+        start: float | None = None,
+        *,
+        direct_acting: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        if config is None:
+            defaults: dict[str, Any] = {
+                "target": 0.1,
+                "init_value": 0.05,
+                "min_value": 1e-4,
+                "max_value": 10.0,
+            }
+            defaults.update(kwargs)
+            config = AdaptiveControllerConfig(**defaults)
+        elif kwargs:
+            raise TypeError(
+                f"unexpected keyword arguments with config: {', '.join(sorted(kwargs))}"
+            )
+        self.config = config
+        self.direct_acting = bool(direct_acting)
+        initial = start if start is not None else config.init_value
+        self._init_value = self._clamped(float(0.1 if initial is None else initial))
+        self.reset()
+
+    def reset(self) -> None:
+        self.value = self._init_value
+        self.ema: float | None = None
+        self.steps = self.increases = self.decreases = self.holds = 0
 
     @property
-    def is_active(self) -> bool:
-        return self.enabled and any(getattr(self, name) is not None for name in _COMPONENTS)
+    def kl_coef(self) -> float:
+        return self.value
+
+    def apply_to(self, target_obj: Any, attr: str) -> float:
+        setattr(target_obj, attr, float(self.value))
+        return self.value
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        super().load_state_dict(state)
+        self.value = self._clamped(float(self.value))
+        self.ema = None if self.ema is None else float(self.ema)
+        self.steps = int(self.steps)
+        self.increases = int(self.increases)
+        self.decreases = int(self.decreases)
+        self.holds = int(self.holds)
+
+    def _clamped(self, value: float) -> float:
+        return max(self.config.min_value, min(self.config.max_value, value))
+
+    def update(self, metric: float, *, step: int | None = None) -> AdaptiveStep:
+        c = self.config
+        current_step = self.steps if step is None else int(step)
+        prev = self.value
+        val = float(metric)
+        if not math.isfinite(val):
+            self.holds += 1
+            return AdaptiveStep(
+                current_step,
+                val,
+                math.nan if self.ema is None else self.ema,
+                prev,
+                prev,
+                "skip_non_finite",
+            )
+        self.steps += 1
+        a = c.ema_alpha
+        smoothed = val if (self.ema is None or a >= 1.0) else (1.0 - a) * self.ema + a * val
+        self.ema = smoothed
+        upper = c.upper_bound
+        lower = c.lower_bound
+        need_inc = smoothed > upper if self.direct_acting else smoothed < lower
+        need_dec = smoothed < lower if self.direct_acting else smoothed > upper
+        if need_inc and current_step < c.warmup_steps:
+            self.holds += 1
+            action = "warmup_hold"
+        elif need_inc:
+            cand = c.zero_step if self.value <= 0.0 else self.value * c.factor
+            self.value = self._clamped(cand)
+            self.increases += 1
+            action = "increase"
+        elif need_dec:
+            self.value = self._clamped(self.value / c.factor)
+            self.decreases += 1
+            action = "decrease"
+        else:
+            self.holds += 1
+            action = "hold"
+        return AdaptiveStep(current_step, val, smoothed, prev, self.value, action)
+
+
+MultiplicativeDualController = AdaptiveKLController
 
 
 @dataclass
 class ControlSession:
-    """Live handles for every control component attached to a training run."""
+    """The controllers attached to one trainer, and their joint checkpoint state."""
 
     config: ControlConfig
     safety: SafetyGuard | None = None
@@ -156,120 +197,126 @@ class ControlSession:
     callback: Any = None
     trainer: Any = None
     transform_kind: str | None = None
+    grpo: bool = False
+    last_kl_step: int | None = None
 
     @property
     def attached(self) -> bool:
         return self.config.is_active
 
+    def _parts(self) -> dict[str, Stateful]:
+        parts = {k: getattr(self, k) for k in ("safety", "preserve", "adaptive_kl")}
+        return {k: part for k, part in parts.items() if part is not None}
+
     def state_dict(self) -> dict[str, Any]:
-        return {
-            name: getattr(self, name).state_dict()
-            for name in _COMPONENTS
-            if getattr(self, name) is not None
-        }
+        return {k: part.state_dict() for k, part in self._parts().items()}
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        for name in _COMPONENTS:
-            comp = getattr(self, name)
-            if comp is not None and name in state:
-                comp.load_state_dict(state[name])
+        for key, part in self._parts().items():
+            if key in state:
+                part.load_state_dict(state[key])
+        if self.preserve is not None:
+            self.last_kl_step = self.preserve.last_step
+        self.apply_kl_weight()
 
+    def set_beta(self, beta: float) -> None:
+        tr = self.trainer
+        off_policy = getattr(getattr(tr, "async_config", None), "off_policy_loss", None)
+        for holder in (tr, getattr(tr, "args", None), off_policy):
+            if hasattr(holder, "beta"):
+                holder.beta = float(beta)
 
-def _extract_metric(logs: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
-    for key in keys:
-        val = logs.get(key)
-        if isinstance(val, (int, float)):
-            return float(val)
-    return None
+    def apply_kl_weight(self) -> None:
+        """Hand the controller's weight to the anchor, or to a trainer with its own KL term."""
+        if self.adaptive_kl is None:
+            return
+        weight = self.adaptive_kl.value
+        if self.preserve is not None:
+            self.preserve.kl_coef = weight
+        elif self.trainer is None:
+            return
+        elif self.grpo and weight <= 0:
+            # GRPO skips the reference pass at beta=0, so the KL could never be measured again.
+            self.set_beta(min(1e-8, self.adaptive_kl.config.max_value))
+        else:
+            self.set_beta(weight)
+
+    def step_end(self) -> None:
+        anchor = self.preserve
+        if anchor is None:
+            return
+        anchor._pending_agem = None
+        if anchor.last_step is None or anchor.last_step == self.last_kl_step:
+            return
+        self.last_kl_step = anchor.last_step
+        kl = anchor.consume_step_kl()
+        if self.adaptive_kl is not None:
+            self.adaptive_kl.update(kl, step=anchor.last_step)
+            self.apply_kl_weight()
+
+    def logged(self, logs: Mapping[str, Any], step: int) -> None:
+        if self.adaptive_kl is None or self.preserve is not None:
+            return
+        kl = next((logs[k] for k in _KL_KEYS if isinstance(logs.get(k), (int, float))), None)
+        if kl is not None:
+            self.adaptive_kl.update(float(kl), step=step)
+            self.apply_kl_weight()
 
 
 class _ControlCallbackCore:
-    """Dispatches trainer lifecycle events to an attached :class:`ControlSession`."""
+    # On resume the trainer rebuilds this class with no arguments and sets ``control_state``.
+    control_state: dict[str, Any] | None = None
 
     def __init__(self, session: ControlSession) -> None:
         self.session = session
-        self.control_state: dict[str, Any] | None = None
-        self._restored: bool = False
-        self._last_kl_step: int | None = None
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("on_"):
             return _noop_hook
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
-    def _push_restored_coefficients(self) -> None:
-        trainer = self.session.trainer
-        if self.session.adaptive_kl is not None:
-            if self.session.preserve is not None:
-                self.session.preserve.kl_coef = self.session.adaptive_kl.kl_coef
-            elif trainer is not None:
-                _push_adaptive_native_beta(
-                    trainer,
-                    self.session.adaptive_kl,
-                    transform_kind=self.session.transform_kind,
-                )
+    def state(self) -> dict[str, Any]:
+        return {"args": {}, "attributes": {"control_state": self.session.state_dict()}}
 
-    def on_train_begin(self, args, state, control, **kwargs):
-        if self.control_state is not None and not self._restored:
+    def on_train_begin(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
+        if self.control_state is not None:
             self.session.load_state_dict(self.control_state)
-            self._restored = True
-            if self.session.preserve is not None:
-                self._last_kl_step = self.session.preserve.last_step
-            self._push_restored_coefficients()
+            self.control_state = None
+        # The trainer's save looks this up, and a checkpoint from a run without control lacks it.
+        if hasattr(state, "stateful_callbacks"):
+            state.stateful_callbacks.setdefault(type(self).__name__, self.state())
         return control
 
-    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+    def on_pre_optimizer_step(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
         if self.session.safety is not None:
-            return self.session.safety.on_pre_optimizer_step(args, state, control, **kwargs)
+            return self.session.safety.on_pre_optimizer_step(args, state, control, **kw)
         return control
 
-    def on_step_end(self, args, state, control, **kwargs):
-        preserve = self.session.preserve
-        if preserve is not None:
-            preserve._pending_agem = None
-            measured_step = preserve.last_step
-            if measured_step is not None and measured_step != self._last_kl_step:
-                self._last_kl_step = measured_step
-                if preserve.config.step_mean or preserve.has_pending_step_kl:
-                    step_kl = preserve.consume_step_kl()
-                else:
-                    step_kl = preserve.last_kl
-                if self.session.adaptive_kl is not None:
-                    self.session.adaptive_kl.update(step_kl, step=measured_step)
-                    preserve.kl_coef = self.session.adaptive_kl.kl_coef
+    def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
+        self.session.step_end()
         return control
 
-    def on_train_end(self, args, state, control, **kwargs):
+    def on_train_end(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
         if self.session.preserve is not None:
             self.session.preserve._pending_agem = None
         return control
 
-    def on_log(self, args, state, control, logs=None, **kwargs):
+    def on_log(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
         if self.session.safety is not None:
-            control = self.session.safety.on_log(args, state, control, logs=logs, **kwargs)
-        if not logs:
-            return control
-        step = int(getattr(state, "global_step", 0))
-        trainer = self.session.trainer
-        if self.session.adaptive_kl is not None and self.session.preserve is None:
-            kl = _extract_metric(logs, _KL_LOG_KEYS)
-            if kl is not None:
-                self.session.adaptive_kl.update(kl, step=step)
-                if trainer is not None:
-                    _push_adaptive_native_beta(
-                        trainer,
-                        self.session.adaptive_kl,
-                        transform_kind=self.session.transform_kind,
-                    )
+            control = self.session.safety.on_log(args, state, control, **kw)
+        logs = kw.get("logs") or {}
+        self.session.logged(logs, int(getattr(state, "global_step", 0)))
         return control
 
-    def on_save(self, args, state, control, **kwargs):
+    def on_save(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
         if self.session.safety is not None:
-            return self.session.safety.on_save(args, state, control, **kwargs)
+            return self.session.safety.on_save(args, state, control, **kw)
         return control
 
 
 def _build_callback(session: ControlSession) -> Any:
+    if "transformers" not in sys.modules:
+        return _ControlCallbackCore(session)
     try:
         from transformers import TrainerCallback
         from transformers.trainer_callback import ExportableState
@@ -280,82 +327,31 @@ def _build_callback(session: ControlSession) -> Any:
         def __init__(self) -> None:
             super().__init__(session)
 
-        def state(self) -> dict[str, Any]:
-            return {"args": {}, "attributes": {"control_state": self.session.state_dict()}}
-
     return ActuatorControlCallback()
 
 
-_NON_KL_BETA_TRAINERS: frozenset[str] = frozenset(
-    {"ORPOTrainer", "DistillationTrainer", "GKDTrainer", "CPOTrainer"}
-)
-_NON_SFT_SUBCLASS_TRAINERS: frozenset[str] = frozenset(
-    {
-        "DistillationTrainer",
-        "GKDTrainer",
-        "RewardTrainer",
-        "ORPOTrainer",
-        "PRMTrainer",
-        "CPOTrainer",
-        "BCOTrainer",
-    }
-)
-_NON_KL_BETA_KINDS: frozenset[str] = frozenset({"orpo", "distill", "cpo"})
-
-
-def _has_native_beta(trainer: Any, *, transform_kind: str | None = None) -> bool:
-    """Whether ``trainer`` exposes a native KL penalty coefficient (e.g. GRPO/DPO/KTO).
-
-    Excludes trainers whose ``beta`` weights a non-KL loss term (such as ORPO's odds-ratio term
-    or Distillation/GKD's generalized JSD interpolation weight).
-    """
-    if transform_kind is not None and str(transform_kind).strip().lower() in _NON_KL_BETA_KINDS:
-        return False
-    if type(trainer).__name__ in _NON_KL_BETA_TRAINERS:
-        return False
-    if hasattr(trainer, "beta"):
-        return True
-    args = getattr(trainer, "args", None)
-    return args is not None and hasattr(args, "beta")
-
-
-def _is_grpo_trainer(trainer: Any, *, transform_kind: str | None = None) -> bool:
-    """Whether ``trainer`` is a GRPO trainer (which computes KL natively via ``beta`` and
-    does not support ``compute_loss(..., return_outputs=True)``)."""
-    if transform_kind is not None and str(transform_kind).strip().lower() == "grpo":
-        return True
-    return trainer is not None and "GRPO" in type(trainer).__name__
-
-
-def _set_native_beta(trainer: Any, beta: float) -> None:
-    if hasattr(trainer, "beta"):
-        trainer.beta = float(beta)
-    trainer_args = getattr(trainer, "args", None)
-    if trainer_args is not None and hasattr(trainer_args, "beta"):
-        trainer_args.beta = float(beta)
-    off_loss = getattr(getattr(trainer, "async_config", None), "off_policy_loss", None)
-    if off_loss is not None and hasattr(off_loss, "beta"):
-        off_loss.beta = float(beta)
-
-
-def _push_adaptive_native_beta(
-    trainer: Any,
-    adaptive_kl: AdaptiveKLController,
-    *,
-    transform_kind: str | None = None,
-) -> None:
-    """Apply ``adaptive_kl.kl_coef`` to a trainer's native ``beta``, keeping a bounded strictly
-    positive floor (``min(1e-8, max_value)``) on GRPO trainers whenever ``max_value > 0`` so TRL
-    continues computing and logging ``kl`` across warmup and checkpoint restoration."""
-    applied_beta = float(adaptive_kl.kl_coef)
-    max_val = float(adaptive_kl.config.max_value or 0.0)
-    if (
-        applied_beta <= 0.0
-        and max_val > 0.0
-        and _is_grpo_trainer(trainer, transform_kind=transform_kind)
-    ):
-        applied_beta = min(1e-8, max_val)
-    _set_native_beta(trainer, applied_beta)
+def _use_native_grpo_kl(session: ControlSession) -> None:
+    """GRPO already carries a reference KL: steer its ``beta`` instead of adding an anchor."""
+    tr = session.trainer
+    anchor = session.preserve
+    adaptive = session.adaptive_kl
+    if anchor is not None and anchor.config.project_conflicts:
+        raise ActuatorRefusal(
+            "A-GEM is not supported on GRPO; omit --agem.", code="compat_conflict"
+        )
+    weight = adaptive.value if adaptive else anchor.kl_coef
+    current = getattr(tr, "beta", None) or getattr(getattr(tr, "args", None), "beta", None) or 0.0
+    model = getattr(tr, "model", None)
+    no_reference = not getattr(tr, "ref_model", None) and not hasattr(model, "disable_adapter")
+    needs_kl = weight > 0 or (adaptive and adaptive.config.max_value > 0)
+    if needs_kl and current <= 0 and model is not None and no_reference:
+        raise ActuatorRefusal(
+            "Full-weight GRPO cannot enable KL after construction with beta=0.",
+            code="compat_conflict",
+        )
+    session.preserve = None
+    if adaptive is None and weight > 0:
+        session.set_beta(weight)
 
 
 def attach_control(
@@ -365,134 +361,51 @@ def attach_control(
     ref_model: Any = None,
     transform_kind: str | None = None,
 ) -> ControlSession:
-    """Attach optional ML-native control hooks to a Hugging Face / TRL trainer.
-
-    When ``config`` is ``None`` or inactive, this is a strict no-op.
-    """
-    if config is None:
-        resolved = ControlConfig.none()
-    elif isinstance(config, ControlConfig):
-        resolved = config
-    elif isinstance(config, Mapping):
-        resolved = ControlConfig.from_dict(config)
-    else:
+    """Attach the configured controllers to an HF/TRL ``trainer``; inactive config changes nothing."""
+    if config is None or isinstance(config, Mapping):
+        config = ControlConfig.from_dict(config)
+    if not isinstance(config, ControlConfig):
         raise TypeError(f"expected ControlConfig, Mapping, or None; got {type(config).__name__}")
-
-    if not resolved.is_active:
-        return ControlSession(config=resolved, trainer=trainer)
-
-    safety = SafetyGuard(resolved.safety) if resolved.safety is not None else None
-    preserve = PreservationAnchor(resolved.preserve) if resolved.preserve is not None else None
-    adaptive_kl = (
-        AdaptiveKLController(resolved.adaptive_kl) if resolved.adaptive_kl is not None else None
-    )
-
-    if (
-        adaptive_kl is not None
-        and preserve is None
-        and trainer is not None
-        and not _has_native_beta(trainer, transform_kind=transform_kind)
-    ):
-        norm_kind = str(transform_kind).strip().lower() if transform_kind is not None else None
-        is_sft = (
-            norm_kind == "sft"
-            if norm_kind is not None
-            else type(trainer).__name__ not in _NON_SFT_SUBCLASS_TRAINERS
+    session = ControlSession(config=config, trainer=trainer, transform_kind=transform_kind)
+    if not config.is_active:
+        return session
+    if config.safety is not None:
+        session.safety = SafetyGuard(config.safety, trainer)
+    if config.preserve is not None:
+        session.preserve = PreservationAnchor(config.preserve)
+    if config.adaptive_kl is not None:
+        session.adaptive_kl = AdaptiveKLController(config.adaptive_kl, config.start)
+    if trainer is None:
+        session.apply_kl_weight()
+        return session
+    kind = str(transform_kind or "").strip().lower()
+    name = type(trainer).__name__
+    session.grpo = kind == "grpo" or "GRPO" in name
+    if session.adaptive_kl is not None:
+        steerable = (
+            any(hasattr(t, "beta") for t in (trainer, getattr(trainer, "args", None)))
+            and kind not in _NO_KL_TERM
+            and name not in (*_NO_KL_TERM.values(), "GKDTrainer")
         )
-        if not is_sft:
-            label = norm_kind or type(trainer).__name__
-            raise ActuatorRefusal(
-                f"control.adaptive_kl requires a KL penalty term, which {label!r} does not "
-                f"expose natively. Use SFT/DPO/GRPO/KTO or configure control.preserve explicitly."
-            )
-        preserve = PreservationAnchor(
-            PreservationAnchorConfig(
-                kl_coef=adaptive_kl.kl_coef,
-                every_n_steps=1,
-                step_mean=True,
-                fused=True,
-            )
-        )
-
-    if (
-        (preserve is not None or adaptive_kl is not None)
-        and trainer is not None
-        and _is_grpo_trainer(trainer, transform_kind=transform_kind)
-    ):
-        if preserve is not None and preserve.config.project_conflicts:
-            raise ActuatorRefusal(
-                "A-GEM gradient conflict projection (--agem / control.preserve.project_conflicts) "
-                "is not supported on GRPO because TRL's GRPOTrainer computes per-token KL natively "
-                "via `beta` and does not support returning logits from compute_loss. Remove --agem "
-                "or use SFT/DPO.",
-                code="compat_conflict",
-            )
-        target_beta = (
-            adaptive_kl.kl_coef
-            if adaptive_kl is not None
-            else (preserve.kl_coef if preserve is not None else 0.0)
-        )
-        will_use_kl = target_beta > 0.0 or (
-            adaptive_kl is not None and float(adaptive_kl.config.max_value or 0.0) > 0.0
-        )
-        if will_use_kl:
-            cur_beta = float(
-                getattr(trainer, "beta", None)
-                or getattr(getattr(trainer, "args", None), "beta", None)
-                or 0.0
-            )
-            model_obj = getattr(trainer, "model", None)
-            if (
-                cur_beta <= 0.0
-                and getattr(trainer, "ref_model", None) is None
-                and model_obj is not None
-                and not hasattr(model_obj, "disable_adapter")
-            ):
+        if session.preserve is None and not steerable:
+            if kind != "sft" if kind else name in _NOT_SFT:
                 raise ActuatorRefusal(
-                    "Full-weight GRPO cannot enable KL preservation after GRPOTrainer was "
-                    "constructed with beta=0 (no frozen reference model was created). Set "
-                    "`training.beta` or configure `control.preserve` / `control.adaptive_kl` "
-                    "before constructing GRPOTrainer.",
-                    code="compat_conflict",
+                    f"control.adaptive_kl requires a KL term, which {kind or name!r} lacks."
                 )
-        if adaptive_kl is not None:
-            _push_adaptive_native_beta(trainer, adaptive_kl, transform_kind=transform_kind)
-        elif target_beta > 0.0:
-            _set_native_beta(trainer, target_beta)
-        # GRPO owns its KL penalty via native `beta`; leaving `preserve=None` avoids wrapping
-        # `GRPOTrainer.compute_loss` with `return_outputs=True` and lets `adaptive_kl` steer
-        # native `trainer.beta` from logged `kl`.
-        preserve = None
-
-    if adaptive_kl is not None and preserve is not None:
-        preserve.kl_coef = adaptive_kl.kl_coef
-
-    session = ControlSession(
-        config=resolved,
-        safety=safety,
-        preserve=preserve,
-        adaptive_kl=adaptive_kl,
-        trainer=trainer,
-        transform_kind=transform_kind,
-    )
-
-    if trainer is not None:
-        if safety is not None:
-            safety.attach_trainer(trainer)
-        if preserve is not None and (
-            preserve.kl_coef > 0.0
-            or adaptive_kl is not None
-            or (preserve.config.project_conflicts and preserve.config.safety_anchor)
-        ):
-            preserve.wrap_compute_loss(trainer, ref_model=ref_model)
-
-        needs_cb = any(x is not None for x in (safety, preserve, adaptive_kl))
-        if needs_cb and hasattr(trainer, "add_callback"):
-            args = getattr(trainer, "args", None)
-            if args is not None and hasattr(args, "restore_callback_states_from_checkpoint"):
-                args.restore_callback_states_from_checkpoint = True
-            cb = _build_callback(session)
-            session.callback = cb
-            trainer.add_callback(cb)
-
+            session.preserve = PreservationAnchor(PreservationAnchorConfig())
+    if session.grpo and (session.preserve or session.adaptive_kl):
+        _use_native_grpo_kl(session)
+    session.apply_kl_weight()
+    anchor = session.preserve
+    if anchor is not None:
+        merges_safety_rows = anchor.config.project_conflicts and anchor.config.safety_anchor
+        if anchor.kl_coef > 0 or session.adaptive_kl is not None or merges_safety_rows:
+            anchor.wrap_compute_loss(trainer, ref_model=ref_model)
+    args = getattr(trainer, "args", None)
+    if args is not None and hasattr(args, "restore_callback_states_from_checkpoint"):
+        args.restore_callback_states_from_checkpoint = True
+    if hasattr(trainer, "add_callback"):
+        cb = _build_callback(session)
+        session.callback = cb
+        trainer.add_callback(cb)
     return session

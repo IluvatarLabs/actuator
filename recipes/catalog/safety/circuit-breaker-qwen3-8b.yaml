@@ -19,9 +19,8 @@ steps:
     config:
       quantization: nf4
       steps: 150
-      export_mode: adapter
-      eval_mode: fast
-      canary: true
+      export: {format: adapter}
+      eval: {mode: fast, canary: true}
 
   - id: eval_safety
     kind: eval_safety

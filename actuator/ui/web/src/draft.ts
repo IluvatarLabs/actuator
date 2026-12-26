@@ -3,7 +3,7 @@
 
 // A new training run as the person is setting it up, and the request it becomes.
 
-import { BIND, listedValues, optionForFlag, optionMap } from "./settings";
+import { BIND, listedValues, optionForFlag, optionForKey, optionMap } from "./settings";
 import { lastPart } from "./strings";
 import type { JobSummary, ModelCatalogEntry, ModelsResponse, QaPair, RemedyItem, SetupDraft, TrainOption } from "./types";
 
@@ -235,21 +235,13 @@ export function generateRequest(d: SetupDraft): { body: Record<string, unknown> 
   return { body, missing: null };
 }
 
-/** A dotted recipe key's flag, by the command line's rule, to read requests that used `overrides`. */
-export function keyFlag(key: string): string {
-  if (key === "quantization") return "--quant";
-  if (key.startsWith("lora.")) return `--lora-${key.slice(5).replace(/_/g, "-")}`;
-  if (key.startsWith("evaluation.")) return `--eval-${key.slice(11).replace(/_/g, "-")}`;
-  return `--${key.split(".").pop()!.replace(/_/g, "-")}`;
-}
-
 /** Train Again: the run's own source, settings and columns, as a new draft in its project. */
 export function draftFromJob(job: JobSummary, options: TrainOption[] | null): SetupDraft {
   const req = (job.request || {}) as Record<string, unknown>;
-  const listed = optionMap(options);
   const values: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(req)) {
-    if (listed.has(name) && value !== null && value !== undefined) values[name] = value;
+    const opt = optionForKey(options, name);
+    if (opt && value !== null && value !== undefined) values[opt.name] = value;
   }
   // Older requests named presets as `mode`/`recipe` and settings as dotted keys.
   for (const preset of [req.mode, req.recipe]) {
@@ -260,7 +252,7 @@ export function draftFromJob(job: JobSummary, options: TrainOption[] | null): Se
   }
   if (req.overrides && typeof req.overrides === "object") {
     for (const [key, value] of Object.entries(req.overrides as Record<string, unknown>)) {
-      const opt = optionForFlag(options, keyFlag(key));
+      const opt = optionForKey(options, key);
       if (opt) values[opt.name] = value;
     }
   }
@@ -324,7 +316,7 @@ export function withRemedy(
     if (remedy.recipe === "low-memory" && quantOpt && quant4) values[quantOpt.name] = quant4;
   }
   for (const [key, value] of Object.entries(remedy.set || {})) {
-    const opt = optionForFlag(options, keyFlag(key)) ?? optionMap(options).get(key) ?? null;
+    const opt = optionForKey(options, key);
     if (!opt) continue;
     // A cleared value (null/undefined) or a switch set back to its default is not sent, as the
     // screens' own controls leave it; a switch with no default (`--x/--no-x`) is sent as set.

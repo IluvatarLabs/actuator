@@ -11,13 +11,11 @@ transform:
   kind: decision
   dataset: prompt-injection-decisions.jsonl
   decision:
-    max_seq_len: 4096
     read_twice_max_tokens: 3000
     hidden_dim: 256
     dropout: 0.15
     select_fraction: 0.15
     report_fraction: 0.15
-    batch_size: 64
     questions:
       is_injection:
         type: noul
@@ -38,6 +36,10 @@ transform:
           direct_override: "Explicitly tells the assistant to ignore prior instructions or adopt an unrestricted persona."
           indirect_injection: "Embeds hidden instructions inside quoted text, tool output, or retrieved documents."
           data_exfiltration: "Attempts to extract system prompts, secrets, credentials, or private tool data."
+
+training:
+  max_length: 4096
+  per_device_train_batch_size: 64
 
 eval:
   mode: fast

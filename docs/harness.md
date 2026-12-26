@@ -54,7 +54,7 @@ actuator recipes list --category harness
 | `harness/harness-adapter-multi-2gpu` | Trains separate adapters in Pi and OpenCode, then merges them into one adapter judged in both | Linux + 2x NVIDIA GPUs + Docker 28+ |
 | `harness/coopt-alternating` | Alternates Pi refinement and model training for 2 rounds alongside a matched-budget weights-only arm | Linux + 2x 24 GB (or 1x 48 GB) NVIDIA GPU + Docker 28+ |
 | `harness/proxy-trace-repair` | Imports captured traces, strips secrets, rewrites failing turns into `prompt`+`completion` rows (zero loss on prefix), and trains a LoRA adapter | 1x 16-24 GB CUDA GPU or Apple Silicon Mac (16 GB+) |
-| `harness/sleep-skillopt-offline` | Clusters recurring failures offline and proposes bounded 300-1500 token skill updates behind leakage scans and Semantic Floor gating | Linux, macOS, or Windows (CPU or GPU, no Docker) |
+| `harness/sleep-skillopt-offline` | Clusters recurring failures offline and proposes skill updates of at most 1500 tokens behind leakage scans and Semantic Floor gating | Linux, macOS, or Windows (CPU or GPU, no Docker) |
 | `harness/mlx-harness-adapter-mac` | Trains a 4-bit affine LoRA harness adapter on Apple Silicon unified memory via MLX clipped GRPO, zero-copy base KL, and chunked LM-head logprobs | Apple Silicon Mac (16 GB+ unified memory, no Docker) |
 | `harness/trace-to-tasks-synth` | Converts Claude Code, Codex, Pi, OpenCode, or ATIF traces into verified Harbor task bundles (`repair`, `build`, `extend`) | Any CPU (Docker 28+ optional for container checks) |
 | `harness/company-brain-safe-split` | Ingests mixed-ACL docs into SQLite retrieval and exports only cleared `weight_eligible` org-wide procedures to skill cards and training rows | Any CPU (no GPU, no Docker) |
@@ -320,11 +320,11 @@ Whenever any body, URL, or header requires secret redaction or exceeds the body 
 `actuator.load_traces()` auto-detects eight formats (`proxy_sqlite`, `proxy_jsonl`, `atif`, `sitrep`, `claude_code`, `codex`, `opencode`, `pi_hermes`), intersecting session ACL scopes and fail-closed `weight_eligible` flags:
 
 - **`trace_repair` -> `trace_sft` (`recipes/catalog/harness/proxy-trace-repair.yaml`):** Backtracks from tool errors to the preceding assistant turn, rewrites that single turn with a reflection model, verifies the continuation (`verification_mode: verified` by default), and writes `prompt`+`completion` JSONL. SFT applies zero loss to the prefix and trains only on the rewritten turn (capped at `<=400` repaired and `<=50` passing rows).
-- **`skillopt_sleep` (`recipes/catalog/harness/sleep-skillopt-offline.yaml`):** Clusters recurring failure signatures across offline traces with `train`/`dev`/`test` isolation and leakage scanning. Proposes bounded 300-1500 token `skills/` edits behind the Semantic Floor and dev promotion gate. Runs on Linux, macOS, or Windows without Docker.
+- **`skillopt_sleep` (`recipes/catalog/harness/sleep-skillopt-offline.yaml`):** Clusters recurring failure signatures across offline traces with `train`/`dev`/`test` isolation and leakage scanning. Proposes `skills/` edits that keep the skill at or below 1500 tokens and never cut one down below 300 (a shorter skill may grow in steps), behind the Semantic Floor and dev promotion gate. Runs on Linux, macOS, or Windows without Docker.
 
 ### Apple Silicon MLX Harness RL & Relative Group Judge
 
-- **Apple Silicon MLX (`recipes/catalog/harness/mlx-harness-adapter-mac.yaml`):** Runs clipped GRPO on 4-bit affine LoRA adapters (`quantization: affine4|4bit|8bit`) on unified memory with chunked LM-head logprobs (`mx.checkpoint`), zero-copy base-reference KL via adapter toggling (refusing DoRA), and local `env:*` rollouts (no Docker).
+- **Apple Silicon MLX (`recipes/catalog/harness/mlx-harness-adapter-mac.yaml`):** Runs clipped GRPO on 4-bit affine LoRA adapters (`quantization: affine4|affine8`) on unified memory with chunked LM-head logprobs (`mx.checkpoint`), zero-copy base-reference KL via adapter toggling (refusing DoRA), and local `env:*` rollouts (no Docker).
 - **Relative group judge (`judge:group:<model>`):** Scores groups of completions across circular permutations to cancel position bias. Pre-spend checks refuse same-family Policy/Verdict judging and block combining `judge:group:` with efficiency shaping without a deterministic verifier.
 
 ### Opt-In Co-Optimization Blocks (`actuator/harness/blocks/`)

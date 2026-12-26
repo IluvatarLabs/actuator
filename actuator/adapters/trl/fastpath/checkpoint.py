@@ -1,687 +1,647 @@
-"""Offloaded activation checkpointing and forward-scoped CPU activation offloading.
-
-Replaces ``transformers.modeling_utils.checkpoint`` for registered decoder layers with
-:class:`OffloadedCheckpoint` (pinned host offload on a side CUDA stream + alternating GPU
-staging slots + adaptive skip planning in :mod:`._checkpoint_skip`), and provides
-:func:`install_cpu_offload_activations` via ``torch.autograd.graph.saved_tensors_hooks``.
-"""
+"""Activation checkpointing that parks layer inputs in host memory and spares layers that fit."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import threading
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten
+from torch.utils.checkpoint import _get_autocast_kwargs, get_device_states, set_device_states
 
-from actuator.adapters.trl.fastpath._checkpoint_skip import (
-    _SkipPlanner,
-    _token_shape,
-    compute_skip_budget_and_k,
-    estimate_layer_bytes_per_token,
-    resolve_skip_setting,
-    uses_kv_sharing,
-)
+from actuator.adapters.trl.fastpath._tiers import GIB, MIB
+from actuator.errors import ActuatorRefusal
 
-__all__ = [
-    "DEFAULT_CPU_OFFLOAD_MIN_BYTES",
-    "HostOffload",
-    "OffloadedCheckpoint",
-    "checkpoint",
-    "clear_staging",
-    "compute_skip_budget_and_k",
-    "counts",
-    "cpu_offload_activations_hooks",
-    "estimate_layer_bytes_per_token",
-    "forwarding",
-    "forwarding_scope",
-    "in_warmup",
-    "install",
-    "install_cpu_offload_activations",
-    "live_summary_for",
-    "register",
-    "replay_scope",
-    "replaying",
-    "resolve_skip_setting",
-    "summary_for",
-    "uninstall_cpu_offload_activations",
-    "uses_kv_sharing",
-]
+STREAM_MANAGED = "_actuator_stream_managed"
+TORCH_ONLY = frozenset({"context_fn", "determinism_check", "debug"})
+_BUDGET_SHARE = 0.65
+_SAFETY = 1.5
+_RECHECK_EVERY = 32
+_CPU_OFFLOAD_MIN_BYTES = 8 * MIB
 
-_LAYERS: weakref.WeakSet[Any] = weakref.WeakSet()
-_LAST: weakref.WeakSet[Any] = weakref.WeakSet()
+LAYERS: weakref.WeakSet[Any] = weakref.WeakSet()
+_LAST_LAYERS: weakref.WeakSet[Any] = weakref.WeakSet()
 _PLANNERS: weakref.WeakKeyDictionary[Any, _SkipPlanner] = weakref.WeakKeyDictionary()
-_LAYER_INDEX: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
-_LAST_PLANNER: weakref.ref[_SkipPlanner] | None = None
 _STATE = threading.local()
-_FORWARDING = False
-_REPLACED: list[Any] = []
+_FORWARDING = 0
 _POOL: list[torch.Tensor] = []
 _STREAMS: dict[int, Any] = {}
 _STAGING: dict[int, _DeviceStaging] = {}
 _COUNTS = {"offloaded": 0, "replayed": 0, "skipped_replays": 0, "torch_checkpoint": 0}
-_TORCH_ONLY = frozenset({"context_fn", "determinism_check", "debug"})
+_REPLACED: list[Any] = []
 
 
-def _find_planner(model_or_layers: Any = None) -> _SkipPlanner | None:
-    if model_or_layers is None:
-        return _LAST_PLANNER() if _LAST_PLANNER is not None else None
-    if isinstance(model_or_layers, (list, tuple)):
-        for layer in model_or_layers:
-            planner = _PLANNERS.get(layer)
-            if planner is not None:
-                return planner
-    elif hasattr(model_or_layers, "modules"):
-        for mod in model_or_layers.modules():
-            planner = _PLANNERS.get(mod)
-            if planner is not None:
-                return planner
-    return None
+# --- Which layers keep their activations ---
 
 
-def live_summary_for(model_or_layers: Any = None) -> dict[str, Any] | None:
-    """Return the live in-place telemetry dict for ``model_or_layers``, or ``None`` if unregistered."""
-    planner = _find_planner(model_or_layers)
-    return planner.live_summary() if planner is not None else None
+def skip_report(total_layers: int, why_off: str | None) -> dict[str, Any]:
+    return {
+        "kept_layers": 0,
+        "total_layers": total_layers,
+        "skipped_replays": 0,
+        "budget_mib": 0.0,
+        "why_off": why_off,
+        "mode": "off",
+        "dynamic_fallbacks": 0,
+    }
+
+
+def _bytes_per_token(model: Any) -> tuple[float, int]:
+    """Estimated activation bytes one layer keeps per token, at two bytes a value.
+
+    The second number is the attention heads whose full maps are kept too (0 unless eager).
+    """
+    config = model.config.get_text_config()
+
+    def size(names: tuple[str, ...], default: int) -> int:
+        for name in names:
+            value = getattr(config, name, None)
+            if value:
+                return int(value)
+        return default
+
+    hidden = size(("hidden_size", "n_embd", "d_model"), 2048)
+    heads = size(("num_attention_heads", "n_head"), 1)
+    kv_heads = size(("num_key_value_heads",), heads)
+    head_dim = size(("head_dim",), max(1, hidden // heads))
+    if size(("num_local_experts", "num_experts", "n_routed_experts"), 0) > 1:
+        mlp = size(("moe_intermediate_size", "intermediate_size"), 4 * hidden)
+        mlp *= size(("num_experts_per_tok", "top_k"), 1)
+        mlp += size(("shared_expert_intermediate_size",), 0)
+    else:
+        mlp = size(("intermediate_size", "ffn_dim", "n_inner"), 4 * hidden)
+    values = 6 * hidden + (3 * heads + 2 * kv_heads) * head_dim + 3 * mlp
+    attention = str(getattr(config, "_attn_implementation", None) or "sdpa").lower()
+    eager = not any(name in attention for name in ("sdpa", "flash", "flex", "actuator"))
+    return (2 * values + 4 * heads) * _SAFETY, heads if eager else 0
+
+
+class _Batch(NamedTuple):
+    tokens: int
+    length: int
+    rows: int
+    value_bytes: int
+
+    @classmethod
+    def of(cls, hidden: torch.Tensor) -> _Batch:
+        length = hidden.shape[-2] if hidden.dim() > 1 else 1
+        count = hidden.shape[:-2].numel()
+        return cls(count * length, length, count, hidden.element_size())
+
+
+def _usable_and_total(device: torch.device) -> tuple[int, int]:
+    """CUDA bytes this process can still allocate, its own cached blocks included."""
+    free, total = torch.cuda.mem_get_info(device)
+    allocated = torch.cuda.memory_allocated(device)
+    usable = free + torch.cuda.memory_reserved(device) - allocated
+    share = torch.cuda.get_per_process_memory_fraction(device)
+    if 0.0 < share < 1.0:
+        usable = min(usable, int(total * share) - allocated)
+    return max(0, usable), total
+
+
+def _margin(total: int) -> int:
+    return 2 * GIB if total >= 20 * GIB else GIB
+
+
+class _SkipPlanner:
+    """How many of the last layers keep their activations, which spares them the replay.
+
+    ``auto`` replays every layer in the first step and measures it. After that as many layers as fit
+    in free memory keep theirs, reconsidered for a larger batch, whenever this process holds more
+    than it did then, and every 32 forward passes, by when another one may have taken memory.
+    """
+
+    def __init__(self, layers: list[Any], model: Any, setting: Any, why_off: str | None) -> None:
+        self._index = weakref.WeakKeyDictionary({layer: i for i, layer in enumerate(layers)})
+        self._total = self._first_kept = len(layers)
+        asked = setting.strip().lower() if isinstance(setting, str) else setting
+        off = None
+        if asked is True or asked == "auto":
+            mode = "auto"
+            self._approved = 0
+        elif asked == "max":
+            mode = "fixed"
+            self._approved = self._total
+        elif asked == 0:
+            mode = "off"
+            self._approved = 0
+            off = f"disabled by engine_args.checkpoint_skip_layers={str(asked).lower()}"
+        else:
+            mode = "fixed"
+            self._approved = min(asked, self._total)
+        self.report = skip_report(self._total, off or why_off)
+        if self.report["why_off"] is not None:
+            return
+        self.report["mode"] = mode
+        self._per_token, self._heads = _bytes_per_token(model)
+        self._trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        self._first: _Batch | None = None
+        self._planned: _Batch | None = None
+        self._layer_peak: tuple[int, _Batch] | None = None
+        self._forwards = 0
+        if mode == "fixed":
+            usable, total = _usable_and_total(next(layers[0].parameters()).device)
+            self.report["kept_layers"] = self._approved
+            self._set_budget(int((usable - _margin(total)) * _BUDGET_SHARE))
+
+    def _set_budget(self, budget: int) -> None:
+        self.report["budget_mib"] = round(max(0, budget) / MIB, 1)
+
+    def in_warmup(self) -> bool:
+        auto = self.report["mode"] == "auto"
+        return auto and self._first is not None and self._planned is None
+
+    def measured(self, hidden: torch.Tensor, before: int) -> None:
+        """Record what one replayed layer added to the ``before`` bytes allocated."""
+        grown = torch.cuda.memory_allocated(hidden.device) - before
+        if self._layer_peak is None or grown > self._layer_peak[0]:
+            self._layer_peak = (max(0, grown), _Batch.of(hidden))
+
+    def _layer_bytes(self, batch: _Batch) -> float:
+        estimate = self._per_token * batch.value_bytes / 2 * batch.tokens
+        if self._heads:
+            maps = 2 * batch.rows * self._heads * batch.length**2 * batch.value_bytes
+            estimate += maps * _SAFETY
+        grown, seen = self._layer_peak
+        scale = batch.tokens / seen.tokens
+        if self._heads:
+            scale *= max(1.0, batch.length / seen.length)
+        return max(estimate, grown * scale * _SAFETY)
+
+    def _fit(self, device: torch.device, batch: _Batch, most: int) -> tuple[int, int]:
+        """``(layers that fit, bytes set aside for them)`` for ``batch``."""
+        usable, total = _usable_and_total(device)
+        step_peak = int(self._step_peak * max(1.0, batch.tokens / self._first.tokens))
+        spare = usable - _margin(total) - step_peak - self._optimizer_bytes
+        budget = int(max(0, spare) * _BUDGET_SHARE)
+        return min(most, int(budget // self._layer_bytes(batch))), budget
+
+    def _plan(self, device: torch.device, batch: _Batch) -> int:
+        """Settle the number of layers from what the first step used."""
+        steady = torch.cuda.memory_allocated(device)
+        self._step_peak = max(0, torch.cuda.max_memory_allocated(device) - steady)
+        has_state = self._trainable > 0 and steady - self._at_start >= 8 * self._trainable
+        self._optimizer_bytes = self._trainable * (4 if has_state else 12)
+        self._watermark = steady + max(256 * MIB, self._optimizer_bytes)
+        self._planned = _Batch(*map(max, self._first, batch))
+        self._approved, budget = self._fit(device, self._planned, self._total)
+        self._set_budget(budget)
+        self.report["kept_layers"] = self._approved
+        if self._approved == 0:
+            self.report["why_off"] = (
+                f"insufficient free VRAM headroom (budget={budget / MIB:.1f} MiB, "
+                f"per_layer_est={self._layer_bytes(self._planned) / MIB:.1f} MiB)"
+            )
+        return self._approved
+
+    def _keep(self, hidden: torch.Tensor) -> int:
+        """How many layers keep their activations in the forward pass that starts here."""
+        device = hidden.device
+        if self.report["mode"] == "fixed":
+            usable, total = _usable_and_total(device)
+            if usable >= _margin(total):
+                return self._approved
+            self.report["dynamic_fallbacks"] += 1
+            return 0
+        batch = _Batch.of(hidden)
+        if self._first is None:
+            self._first = batch
+            torch.cuda.reset_peak_memory_stats(device)
+            self._at_start = torch.cuda.memory_allocated(device)
+            return 0
+        if self._layer_peak is None:
+            return 0
+        if self._planned is None:
+            return self._plan(device, batch)
+        self._forwards += 1
+        longer = self._heads and batch.length > self._planned.length
+        larger = batch.tokens > self._planned.tokens or longer
+        more = torch.cuda.memory_allocated(device) > self._watermark
+        if not (larger or more) and self._forwards % _RECHECK_EVERY:
+            return self._approved
+        before = self._approved
+        # A longer batch keeps fewer layers this once; less free memory changes the plan itself.
+        self._approved, budget = self._fit(device, self._planned, self.report["kept_layers"])
+        if self._approved < before:
+            self._set_budget(min(int(self.report["budget_mib"] * MIB), budget))
+        kept = self._fit(device, batch, self._total)[0] if larger else self._approved
+        self.report["dynamic_fallbacks"] += min(kept, self._approved) < before
+        return kept
+
+    def skips(self, layer: Any, args: tuple[Any, ...]) -> bool:
+        index = self._index[layer]
+        if self.report["mode"] == "off":
+            return False
+        if index == 0:
+            hidden = next(a for a in args if isinstance(a, torch.Tensor))
+            self._first_kept = self._total - self._keep(hidden)
+        if index < self._first_kept:
+            return False
+        self.report["skipped_replays"] += 1
+        return True
+
+
+def summary_for(model: Any) -> dict[str, Any]:
+    """The live skip report of ``model``'s layers; an empty one when nothing checkpoints them."""
+    modules = model.modules() if hasattr(model, "modules") else ()
+    planner = next((_PLANNERS[m] for m in modules if m in _PLANNERS), None)
+    return skip_report(0, None) if planner is None else planner.report
 
 
 def in_warmup(layer: Any) -> bool:
-    """Whether ``layer`` belongs to an auto checkpoint-skip stack currently in warmup."""
     planner = _PLANNERS.get(layer)
     return planner is not None and planner.in_warmup()
 
 
-def summary_for(model_or_layers: Any = None) -> dict[str, Any]:
-    """Return the adaptive checkpoint-skip telemetry summary for ``model_or_layers``."""
-    planner = _find_planner(model_or_layers)
-    if planner is None:
-        return {
-            "kept_layers": 0,
-            "total_layers": 0,
-            "skipped_replays": int(_COUNTS["skipped_replays"]),
-            "budget_mib": 0.0,
-            "why_off": None,
-            "mode": "off",
-            "dynamic_fallbacks": 0,
-        }
-    return planner.summary()
+def counts() -> dict[str, int]:
+    return dict(_COUNTS)
 
 
-def counts() -> dict[str, Any]:
-    """Calls since process start plus current adaptive checkpoint-skip telemetry."""
-    info = summary_for()
-    return {
-        **_COUNTS,
-        "kept_layers": info["kept_layers"],
-        "total_layers": info["total_layers"],
-        "budget_mib": info["budget_mib"],
-        "why_off": info["why_off"],
-    }
+def uses_kv_sharing(model: Any) -> bool:
+    config = getattr(model, "config", None)
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    if (getattr(text, "num_kv_shared_layers", 0) or 0) > 0:
+        return True
+    return any(getattr(m, "is_kv_shared_layer", False) for m in model.modules())
 
 
-def register(
-    layers: list[Any],
-    *,
-    model: Any = None,
-    skip_layers: Any = "auto",
-    world_size: int = 1,
-    vllm_colocate: bool = False,
-    max_seq_len: int | None = None,
-    mem_info_fn: Callable[[Any], tuple[int, int]] | None = None,
-    allow_non_cuda: bool = False,
-) -> _SkipPlanner | None:
-    """Register decoder ``layers`` for offloaded checkpointing and adaptive skip planning."""
-    global _LAST_PLANNER
-    if not layers or uses_kv_sharing(layers):
-        return None
-    _LAYERS.update(layers)
-    _LAST.add(layers[-1])
-    planner = _SkipPlanner(
-        list(layers),
-        model=model,
-        skip_layers=skip_layers,
-        world_size=world_size,
-        vllm_colocate=vllm_colocate,
-        max_seq_len=max_seq_len,
-        mem_info_fn=mem_info_fn,
-        allow_non_cuda=allow_non_cuda,
-    )
-    for idx, layer in enumerate(layers):
-        _PLANNERS[layer] = planner
-        _LAYER_INDEX[layer] = idx
-    _LAST_PLANNER = weakref.ref(planner)
-    return planner
+# --- Installing over transformers' checkpoint function ---
 
 
-def unregister(layers: list[Any] | tuple[Any, ...]) -> None:
-    """Remove any prior offloaded-checkpoint registration for ``layers``."""
+def unregister(layers: list[Any]) -> None:
     for layer in layers:
-        _LAYERS.discard(layer)
-        _LAST.discard(layer)
+        LAYERS.discard(layer)
+        _LAST_LAYERS.discard(layer)
         _PLANNERS.pop(layer, None)
-        _LAYER_INDEX.pop(layer, None)
 
 
-def install(layers: list[Any] | None = None, model: Any = None) -> None:
-    """Install :func:`checkpoint` on ``transformers.modeling_utils`` and rebind existing hooks."""
+def take_over(model: Any) -> None:
+    """Send transformers' checkpoint calls, ``model``'s current ones included, through here."""
     from transformers import modeling_utils
 
     if modeling_utils.checkpoint is not checkpoint:
         _REPLACED[:] = [modeling_utils.checkpoint]
         modeling_utils.checkpoint = checkpoint
-    if _REPLACED:
-        orig = _REPLACED[0]
-        seen: set[int] = set()
-        targets: list[Any] = []
-        for src in (
-            layers or (),
-            model.modules() if model is not None and hasattr(model, "modules") else (),
-        ):
-            for mod in src:
-                if id(mod) not in seen:
-                    seen.add(id(mod))
-                    targets.append(mod)
-        for mod in targets:
-            fn = getattr(mod, "_gradient_checkpointing_func", None)
-            if fn is orig:
-                mod._gradient_checkpointing_func = checkpoint
-            elif isinstance(fn, functools.partial) and fn.func is orig:
-                mod._gradient_checkpointing_func = functools.partial(
-                    checkpoint, *fn.args, **(fn.keywords or {})
-                )
+    for module in model.modules():
+        held = getattr(module, "_gradient_checkpointing_func", None)
+        if held is _REPLACED[0]:
+            module._gradient_checkpointing_func = checkpoint
+        elif isinstance(held, functools.partial) and held.func is _REPLACED[0]:
+            bound = functools.partial(checkpoint, *held.args, **held.keywords)
+            module._gradient_checkpointing_func = bound
+
+
+def install(model: Any, layers: list[Any], *, skip: Any, why_no_skip: str | None) -> dict[str, Any]:
+    """Checkpoint ``layers`` here from now on; returns their live skip report."""
+    LAYERS.update(layers)
+    _LAST_LAYERS.add(layers[-1])
+    planner = _SkipPlanner(layers, model, skip, why_no_skip)
+    for layer in layers:
+        _PLANNERS[layer] = planner
+    take_over(model)
+    return planner.report
 
 
 def replaying() -> Any:
-    """The layer currently being replayed in backward, or ``None``."""
+    """The layer whose forward runs again for its backward, if any."""
     return getattr(_STATE, "layer", None)
 
 
 def forwarding() -> bool:
-    """Whether a checkpoint no-grad forward pass is active."""
-    return _FORWARDING
+    """Whether a checkpointed layer runs without a graph, to be replayed later."""
+    return _FORWARDING > 0
 
 
 @contextmanager
-def forwarding_scope() -> Iterator[None]:
-    """Mark the current dynamic scope as a checkpoint no-grad forward pass."""
+def _marked(name: str, value: Any) -> Iterator[None]:
     global _FORWARDING
-    previous = _FORWARDING
-    _FORWARDING = True
+    before = getattr(_STATE, name, None)
+    setattr(_STATE, name, value)
+    if name == "forwarding" and value:
+        _FORWARDING += 1
     try:
         yield
     finally:
-        _FORWARDING = previous
-
-
-@contextmanager
-def replay_scope(layer: Any) -> Iterator[None]:
-    """Mark the current thread as replaying ``layer`` during checkpoint backward."""
-    previous = replaying()
-    _STATE.layer = layer
-    try:
-        yield
-    finally:
-        _STATE.layer = previous
-
-
-def checkpoint(function: Any, *args: Any, **kwargs: Any) -> Any:
-    """Dispatch registered decoder layers through :class:`OffloadedCheckpoint` or adaptive skip."""
-    layer = getattr(getattr(function, "func", None), "__self__", None)
-    if layer is None and isinstance(function, functools.partial) and function.args:
-        candidate = function.args[0]
-        if candidate in _LAYERS or getattr(candidate, "_actuator_stream_managed", False):
-            layer = candidate
-    if layer is not None and getattr(layer, "_actuator_stream_managed", False):
-        return function(*args)
-    if layer is None or layer not in _LAYERS or _TORCH_ONLY & set(kwargs):
-        return _REPLACED[0](function, *args, **kwargs)
-    if not torch.is_grad_enabled():
-        return function(*args)
-    if not any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args):
-        _COUNTS["torch_checkpoint"] += 1
-        return _REPLACED[0](function, *args, **kwargs)
-    planner = _PLANNERS.get(layer)
-    if planner is not None and planner.should_skip(layer, args, function):
-        _COUNTS["skipped_replays"] += 1
-        return function(*args)
-    preserve = kwargs.get("preserve_rng_state", True)
-    return OffloadedCheckpoint.apply(function, layer, preserve, *args)
-
-
-class OffloadedCheckpoint(torch.autograd.Function):
-    """Reentrant layer checkpoint offloading the hidden-state input to pinned host memory."""
-
-    @staticmethod
-    def forward(ctx, run, layer, preserve, *args):
-        ctx.run = run
-        ctx.layer = layer
-        ctx.preserve = preserve
-        ctx.device_autocast = {
-            "enabled": torch.is_autocast_enabled("cuda"),
-            "dtype": torch.get_autocast_dtype("cuda"),
-            "cache_enabled": torch.is_autocast_cache_enabled(),
-        }
-        ctx.cpu_autocast = {
-            "enabled": torch.is_autocast_enabled("cpu"),
-            "dtype": torch.get_autocast_dtype("cpu"),
-            "cache_enabled": torch.is_autocast_cache_enabled(),
-        }
-        devices = sorted(
-            {a.device.index for a in args if isinstance(a, torch.Tensor) and a.is_cuda}
-        )
-        ctx.devices = devices if preserve else []
-        if preserve:
-            ctx.cpu_state = torch.get_rng_state()
-            ctx.device_states = [torch.cuda.get_rng_state(device) for device in ctx.devices]
-        ctx.inputs = [None if isinstance(a, torch.Tensor) else a for a in args]
-        ctx.indices = [i for i, a in enumerate(args) if isinstance(a, torch.Tensor)]
-        tensors = [args[i] for i in ctx.indices]
-        first = args[0] if args else None
-        ctx.host = None
-        if (
-            isinstance(first, torch.Tensor)
-            and first.is_cuda
-            and first.requires_grad
-            and layer not in _LAST
-        ):
-            ctx.host = _Host(first)
-            tensors[0] = None
-        ctx.save_for_backward(*tensors)
-        global _FORWARDING
-        previous = _FORWARDING
-        _FORWARDING = True
-        try:
-            with torch.no_grad():
-                outputs = run(*args)
-        finally:
-            _FORWARDING = previous
-        if ctx.host is not None:
-            torch.cuda.current_stream(first.device).wait_stream(_stream(first.device))
-        return outputs
-
-    @staticmethod
-    def backward(ctx, *grads):
-        if not torch.autograd._is_checkpoint_valid():
-            raise RuntimeError(
-                "When use_reentrant=True, torch.utils.checkpoint is incompatible with .grad() or "
-                "passing an `inputs` parameter to .backward(). To resolve this error, you can either "
-                "set use_reentrant=False, or call .backward() without passing the `inputs` argument."
-            )
-        inputs = list(ctx.inputs)
-        for i, tensor in zip(ctx.indices, ctx.saved_tensors):
-            inputs[i] = tensor
-        host = ctx.host
-        ctx.host = None
-        offloaded = host is not None
-        staging_release: tuple[_DeviceStaging, int, torch.device] | None = None
-        if offloaded:
-            inputs[0], staging_release = host.read_back_staged()
-        try:
-            with torch.random.fork_rng(
-                devices=ctx.devices, enabled=ctx.preserve, device_type="cuda"
-            ):
-                if ctx.preserve:
-                    torch.set_rng_state(ctx.cpu_state)
-                    for device, state in zip(ctx.devices, ctx.device_states):
-                        torch.cuda.set_rng_state(state, device)
-                detached = []
-                for i, value in enumerate(inputs):
-                    if isinstance(value, torch.Tensor):
-                        wants = True if i == 0 and offloaded else value.requires_grad
-                        value = value.detach().requires_grad_(wants)
-                    detached.append(value)
-                previous = replaying()
-                _STATE.layer = ctx.layer
-                planner = _PLANNERS.get(ctx.layer)
-                measure = planner is not None and planner.needs_replay_measurement()
-                measure_dev: torch.device | None = None
-                mem_before = 0
-                replay_tokens = replay_seq = 0
-                if measure:
-                    first_t = (
-                        detached[0] if detached and isinstance(detached[0], torch.Tensor) else None
-                    )
-                    replay_tokens, replay_seq, _, _ = _token_shape(first_t)
-                    if first_t is not None and first_t.is_cuda:
-                        measure_dev = first_t.device
-                        mem_before = int(torch.cuda.memory_allocated(measure_dev))
-                try:
-                    with (
-                        torch.enable_grad(),
-                        torch.amp.autocast("cuda", **ctx.device_autocast),
-                        torch.amp.autocast("cpu", **ctx.cpu_autocast),
-                    ):
-                        outputs = ctx.run(*detached)
-                finally:
-                    _STATE.layer = previous
-                if measure and planner is not None:
-                    if measure_dev is not None:
-                        mem_after = int(torch.cuda.memory_allocated(measure_dev))
-                        planner.record_replay_bytes(
-                            max(0, mem_after - mem_before),
-                            tokens=replay_tokens,
-                            seq_len=replay_seq,
-                        )
-                    else:
-                        planner.mark_warmup_backward_seen()
-            _COUNTS["replayed"] += 1
-            if isinstance(outputs, torch.Tensor):
-                outputs = (outputs,)
-            pairs = [
-                (output, grad)
-                for output, grad in zip(outputs, grads)
-                if isinstance(output, torch.Tensor) and output.requires_grad
-            ]
-            if not pairs:
-                raise RuntimeError(
-                    "none of output has requires_grad=True, this checkpoint() is not necessary"
-                )
-            torch.autograd.backward([p[0] for p in pairs], [p[1] for p in pairs])
-            return (None, None, None) + tuple(
-                value.grad if isinstance(value, torch.Tensor) else None for value in detached
-            )
-        finally:
-            if staging_release is not None:
-                staging, slot, dev = staging_release
-                staging.compute_done[slot].record(torch.cuda.current_stream(dev))
-                staging.in_use[slot] = False
-
-
-class _DeviceStaging:
-    """Two alternating GPU staging buffers and CUDA events for zero-alloc H2D checkpoint reload."""
-
-    def __init__(self, device_index: int) -> None:
-        self.device_index = device_index
-        self.buffers: list[torch.Tensor | None] = [None, None]
-        self.copy_done: list[Any] = [torch.cuda.Event(), torch.cuda.Event()]
-        self.compute_done: list[Any] = [torch.cuda.Event(), torch.cuda.Event()]
-        self.in_use: list[bool] = [False, False]
-        self.next_slot = 0
-
-    def take_slot(self) -> int:
-        slot = self.next_slot
-        self.next_slot = slot ^ 1
-        return slot
-
-    def ensure_slot(
-        self, slot: int, nbytes: int, device: torch.device, main: Any, stream: Any
-    ) -> torch.Tensor:
-        buf = self.buffers[slot]
-        if buf is None or buf.numel() < nbytes:
-            if buf is not None:
-                buf.record_stream(main)
-                buf.record_stream(stream)
-                self.buffers[slot] = None
-                del buf
-            buf = torch.empty(nbytes + nbytes // 4, dtype=torch.uint8, device=device)
-            stream.wait_stream(main)
-            self.buffers[slot] = buf
-        return buf
-
-    def view(self, slot: int, nbytes: int, dtype: torch.dtype, shape: torch.Size) -> torch.Tensor:
-        buf = self.buffers[slot]
-        assert buf is not None
-        return buf[:nbytes].view(dtype).view(shape)
+        if name == "forwarding" and value:
+            _FORWARDING -= 1
+        setattr(_STATE, name, before)
 
 
 def clear_staging() -> None:
-    """Release all cached per-device GPU staging buffers."""
-    for index, staging in list(_STAGING.items()):
-        stream = _STREAMS.get(index)
-        for i, buf in enumerate(staging.buffers):
-            if buf is not None:
-                if stream is not None and buf.is_cuda:
-                    buf.record_stream(stream)
-                staging.buffers[i] = None
+    _POOL.clear()
     _STAGING.clear()
 
 
-def _staging(device: torch.device) -> _DeviceStaging:
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    entry = _STAGING.get(index)
-    if entry is None:
-        entry = _STAGING[index] = _DeviceStaging(index)
-    return entry
+def _copy_stream(device: torch.device) -> Any:
+    if device.index not in _STREAMS:
+        _STREAMS[device.index] = torch.cuda.Stream(device=device)
+    return _STREAMS[device.index]
 
 
-class _Host:
-    """One layer input in pinned host memory, from copy out to staged read back."""
+class _DeviceStaging:
+    """Two alternating GPU staging buffers so H2D reload overlaps without per-layer allocation."""
+
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self._buffers: list[torch.Tensor | None] = [None, None]
+        self._ready = [torch.cuda.Event(), torch.cuda.Event()]
+        self._used: list[Any] = [None, None]
+        self._slot = 0
+
+    def reload(self, host: torch.Tensor, shape: Any, dtype: Any, nbytes: int) -> tuple[Any, int]:
+        slot = self._slot
+        self._slot ^= 1
+        stream = _copy_stream(self._device)
+        if self._used[slot] is not None:
+            stream.wait_event(self._used[slot])
+        buf = self._buffers[slot]
+        if buf is None or buf.numel() < nbytes:
+            buf = self._buffers[slot] = torch.empty(
+                nbytes + nbytes // 4, dtype=torch.uint8, device=self._device
+            )
+        view = buf[:nbytes].view(dtype).view(shape)
+        with torch.cuda.stream(stream):
+            view.copy_(host, non_blocking=True)
+            self._ready[slot].record(stream)
+        torch.cuda.current_stream(self._device).wait_event(self._ready[slot])
+        return view, slot
+
+    def done(self, slot: int) -> None:
+        ev = self._used[slot] or torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(self._device))
+        self._used[slot] = ev
+
+
+class HostOffload:
+    """A CUDA tensor copied to a pooled pinned buffer while the GPU carries on."""
 
     def __init__(self, x: torch.Tensor) -> None:
-        self.buffer: torch.Tensor | None = None
-        self.shape = x.shape
-        self.dtype = x.dtype
-        self.device = x.device
-        self.nbytes = x.numel() * x.element_size()
-        self.slot = _staging(x.device).take_slot()
-        self.buffer = _take(self.nbytes)
-        stream = _stream(x.device)
+        self._like = (x.shape, x.dtype, x.device)
+        self._nbytes = x.nbytes
+        fits = [i for i, held in enumerate(_POOL) if held.numel() >= x.nbytes]
+        self._buffer: torch.Tensor | None = (
+            _POOL.pop(min(fits, key=lambda i: _POOL[i].numel()))
+            if fits
+            else torch.empty(x.nbytes + x.nbytes // 4, dtype=torch.uint8, pin_memory=True)
+        )
+        stream = _copy_stream(x.device)
         stream.wait_stream(torch.cuda.current_stream(x.device))
         with torch.cuda.stream(stream):
-            self._view().copy_(x, non_blocking=True)
+            self._host().copy_(x, non_blocking=True)
         _COUNTS["offloaded"] += 1
 
-    def _view(self) -> torch.Tensor:
-        assert self.buffer is not None
-        return self.buffer[: self.nbytes].view(self.dtype).view(self.shape)
+    def _host(self) -> torch.Tensor:
+        shape, dtype, _ = self._like
+        return self._buffer[: self._nbytes].view(dtype).view(shape)
 
-    def read_back_staged(
-        self,
-    ) -> tuple[torch.Tensor, tuple[_DeviceStaging, int, torch.device] | None]:
-        staging = _staging(self.device)
-        if staging.in_use[self.slot]:
-            return self.read_back(), None
-        staging.in_use[self.slot] = True
-        try:
-            main = torch.cuda.current_stream(self.device)
-            stream = _stream(self.device)
-            stream.wait_event(staging.compute_done[self.slot])
-            staging.ensure_slot(self.slot, self.nbytes, self.device, main, stream)
-            with torch.cuda.stream(stream):
-                x = staging.view(self.slot, self.nbytes, self.dtype, self.shape)
-                x.copy_(self._view(), non_blocking=True)
-                staging.copy_done[self.slot].record(stream)
-            main.wait_event(staging.copy_done[self.slot])
-            self.release()
-            return x, (staging, self.slot, self.device)
-        except BaseException:
-            staging.in_use[self.slot] = False
-            raise
+    def hold_source(self) -> None:
+        """Keep the source's memory from being reused before the copy has read it."""
+        device = self._like[2]
+        torch.cuda.current_stream(device).wait_stream(_copy_stream(device))
 
-    def read_back(self) -> torch.Tensor:
-        stream = _stream(self.device)
-        with torch.cuda.stream(stream):
-            x = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-            x.copy_(self._view(), non_blocking=True)
-        main = torch.cuda.current_stream(self.device)
-        main.wait_stream(stream)
-        x.record_stream(main)
-        self.release()
-        return x
+    def read_back(self) -> tuple[torch.Tensor, tuple[_DeviceStaging, int]]:
+        shape, dtype, device = self._like
+        staging = _STAGING.setdefault(device.index or 0, _DeviceStaging(device))
+        x, slot = staging.reload(self._host(), shape, dtype, self._nbytes)
+        return x, (staging, slot)
 
     def release(self) -> None:
-        if self.buffer is not None:
-            _POOL.append(self.buffer)
-            self.buffer = None
+        if self._buffer is not None:
+            _POOL.append(self._buffer)
+            self._buffer = None
 
     def __del__(self) -> None:
         self.release()
 
 
-HostOffload = _Host
+class _ForwardState:
+    """Autocast and random state of a forward pass, to run the same layer the same way again."""
+
+    def __init__(self, tensors: tuple[torch.Tensor, ...], preserve_rng: bool) -> None:
+        self._autocast, self._cpu_autocast = _get_autocast_kwargs("cuda")
+        self._cpu_rng = torch.get_rng_state() if preserve_rng else None
+        self._devices, self._rng = get_device_states(*tensors[:1]) if preserve_rng else ([], [])
+
+    @contextmanager
+    def restored(self) -> Iterator[None]:
+        keep = self._cpu_rng is not None
+        with torch.random.fork_rng(devices=self._devices, enabled=keep):
+            if keep:
+                torch.set_rng_state(self._cpu_rng)
+                set_device_states(self._devices, self._rng)
+            with torch.enable_grad(), torch.amp.autocast("cuda", **self._autocast):
+                with torch.amp.autocast("cpu", **self._cpu_autocast):
+                    yield
 
 
-def _take(nbytes: int) -> torch.Tensor:
-    fits = [i for i, buffer in enumerate(_POOL) if buffer.numel() >= nbytes]
-    if fits:
-        return _POOL.pop(min(fits, key=lambda i: _POOL[i].numel()))
-    return torch.empty(nbytes + nbytes // 4, dtype=torch.uint8, pin_memory=True)
+def _in_place(direction: str) -> Any:
+    del direction
+    return contextlib.nullcontext()
 
 
-def _stream(device: torch.device) -> Any:
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _STREAMS.get(index)
-    if stream is None:
-        stream = _STREAMS[index] = torch.cuda.Stream(device=index)
-    return stream
+@dataclass
+class _Call:
+    """One layer call, its tensors taken out so that autograd can hold them."""
+
+    run: Any
+    layer: Any
+    spec: Any
+    leaves: list[Any]
+    where: list[int]
+    offload: bool
+    preserve_rng: bool
+    placed: Callable[[str], Any]
+    outputs: Any = None
+    flat_out: bool = False
+
+    def __call__(self, tensors: Any) -> list[Any]:
+        leaves = list(self.leaves)
+        for index, tensor in zip(self.where, tensors):
+            leaves[index] = tensor
+        if self.spec is None:
+            result = self.run(*leaves)
+        else:
+            args, kwargs = tree_unflatten(leaves, self.spec)
+            result = self.run(*args, **kwargs)
+        if isinstance(result, torch.Tensor):
+            self.flat_out = True
+            return [result]
+        self.flat_out = False
+        out, self.outputs = tree_flatten(result)
+        return out
 
 
-# ---------------------------------------------------------------------------
-# Forward-Scoped Activation CPU Offloading (saved_tensors_hooks)
-# ---------------------------------------------------------------------------
+class _Replayed(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, call: _Call, *tensors: torch.Tensor) -> tuple[Any, ...]:
+        ctx.call = call
+        ctx.state = _ForwardState(tensors, call.preserve_rng)
+        ctx.wanted = [t.requires_grad for t in tensors]
+        ctx.host = HostOffload(tensors[0]) if call.offload and tensors[0].is_cuda else None
+        ctx.save_for_backward(*(tensors if ctx.host is None else (None, *tensors[1:])))
+        with call.placed("forward"), _marked("forwarding", True), torch.no_grad():
+            outputs = call(tensors)
+            if ctx.host is not None:
+                ctx.host.hold_source()
+        return tuple(outputs)
 
-DEFAULT_CPU_OFFLOAD_MIN_BYTES: int = 8 * 1024 * 1024
-_CPU_OFFLOAD_SENTINEL = object()
-_CPU_OFFLOAD_STATE_ATTR = "_actuator_cpu_offload_activations_state"
-_CPU_OFFLOAD_DEPTH = threading.local()
-
-
-def _alloc_cpu_offload_buf(tensor: torch.Tensor, want_pin: bool) -> tuple[torch.Tensor, bool]:
-    if want_pin:
-        try:
-            return (
-                torch.empty(
-                    tensor.shape,
-                    dtype=tensor.dtype,
-                    layout=tensor.layout,
-                    device="cpu",
-                    pin_memory=True,
-                ),
-                True,
+    @staticmethod
+    def backward(ctx: Any, *grads: torch.Tensor) -> tuple[Any, ...]:
+        if not torch.autograd._is_checkpoint_valid():
+            raise RuntimeError(
+                "use_reentrant=True checkpoint is incompatible with .grad() or backward(inputs=...)."
             )
-        except RuntimeError:
-            pass
-    return (
-        torch.empty(
-            tensor.shape,
-            dtype=tensor.dtype,
-            layout=tensor.layout,
-            device="cpu",
-            pin_memory=False,
-        ),
-        False,
-    )
+        call = ctx.call
+        saved = list(ctx.saved_tensors)
+        staged: tuple[_DeviceStaging, int] | None = None
+        host = ctx.host
+        if host is not None:
+            saved[0], staged = host.read_back()
+            ctx.host = None
+        inputs = [t.detach().requires_grad_(w) for t, w in zip(saved, ctx.wanted, strict=True)]
+        planner = _PLANNERS.get(call.layer)
+        measuring = planner is not None and planner.in_warmup()
+        try:
+            with call.placed("backward"):
+                before = torch.cuda.memory_allocated(inputs[0].device) if measuring else 0
+                with ctx.state.restored(), _marked("layer", call.layer):
+                    outputs = call(inputs)
+                if measuring:
+                    planner.measured(inputs[0], before)
+                _COUNTS["replayed"] += 1
+                pairs = [
+                    (out, grad)
+                    for out, grad in zip(outputs, grads, strict=True)
+                    if isinstance(out, torch.Tensor) and out.requires_grad
+                ]
+                if not pairs:
+                    raise RuntimeError("no output of this checkpointed layer requires grad")
+                torch.autograd.backward(*map(list, zip(*pairs)))
+        finally:
+            if staged is not None:
+                staged[0].done(staged[1])
+            if host is not None:
+                host.release()
+        return None, *(t.grad for t in inputs)
 
 
-def cpu_offload_activations_hooks(
+def replayed(
+    run: Any,
+    layer: Any,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
     *,
-    min_bytes: int = DEFAULT_CPU_OFFLOAD_MIN_BYTES,
-    pin_memory: bool = True,
-    stats: dict[str, int] | None = None,
+    offload: bool,
+    preserve_rng: bool = True,
+    placed: Callable[[str], Any] = _in_place,
+    anchor: torch.Tensor | None = None,
 ) -> Any:
-    """Return ``saved_tensors_hooks`` offloading large CUDA saved tensors to pinned CPU memory."""
-    threshold = max(1, int(min_bytes))
-    want_pin = bool(pin_memory)
+    """``run(*args, **kwargs)`` without a graph; its backward runs it again with one.
 
-    def _pack(tensor: Any) -> Any:
-        if (
-            type(tensor) is not torch.Tensor
-            or not tensor.is_cuda
-            or tensor.is_sparse
-            or (tensor._base is not None and type(tensor._base) is not torch.Tensor)
-            or int(tensor.nbytes) < threshold
-        ):
-            return tensor.detach() if isinstance(tensor, torch.Tensor) else tensor
-        host_buf, is_pinned = _alloc_cpu_offload_buf(tensor, want_pin)
-        host_buf.copy_(tensor, non_blocking=is_pinned)
-        if stats is not None:
-            stats["offloaded_tensors"] = stats.get("offloaded_tensors", 0) + 1
-            stats["offloaded_bytes"] = stats.get("offloaded_bytes", 0) + int(tensor.nbytes)
-        return (_CPU_OFFLOAD_SENTINEL, tensor.device, host_buf, is_pinned)
+    ``offload`` parks the first tensor in host memory in between. ``placed(direction)`` surrounds
+    each run, for a layer whose weights come and go. ``anchor`` requires grad on behalf of a
+    trainable layer none of whose inputs does.
+    """
+    if not kwargs and not any(isinstance(a, (tuple, list, dict)) for a in args):
+        leaves: list[Any] = list(args)
+        spec: Any = None
+    else:
+        leaves, spec = tree_flatten((args, dict(kwargs)))
+    where = [i for i, leaf in enumerate(leaves) if isinstance(leaf, torch.Tensor)]
+    tensors = [leaves[i] for i in where]
+    for i in where:
+        leaves[i] = None
+    if anchor is not None and not any(t.requires_grad for t in tensors):
+        if any(p.requires_grad for p in layer.parameters()):
+            tensors.append(anchor)
+    call = _Call(run, layer, spec, leaves, where, offload, preserve_rng, placed)
+    raw = _Replayed.apply(call, *tensors)
+    return raw[0] if call.flat_out else tree_unflatten(list(raw), call.outputs)
 
-    def _unpack(packed: Any) -> Any:
-        if isinstance(packed, tuple) and len(packed) == 4 and packed[0] is _CPU_OFFLOAD_SENTINEL:
-            _sentinel, device, host_buf, is_pinned = packed
-            return host_buf.to(device, non_blocking=is_pinned)
-        return packed
 
-    return torch.autograd.graph.saved_tensors_hooks(_pack, _unpack)
+def checkpoint(function: Any, *args: Any, **kwargs: Any) -> Any:
+    """transformers' checkpoint call: keep the graph, replay from host memory, or ask torch."""
+    layer = getattr(getattr(function, "func", None), "__self__", None)
+    if layer is None and isinstance(function, functools.partial) and function.args:
+        layer = function.args[0]
+    if getattr(layer, STREAM_MANAGED, False):
+        return function(*args)
+    if layer not in LAYERS or TORCH_ONLY & set(kwargs):
+        return _REPLACED[0](function, *args, **kwargs)
+    if not torch.is_grad_enabled():
+        return function(*args)
+    if not any(isinstance(a, torch.Tensor) and a.requires_grad for a in args):
+        _COUNTS["torch_checkpoint"] += 1
+        return _REPLACED[0](function, *args, **kwargs)
+    if _PLANNERS[layer].skips(layer, args):
+        _COUNTS["skipped_replays"] += 1
+        return function(*args)
+    preserve = kwargs.get("preserve_rng_state", True)
+    offload = layer not in _LAST_LAYERS
+    return replayed(function, layer, args, {}, offload=offload, preserve_rng=preserve)
+
+
+# --- training.cpu_offload_activations ---
+
+
+def _to_host(tensor: torch.Tensor, stats: dict[str, int]) -> Any:
+    base = tensor._base
+    plain = type(tensor) is torch.Tensor and (base is None or type(base) is torch.Tensor)
+    big = tensor.is_cuda and not tensor.is_sparse and tensor.nbytes >= _CPU_OFFLOAD_MIN_BYTES
+    if not plain or not big:
+        return tensor.detach()
+    try:
+        host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    except RuntimeError:  # the host has no more memory it can pin
+        host = torch.empty(tensor.shape, dtype=tensor.dtype)
+    host.copy_(tensor, non_blocking=host.is_pinned())
+    stats["offloaded_tensors"] += 1
+    stats["offloaded_bytes"] += tensor.nbytes
+    return tensor.device, host
+
+
+def _to_card(held: Any) -> torch.Tensor:
+    return held[1].to(held[0], non_blocking=True) if isinstance(held, tuple) else held
 
 
 def install_cpu_offload_activations(
-    model: Any,
-    *,
-    min_bytes: int = DEFAULT_CPU_OFFLOAD_MIN_BYTES,
-    pin_memory: bool = True,
-    gradient_checkpointing_kwargs: Mapping[str, Any] | None = None,
+    model: Any, *, gradient_checkpointing_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Wrap ``model.forward`` so :func:`cpu_offload_activations_hooks` wraps ONLY training forward."""
-    from actuator.errors import ActuatorRefusal
-
-    if isinstance(gradient_checkpointing_kwargs, Mapping) and (
-        gradient_checkpointing_kwargs.get("use_reentrant") is True
-    ):
-        msg = (
+    """Keep every activation of 8 MiB or more that ``model`` saves for backward in host memory."""
+    if (gradient_checkpointing_kwargs or {}).get("use_reentrant") is True:
+        why = (
             "training.cpu_offload_activations cannot run with explicit "
             "gradient_checkpointing_kwargs={'use_reentrant': True}. Remove use_reentrant=True "
-            "(Actuator auto-forces use_reentrant=False) or disable training.cpu_offload_activations."
+            "(Actuator auto-forces use_reentrant=False) or disable "
+            "training.cpu_offload_activations."
         )
-        raise ActuatorRefusal(
-            msg,
-            code="incompatible",
-            facts={"cpu_offload_activations": True, "use_reentrant": True, "plain": msg},
-        )
+        facts = {"cpu_offload_activations": True, "use_reentrant": True, "plain": why}
+        raise ActuatorRefusal(why, code="incompatible", facts=facts)
+    forward = model.forward
+    stats = {"offloaded_tensors": 0, "offloaded_bytes": 0, "forward_calls": 0}
+    hooks = functools.partial(
+        torch.autograd.graph.saved_tensors_hooks, functools.partial(_to_host, stats=stats), _to_card
+    )
 
-    existing = model.__dict__.get(_CPU_OFFLOAD_STATE_ATTR)
-    if isinstance(existing, dict):
-        existing["min_bytes"] = max(1, int(min_bytes))
-        existing["pin_memory"] = bool(pin_memory)
-        return existing["report"]
-
-    had_instance = "forward" in model.__dict__
-    orig_instance = model.__dict__.get("forward")
-    orig_bound = model.forward
-    stats: dict[str, int] = {"offloaded_tensors": 0, "offloaded_bytes": 0, "forward_calls": 0}
-    state: dict[str, Any] = {
-        "had_instance": had_instance,
-        "orig_instance": orig_instance,
-        "orig_bound": orig_bound,
-        "min_bytes": max(1, int(min_bytes)),
-        "pin_memory": bool(pin_memory),
-        "stats": stats,
-    }
-    report: dict[str, Any] = {
-        "active": True,
-        "min_bytes": state["min_bytes"],
-        "pin_memory": state["pin_memory"],
-        "stats": stats,
-    }
-    state["report"] = report
-    setattr(model, _CPU_OFFLOAD_STATE_ATTR, state)
-
-    @functools.wraps(orig_bound)
-    def _forward_with_cpu_offload(*args: Any, **kwargs: Any) -> Any:
-        if not torch.is_grad_enabled() or not getattr(model, "training", False):
-            return orig_bound(*args, **kwargs)
-        depth = getattr(_CPU_OFFLOAD_DEPTH, "depth", 0)
-        if depth > 0:
-            return orig_bound(*args, **kwargs)
-        _CPU_OFFLOAD_DEPTH.depth = depth + 1
+    @functools.wraps(forward)
+    def offloading(*args: Any, **kwargs: Any) -> Any:
+        if not torch.is_grad_enabled() or not model.training:
+            return forward(*args, **kwargs)
         stats["forward_calls"] += 1
-        try:
-            with cpu_offload_activations_hooks(
-                min_bytes=state["min_bytes"],
-                pin_memory=state["pin_memory"],
-                stats=stats,
-            ):
-                return orig_bound(*args, **kwargs)
-        finally:
-            _CPU_OFFLOAD_DEPTH.depth = depth
+        with hooks():
+            return forward(*args, **kwargs)
 
-    model.forward = _forward_with_cpu_offload
-    return report
-
-
-def uninstall_cpu_offload_activations(model: Any) -> bool:
-    """Restore ``model.forward`` wrapped by :func:`install_cpu_offload_activations`."""
-    state = model.__dict__.pop(_CPU_OFFLOAD_STATE_ATTR, None)
-    if not isinstance(state, dict):
-        return False
-    if state["had_instance"]:
-        model.forward = state["orig_instance"]
-    else:
-        model.__dict__.pop("forward", None)
-    return True
+    model.forward = offloading
+    return {
+        "active": True,
+        "min_bytes": _CPU_OFFLOAD_MIN_BYTES,
+        "pin_memory": True,
+        "stats": stats,
+    }

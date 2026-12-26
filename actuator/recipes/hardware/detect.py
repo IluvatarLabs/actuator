@@ -1,4 +1,4 @@
-"""Hardware detection, VRAM limits, and macOS unified-memory probing (pure stdlib, zero torch)."""
+"""This machine's GPUs and memory, read from the system's own tools (stdlib only, no torch)."""
 
 from __future__ import annotations
 
@@ -17,14 +17,13 @@ from pathlib import Path
 from typing import Any
 
 _GIB = 1024**3
-_WORDS = {
+MACHINES = {
     "cuda": "an NVIDIA GPU (cuda)",
     "mps": "an Apple Silicon Mac (mps)",
+    "rocm": "an AMD GPU (rocm)",
+    "xpu": "an Intel GPU (xpu)",
     "cpu": "the CPU (cpu)",
 }
-_VM_STAT_PAGE_SIZE = re.compile(r"page size of (\d+) bytes")
-_MAC_ROOM: list[int] = []
-
 _METAL_READING = """\
 import importlib.util
 if importlib.util.find_spec("mlx") is not None:
@@ -35,7 +34,6 @@ else:
     import torch
     print(int(torch.mps.recommended_max_memory()))
 """
-
 _PLACEMENT_READING = """\
 import json
 from transformers.integrations.accelerate import get_max_memory
@@ -43,30 +41,21 @@ memory = get_max_memory()
 gpus = sum(int(free * 0.9) for device, free in memory.items() if isinstance(device, int))
 print(json.dumps([gpus, memory.get("cpu", 0)]))
 """
+_CGROUPS = (
+    ("memory.max", "memory.current"),
+    ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes"),
+)
+_Card = tuple[str, float | None, tuple[int, int] | None]
 
 
 def home() -> Path:
-    """Per-user Actuator folder: ``ACTUATOR_HOME`` when set, else ``~/Actuator``."""
     declared = os.environ.get("ACTUATOR_HOME")
     return Path(declared).expanduser() if declared else Path.home() / "Actuator"
 
 
 @dataclass(frozen=True)
-class GPU:
-    """One visible NVIDIA GPU with UUID/MIG id, optional memory (GiB), and compute cap."""
-
-    id: str
-    memory_gib: float | None = None
-    compute_cap: tuple[int, int] | None = None
-
-    @property
-    def compute_cap_sm(self) -> int | None:
-        return None if self.compute_cap is None else self.compute_cap[0] * 10 + self.compute_cap[1]
-
-
-@dataclass(frozen=True)
 class Machine:
-    """Detected device class (``cuda``, ``mps``, ``cpu``) and visible GPU metadata."""
+    """``cuda``, ``mps`` or ``cpu``, and each visible card's memory and compute capability."""
 
     kind: str
     gpu_memory_gib: tuple[float, ...] = ()
@@ -79,70 +68,47 @@ class Machine:
         return tuple(cap for cap in self.card_compute_cap if cap is not None)
 
     @property
-    def compute_caps_sm(self) -> tuple[int, ...]:
-        return tuple(major * 10 + minor for major, minor in self.compute_caps)
-
-    @property
     def has_unknown_compute_cap(self) -> bool:
-        if self.kind != "cuda":
-            return False
-        return (
-            not self.card_compute_cap
-            or (bool(self.gpu_ids) and len(self.card_compute_cap) < len(self.gpu_ids))
-            or any(cap is None for cap in self.card_compute_cap)
-        )
-
-    @property
-    def min_compute_cap_sm(self) -> int | None:
-        caps = () if self.has_unknown_compute_cap else self.compute_caps_sm
-        return min(caps) if caps else None
-
-    @property
-    def max_compute_cap_sm(self) -> int | None:
-        caps = self.compute_caps_sm
-        return max(caps) if caps else None
-
-    @property
-    def gpus(self) -> tuple[GPU, ...]:
-        return tuple(
-            GPU(
-                id=self.gpu_ids[i],
-                memory_gib=self.card_memory_gib[i] if i < len(self.card_memory_gib) else None,
-                compute_cap=self.card_compute_cap[i] if i < len(self.card_compute_cap) else None,
-            )
-            for i in range(len(self.gpu_ids))
+        return self.kind == "cuda" and len(self.compute_caps) < max(
+            len(self.gpu_ids), len(self.card_compute_cap), 1
         )
 
 
-def _positive_finite_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
+def _run(command: Sequence[str], timeout: float | None = 10, **options: Any) -> str | None:
+    """What ``command`` prints, or ``None`` when it is missing, fails or hangs."""
+    if shutil.which(command[0]) is None:
         return None
     try:
-        val = float(raw)
-    except (TypeError, ValueError):
+        return subprocess.run(
+            command, capture_output=True, text=True, check=True, timeout=timeout, **options
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
         return None
-    return val if (val > 0.0 and math.isfinite(val)) else None
+
+
+def _json(said: str | None) -> Any:
+    """``said`` as JSON, or its last line when a tool printed something before it."""
+    for text in (said or "", (said or "").strip().rpartition("\n")[2]):
+        try:
+            return json.loads(text)
+        except ValueError:
+            continue
+    return None
 
 
 def vram_limit_gib(declared: float | None = None) -> float | None:
-    """Resolve effective per-GPU VRAM cap in GiB from ``declared`` or ``ACTUATOR_VRAM_LIMIT_GB``."""
-    val = _positive_finite_float(declared)
-    if val is not None:
-        return val
-    raw = os.environ.get("ACTUATOR_VRAM_LIMIT_GB", "").strip()
-    return _positive_finite_float(raw) if raw else None
-
-
-def apply_vram_cap_gib(gib: float | None, limit_gib: float | None = None) -> float | None:
-    """Cap ``gib`` by :func:`vram_limit_gib` when set."""
-    if gib is None:
-        return None
-    cap = vram_limit_gib(limit_gib)
-    return min(gib, cap) if cap is not None else gib
+    """The memory cap per GPU: the recipe's, else ``ACTUATOR_VRAM_LIMIT_GB``."""
+    for raw in (declared, os.environ.get("ACTUATOR_VRAM_LIMIT_GB", "").strip() or None):
+        try:
+            limit = float(raw) if raw is not None and not isinstance(raw, bool) else 0.0
+        except (TypeError, ValueError):
+            continue
+        if limit > 0.0 and math.isfinite(limit):
+            return limit
+    return None
 
 
 def host_memory() -> int | None:
-    """Total physical host memory in bytes, or ``None`` when POSIX sysconf keys are absent."""
     try:
         total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (OSError, ValueError):
@@ -150,212 +116,141 @@ def host_memory() -> int | None:
     return total if total > 0 else None
 
 
-def _parse_vm_stat_available(output: str) -> int | None:
-    """Parse live available macOS memory in bytes from ``vm_stat`` output."""
-    match = _VM_STAT_PAGE_SIZE.search(output)
-    if match is not None:
-        page_size = int(match.group(1))
-    else:
-        try:
-            page_size = int(os.sysconf("SC_PAGE_SIZE"))
-        except (OSError, ValueError):
-            return None
-    if page_size <= 0:
-        return None
-    counts: dict[str, int] = {}
-    for line in output.splitlines():
-        if ":" in line:
-            key, raw_val = line.split(":", 1)
-            cleaned = raw_val.strip().rstrip(".")
-            if cleaned.isdigit():
-                counts[key.strip()] = int(cleaned)
-    if "Pages free" not in counts:
-        return None
-    total = (
-        counts["Pages free"] + counts.get("Pages inactive", 0) + counts.get("Pages speculative", 0)
-    ) * page_size
-    return total if total > 0 else None
-
-
 def mac_available_memory() -> int | None:
-    """Live available macOS memory in bytes via ``vm_stat`` (never cached)."""
-    if sys.platform != "darwin":
+    """What macOS can hand out now: its free, inactive and speculative pages."""
+    said = _run(["vm_stat"]) if sys.platform == "darwin" else None
+    pages = dict(re.findall(r"^Pages (free|inactive|speculative):\s+(\d+)\.?$", said or "", re.M))
+    if "free" not in pages:
         return None
-    try:
-        done = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return _parse_vm_stat_available(done.stdout)
+    size = re.search(r"page size of (\d+) bytes", said or "")
+    unit = int(size.group(1)) if size else os.sysconf("SC_PAGE_SIZE")
+    return unit * sum(map(int, pages.values())) or None
+
+
+@functools.cache
+def _metal_working_set() -> int:
+    said = _run([sys.executable, "-c", _METAL_READING], timeout=120)
+    if said is None or not said.split()[-1:]:
+        raise LookupError("Metal did not say how much memory it may use")
+    return int(said.split()[-1])
 
 
 def mac_room() -> int | None:
-    """Usable Apple Silicon graphics memory in bytes: min(Metal working set, live vm_stat RAM)."""
-    if not _MAC_ROOM:
+    """What this Mac's graphics may use now: Metal's working set, or less when memory is short."""
+    try:
+        whole = _metal_working_set()
+    except (LookupError, ValueError):
+        return None
+    return min(whole, mac_available_memory() or whole)
+
+
+def _whole_number(path: str) -> int | None:
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def host_free() -> int | None:
+    """The host memory free now, within any container's own limit."""
+    if sys.platform == "darwin":
+        return mac_available_memory()
+    readings: list[int] = []
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+        found = re.search(r"^MemAvailable:\s+(\d+)", meminfo, re.M)
+        readings += [int(found.group(1)) * 1024] if found else []
+    except OSError:
+        pass
+    for limit_file, used_file in _CGROUPS:
+        limit = _whole_number(f"/sys/fs/cgroup/{limit_file}")
+        used = _whole_number(f"/sys/fs/cgroup/{used_file}")
+        if limit is not None and used is not None and 0 < limit < 1 << 60:
+            readings.append(max(0, limit - used))
+    if not readings:
         try:
-            done = subprocess.run(
-                [sys.executable, "-c", _METAL_READING],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=120,
-            )
-            _MAC_ROOM.append(int(done.stdout.split()[-1]))
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            import psutil
+
+            readings.append(int(psutil.virtual_memory().available))
+        except (ImportError, OSError, RuntimeError):
             return None
-    avail = mac_available_memory()
-    return min(_MAC_ROOM[0], avail) if avail is not None else _MAC_ROOM[0]
+    return min(readings)
 
 
 def spill_bound(sizes: Sequence[float]) -> float:
-    """Max model load held on GPUs before spilling to host RAM: max(first GPU, 90% of all GPUs)."""
+    """The largest model transformers loads onto these GPUs before it spills to host memory."""
     return max(sizes[0], 0.9 * sum(sizes))
 
 
 def placement_memory(cards: Sequence[str]) -> tuple[int, int] | None:
-    """Query transformers' ``get_max_memory()`` for ``cards`` in a clean subprocess (in bytes)."""
+    """The GPU and host bytes transformers would load a model into on ``cards`` right now."""
     if not cards:
         return None
-    try:
-        done = subprocess.run(
-            [sys.executable, "-c", _PLACEMENT_READING],
-            capture_output=True,
-            text=True,
-            check=True,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(cards)},
-        )
-        gpus, host = json.loads(done.stdout.splitlines()[-1])
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, IndexError):
-        return None
-    return int(gpus), int(host)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(cards)}
+    said = _json(_run([sys.executable, "-c", _PLACEMENT_READING], timeout=None, env=env))
+    return (int(said[0]), int(said[1])) if isinstance(said, list) else None
 
 
 @functools.cache
 def processor_bfloat16() -> bool:
-    """True on Linux CPUs exposing Intel AMX ``amx_bf16`` in ``/proc/cpuinfo``."""
+    """Whether this processor computes bfloat16 in hardware (Intel AMX)."""
     try:
         text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    for line in text.splitlines():
-        name, _, value = line.partition(":")
-        if name.strip() == "flags":
-            return "amx_bf16" in value.split()
-    return False
-
-
-def _parse_compute_cap(raw: str) -> tuple[int, int] | None:
-    match = re.fullmatch(r"(\d+)\.(\d+)", raw.strip())
-    return (int(match.group(1)), int(match.group(2))) if match is not None else None
+    return re.search(r"^flags\s*:.*\bamx_bf16\b", text, re.M) is not None
 
 
 @functools.cache
 def detect() -> Machine:
-    """Detect device class, GPU memory, and CUDA compute capability once per process."""
+    """The machine this process runs on, read once."""
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         total = host_memory()
         return Machine("mps", (round(total / _GIB, 1),) if total else ())
-    listed: str | None = None
+    listed = None
     for columns in ("index,uuid,memory.total,compute_cap", "index,uuid,memory.total"):
-        try:
-            listed = subprocess.run(
-                ["nvidia-smi", f"--query-gpu={columns}", "--format=csv,noheader,nounits"],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=60,
-            ).stdout
-            break
-        except subprocess.CalledProcessError:
-            if columns == "index,uuid,memory.total":
-                return Machine("cpu")
-        except (OSError, subprocess.SubprocessError):
-            return Machine("cpu")
+        query = ["nvidia-smi", f"--query-gpu={columns}", "--format=csv,noheader,nounits"]
+        listed = _run(query, timeout=60) if listed is None else listed
     if listed is None:
         return Machine("cpu")
-    cards: list[tuple[str, float | None, tuple[int, int] | None]] = []
+    cards: list[_Card] = []
     for line in listed.splitlines():
-        fields = [field.strip() for field in line.split(",")]
-        if len(fields) >= 3:
-            gib = (
-                round(float(fields[2]) / 1024, 1)
-                if fields[2].replace(".", "", 1).isdigit()
-                else None
-            )
-            cards.append(
-                (fields[1], gib, _parse_compute_cap(fields[3]) if len(fields) >= 4 else None)
-            )
+        _, card, total, capability, *_ = [f.strip() for f in f"{line},,,".split(",")]
+        gib = round(float(total) / 1024, 1) if total.replace(".", "", 1).isdigit() else None
+        found = re.fullmatch(r"(\d+)\.(\d+)", capability)
+        if card:
+            cards.append((card, gib, (int(found[1]), int(found[2])) if found else None))
     visible = _visible(cards, os.environ.get("CUDA_VISIBLE_DEVICES"))
     if not visible:
         return Machine("cpu")
-    env_cap = vram_limit_gib()
-    capped = [
-        (card, min(gib, env_cap) if (gib is not None and env_cap is not None) else gib, cap)
-        for card, gib, cap in visible
-    ]
+    cap = vram_limit_gib()
+    sizes = tuple(gib if gib is None or cap is None else min(gib, cap) for _, gib, _ in visible)
     return Machine(
         "cuda",
-        tuple(gib for _, gib, _ in capped if gib is not None),
-        tuple(card for card, _, _ in capped),
-        tuple(gib for _, gib, _ in capped),
-        tuple(cap for _, _, cap in capped),
+        tuple(size for size in sizes if size is not None),
+        tuple(card for card, _, _ in visible),
+        sizes,
+        tuple(capability for _, _, capability in visible),
     )
 
 
-def _run_json_cmd(cmd: Sequence[str]) -> Any:
-    if not shutil.which(cmd[0]):
-        return None
-    try:
-        return json.loads(
-            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=10).stdout
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-
-
-@functools.cache
-def _probe_other_gpu(kind: str) -> bool:
-    """Check for AMD ROCm or Intel XPU accelerators via vendor CLI tools without torch."""
-    if kind == "rocm":
-        data = _run_json_cmd(["amd-smi", "list", "--json"])
-        if isinstance(data, list) and data:
-            return True
-        data = _run_json_cmd(["rocm-smi", "--showid", "--json"])
-        return isinstance(data, dict) and any(k.startswith("card") for k in data)
-    if kind == "xpu":
-        data = _run_json_cmd(["xpu-smi", "discovery", "--json"])
-        return isinstance(data, dict) and bool(data.get("device_list"))
-    return False
-
-
-def other_gpu_accelerator() -> str | None:
-    """Visible non-NVIDIA, non-Apple GPU accelerator (``'rocm'`` or ``'xpu'``), or ``None``."""
-    rocm_hidden = any(
-        os.environ.get(var) == ""
-        for var in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
-    )
-    if not rocm_hidden and _probe_other_gpu("rocm"):
-        return "rocm"
-    return "xpu" if (os.environ.get("ZE_AFFINITY_MASK") != "" and _probe_other_gpu("xpu")) else None
-
-
-def _visible(
-    cards: list[tuple[str, float | None, tuple[int, int] | None]], declared: str | None
-) -> list[tuple[str, float | None, tuple[int, int] | None]]:
-    """Filter ``cards`` by ``CUDA_VISIBLE_DEVICES`` following PyTorch's selection rules."""
+def _visible(cards: list[_Card], declared: str | None) -> list[_Card]:
+    """``cards`` as PyTorch selects them from ``CUDA_VISIBLE_DEVICES``."""
     if declared is None:
         return list(cards)
+    parts = declared.split(",")
     if declared.startswith("MIG-"):
-        ids = declared.split(",")
-        return [] if len(set(ids)) < len(ids) else [(card, None, None) for card in ids]
+        return [] if len(set(parts)) < len(parts) else [(card, None, None) for card in parts]
     chosen: list[int] = []
-    for part in declared.split(","):
+    for part in parts:
         if declared.startswith("GPU-"):
             matches = [i for i, (uuid, _, _) in enumerate(cards) if uuid.startswith(part)]
             index = matches[0] if part.startswith("GPU-") and len(matches) == 1 else -1
         else:
             number = re.match(r"[+-]?\d+", part.strip())
             index = int(number.group()) if number else -1
-        if index < 0 or index >= len(cards):
+        if not 0 <= index < len(cards):
             break
         if index in chosen:
             return []
@@ -363,12 +258,30 @@ def _visible(
     return [cards[index] for index in chosen]
 
 
-def training_cards(
-    machine: Machine, processes: int, *, vram_limit_gb: float | None = None
-) -> list[float | None]:
-    """Memory (GiB) of the first ``processes`` training cards, capped by ``vram_limit_gb``."""
-    cards = list(machine.card_memory_gib or machine.gpu_memory_gib)
-    cap = vram_limit_gib(vram_limit_gb)
-    if cap is not None:
-        cards = [min(c, cap) if c is not None else None for c in cards]
-    return cards[: max(processes, 1)]
+@functools.cache
+def _has_gpu(kind: str) -> bool:
+    if kind == "xpu":
+        found = _json(_run(["xpu-smi", "discovery", "--json"]))
+        return isinstance(found, dict) and bool(found.get("device_list"))
+    listed = _json(_run(["amd-smi", "list", "--json"]))
+    if isinstance(listed, list) and listed:
+        return True
+    found = _json(_run(["rocm-smi", "--showid", "--json"]))
+    return isinstance(found, dict) and any(key.startswith("card") for key in found)
+
+
+def other_gpu_accelerator() -> str | None:
+    """``rocm`` or ``xpu`` when an AMD or Intel GPU is visible, else ``None``."""
+    selectors = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+    if all(os.environ.get(name) != "" for name in selectors) and _has_gpu("rocm"):
+        return "rocm"
+    return "xpu" if os.environ.get("ZE_AFFINITY_MASK") != "" and _has_gpu("xpu") else None
+
+
+def cards(machine: Machine, gpus: int = 1, *, limit_gb: float | None = None) -> list[int | None]:
+    """The bytes of each GPU a run trains on, under any cap; a Mac's are what its graphics may use."""
+    if machine.kind == "mps" and machine == detect():
+        return [mac_room()]
+    cap = vram_limit_gib(limit_gb) or math.inf
+    sizes = (machine.card_memory_gib or machine.gpu_memory_gib)[: max(gpus, 1)]
+    return [None if size is None else int(min(size, cap) * _GIB) for size in sizes]

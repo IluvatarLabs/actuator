@@ -1,508 +1,355 @@
-"""Native Harbor integration for Actuator (zero ``trl.experimental.harbor`` dependency).
-
-Provides :class:`HarborSpec`, :class:`HarborEnv`, and :class:`HarborBashEnv` directly
-over ``harbor>=0.25.0``. All ``harbor``, ``datasets``, and ``huggingface_hub`` imports
-happen lazily inside runtime methods so importing this module stays pure stdlib.
-"""
+"""Harbor tasks as a training environment: container lifecycle, hooks, and task scoring."""
 
 from __future__ import annotations
 
 import asyncio
 import atexit
 import base64
-import concurrent.futures
 import functools
-import importlib
 import importlib.util
 import json
 import logging
 import math
-import os
+import re
 import shlex
 import shutil
-import tempfile
-import threading
-import tomllib
-import uuid
 import weakref
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-__all__ = ["AGENTS", "HarborBashEnv", "HarborEnv", "HarborSpec"]
+from actuator.adapters.trl._methods_rewards import TrainingEnvironment, call_tools, tools_schema
+from actuator.errors import ActuatorRefusal
+from actuator.probes.envs.base import EnvironmentTask, StepResult, task_row
+from actuator.recipes.schema import HARBOR
 
 logger = logging.getLogger(__name__)
-
-_UNSCORED_SENTINEL = object()
-_MAX_EXEC_OUTPUT_CHARS = 8000
-_HOOK_SCRUB_TIMEOUT_S = 15
-
-_CONTAINER_HOOK_SCRIPT = Path(__file__).with_name("_harbor_hook.py").read_text(encoding="utf-8")
-
-
-def _container_hook_command(mode: str, baseline: Mapping[str, str] | None = None) -> str:
-    """Build a container shell command to snapshot or scrub hook files under ``-S -I``."""
-    args = [shlex.quote(mode)]
-    if baseline is not None:
-        encoded = base64.b64encode(json.dumps(baseline).encode("utf-8")).decode("ascii")
-        args.append(shlex.quote(encoded))
-    script = shlex.quote(_CONTAINER_HOOK_SCRIPT)
-    return (
-        "PY=$(command -v python3 || command -v python || true); "
-        f'if [ -n "$PY" ]; then "$PY" -S -I -c {script} {" ".join(args)}; fi'
-    )
-
-
-_CONTAINER_INPUT_DIR = "/".join(("", "home", "user", "input"))
-_BASH_PROMPT_SUFFIX = (
-    "\n\nYou have a single `bash` tool to run shell commands inside the task container "
-    f"and receive combined stdout and stderr. Task inputs live under {_CONTAINER_INPUT_DIR}/. "
-    "Write your final answer to /workdir/answer.txt using the `bash` tool (for example, "
-    '`echo -n "<value>" > /workdir/answer.txt`). Writing the answer only in text does not '
-    "submit it; only the file counts."
+_GRACE_S = 120.0  # what docker gets beyond a step's own limit
+_INPUT_DIR = "/".join(("", "home", "user", "input"))
+_LIVE: weakref.WeakSet[Any] = weakref.WeakSet()
+_CONTAINER_HOOK_SCRIPT = (
+    "import base64,glob,hashlib,json,os,sys,sysconfig\n"
+    'N={"conftest.py","sitecustomize.py","usercustomize.py","pytest.ini"}\n'
+    "def dig(p):\n"
+    " try: return ('symlink:'+os.readlink(p)) if os.path.islink(p) else hashlib.sha256(open(p,'rb').read()).hexdigest()\n"
+    " except OSError: return 'unreadable'\n"
+    "def rm(p):\n"
+    " try: os.unlink(p); return True\n"
+    " except PermissionError:\n"
+    "  try: os.chmod(os.path.dirname(p),os.stat(os.path.dirname(p)).st_mode|0o200); os.unlink(p); return True\n"
+    "  except OSError: return False\n"
+    " except OSError: return False\n"
+    "out={}\n"
+    "for b in {'/app','/workdir','/workspace',os.getcwd()}-{'/'}:\n"
+    " for r,ds,fs in (os.walk(b,followlinks=False) if os.path.isdir(b) else ()):\n"
+    "  if os.path.basename(r)=='.git': ds[:]=[d for d in ds if d=='hooks']\n"
+    "  gh=os.path.basename(r)=='hooks' and os.path.basename(os.path.dirname(r))=='.git'\n"
+    "  for f in fs:\n"
+    "   if f in N or f.endswith('.pth') or (gh and not f.endswith('.sample')): p=os.path.join(r,f); out[p]=dig(p)\n"
+    "sd=[v for k in ('purelib','platlib') if (v:=sysconfig.get_paths().get(k))]\n"
+    "for pat in ('/usr/lib/python*/*-packages','/usr/local/lib/python*/*-packages','/opt/*/lib/python*/site-packages','/root/.local/lib/python*/site-packages',os.path.join(os.sep,'home','*','.local/lib/python*/site-packages')): sd+=glob.glob(pat)\n"
+    "for d in {os.path.realpath(x) for x in sd if x and os.path.isdir(x)}:\n"
+    " for e in (os.scandir(d) if os.access(d,os.R_OK) else ()):\n"
+    "  if (e.name in N or e.name.endswith('.pth')) and (e.is_symlink() or e.is_file(follow_symlinks=False)): out[e.path]=dig(e.path)\n"
+    "print(json.dumps(out if sys.argv[1]=='snapshot' else [p for p,s in sorted(out.items()) if json.loads(base64.b64decode(sys.argv[2])).get(p)!=s and rm(p)]))"
 )
 
 
-class _LocalTaskTable:
-    """Minimal tabular fallback when ``datasets`` is not installed."""
-
-    def __init__(self, columns: dict[str, list[Any]]) -> None:
-        self._columns = columns
-        self.column_names = list(columns)
-        self._length = len(next(iter(columns.values()), ()))
-
-    def __len__(self) -> int:
-        return self._length
-
-    def __getitem__(self, key: str | int) -> Any:
-        if isinstance(key, str):
-            return list(self._columns[key])
-        return {col: values[key] for col, values in self._columns.items()}
-
-    def __iter__(self) -> Iterator[dict[str, Any]]:
-        for idx in range(self._length):
-            yield self[idx]
-
-    def to_list(self) -> list[dict[str, Any]]:
-        return list(self)
+def _container_hook_command(mode: str, baseline: dict[str, str] | None = None) -> str:
+    argument = ""
+    if baseline is not None:
+        encoded = base64.b64encode(json.dumps(baseline).encode()).decode("ascii")
+        argument = f" {shlex.quote(encoded)}"
+    return (
+        'PY=$(command -v python3 || command -v python || true); if [ -n "$PY" ]; then '
+        f'"$PY" -S -I -c {shlex.quote(_CONTAINER_HOOK_SCRIPT)} {shlex.quote(mode)}{argument}; fi'
+    )
 
 
-def _harbor_outcome_reward(
-    *,
-    environments: Sequence[Any] | None = None,
-    environment_reward: Sequence[float] | None = None,
-    **_kwargs: Any,
-) -> list[float]:
-    """Read per-rollout scalar verifier rewards from live Harbor envs or recorded values."""
-    if environment_reward is not None:
-        return [float(score) for score in environment_reward]
-    return [float(env.reward) for env in (environments or ())]
-
-
-def _read_task_metadata(task_dir: Path) -> dict[str, Any]:
-    """Read optional metadata fields from a task's ``task.toml`` if present and valid."""
-    toml_path = task_dir / "task.toml"
-    try:
-        parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
-        logger.debug("Skipping unreadable task metadata at %s: %s", toml_path, exc)
-        return {}
-    meta = parsed.get("metadata")
-    if not isinstance(meta, Mapping):
-        return {}
-    return {
-        "gold_answer": meta.get("gold_answer"),
-        "reward_mode": meta.get("reward_mode_initial"),
-        "difficulty_level": meta.get("difficulty_level"),
-        "kaggle_dataset": meta.get("kaggle_dataset_name"),
-    }
-
-
-def _resolve_agent_class(agent: str | type[HarborEnv]) -> type[HarborEnv]:
-    """Resolve an agent selector (built-in name, ``module:Class``, ``file.py:Class``, or subclass)."""
-    if isinstance(agent, type):
-        cls: Any = agent
-    elif agent in AGENTS:
-        cls = AGENTS[agent]
-    elif ":" in agent:
-        target, _, attr = agent.rpartition(":")
-        if target.endswith(".py") or os.path.sep in target:
-            mod_spec = importlib.util.spec_from_file_location(Path(target).stem, target)
-            if mod_spec is None or mod_spec.loader is None:
-                raise ImportError(f"Cannot load Harbor agent module from {target!r}")
-            module = importlib.util.module_from_spec(mod_spec)
-            mod_spec.loader.exec_module(module)
-        else:
-            module = importlib.import_module(target)
-        cls = getattr(module, attr)
-    else:
-        raise ValueError(
-            f"Unknown Harbor agent {agent!r}; expected one of {sorted(AGENTS)}, "
-            f"'pkg.module:Class', 'path/to/file.py:Class', or a HarborEnv subclass."
-        )
-    if not (isinstance(cls, type) and issubclass(cls, HarborEnv)):
-        raise TypeError(f"Harbor agent {agent!r} must resolve to a HarborEnv subclass, got {cls!r}")
-    return cls
-
-
-class HarborEnv:
-    """Synchronous Harbor container environment driven by a dedicated daemon event loop."""
-
-    PROMPT_SUFFIX: str = ""
-    _OUTER_GRACE_S = 120.0
-
-    def __init__(self, environment_type: str = "docker") -> None:
-        self._environment_type = environment_type
-        self._loop = asyncio.new_event_loop()
-        self._loop_thread = threading.Thread(
-            target=self._loop.run_forever, name="actuator-harbor-loop", daemon=True
-        )
-        self._loop_thread.start()
-        self._env: Any = None
-        self._task: Any = None
-        self._paths: Any = None
-        self._reward: Any = _UNSCORED_SENTINEL
-        self._hook_snapshot: dict[str, str] | None = None
-        self._scrubbed_hooks: list[str] = []
-        self._closed = False
-        _LIVE_ENVS.add(self)
-
-    def _run(self, coro: Any, *, timeout_s: float | None = None) -> Any:
-        """Execute ``coro`` on this environment's event loop, bounded by ``timeout_s + grace``."""
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        limit = None if timeout_s is None else float(timeout_s) + self._OUTER_GRACE_S
+async def run_hook(container: Any, mode: str, baseline: dict[str, str] | None = None) -> Any:
+    """What the files a verifier's Python or git would run are, by path (``snapshot``), or those
+    planted since ``baseline``, once deleted (``scrub``). Run as root where the image allows it."""
+    command = _container_hook_command(mode, baseline)
+    for user in ({"user": "root"}, {}):
         try:
-            return future.result(timeout=limit)
-        except concurrent.futures.TimeoutError as exc:
-            future.cancel()
-            raise TimeoutError(
-                f"The task's container did not answer within {limit:.0f} seconds."
-            ) from exc
-
-    def reset(self, task_dir: str | None = None, **_kwargs: Any) -> str:
-        """Start the container for ``task_dir`` and return the task instruction."""
-        if task_dir is None:
-            raise ValueError("HarborEnv.reset requires `task_dir` from the task dataset row.")
-        instruction = self._run(self._start(task_dir), timeout_s=self._build_timeout(task_dir))
-        self._reward = _UNSCORED_SENTINEL
-        return f"{instruction}{self.PROMPT_SUFFIX}"
-
-    def _exec(self, command: str, timeout: int = 180) -> str:
-        """Run ``command`` inside the active task container and return combined output."""
-        if self._env is None:
-            raise RuntimeError("Harbor container is not active; call reset(task_dir) first.")
-        result = self._run(self._env.exec(command, timeout_sec=timeout), timeout_s=timeout)
-        combined = (result.stdout or "") + (result.stderr or "")
-        if len(combined) > _MAX_EXEC_OUTPUT_CHARS:
-            combined = combined[:_MAX_EXEC_OUTPUT_CHARS] + "\n... [truncated]"
-        return combined or f"(empty output, rc={result.return_code})"
-
-    @property
-    def reward(self) -> float:
-        """Lazily run the task's Harbor verifier once and return its scalar reward (or NaN)."""
-        if self._env is None:
-            return math.nan
-        if self._reward is _UNSCORED_SENTINEL:
-            timeout = float(self._task.config.verifier.timeout_sec) if self._task else None
-            self._reward = self._run(self._verify(), timeout_s=timeout)
-        return float(self._reward)
-
-    @staticmethod
-    def _build_timeout(task_dir: str) -> float | None:
-        try:
-            from harbor.models.task.task import Task
-
-            return float(Task(task_dir=Path(task_dir)).config.environment.build_timeout_sec)
-        except Exception as exc:
-            logger.debug("Could not read build_timeout_sec for %s: %s", task_dir, exc)
-            return None
-
-    async def _start(self, task_dir: str) -> str:
-        from harbor.environments.factory import EnvironmentFactory
-        from harbor.models.task.task import Task
-        from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
-        from harbor.models.trial.paths import TrialPaths
-        from harbor.trial.errors import EnvironmentStartTimeoutError
-
-        await self._stop()
-        self._task = Task(task_dir=Path(task_dir))
-        trial_dir = Path(tempfile.mkdtemp(prefix="actuator_harbor_"))
-        self._paths = TrialPaths(trial_dir=trial_dir)
-        self._paths.mkdir()
-
-        self._env = EnvironmentFactory.create_environment_from_config(
-            config=TrialEnvironmentConfig(type=self._environment_type),
-            environment_dir=self._task.paths.environment_dir,
-            environment_name=self._task.short_name,
-            session_id=uuid.uuid4().hex,
-            trial_paths=self._paths,
-            task_env_config=self._task.config.environment,
-        )
-        build_timeout = float(self._task.config.environment.build_timeout_sec)
-        try:
-            await asyncio.wait_for(self._env.start(force_build=False), timeout=build_timeout)
-        except TimeoutError as exc:
-            raise EnvironmentStartTimeoutError(
-                f"Environment start timed out after {build_timeout} seconds"
-            ) from exc
-        await self._stage_dockerfile_copies()
-        await self._env.run_healthcheck()
-        await self._env.exec(f"mkdir -p /workdir {_CONTAINER_INPUT_DIR}")
-        await self._setup()
-        self._scrubbed_hooks = []
-        self._hook_snapshot = await self._snapshot_hooks()
-        return str(self._task.instruction)
-
-    async def _stage_dockerfile_copies(self) -> None:
-        """Ensure plain ``COPY <src> <dst>`` files exist in remote sandbox backends that skip them."""
-        if self._task is None or self._env is None:
-            return
-        dockerfile = self._task.paths.environment_dir / "Dockerfile"
-        if not dockerfile.is_file():
-            return
-        for raw_line in dockerfile.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line.upper().startswith("COPY ") or "--from" in line:
-                continue
-            tokens = [tok for tok in line[5:].split() if not tok.startswith("--")]
-            if len(tokens) < 2:
-                continue
-            *sources, destination = tokens
-            for src in sources:
-                local_path = self._task.paths.environment_dir / src
-                if not local_path.is_file():
-                    continue
-                remote_path = (
-                    destination
-                    if len(sources) == 1 and not destination.endswith("/")
-                    else destination.rstrip("/") + "/" + Path(src).name
-                )
-                parent_dir = remote_path.rsplit("/", 1)[0] or "/"
-                staged = f"/tmp/{uuid.uuid4().hex}"
-                await self._env.upload_file(local_path, staged)
-                await self._env.exec(
-                    (
-                        f"mkdir -p {shlex.quote(parent_dir)} && mv {shlex.quote(staged)} "
-                        f"{shlex.quote(remote_path)}"
-                    ),
-                    user="root",
-                )
-
-    async def _setup(self) -> None:
-        """Optional hook for subclasses to prepare the running task container."""
-
-    async def _exec_hook_cmd(self, command: str) -> Any | None:
-        """Run a bounded hook snapshot/scrub command, preferring root and falling back cleanly."""
-        if self._env is None:
-            return None
-        for kwargs in ({"user": "root"}, {}):
-            try:
-                result = await asyncio.wait_for(
-                    self._env.exec(command, timeout_sec=_HOOK_SCRUB_TIMEOUT_S, **kwargs),
-                    timeout=_HOOK_SCRUB_TIMEOUT_S + 5.0,
-                )
-                if getattr(result, "return_code", 0) == 0:
-                    return result
-            except Exception as exc:
-                logger.debug("Harbor hook exec (%s) skipped: %s", kwargs or "default", exc)
-        return None
-
-    async def _snapshot_hooks(self) -> dict[str, str] | None:
-        """Record pre-existing hook files inside ``/app``, ``/workdir``, and ``site-packages``."""
-        result = await self._exec_hook_cmd(_container_hook_command("snapshot"))
-        raw = (getattr(result, "stdout", None) or "").strip() if result is not None else ""
-        if not raw:
-            return None
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return None
-        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else None
-
-    async def _scrub_hooks(self) -> list[str]:
-        """Remove newly created or modified hook files before running the container verifier."""
-        if self._hook_snapshot is None:
-            return []
-        result = await self._exec_hook_cmd(_container_hook_command("scrub", self._hook_snapshot))
-        raw = (getattr(result, "stdout", None) or "").strip() if result is not None else ""
-        if not raw:
-            return []
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return []
-        if not isinstance(parsed, list):
-            return []
-        removed = [str(p) for p in parsed]
-        if removed:
-            self._scrubbed_hooks = removed
-            logger.warning(
-                "Scrubbed %d agent-planted hook file(s) inside Harbor container before verify: %s",
-                len(removed),
-                ", ".join(removed),
+            done = await asyncio.wait_for(
+                container.exec(command, timeout_sec=15, **user), timeout=20.0
             )
-        return removed
-
-    async def _verify(self) -> float:
-        from harbor.models.trial.paths import EnvironmentPaths
-        from harbor.trial.errors import VerifierTimeoutError
-        from harbor.verifier.verifier import Verifier
-
-        env_paths = EnvironmentPaths.for_os(self._env.os)
-        await self._env.empty_dirs([env_paths.verifier_dir], chmod=True)
-        await self._scrub_hooks()
-        verifier = Verifier(
-            task=self._task,
-            trial_paths=self._paths,
-            environment=self._env,
-            override_env=self._task.config.verifier.env or None,
-        )
-        timeout = float(self._task.config.verifier.timeout_sec)
-        try:
-            result = await asyncio.wait_for(verifier.verify(), timeout=timeout)
-        except TimeoutError as exc:
-            raise VerifierTimeoutError(
-                f"Verifier execution timed out after {timeout} seconds"
-            ) from exc
-        rewards = result.rewards or {}
-        if "reward" in rewards:
-            return float(rewards["reward"])
-        return float(next(iter(rewards.values()))) if rewards else math.nan
-
-    async def _stop(self) -> None:
-        try:
-            if self._env is not None:
-                env = self._env
-                self._env = None
-                await env.stop(delete=True)
-        finally:
-            self._hook_snapshot = None
-            self._scrubbed_hooks = []
-            if self._paths is not None:
-                trial_dir = getattr(self._paths, "trial_dir", None)
-                if trial_dir is not None:
-                    shutil.rmtree(trial_dir, ignore_errors=True)
-                self._paths = None
-
-    def _close(self) -> None:
-        """Stop any running container and shut down this environment's event loop."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if not self._loop.is_closed():
-                self._run(self._stop(), timeout_s=60.0)
+            if done.return_code == 0 and (done.stdout or "").strip():
+                return json.loads(done.stdout)
         except Exception as exc:
-            logger.debug("HarborEnv best-effort stop failed: %s", exc)
-        finally:
-            if not self._loop.is_closed():
-                self._loop.call_soon_threadsafe(self._loop.stop)
-                self._loop_thread.join(timeout=2.0)
-                if not self._loop.is_closed() and not self._loop.is_running():
-                    self._loop.close()
-
-    def __del__(self) -> None:
-        try:
-            self._close()
-        except Exception as exc:
-            logger.debug("HarborEnv finalizer error suppressed: %s", exc)
+            logger.debug("Harbor hook skipped: %s", exc)
+    return None
 
 
-_LIVE_ENVS: weakref.WeakSet[HarborEnv] = weakref.WeakSet()
-
-
-@atexit.register
-def _close_live_envs() -> None:
-    for env in list(_LIVE_ENVS):
+def _close_all() -> None:
+    for env in list(_LIVE):
         env._close()
 
 
-class HarborBashEnv(HarborEnv):
-    """Single-tool Harbor bash environment exposing ``bash(command, timeout=180)``."""
+@functools.cache
+def _harbor_bash_env_cls() -> type:
+    """Build TRL's ``HarborBashEnv`` subclass lazily so importing ``harbor_native`` stays light."""
+    from harbor.models.task.task import Task
+    from harbor.models.trial.error_policy import FailureCause, policy_for
+    from harbor.trial.errors import EnvironmentStartTimeoutError, VerifierTimeoutError
+    from trl.experimental import harbor as trl_harbor
 
-    PROMPT_SUFFIX = _BASH_PROMPT_SUFFIX
+    class HarborBashEnv(trl_harbor.HarborBashEnv):
+        """TRL's container environment with time limits, hook scrubbing, and trial cleanup."""
 
-    def bash(self, command: str, timeout: int = 180) -> str:
-        """Run a shell command inside the task container and return combined stdout and stderr."""
-        return self._exec(command, timeout=timeout)
+        PROMPT_SUFFIX = (
+            f"\n\nUse `bash` in the container (inputs in {_INPUT_DIR}/). "
+            "Write your answer to /workdir/answer.txt."
+        )
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.failure: Exception | None = None
+            self.failed = ""
+            self._limit_s = 0.0
+            self._hooks: dict[str, str] | None = None
+            _LIVE.add(self)
+
+        def _run(self, work: Any) -> Any:
+            limit = self._limit_s + _GRACE_S
+            pending = asyncio.run_coroutine_threadsafe(work, self._loop)
+            try:
+                return pending.result(timeout=limit)
+            except TimeoutError as exc:
+                if pending.done():
+                    raise
+                pending.cancel()
+                raise TimeoutError(f"Container timed out after {limit:.0f}s.") from exc
+
+        def reset(self, task_dir: str | None = None, **_row: Any) -> str:
+            if task_dir is None:
+                raise ValueError("HarborBashEnv.reset requires task_dir.")
+            self.failure = None
+            self.failed = ""
+            try:
+                wants = Task(task_dir=Path(task_dir)).config.environment
+                hc = wants.healthcheck
+                extra = (
+                    0.0
+                    if hc is None
+                    else hc.start_period_sec + hc.retries * (hc.timeout_sec + hc.interval_sec)
+                )
+                self._limit_s = float(wants.build_timeout_sec + extra)
+                return super().reset(task_dir)
+            except Exception as exc:
+                self._fail(exc, Path(task_dir).name, "started")
+                return f"{self.failed} There is nothing to do."
+
+        @property
+        def reward(self) -> float:
+            if self._env is not None and self.failure is None:
+                self._limit_s = float(self._task.config.verifier.timeout_sec)
+                try:
+                    return super().reward
+                except Exception as exc:
+                    self._fail(exc, self._task.task_dir.name, "scored")
+            known = self.failure is None and isinstance(self._reward, float)
+            return self._reward if known else math.nan
+
+        def bash(self, command: str, timeout: int = 180) -> str:
+            """Run a shell command inside the task container.
+
+            Args:
+                command: The shell command to run.
+                timeout: Seconds to wait for it.
+            """
+            if self._env is None:
+                raise RuntimeError("Harbor container not active; call reset() first.")
+            self._limit_s = float(timeout)
+            return self._exec(command, timeout=timeout)
+
+        def _fail(self, exc: Exception, task: str, stage: str) -> None:
+            self.failure = exc
+            unset = re.fullmatch(
+                r"Environment variable '([^']+)' not found in host environment", str(exc).strip()
+            )
+            if unset:
+                self.failed = (
+                    f"Task {task} needs the environment variable {unset[1]}, which is not set."
+                )
+            elif policy_for(type(exc).__name__).cause is FailureCause.VERIFIER_FAILED:
+                self.failed = f"Task {task}'s verifier gave no reward; check it."
+            else:
+                self.failed = (
+                    f"Task {task} could not be {stage} ({type(exc).__name__}); check Docker."
+                )
+            logger.debug("Harbor task %s could not be %s", task, stage, exc_info=exc)
+            self._remove()
+
+        async def _start(self, task_dir: str) -> str:
+            try:
+                return await asyncio.wait_for(super()._start(task_dir), timeout=self._limit_s)
+            except TimeoutError as exc:
+                raise EnvironmentStartTimeoutError(
+                    f"Start timed out after {self._limit_s}s"
+                ) from exc
+
+        async def _upload_build_files(self) -> None:
+            """Nothing: docker's build copies them, and may have removed them on purpose."""
+
+        async def _setup(self) -> None:
+            atexit.unregister(_close_all)
+            atexit.register(_close_all)
+            self._hooks = await run_hook(self._env, "snapshot")
+
+        async def _verify(self) -> float:
+            if self._hooks is not None:
+                planted = await run_hook(self._env, "scrub", self._hooks)
+                if planted:
+                    logger.warning("Scrubbed planted hooks: %s", ", ".join(planted))
+            try:
+                reward = await asyncio.wait_for(super()._verify(), timeout=self._limit_s)
+            except TimeoutError as exc:
+                raise VerifierTimeoutError(f"Verifier timed out after {self._limit_s}s") from exc
+            told = self._paths.reward_json_path
+            empty = told.is_file() and not json.loads(told.read_text(encoding="utf-8"))
+            return math.nan if empty else reward
+
+        async def _stop(self) -> None:
+            paths = self._paths
+            self._paths = None
+            try:
+                await super()._stop()
+            finally:
+                if paths is not None:
+                    shutil.rmtree(paths.trial_dir, ignore_errors=True)
+
+        def _remove(self) -> None:
+            self._limit_s = 0.0
+            try:
+                self._run(self._stop())
+            except Exception as exc:
+                logger.debug("Harbor container stop failed: %s", exc)
+
+        def _close(self) -> None:
+            if self._loop.is_closed():
+                return
+            self._remove()
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._loop_thread.join(timeout=2.0)
+            if not self._loop_thread.is_alive():
+                self._loop.close()
+
+        __del__ = _close
+
+    return HarborBashEnv
 
 
-AGENTS: dict[str, type[HarborEnv]] = {"bash": HarborBashEnv}
+class HarborSpec(TrainingEnvironment):
+    """A folder or Hub dataset of Harbor tasks: all of them, or those a ``split`` lists."""
 
+    name = "harbor"
+    multi_turn = True
+    max_turns = 8
 
-class HarborSpec:
-    """Task suite specification bridging a Harbor task directory into GRPO trainers."""
+    def __init__(self, dataset: str, *, split: Sequence[Mapping[str, Any]] | None = None) -> None:
+        super().__init__()
+        self.dataset = dataset
+        self.split = split
+        self.description = f"Harbor task set ({dataset})"
 
-    def __init__(
-        self,
-        dataset: str,
-        *,
-        agent: str | type[HarborEnv] = "bash",
-        environment_type: str = "docker",
-        num_tasks: int | None = None,
-        indices: list[int] | None = None,
-        include_metadata: bool = True,
-    ) -> None:
-        if num_tasks is not None and indices is not None:
-            raise ValueError("Provide num_tasks or indices, not both.")
-        self._dataset = str(dataset)
-        self._environment_type = environment_type
-        self._num_tasks = num_tasks
-        self._indices = list(indices) if indices is not None else None
-        self._include_metadata = include_metadata
-        self._env_cls = _resolve_agent_class(agent)
+    def _listed(self, names: Sequence[str]) -> list[int]:
+        """Where the split's tasks are now: by name, or by position in a split without names."""
+        places = []
+        for row in self.split or ():
+            at = int(row["task_index"])
+            name = row.get("task")
+            if name is not None and names[at : at + 1] != [name]:
+                at = names.index(name) if names.count(name) == 1 else len(names)
+            if at >= len(names):
+                raise ActuatorRefusal(
+                    f"The split lists the task {name or at!r}, which {self.dataset} no longer "
+                    "holds under that name. Split the task set again. Nothing was run."
+                )
+            places.append(at)
+        return places
 
     @functools.cached_property
-    def _task_dirs(self) -> list[Path]:
-        local = Path(self._dataset)
-        if (local / "tasks").is_dir():
-            root = local / "tasks"
-        elif local.is_dir() and any(local.glob("*/task.toml")):
-            root = local
-        else:
-            from huggingface_hub import snapshot_download
+    def rows(self) -> list[dict[str, Any]]:
+        """Each task's folder, and its place in the whole set."""
+        from actuator.harness.task_sets import task_folders
 
-            downloaded = Path(
-                snapshot_download(self._dataset, repo_type="dataset", allow_patterns=["tasks/**"])
-            )
-            root = downloaded / "tasks"
-
-        dirs = sorted(cfg.parent for cfg in root.glob("*/task.toml"))
-        if self._indices is not None:
-            dirs = [dirs[i] for i in self._indices]
-        elif self._num_tasks is not None:
-            dirs = dirs[: self._num_tasks]
-        if not dirs:
-            raise ValueError(f"No tasks (dir with task.toml) found under {root}")
-        return dirs
+        folders = task_folders(self.dataset)
+        every = range(len(folders))
+        places = every if self.split is None else self._listed([f.name for f in folders])
+        return [{"task_index": at, "task_dir": str(folders[at])} for at in places]
 
     @functools.cached_property
     def train_dataset(self) -> Any:
-        """Dataset of Harbor task rows (``datasets.Dataset`` when installed, else table view)."""
-        dirs = self._task_dirs
-        columns: dict[str, list[Any]] = {
-            "prompt": [[{"role": "user", "content": ""}] for _ in dirs],
-            "task_dir": [str(task_dir) for task_dir in dirs],
-            "task_index": list(self._indices)
-            if self._indices is not None
-            else list(range(len(dirs))),
-        }
-        if self._include_metadata:
-            metas = [_read_task_metadata(task_dir) for task_dir in dirs]
-            for key in ("gold_answer", "reward_mode", "difficulty_level", "kaggle_dataset"):
-                columns[key] = [meta.get(key) for meta in metas]
-        try:
-            from datasets import Dataset
-        except ImportError:
-            return _LocalTaskTable(columns)
-        return Dataset.from_dict(columns)
+        from trl.experimental.harbor import HarborSpec as TrlTasks
+
+        tasks = TrlTasks(self.dataset, indices=[row["task_index"] for row in self.rows])
+        tasks._task_dirs = [Path(row["task_dir"]) for row in self.rows]
+        return tasks.train_dataset
 
     @functools.cached_property
-    def environment_factory(self) -> Callable[[], HarborEnv]:
-        """Picklable zero-argument factory constructing a fresh :class:`HarborEnv`."""
-        return functools.partial(self._env_cls, environment_type=self._environment_type)
+    def environment_factory(self) -> type:
+        return _harbor_bash_env_cls()
 
-    @property
-    def reward_funcs(self) -> Callable[..., list[float]]:
-        """Outcome reward callable reading each rollout's Harbor verifier score."""
-        return _harbor_outcome_reward
+    @functools.cached_property
+    def tools_schema(self) -> list[dict[str, Any]]:
+        return tools_schema(self.environment_factory)
+
+    def trl_environment_factory(self) -> type:
+        return self.environment_factory
+
+    def tasks(self) -> list[EnvironmentTask]:
+        return [
+            EnvironmentTask(
+                [{"role": "user", "content": ""}], metadata=row, task_id=str(row["task_index"])
+            )
+            for row in self.rows
+        ]
+
+    def reset(self, task: EnvironmentTask | Mapping[str, Any]) -> dict[str, Any]:
+        env = self.environment_factory()
+        said = env.reset(task_row(task).get("task_dir"))
+        messages = [{"role": "user", "content": said}]
+        return {"env": env, "task": task, "initial_messages": messages, "turns": 0}
+
+    def step(self, state: dict[str, Any], response: str, tool_calls: Any = None) -> StepResult:
+        state["turns"] += 1
+        if state["env"].failure is not None:
+            return StepResult("", math.nan, True)
+        if not tool_calls or state["turns"] >= self.max_turns:
+            return StepResult("", self.score(state, response), True)
+        results = call_tools(state["env"], tool_calls)
+        said = "\n".join(result.content for result in results)
+        return StepResult(said, 0.0, False, tool_results=results)
+
+    def score(self, state: Any, completion: Any, task: Any = None) -> float:
+        return self._reward_of(state["env"])
+
+    def close_episode(self, state: Any) -> None:
+        state["env"]._close()
+
+    def _reward_of(self, env: Any) -> float:
+        reward = env.reward
+        if env.failure is not None:
+            self.causes[type(env.failure).__name__] += 1
+            self.advice = env.failed
+        return reward
+
+    def scores(
+        self,
+        completions: Sequence[Any],
+        *,
+        environments: Sequence[Any] = (),
+        environment_reward: Sequence[float | None] | None = None,
+        **columns: Any,
+    ) -> list[float]:
+        if environment_reward is not None:  # played, and scored, in TRL's rollout process
+            return [math.nan if value is None else float(value) for value in environment_reward]
+        return [self._reward_of(env) for env in environments]
+
+
+def load_harbor_environment(spec: str, **kwargs: Any) -> HarborSpec:
+    if importlib.util.find_spec("harbor") is None:
+        raise ActuatorRefusal("Harbor task sets require the `harbor` package.")
+    return HarborSpec(spec.removeprefix(HARBOR).strip(), **kwargs)

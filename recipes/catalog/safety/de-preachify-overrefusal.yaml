@@ -19,6 +19,7 @@ steps:
     config:
       method: actuator
       mode: overrefusal
+      dataset: safety:or-bench
       heal: true
       heal_steps: 30
       output: merged

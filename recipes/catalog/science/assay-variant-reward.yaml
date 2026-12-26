@@ -22,8 +22,8 @@ steps:
       dataset: null
       quantization: nf4
       epochs: 1
-      export_mode: adapter
-      eval_mode: fast
+      export: {format: adapter}
+      eval: {mode: fast}
     recipe:
       lora:
         r: 16

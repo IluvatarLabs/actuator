@@ -1,154 +1,45 @@
-"""Local operational trace synthesizer for 4-control verified Harbor tasks.
-
-Clean-room Apache-2.0 stdlib implementation emitting Harbor task bundles with
-``network_mode = "no-network"``, pre-write secret/PII scrubbing, optional
-``atif-scan`` quarantine gating, 4-control verifier hygiene, AST anti-cheat
-auditing, and Python AST mutant kill-rate checks.
-"""
+"""Make checked Harbor tasks out of the traces of real agent work (``actuator data synth-tasks``)."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
+import logging
 import math
+import re
 import shutil
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from actuator.adapters.trl.harbor_openenv import _refuse_container_runs, write_secure_json
-from actuator.errors import ActuatorRefusal
-from actuator.harness._task_synth_parse import (
-    _CandidateEpisode,
-    _emit_task_bundle,
-    _extract_episodes,
-    _scan_trace_with_atif_scan,
-    _scrub_text,
-    _slugify,
-    _validate_base_image,
-    parse_operational_traces,
-)
-from actuator.harness._task_synth_verify import (
-    VERIFY_MODES,
-    _warn_unsandboxed_local_python,
-    audit_synthesized_verifier,
-    generate_python_mutants,
-    score_synthesized_tasks,
-    verify_synthesized_task,
-)
-from actuator.harness.hygiene import ControlRunner
-from actuator.harness.qualify import (
-    DEFAULT_FRONTIER_TARGET_PASS_RATE,
-    FrontierTaskScore,
-    compute_task_novelty,
-    frontier_difficulty_score,
-    score_frontier_task,
-)
+from pydantic import BeforeValidator, Field
+from pydantic.dataclasses import dataclass as checked
 
-TASK_SYNTH_SCHEMA = "actuator.task-synth/v1"
-SUPPORTED_FAMILIES: tuple[str, ...] = ("repair", "build", "extend")
+from actuator.adapters.trl.harbor_openenv import _refuse_container_runs
+from actuator.harness import _task_synth_parse as parse
+from actuator.harness._task_synth_parse import _scrub_text as _scrub_text
+from actuator.harness._task_synth_verify import TaskVerificationResult, VerifyOptions, check_task
+from actuator.harness._task_synth_verify import verify_synthesized_task as verify_synthesized_task
+from actuator.harness._traces_records import CapturedTrace
+from actuator.harness.contracts import JsonRecord, Seconds
+from actuator.harness.guard_proxy import scan_steps
+from actuator.io.atomic import atomic_write_json
+from actuator.proxy.store import append_message_steps
+from actuator.recipes.schema.fields import Count, checked as valid, names, option
+from actuator.recipes.schema.options import one_of
 
-__all__ = [
-    "DEFAULT_FRONTIER_TARGET_PASS_RATE",
-    "SUPPORTED_FAMILIES",
-    "TASK_SYNTH_SCHEMA",
-    "VERIFY_MODES",
-    "FrontierTaskScore",
-    "TaskSynthConfig",
-    "TaskSynthReport",
-    "TaskVerificationResult",
-    "audit_synthesized_verifier",
-    "compute_task_novelty",
-    "frontier_difficulty_score",
-    "generate_python_mutants",
-    "parse_operational_traces",
-    "score_frontier_task",
-    "score_synthesized_tasks",
-    "synthesize_tasks",
-    "verify_synthesized_task",
-]
-
-_PUBLIC_SECURITY_HOOKS = (_scrub_text,)
+logger = logging.getLogger(__name__)
+SUPPORTED_FAMILIES = ("repair", "build", "extend")
+# A task the model solves one time in five teaches it the most.
+DEFAULT_FRONTIER_TARGET_PASS_RATE = 0.2
+_PEAK_SHARPNESS = 5.0
 
 
 @dataclass(frozen=True)
-class TaskSynthConfig:
-    """Configuration for operational-trace-to-Harbor task synthesis."""
-
-    traces_path: Path
-    out_dir: Path
-    families: tuple[str, ...] = ("repair", "build", "extend")
-    verify_mode: str = "static"
-    min_mutant_kill_rate: float = 0.5
-    base_image: str = "python:3.12-slim"
-    max_tasks: int | None = None
-    require_atif_scan: bool = False
-    enable_atif_scan: bool = True
-    allow_task_env: tuple[str, ...] = ()
-    verifier_timeout_sec: float = 60.0
-    agent_timeout_sec: float = 300.0
-    cpus: int = 1
-    memory_mb: int = 2048
-    max_mutants: int = 12
-
-
-@dataclass(frozen=True)
-class TaskVerificationResult:
-    """Verification verdict for one synthesized Harbor task bundle."""
-
-    task_id: str
-    task_dir: Path
-    family: str
-    source_trace: str
-    passed: bool
-    verify_mode: str
-    static_issues: tuple[str, ...] = ()
-    verifier_audit_issues: tuple[str, ...] = ()
-    reference_score: float | None = None
-    noop_score: float | None = None
-    wrong_score: float | None = None
-    alt_valid_score: float | None = None
-    mutants_total: int = 0
-    mutants_killed: int = 0
-    mutant_kill_rate: float | None = None
-    reason: str = ""
-    frontier_score: dict[str, Any] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "task_id": self.task_id,
-            "task_dir": str(self.task_dir),
-            "family": self.family,
-            "source_trace": self.source_trace,
-            "passed": self.passed,
-            "verify_mode": self.verify_mode,
-            "static_issues": list(self.static_issues),
-            "verifier_audit_issues": list(self.verifier_audit_issues),
-            "reference_score": self.reference_score,
-            "noop_score": self.noop_score,
-            "wrong_score": self.wrong_score,
-            "alt_valid_score": self.alt_valid_score,
-            "mutants_total": self.mutants_total,
-            "mutants_killed": self.mutants_killed,
-            "mutant_kill_rate": round(self.mutant_kill_rate, 4)
-            if self.mutant_kill_rate is not None
-            else None,
-            "reason": self.reason,
-            **(
-                {"frontier_score": dict(self.frontier_score)}
-                if self.frontier_score is not None
-                else {}
-            ),
-        }
-
-
-@dataclass(frozen=True)
-class TaskSynthReport:
-    """Summary manifest produced by :func:`synthesize_tasks`."""
-
+class TaskSynthReport(JsonRecord):
     schema_version: str
     traces_path: str
     out_dir: str
@@ -162,284 +53,181 @@ class TaskSynthReport:
     manifest_path: str
     tasks_dir: str
     created_at: str
+    quarantined_trace_reasons: tuple[dict[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "traces_path": self.traces_path,
-            "out_dir": self.out_dir,
-            "verify_mode": self.verify_mode,
-            "traces_read": self.traces_read,
-            "traces_quarantined": self.traces_quarantined,
-            "candidates_built": self.candidates_built,
-            "passed_count": len(self.passed_task_ids),
-            "quarantined_count": len(self.quarantined_tasks),
-            "passed_task_ids": list(self.passed_task_ids),
-            "quarantined_tasks": [q.to_dict() for q in self.quarantined_tasks],
-            "results": [r.to_dict() for r in self.results],
-            "manifest_path": self.manifest_path,
-            "tasks_dir": self.tasks_dir,
-            "created_at": self.created_at,
-        }
+        counts = {"passed": self.passed_task_ids, "quarantined": self.quarantined_tasks}
+        return super().to_dict() | {f"{name}_count": len(held) for name, held in counts.items()}
 
 
-def _validate_synth_params(
-    *,
-    families: Sequence[str],
-    verify_mode: str,
-    base_image: str,
-    verifier_timeout_sec: float,
-    agent_timeout_sec: float,
-    max_tasks: int | None,
-    min_mutant_kill_rate: float,
-    require_atif_scan: bool,
-    runner: ControlRunner | None,
-) -> tuple[tuple[str, ...], str]:
-    fam_tuple = tuple(str(f).strip().lower() for f in families)
-    if not fam_tuple or any(f not in SUPPORTED_FAMILIES for f in fam_tuple):
-        raise ActuatorRefusal(
-            (
-                f"Unsupported task families {list(families)!r}; expected subset of "
-                f"{list(SUPPORTED_FAMILIES)}."
-            ),
-            code="invalid_config",
-        )
-    if verify_mode not in VERIFY_MODES:
-        raise ActuatorRefusal(
-            f"Unsupported verify_mode {verify_mode!r}; expected one of {', '.join(VERIFY_MODES)}.",
-            code="invalid_config",
-        )
-    validated_image = _validate_base_image(base_image)
-    if (
-        isinstance(verifier_timeout_sec, bool)
-        or not isinstance(verifier_timeout_sec, (int, float))
-        or not math.isfinite(float(verifier_timeout_sec))
-        or float(verifier_timeout_sec) < 10.0
-    ):
-        raise ActuatorRefusal(
-            f"verifier_timeout_sec must be a finite number >= 10.0, got {verifier_timeout_sec!r}.",
-            code="invalid_config",
-        )
-    if (
-        isinstance(agent_timeout_sec, bool)
-        or not isinstance(agent_timeout_sec, (int, float))
-        or not math.isfinite(float(agent_timeout_sec))
-        or float(agent_timeout_sec) <= 0.0
-    ):
-        raise ActuatorRefusal(
-            f"agent_timeout_sec must be a positive finite number, got {agent_timeout_sec!r}.",
-            code="invalid_config",
-        )
-    if max_tasks is not None and (
-        isinstance(max_tasks, bool) or not isinstance(max_tasks, int) or max_tasks < 1
-    ):
-        raise ActuatorRefusal(
-            f"max_tasks must be a positive integer or None, got {max_tasks!r}.",
-            code="invalid_config",
-        )
-    if (
-        isinstance(min_mutant_kill_rate, bool)
-        or not isinstance(min_mutant_kill_rate, (int, float))
-        or not math.isfinite(float(min_mutant_kill_rate))
-        or not (0.0 <= float(min_mutant_kill_rate) <= 1.0)
-    ):
-        raise ActuatorRefusal(
-            f"min_mutant_kill_rate must be between 0.0 and 1.0, got {min_mutant_kill_rate!r}.",
-            code="invalid_config",
-        )
-    if require_atif_scan and importlib.util.find_spec("atif_scan") is None:
-        raise ActuatorRefusal(
-            (
-                "Task synthesis requires atif-scan (require_atif_scan=True), but atif_scan "
-                "is not installed."
-            ),
-            code="atif_scan_unavailable",
-        )
-    if verify_mode == "docker" and runner is None:
-        _refuse_container_runs()
-    if verify_mode == "local_python":
-        _warn_unsandboxed_local_python()
-    return fam_tuple, validated_image
+def _difficulty(pass_rate: float, target: float) -> float:
+    """1 at the target pass rate, falling to 0 for tasks always or never solved."""
+    if not 0 < target < 1:
+        raise ValueError(f"target_pass_rate must be finite in (0.0, 1.0), got {target!r}")
+    if not 0 <= pass_rate <= 1:
+        raise ValueError(f"pass_rate must be finite in [0.0, 1.0], got {pass_rate!r}")
+    if pass_rate in (0, 1):
+        return 0.0
+    rise = target * math.log(pass_rate / target)
+    fall = (1 - target) * math.log((1 - pass_rate) / (1 - target))
+    return math.exp(_PEAK_SHARPNESS * (rise + fall))
 
 
-def _emit_and_verify_episodes(
-    candidates: Sequence[_CandidateEpisode],
-    cfg: TaskSynthConfig,
-    *,
-    tasks_dir: Path,
-    quarantined_dir: Path,
-    staging_dir: Path,
-    runner: ControlRunner | None,
-    llm_fn: Callable[[str], str] | None,
-) -> tuple[list[str], list[TaskVerificationResult], list[TaskVerificationResult]]:
-    passed_ids: list[str] = []
-    quarantined_res: list[TaskVerificationResult] = []
-    all_res: list[TaskVerificationResult] = []
-    used_ids: set[str] = set()
-    for idx, ep in enumerate(candidates):
-        digest_in = json.dumps(
-            {
-                "source_trace": ep.source_trace,
-                "family": ep.family,
-                "after": sorted(ep.after_impl.items()),
-                "tests": sorted(ep.test_files.items()),
-            },
-            sort_keys=True,
-        )
-        base_id = (
-            f"{_slugify(ep.source_trace, max_len=36)}-{ep.family}-"
-            f"{hashlib.sha256(digest_in.encode('utf-8')).hexdigest()[:8]}"
-        )
-        task_id = f"{base_id}-{idx}" if base_id in used_ids else base_id
-        used_ids.add(task_id)
-        staged = staging_dir / task_id
-        _emit_task_bundle(
-            staged,
-            ep,
-            base_image=cfg.base_image,
-            cpus=cfg.cpus,
-            memory_mb=cfg.memory_mb,
-            agent_timeout_sec=cfg.agent_timeout_sec,
-            verifier_timeout_sec=cfg.verifier_timeout_sec,
-            llm_fn=llm_fn,
-        )
-        verdict = verify_synthesized_task(
-            staged,
-            verify_mode=cfg.verify_mode,
-            min_mutant_kill_rate=cfg.min_mutant_kill_rate,
-            runner=runner,
-            allow_task_env=cfg.allow_task_env,
-            max_mutants=cfg.max_mutants,
-            _emit_local_python_warning=False,
-        )
-        dest_root = tasks_dir if verdict.passed else quarantined_dir
-        dest_root.mkdir(parents=True, exist_ok=True)
-        final_dir = dest_root / task_id
-        if final_dir.exists():
-            shutil.rmtree(final_dir)
-        shutil.move(str(staged), str(final_dir))
-        final_verdict = replace(verdict, task_dir=final_dir)
-        all_res.append(final_verdict)
-        if verdict.passed:
-            passed_ids.append(task_id)
-        else:
-            quarantined_res.append(final_verdict)
-    return passed_ids, quarantined_res, all_res
+def _add_frontier_scores(
+    results: Sequence[TaskVerificationResult], pass_rates: Mapping[str, float], target: float
+) -> list[TaskVerificationResult]:
+    """How much each task teaches: its tests are sound, it is hard but solvable, and it is new."""
+    earlier: list[set[str]] = []
+    scored: list[TaskVerificationResult] = []
+    for result in results:
+        tests = sorted((result.task_dir / "tests").rglob("*.py"))
+        files = (result.task_dir / "instruction.md", *tests)
+        text = "\n".join(path.read_text("utf-8", errors="replace") for path in files)
+        words = set(re.findall(r"[a-z0-9_]{2,}", text.lower()))
+        alike = max((len(words & seen) / len(words | seen) for seen in earlier), default=0.0)
+        rate = float(pass_rates.get(result.task_id, target))
+        sound = 1.0 if result.mutant_kill_rate is None else result.mutant_kill_rate
+        sound = sound if result.passed else 0.0
+        parts = {"validity": sound, "difficulty": _difficulty(rate, target), "novelty": 1 - alike}
+        score = {**parts, "score": math.prod(parts.values())}
+        score.update(pass_rate=rate, target_pass_rate=target)
+        shown = {name: round(value, 6) for name, value in score.items()}
+        scored.append(replace(result, frontier_score={"task_id": result.task_id, **shown}))
+        if result.passed:
+            earlier.append(words)
+    return scored
+
+
+def _tampering(name: str, trace: CapturedTrace) -> str | None:
+    """Why a trace must not become a task: ``atif-scan`` found it gaming its grader."""
+    messages = [turn.to_dict() for turn in trace.turns]
+    for call in (call for message in messages for call in message.get("tool_calls", ())):
+        call["id"] = call.get("call_id")
+    steps: list[dict[str, Any]] = []
+    append_message_steps(messages, steps)
+    try:
+        found = {hit.spec.id for hit in scan_steps(steps, agent=trace.source_format, task_id=name)}
+    except Exception as exc:  # a trace the scanner cannot read is not known to be clean
+        return f"atif-scan error: {exc}"
+    return f"atif-scan flagged trace: {', '.join(sorted(found))}" if found else None
+
+
+def _families(said: Any) -> Any:
+    listed = names(said) or ("all",)
+    return SUPPORTED_FAMILIES if tuple(listed) == ("all",) else listed
+
+
+@checked(frozen=True)
+class SynthConfig(VerifyOptions):
+    """What tasks to make of the traces, and how each is checked."""
+
+    families: Annotated[
+        tuple[one_of(*SUPPORTED_FAMILIES), ...],
+        BeforeValidator(_families),
+        option("Kinds of task: a fix, a new part, or an extension."),
+    ] = SUPPORTED_FAMILIES
+    base_image: Annotated[
+        str, valid(parse._validate_base_image), option("Container image to build on.")
+    ] = "python:3.12-slim"
+    max_tasks: Annotated[Count | None, option("Tasks at most.")] = None
+    require_atif_scan: Annotated[bool, option("Fail when no scan for cheating is possible.")] = (
+        False
+    )
+    enable_atif_scan: Annotated[bool, option("Leave out runs that cheated their check.")] = True
+    verifier_timeout_sec: Annotated[
+        float, Field(ge=10, allow_inf_nan=False), option("Seconds a check may take.")
+    ] = 60.0
+    agent_timeout_sec: Annotated[Seconds, option("Seconds one try may take.")] = 300.0
+    pass_rates: Mapping[str, float] | None = None
+    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE
 
 
 def synthesize_tasks(
     traces_path: str | Path,
     out_dir: str | Path,
-    *,
-    families: Sequence[str] = ("repair", "build", "extend"),
-    verify_mode: str = "static",
-    min_mutant_kill_rate: float = 0.5,
-    base_image: str = "python:3.12-slim",
-    max_tasks: int | None = None,
-    require_atif_scan: bool = False,
-    enable_atif_scan: bool = True,
-    runner: ControlRunner | None = None,
-    llm_fn: Callable[[str], str] | None = None,
-    allow_task_env: Sequence[str] = (),
-    verifier_timeout_sec: float = 60.0,
-    agent_timeout_sec: float = 300.0,
-    max_mutants: int = 12,
-    pass_rates: Mapping[str, float] | None = None,
-    target_pass_rate: float = DEFAULT_FRONTIER_TARGET_PASS_RATE,
+    how: SynthConfig | None = None,
+    **options: Any,
 ) -> TaskSynthReport:
-    """Synthesize and verify Harbor tasks from operational agent traces."""
-    fam_tuple, validated_image = _validate_synth_params(
-        families=families,
-        verify_mode=verify_mode,
-        base_image=base_image,
-        verifier_timeout_sec=verifier_timeout_sec,
-        agent_timeout_sec=agent_timeout_sec,
-        max_tasks=max_tasks,
-        min_mutant_kill_rate=min_mutant_kill_rate,
-        require_atif_scan=require_atif_scan,
-        runner=runner,
-    )
-    traces = parse_operational_traces(traces_path)
-    out_root = Path(out_dir).expanduser()
-    tasks_dir = out_root / "tasks"
-    quarantined_dir = out_root / "quarantined"
-    staging_dir = out_root / "_staging"
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True, exist_ok=True)
-
-    traces_quarantined = 0
-    candidates = []
-    for trace in traces:
-        safe, _ = _scan_trace_with_atif_scan(
-            trace, require_atif_scan=require_atif_scan, enable_atif_scan=enable_atif_scan
+    """Write a task for each fix, build or extension in the traces, and set faulty ones aside."""
+    if how is None:
+        unknown = sorted(set(options) - {f.name for f in fields(SynthConfig)})
+        if unknown:
+            bad = ", ".join(unknown)
+            raise TypeError(f"synthesize_tasks() got unexpected keyword argument(s): {bad}")
+        how = SynthConfig(**options)
+    elif options:
+        raise TypeError(
+            "synthesize_tasks() accepts either a SynthConfig or keyword options, not both."
         )
-        if not safe:
-            traces_quarantined += 1
-            continue
-        for ep in _extract_episodes(trace, fam_tuple):
-            candidates.append(ep)
-            if max_tasks is not None and len(candidates) >= max_tasks:
-                break
-        if max_tasks is not None and len(candidates) >= max_tasks:
+    if how.require_atif_scan and importlib.util.find_spec("atif_scan") is None:
+        raise parse.refused(
+            "Task synthesis requires atif-scan (require_atif_scan=True), but atif_scan is not "
+            "installed.",
+            "atif_scan_unavailable",
+        )
+    if how.verify_mode == "docker" and how.runner is None:
+        _refuse_container_runs()
+    traces = list(parse.read_operational_traces(traces_path))
+    out = Path(out_dir).expanduser()
+    staging = out / "_staging"
+    shutil.rmtree(staging, ignore_errors=True)
+    (out / "tasks").mkdir(parents=True, exist_ok=True)
+    flagged: list[dict[str, str]] = []
+    episodes = []
+    for name, trace in traces:
+        if how.max_tasks is not None and len(episodes) >= how.max_tasks:
             break
-
-    cfg = TaskSynthConfig(
-        traces_path=Path(traces_path).expanduser(),
-        out_dir=out_root,
-        families=fam_tuple,
-        verify_mode=verify_mode,
-        min_mutant_kill_rate=float(min_mutant_kill_rate),
-        base_image=validated_image,
-        max_tasks=max_tasks,
-        require_atif_scan=require_atif_scan,
-        enable_atif_scan=enable_atif_scan,
-        allow_task_env=tuple(allow_task_env),
-        verifier_timeout_sec=float(verifier_timeout_sec),
-        agent_timeout_sec=float(agent_timeout_sec),
-        max_mutants=max_mutants,
-    )
+        why = _tampering(name, trace) if how.enable_atif_scan or how.require_atif_scan else None
+        if why:
+            logger.warning("Quarantined trace %s: %s", name, why)
+            flagged.append({"source_trace": name, "reason": why})
+        else:
+            episodes += parse.find_episodes(name, trace, how.families)
+    episodes = episodes[: how.max_tasks]
+    results: dict[str, TaskVerificationResult] = {}
     try:
-        passed_ids, quarantined_res, all_res = _emit_and_verify_episodes(
-            candidates,
-            cfg,
-            tasks_dir=tasks_dir,
-            quarantined_dir=quarantined_dir,
-            staging_dir=staging_dir,
-            runner=runner,
-            llm_fn=llm_fn,
-        )
-    finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-
-    if pass_rates is not None and all_res:
-        f_by_id = {
-            fs.task_id: fs.to_dict()
-            for fs in score_synthesized_tasks(
-                all_res, pass_rates=pass_rates, target_pass_rate=target_pass_rate
+        for number, episode in enumerate(episodes):
+            content: dict[str, Any] = {"source_trace": episode.source_trace}
+            content["family"] = episode.family
+            content |= {name: sorted(getattr(episode, name).items()) for name in ("after", "tests")}
+            digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:8]
+            task_id = f"{episode.source_trace[:36].rstrip('-')}-{episode.family}-{digest}"
+            task_id = f"{task_id}-{number}" if task_id in results else task_id
+            parse.write_task(
+                staging / task_id,
+                episode,
+                base_image=how.base_image,
+                agent_sec=how.agent_timeout_sec,
+                verifier_sec=how.verifier_timeout_sec,
             )
-        }
-        all_res = [replace(r, frontier_score=f_by_id.get(r.task_id)) for r in all_res]
-        quarantined_res = [
-            replace(r, frontier_score=f_by_id.get(r.task_id)) for r in quarantined_res
-        ]
-
-    manifest_path = out_root / "synth_manifest.json"
+            result = check_task(staging / task_id, how)
+            if not result.passed:
+                logger.warning("Quarantined task %s: %s", task_id, result.reason)
+            folder = out / ("tasks" if result.passed else "quarantined") / task_id
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.parent.mkdir(exist_ok=True)
+            shutil.move(staging / task_id, folder)
+            results[task_id] = replace(result, task_dir=folder)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    tried = list(results.values())
+    if how.pass_rates is not None:
+        tried = _add_frontier_scores(tried, how.pass_rates, how.target_pass_rate)
     report = TaskSynthReport(
-        schema_version=TASK_SYNTH_SCHEMA,
+        schema_version="actuator.task-synth/v1",
         traces_path=str(Path(traces_path).expanduser()),
-        out_dir=str(out_root),
-        verify_mode=verify_mode,
+        out_dir=str(out),
+        verify_mode=how.verify_mode,
         traces_read=len(traces),
-        traces_quarantined=traces_quarantined,
-        candidates_built=len(candidates),
-        passed_task_ids=tuple(passed_ids),
-        quarantined_tasks=tuple(quarantined_res),
-        results=tuple(all_res),
-        manifest_path=str(manifest_path),
-        tasks_dir=str(tasks_dir),
+        traces_quarantined=len(flagged),
+        candidates_built=len(episodes),
+        passed_task_ids=tuple(result.task_id for result in tried if result.passed),
+        quarantined_tasks=tuple(result for result in tried if not result.passed),
+        results=tuple(tried),
+        manifest_path=str(out / "synth_manifest.json"),
+        tasks_dir=str(out / "tasks"),
         created_at=datetime.now(UTC).isoformat(),
+        quarantined_trace_reasons=tuple(flagged),
     )
-    write_secure_json(manifest_path, report.to_dict())
+    atomic_write_json(out / "synth_manifest.json", report.to_dict(), mode=0o600)
     return report

@@ -5,3 +5,16 @@ training:
   select_best: true
   expandable_segments: true
   use_vllm: true
+dpo: &preferences
+  budget:
+    epochs: 2
+kto: *preferences
+orpo: *preferences
+simpo: *preferences
+# These have no passes to count.
+environment:
+  budget:
+    steps: 50
+own_examples:
+  budget:
+    steps: 80

@@ -35,7 +35,6 @@ training:
   gradient_accumulation_steps: 4
   optim: paged_adamw_8bit
   gradient_checkpointing: true
-  padding_free: true
   expandable_segments: true
   save_steps: 100
   save_total_limit: 2
@@ -48,7 +47,7 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
 
 export:

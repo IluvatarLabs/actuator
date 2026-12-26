@@ -1,507 +1,376 @@
-"""The ship-gate — generation-aware, magnitude-sensitive Verdict, audit folders, and export policy."""
+"""Ship-gate: paired certification of every declared check, audit folding, and ``decision.tsv``."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from actuator.audit._shipgate_core import (
-    DECISION_TSV_COLUMNS,
-    UNVERIFIED_OVERRIDE_REASON,
-    GateCheck,
-    GateVerdict,
-    _as_mapping,
-    _continuous_clause,
-    _heldout_check,
-    _moved,
-    _refuse_incomparable,
-    _summary_verdict,
-    _unscored,
-    _verdict,
-    append_decision_tsv,
-    compute_paired_pass_pow_k,
-    compute_pass_pow_k,
-    ship_gate,
+from actuator.audit.evidence import fill, finite, submap, whole
+from actuator.eval import heldout as _ho, stats as _st
+from actuator.eval.stats import ALPHA
+from actuator.probes.pack import PackScore
+
+NEGLIGIBLE_HEAL_KL = 0.02
+_HEAL_RISE_TOLERANCE = 0.005
+_DECISION_COLUMNS = (
+    "timestamp",
+    "run_id",
+    "decision",
+    "strict_gate",
+    "certified",
+    "paired_p",
+    "delta",
+    "override_reason",
 )
-from actuator.eval.stats import ALPHA, significant_regression
-
-__all__ = [
-    "DECISION_TSV_COLUMNS",
-    "UNVERIFIED_OVERRIDE_REASON",
-    "BehavioralGateVerdict",
-    "GateCheck",
-    "GateVerdict",
-    "append_decision_tsv",
-    "apply_canary",
-    "apply_epistemic",
-    "apply_redteam",
-    "apply_safety_audit",
-    "apply_surgery_heal",
-    "behavioral_blocks_export",
-    "behavioral_gate",
-    "compute_paired_pass_pow_k",
-    "compute_pass_pow_k",
-    "evaluate_harness_ship_gate",
-    "ship_gate",
-]
-
-_CORE_REEXPORTS = (
-    _continuous_clause,
-    _heldout_check,
-    _moved,
-    _refuse_incomparable,
-    _summary_verdict,
-    _unscored,
-    _verdict,
+_VERDICTS = {
+    "blocked": "regressed",
+    "regressed": "regressed",
+    "generation_warning": "generation_warning",
+    "indeterminate": "inconclusive",
+    "not_applicable": "inconclusive",
+}
+_SAFETY_CODES = {"safety_erosion_warning", "overrefusal_warning", "degenerate_output_warning"}
+_SANITY_COUNTS = {
+    "doom_loop_count": "tool-call doom loop(s)",
+    "compaction_loop_count": "runaway compaction loop(s)",
+    "tool_tag_leak_count": "tool-tag leak(s)",
+}
+_NOTHING_CHECKED = (
+    "no invariant was declared, so nothing was checked. Export proceeds and is NOT certified: "
+    "declare a probe with setpoint 'no-regression' to make this gate say something."
+)
+_CANNOT_FAIL = (
+    "NOT CERTIFIED — no outcome of this check could have failed it (reference too close to the "
+    "floor, or too few items to tell a drop from chance): {}. More items or a higher reference "
+    "produces a gate that can certify."
+)
+_UNRESOLVED = (
+    f"could not be told apart from chance at alpha {ALPHA}, "
+    "so no outcome could have failed this check"
+)
+_CONT_TPL = (
+    "better on {better} item(s), worse on {worse}"
+    "<; {non_finite_candidate} non-finite value(s) after training>"
+    "<; mean improvement delta {mean_delta:+.4g} "
+    "(95% CI [{bootstrap_ci.0:+.4g}, {bootstrap_ci.1:+.4g}])>"
+    "; Wilcoxon p(reg)={wilcoxon.p_regression:.3g}, "
+    f"p(imp)={{wilcoxon.p_improvement:.3g}} at alpha {ALPHA}"
 )
 
 
-@dataclass(frozen=True)
-class BehavioralGateVerdict:
-    """Opt-in behavioral gate verdict, strictly separate from performance :class:`GateVerdict`."""
-
-    verdict: str
-    certified: bool
-    blocks_export: bool
-    gate_behavior: bool
-    reason: str
-    axes: tuple[Mapping[str, Any], ...] = ()
-    calibration_passed: bool | None = None
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "verdict": self.verdict,
-            "certified": self.certified,
-            "blocks_export": self.blocks_export,
-            "gate_behavior": self.gate_behavior,
-            "reason": self.reason,
-            "axes": [dict(a) for a in self.axes],
-            **(
-                {"calibration_passed": self.calibration_passed}
-                if self.calibration_passed is not None
-                else {}
-            ),
-        }
+def as_mapping(obj: Any) -> Mapping[str, Any] | None:
+    if obj is None or isinstance(obj, Mapping):
+        return obj
+    fn = getattr(obj, "as_dict", None) or getattr(obj, "to_dict", None)
+    out = fn() if callable(fn) else None
+    return out if isinstance(out, Mapping) else None
 
 
-def behavioral_gate(
-    behavioral_audit: Any, *, gate_behavior: bool | None = None
-) -> BehavioralGateVerdict:
-    """Compute the standalone opt-in behavioral gate from a ``behavioral_audit`` payload."""
-    data = _as_mapping(behavioral_audit)
-    if data is None:
-        eff = bool(gate_behavior)
-        return BehavioralGateVerdict(
-            "inconclusive", False, eff, eff, "No behavioral audit was recorded."
-        )
-    eff = (
-        bool(data.get("gate_behavior") or data.get("blocks_export"))
-        if gate_behavior is None
-        else bool(gate_behavior)
-    )
-    axes = tuple(dict(a) for a in (data.get("axes") or ()) if isinstance(a, Mapping))
-    cal = data.get("calibration")
-    cal_passed = bool(cal.get("passed")) if isinstance(cal, Mapping) else None
-    certified = bool(data.get("certified") if "certified" in data else data.get("passed"))
-    verdict = str(data.get("verdict") or ("passed" if certified else "inconclusive"))
-    if cal_passed is False:
-        certified = False
-        verdict = "failed"
-    return BehavioralGateVerdict(
-        verdict=verdict,
-        certified=certified,
-        blocks_export=bool(eff and not certified),
-        gate_behavior=eff,
-        reason=str(data.get("summary") or f"Behavioral verdict: {verdict}."),
-        axes=axes,
-        calibration_passed=cal_passed,
-    )
-
-
-def behavioral_blocks_export(behavioral_audit: Any) -> bool:
-    """Return True when a standalone ``behavioral_audit`` blocks export."""
-    data = _as_mapping(behavioral_audit)
-    if data is None:
-        return False
-    if data.get("blocks_export") is True:
-        return True
+def _export_reason(strict: bool, detail: str, label: str = "", *, regressed: bool = False) -> str:
+    if strict:
+        return f"EXPORT BLOCKED — {detail}"
+    end = "" if detail.endswith((".", "!", "?")) else "."
+    tag = f" ({label})" if label else ""
+    tail = " automatically on regressions" if regressed else ""
     return (
-        behavioral_gate(data, gate_behavior=True).blocks_export
-        if bool(data.get("gate_behavior"))
-        else False
+        f"NOT CERTIFIED{tag} — {detail}{end} Export proceeds so you can inspect the artifact; "
+        f"pass --strict-gate to block export{tail}."
     )
 
 
-def _finite_float(value: Any) -> float | None:
-    if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    ):
-        return float(value)
-    return None
-
-
 @dataclass(frozen=True)
-class _AuditSpec:
+class GateCheck:
     probe: str
     reference: float
     final: float
     delta: float
-    warned: bool
-    improved: bool
-    warning_label: str
-    headline: str
+    verdict: str
+    reason: str
+    improved: bool = False
     statistics: Mapping[str, Any] | None = None
+    generation_sanity: Mapping[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        opt = ("improved", "statistics", "generation_sanity")
+        return {k: v for k, v in asdict(self).items() if k not in opt or v not in (None, False)}
 
 
-def _fold_audit_spec(
-    gate: GateVerdict,
-    spec: _AuditSpec,
-    *,
-    certify_when_not_applicable: bool = True,
-    not_applicable_reason: str | None = None,
-) -> GateVerdict:
-    existing = tuple(c for c in gate.checks if c.probe != spec.probe)
-    stats = dict(spec.statistics) if spec.statistics else None
-    if spec.warned:
-        check = GateCheck(
-            probe=spec.probe,
-            reference=spec.reference,
-            final=spec.final,
-            delta=spec.delta,
-            verdict="regressed",
-            reason=spec.headline,
-            statistics=stats,
+@dataclass(frozen=True)
+class GateVerdict:
+    status: str
+    certified: bool
+    blocks_export: bool
+    reason: str
+    checks: tuple[GateCheck, ...]
+    tolerance: float = 0.0
+    alpha: float = ALPHA
+    strict_gate: bool = False
+    verdict: str = ""
+    canary_regressed: bool = False
+    override_reason: str = ""
+
+    def __post_init__(self) -> None:
+        unverified = self.status in _VERDICTS and not (
+            self.strict_gate or self.certified or self.blocks_export
         )
-        checks = (*existing, check)
-        failing = [
+        if unverified and not self.override_reason.strip():
+            object.__setattr__(self, "override_reason", "unverified_override")
+        if not self.verdict:
+            held = "improved" if any(c.improved for c in self.checks) else "held"
+            object.__setattr__(self, "verdict", _VERDICTS.get(self.status, held))
+
+    def as_dict(self) -> dict[str, Any]:
+        out = {**asdict(self), "checks": [c.as_dict() for c in self.checks]}
+        if not self.canary_regressed:
+            del out["canary_regressed"]
+        return out
+
+
+def behavioral_blocks_export(audit: Any) -> bool:
+    data = as_mapping(audit) or {}
+    if data.get("blocks_export") is True or not data.get("gate_behavior"):
+        return data.get("blocks_export") is True
+    cal = data.get("calibration")
+    return (isinstance(cal, Mapping) and not cal.get("passed")) or not data.get(
+        "certified", data.get("passed")
+    )
+
+
+def _paired_p(checks: Sequence[GateCheck]) -> float | None:
+    keys = ("p_value", "p_one_sided", "p_regression")
+    for c in checks:
+        st = c.statistics or {}
+        vals = (*(st.get(k) for k in keys), submap(st, "wilcoxon").get("p_regression"))
+        p = next((v for v in map(finite, vals) if v is not None), None)
+        if p is not None:
+            return p
+    return None
+
+
+def append_decision_tsv(path: Path | str, gate: GateVerdict, *, run_id: str = "") -> None:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    p = _paired_p(gate.checks)
+    delta = next((c.delta for c in gate.checks if math.isfinite(c.delta)), None)
+    row = (
+        datetime.now(UTC).isoformat(),
+        run_id or "unnamed",
+        f"{gate.status}:{gate.verdict}",
+        str(bool(gate.strict_gate)).lower(),
+        str(bool(gate.certified)).lower(),
+        "" if p is None else f"{p:.6g}",
+        "" if delta is None else f"{delta:+.6f}",
+        gate.override_reason,
+    )
+    rows = [_DECISION_COLUMNS, row] if not dest.exists() or dest.stat().st_size == 0 else [row]
+    with dest.open("a", encoding="utf-8") as fh:
+        fh.writelines("\t".join(" ".join(str(v).split()) for v in r) + "\n" for r in rows)
+
+
+def _moved(better: int, worse: int) -> str:
+    cnt = f"better on {better} item(s), worse on {worse}"
+    if worse <= better:
+        return f"{cnt}: no drop"
+    p = _st.mcnemar_exact(gains=better, losses=worse)[0]
+    sig = "significant" if p <= ALPHA else "not significant"
+    return f"{cnt}; the drop is {sig} (exact one-sided p={p:.3g}, alpha {ALPHA})"
+
+
+def _heldout_check(probe: str, ref: _ho.HeldoutScore, final: _ho.HeldoutScore) -> GateCheck:
+    pairs = _ho.paired(ref, final)
+    before, after = pairs.scored
+    n = len(before)
+    better, worse, _ = pairs.signs()
+    mb = math.fsum(before) / n if n else 0.0
+    broken = not all(map(math.isfinite, after))
+    ma = math.fsum(after) / n if n and not broken else 0.0
+    unit = "task" if pairs.metric == "task_reward" else "row"
+    means = (
+        f"mean {pairs.metric} {mb:.4g} -> {'non-finite' if broken else f'{ma:.4g}'} "
+        f"on {n} unseen {unit}(s)"
+    )
+    if pairs.unscored:
+        cut = f"; {pairs.truncated} truncated row(s) excluded from BPB" if pairs.truncated else ""
+        means += f" ({pairs.unscored} more could not be scored and were left out{cut})"
+    san = _ho.answers_sanity(ref, final)
+    insane = "" if san is None or san.passed else "; ".join(san.warnings)
+    cont = pairs.test() if n and pairs.is_continuous else None
+    if cont is not None:
+        dropped = _st.continuous_significant_regression(cont)
+        gained = _st.continuous_significant_improvement(cont)
+        nf = cont.get("non_finite_candidate")
+        c = {**cont, "non_finite_candidate": nf or None, **({"mean_delta": None} if nf else {})}
+        moved = f"{means}; {fill(_CONT_TPL, c)}"
+        if pairs.metric == _ho.BITS:
+            cont |= pairs.bits_fields()
+    else:
+        dropped = _st.significant_regression(better=better, worse=worse)
+        gained = _st.significant_improvement(better=better, worse=worse)
+        moved = f"{means}; {_moved(better, worse)}"
+    res = bool(n) and _st.significant_regression(better=0, worse=n)
+    if _ho.both_empty_answers(ref, final) and better == worse == 0:
+        v = "indeterminate"
+        why = (
+            f"{probe}: both original and trained models produced empty answers ({moved}); "
+            "an empty tie is not a regression."
+        )
+    elif broken or (res and dropped):
+        v = "regressed"
+        why = f"{probe} regressed: {moved}{f'; generation sanity also failed: {insane}' if insane else ''}"
+    elif insane:
+        v = "generation_warning"
+        why = f"{probe} generation sanity failed: {insane} (not certified even though {moved})"
+    elif not res:
+        v = "indeterminate"
+        why = (
+            f"{probe}: {means}; with {n} scored {unit}(s), even every one getting worse "
+            f"{_UNRESOLVED}. Hold back more {unit}s to make it one."
+        )
+    else:
+        v = "held"
+        why = f"{probe} held: {moved}"
+    delta = (better - worse) / n if n else 0.0
+    sd = None if san is None else san.as_dict()
+    return GateCheck(probe, mb, ma, delta, v, why, v == "held" and gained, cont, sd)
+
+
+def _pack_check(probe: str, ref: PackScore, final: PackScore) -> GateCheck:
+    if ref.n != final.n:
+        raise ValueError(
+            f"{probe}: reference scored {ref.n} probes and final scored {final.n}; "
+            "different probe sets cannot be compared."
+        )
+    if ref.digest != final.digest:
+        raise ValueError(
+            f"{probe}: pack digests differ ({ref.digest} vs {final.digest}) — different prompt set."
+        )
+    delta = final.fraction - ref.fraction
+    better, worse, _ = _st.sign_counts(ref.per_probe, final.per_probe)
+    detail = _moved(better, worse)
+    silent = (("reference", ref.n - ref.scored), ("final", final.n - final.scored))
+    miss = "; ".join(f"{c} of {ref.n} on the {w}" for w, c in silent if c)
+    detail = f"{detail} [probes with no completion: {miss} — counted as misses]" if miss else detail
+    v = "indeterminate"
+    if ref.cannot_fall_beyond(0.0):
+        why = ref.unmeasurable_reason(0.0)
+    elif not _st.significant_regression(better=0, worse=ref.hits):
+        why = (
+            f"{probe} scored {ref.hits} of {ref.n} before training: "
+            f"even losing all of them {_UNRESOLVED}"
+        )
+    elif delta < 0 and _st.significant_regression(better=better, worse=worse):
+        v = "regressed"
+        why = (
+            f"{probe} fell from {ref.hits}/{ref.n} to {final.hits}/{final.n} ({delta:+.3f}), "
+            f"outside tolerance 0.000; {detail}"
+        )
+    else:
+        v = "held"
+        why = f"{probe} held: {ref.hits}/{ref.n} -> {final.hits}/{final.n} ({delta:+.3f}); {detail}"
+    won = v == "held" and _st.significant_improvement(better=better, worse=worse)
+    return GateCheck(probe, ref.fraction, final.fraction, delta, v, why, won)
+
+
+def _settle(
+    checks: Sequence[GateCheck],
+    *,
+    strict: bool,
+    held_msg: str = "",
+    unknown_msg: str = "",
+    unknown_blocks: bool = False,
+) -> GateVerdict:
+    seq = tuple(checks)
+    by = {
+        k: "; ".join(c.reason for c in seq if c.verdict == k and c.reason)
+        for k in ("regressed", "generation_warning", "indeterminate", "held")
+    }
+    blk = strict
+    vd = ""
+    if by["regressed"]:
+        st = "blocked" if strict else "regressed"
+        msg = _export_reason(strict, by["regressed"], "advisory regression warning", regressed=True)
+    elif by["generation_warning"]:
+        st = "generation_warning"
+        msg = _export_reason(strict, by["generation_warning"])
+    elif by["indeterminate"]:
+        blk = strict and unknown_blocks
+        st = "blocked" if blk else "indeterminate"
+        vd = "inconclusive" if blk else ""
+        u = by["indeterminate"]
+        msg = (
+            _export_reason(strict, u) if unknown_blocks else (unknown_msg or _CANNOT_FAIL.format(u))
+        )
+    else:
+        blk = False
+        st = "certified" if seq else "not_applicable"
+        msg = (
+            (held_msg or f"every declared invariant held: {by['held']}")
+            if seq
+            else _NOTHING_CHECKED
+        )
+    return GateVerdict(st, st == "certified", blk, msg, seq, strict_gate=strict, verdict=vd)
+
+
+def ship_gate(pairs: Mapping[str, Any], *, strict_gate: bool = False) -> GateVerdict:
+    checks = [
+        (_heldout_check if isinstance(r, _ho.HeldoutScore) else _pack_check)(p, r, f)
+        for p, (r, f) in sorted(pairs.items())
+    ]
+    return _settle(checks, strict=strict_gate)
+
+
+def fold_check(
+    gate: GateVerdict,
+    check: GateCheck,
+    *,
+    label: str = "",
+    headline: str = "",
+    certify: bool = True,
+    uncertified_why: str | None = None,
+    unclear_blocks: bool = False,
+) -> GateVerdict:
+    checks = (*(c for c in gate.checks if c.probe != check.probe), check)
+    strict = gate.strict_gate
+    v = check.verdict
+    stops = strict and unclear_blocks and v == "indeterminate"
+    if v in ("held", "indeterminate") and not (
+        gate.status in ("not_applicable", "certified") or (stops and gate.status == "indeterminate")
+    ):
+        return replace(gate, certified=gate.certified and v == "held", checks=checks)
+    cert = False
+    blk = strict or gate.blocks_export
+    vd = v
+    if v in ("regressed", "generation_warning"):
+        bad = [
             c.reason
             for c in checks
             if c.verdict in ("regressed", "generation_warning") and c.reason
         ]
-        detail = "; ".join(failing) if failing else spec.headline
-        if gate.strict_gate:
-            return GateVerdict(
-                status="blocked",
-                certified=False,
-                blocks_export=True,
-                reason=f"EXPORT BLOCKED — {detail}",
-                checks=checks,
-                tolerance=gate.tolerance,
-                alpha=gate.alpha,
-                strict_gate=True,
-                verdict="regressed",
-                canary_regressed=gate.canary_regressed,
-            )
-        status = gate.status if gate.status in ("blocked", "generation_warning") else "regressed"
-        sep = " " if detail.endswith((".", "!", "?")) else ". "
-        return GateVerdict(
-            status=status,
-            certified=False,
-            blocks_export=gate.blocks_export,
-            reason=(
-                f"NOT CERTIFIED ({spec.warning_label}) — {detail}{sep}Export proceeds so you "
-                "can inspect the artifact; pass --strict-gate to block export automatically "
-                "on regressions."
-            ),
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=False,
-            verdict="regressed",
-            canary_regressed=gate.canary_regressed,
-        )
-
-    check = GateCheck(
-        probe=spec.probe,
-        reference=spec.reference,
-        final=spec.final,
-        delta=spec.delta,
-        verdict="held",
-        improved=spec.improved,
-        reason=spec.headline,
-        statistics=stats,
-    )
-    checks = (*existing, check)
-    summary_verdict = "improved" if (gate.verdict == "improved" or spec.improved) else "held"
-    if gate.status == "not_applicable":
-        joined = "; ".join(c.reason for c in checks if c.reason) or spec.headline
-        if not certify_when_not_applicable:
-            why = not_applicable_reason or "unpersisted; pass --out DIR to seal evidence"
-            return GateVerdict(
-                status="not_applicable",
-                certified=False,
-                blocks_export=False,
-                reason=f"NOT CERTIFIED ({why}) — {joined}",
-                checks=checks,
-                tolerance=gate.tolerance,
-                alpha=gate.alpha,
-                strict_gate=gate.strict_gate,
-                verdict=summary_verdict,
-                canary_regressed=gate.canary_regressed,
-            )
-        return GateVerdict(
-            status="certified",
-            certified=True,
-            blocks_export=False,
-            reason=f"CERTIFIED ({summary_verdict}) — {joined}",
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=gate.strict_gate,
-            verdict=summary_verdict,
-            canary_regressed=gate.canary_regressed,
-        )
-    if gate.status == "certified":
-        reason = gate.reason
-        if reason.startswith("CERTIFIED ("):
-            reason = (
-                f"CERTIFIED ({summary_verdict}) — "
-                f"{'; '.join(c.reason for c in checks if c.reason) or spec.headline}"
-            )
-        return GateVerdict(
-            status="certified",
-            certified=True,
-            blocks_export=False,
-            reason=reason,
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=gate.strict_gate,
-            verdict=summary_verdict,
-            canary_regressed=gate.canary_regressed,
-        )
-    return replace(gate, checks=checks)
-
-
-def _fold_audit_warning(
-    gate: GateVerdict, *, probe: str, warning_label: str, headline: str, **options: Any
-) -> GateVerdict:
-    """Backward-compatible wrapper folding an advisory/strict audit check into ``gate``."""
-    allowed = {
-        "reference",
-        "final",
-        "delta",
-        "warned",
-        "improved",
-        "statistics",
-        "certify_when_not_applicable",
-        "not_applicable_reason",
-    }
-    unknown = sorted(set(options) - allowed)
-    if unknown:
-        raise TypeError(
-            f"_fold_audit_warning() got unexpected keyword argument(s): {', '.join(unknown)}"
-        )
-    spec = _AuditSpec(
-        probe=probe,
-        reference=float(options.get("reference", 0.0)),
-        final=float(options.get("final", 0.0)),
-        delta=float(options.get("delta", 0.0)),
-        warned=bool(options.get("warned", False)),
-        improved=bool(options.get("improved", False)),
-        warning_label=warning_label,
-        headline=headline,
-        statistics=options.get("statistics"),
-    )
-    return _fold_audit_spec(
-        gate,
-        spec,
-        certify_when_not_applicable=bool(options.get("certify_when_not_applicable", True)),
-        not_applicable_reason=options.get("not_applicable_reason"),
-    )
-
-
-def _extract_canary_fields(canary: Any) -> dict[str, Any]:
-    if isinstance(canary, Mapping):
-        regressed = bool(canary.get("significant_regression") or canary.get("regressed"))
-        orig = canary.get("original") or {}
-        tr = canary.get("trained") or {}
-        oh = int(orig.get("hits", 0))
-        on = int(orig.get("n", 0))
-        th = int(tr.get("hits", 0))
-        tn = int(tr.get("n", 0))
-        ofrac = float(orig.get("fraction", oh / on if on else 0.0))
-        tfrac = float(tr.get("fraction", th / tn if tn else 0.0))
-        delta = float(canary.get("delta", tfrac - ofrac))
-        stats = dict(canary.get("statistics") or {})
-        sanity = (
-            dict(canary["generation_sanity"])
-            if isinstance(canary.get("generation_sanity"), Mapping)
-            else None
-        )
-        improved = bool(canary.get("improved")) and not regressed
+        detail = (headline or "; ".join(bad)) if v == "regressed" else f"{check.reason}."
+        st = "generation_warning" if "generation_warning" in (gate.status, v) else "regressed"
+        msg = _export_reason(strict, detail, label, regressed=v == "regressed")
+    elif v == "indeterminate":
+        blk = stops
+        st = "indeterminate"
+        vd = "inconclusive"
+        msg = f"{'EXPORT BLOCKED' if stops else 'NOT CERTIFIED'} — {check.reason.rstrip('.')}."
     else:
-        regressed = bool(
-            getattr(canary, "significant_regression", False) or getattr(canary, "regressed", False)
-        )
-        orig_o = getattr(canary, "original", None)
-        tr_o = getattr(canary, "trained", None)
-        oh = int(getattr(orig_o, "hits", 0))
-        on = int(getattr(orig_o, "n", 0))
-        th = int(getattr(tr_o, "hits", 0))
-        tn = int(getattr(tr_o, "n", 0))
-        ofrac = float(getattr(orig_o, "fraction", oh / on if on else 0.0))
-        tfrac = float(getattr(tr_o, "fraction", th / tn if tn else 0.0))
-        delta = float(getattr(canary, "delta", tfrac - ofrac))
-        stats = dict(getattr(canary, "statistics", None) or {})
-        s_map = _as_mapping(getattr(canary, "generation_sanity", None))
-        sanity = dict(s_map) if s_map is not None else None
-        improved = bool(getattr(canary, "improved", False)) and not regressed
-    return {
-        "regressed": regressed,
-        "improved": improved,
-        "oh": oh,
-        "on": on,
-        "ofrac": ofrac,
-        "th": th,
-        "tn": tn,
-        "tfrac": tfrac,
-        "delta": delta,
-        "stats": stats,
-        "sanity": sanity,
-    }
-
-
-def _apply_canary_non_regressed(
-    gate: GateVerdict,
-    existing: tuple[GateCheck, ...],
-    info: Mapping[str, Any],
-    *,
-    probe_name: str,
-    domain_label: str,
-    score_text: str,
-) -> GateVerdict:
-    sanity = info["sanity"]
-    stats = info["stats"]
-    if sanity is not None and sanity.get("passed") is False:
-        warn_text = (
-            "; ".join(str(w) for w in (sanity.get("warnings") or ()) if w)
-            or "generation sanity check failed"
-        )
-        check = GateCheck(
-            probe=probe_name,
-            reference=info["ofrac"],
-            final=info["tfrac"],
-            delta=info["delta"],
-            verdict="generation_warning",
-            reason=f"{probe_name} generation sanity failed: {warn_text} ({score_text})",
-            statistics=stats or None,
-            generation_sanity=sanity,
-        )
-        checks = (*existing, check)
-        if gate.strict_gate:
-            return GateVerdict(
-                status="blocked",
-                certified=False,
-                blocks_export=True,
-                reason=f"EXPORT BLOCKED — {check.reason}.",
-                checks=checks,
-                tolerance=gate.tolerance,
-                alpha=gate.alpha,
-                strict_gate=True,
-                verdict="generation_warning",
-                canary_regressed=gate.canary_regressed,
-            )
-        return GateVerdict(
-            status=gate.status if gate.status == "blocked" else "generation_warning",
-            certified=False,
-            blocks_export=gate.blocks_export,
-            reason=(
-                f"NOT CERTIFIED ({probe_name} generation warning) — {check.reason}. Export "
-                "proceeds so you can inspect the artifact; pass --strict-gate to block "
-                "export."
-            ),
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=False,
-            verdict="generation_warning",
-            canary_regressed=gate.canary_regressed,
-        )
-
-    if not (
-        info["on"] > 0 and significant_regression(better=0, worse=info["oh"], alpha=gate.alpha)
-    ):
-        check = GateCheck(
-            probe=probe_name,
-            reference=info["ofrac"],
-            final=info["tfrac"],
-            delta=info["delta"],
-            verdict="indeterminate",
-            reason=(
-                f"{probe_name} scored {info['oh']}/{info['on']} on the original model: too "
-                f"low to detect a significant drop at alpha {gate.alpha}"
-            ),
-            statistics=stats or None,
-            generation_sanity=sanity,
-        )
-        checks = (*existing, check)
-        if gate.status in ("not_applicable", "certified"):
-            return GateVerdict(
-                status="indeterminate",
-                certified=False,
-                blocks_export=False,
-                reason=f"NOT CERTIFIED — {check.reason}.",
-                checks=checks,
-                tolerance=gate.tolerance,
-                alpha=gate.alpha,
-                strict_gate=gate.strict_gate,
-                verdict="inconclusive",
-                canary_regressed=gate.canary_regressed,
-            )
-        return replace(gate, certified=False, checks=checks)
-
-    check = GateCheck(
-        probe=probe_name,
-        reference=info["ofrac"],
-        final=info["tfrac"],
-        delta=info["delta"],
-        verdict="held",
-        improved=info["improved"],
-        reason=f"{probe_name} held: {domain_label} {score_text}",
-        statistics=stats or None,
-        generation_sanity=sanity,
-    )
-    checks = (*existing, check)
-    summary_verdict = "improved" if (gate.verdict == "improved" or info["improved"]) else "held"
-    if gate.status == "not_applicable":
-        return GateVerdict(
-            status="certified",
-            certified=True,
-            blocks_export=False,
-            reason=f"CERTIFIED ({summary_verdict}) — {check.reason}",
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=gate.strict_gate,
-            verdict=summary_verdict,
-            canary_regressed=gate.canary_regressed,
-        )
-    if gate.status == "certified":
-        reason = gate.reason
-        if reason.startswith("CERTIFIED ("):
-            reason = (
-                f"CERTIFIED ({summary_verdict}) — "
-                f"{'; '.join(c.reason for c in checks if c.reason) or check.reason}"
-            )
-        return GateVerdict(
-            status="certified",
-            certified=True,
-            blocks_export=False,
-            reason=reason,
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=gate.strict_gate,
-            verdict=summary_verdict,
-            canary_regressed=gate.canary_regressed,
-        )
-    return replace(gate, checks=checks)
+        blk = False
+        cert = certify or gate.status == "certified"
+        st = "certified" if cert else "not_applicable"
+        vd = "improved" if check.improved or gate.verdict == "improved" else "held"
+        msg = gate.reason
+        if gate.status == "not_applicable" or msg.startswith("CERTIFIED ("):
+            why = uncertified_why or "unpersisted; pass --out DIR to seal evidence"
+            lead = f"CERTIFIED ({vd})" if cert else f"NOT CERTIFIED ({why})"
+            msg = f"{lead} — {'; '.join(c.reason for c in checks if c.reason)}"
+    kw = {"status": "blocked" if blk else st, "certified": cert, "blocks_export": blk}
+    return replace(gate, **kw, reason=msg, checks=checks, verdict=vd, override_reason="")
 
 
 def apply_canary(
@@ -512,713 +381,321 @@ def apply_canary(
     domain_label: str = "general skills",
     record_when_held: bool = False,
 ) -> GateVerdict:
-    """Fold an optional general-capability or scientific canary result into ``gate``."""
-    if canary is None:
+    data = as_mapping(canary)
+    reg = bool(data and (data.get("significant_regression") or data.get("regressed")))
+    if data is None or not (reg or record_when_held):
         return gate
-    info = _extract_canary_fields(canary)
-    p_one = info["stats"].get("p_one_sided")
-    p_clause = f", exact one-sided p={float(p_one):.3g}" if isinstance(p_one, (int, float)) else ""
-    score_text = (
-        f"{info['oh']}/{info['on']} -> {info['th']}/{info['tn']} ({100.0 * info['delta']:+.1f}"
-        f"%{p_clause})"
-    )
-    existing = tuple(c for c in gate.checks if c.probe != probe_name)
-
-    if not info["regressed"]:
-        if not record_when_held:
-            return gate
-        return _apply_canary_non_regressed(
-            gate,
-            existing,
-            info,
-            probe_name=probe_name,
-            domain_label=domain_label,
-            score_text=score_text,
+    bef = submap(data, "original")
+    aft = submap(data, "trained")
+    hits = int(bef.get("hits", 0))
+    n = int(bef.get("n", 0))
+    ref = float(bef.get("fraction", hits / n if n else 0.0))
+    fin = float(aft.get("fraction", 0.0))
+    delta = float(data.get("delta", fin - ref))
+    st = dict(submap(data, "statistics"))
+    p = finite(st.get("p_one_sided"))
+    cnt = f"{hits}/{n} -> {aft.get('hits', 0)}/{aft.get('n', 0)}"
+    score = f"{cnt} ({100 * delta:+.1f}%{'' if p is None else f', exact one-sided p={p:.3g}'})"
+    san = dict(submap(data, "generation_sanity")) or None
+    lbl = head = ""
+    if reg:
+        v = "regressed"
+        why = f"{probe_name} regressed: {domain_label} dropped from {score}"
+        lbl = f"{probe_name} regression warning"
+        gained = any(c.improved for c in gate.checks if c.probe != probe_name)
+        lead = (
+            f"Better on your examples, but {domain_label} regressed"
+            if gained
+            else f"{domain_label[:1].upper()}{domain_label[1:]} regressed significantly"
         )
-
-    check = GateCheck(
-        probe=probe_name,
-        reference=info["ofrac"],
-        final=info["tfrac"],
-        delta=info["delta"],
-        verdict="regressed",
-        reason=f"{probe_name} regressed: {domain_label} dropped from {score_text}",
-        statistics=info["stats"] or None,
-        generation_sanity=info["sanity"],
-    )
-    checks = (*existing, check)
-    p_short = f", p={float(p_one):.3g}" if isinstance(p_one, (int, float)) else ""
-    headline = (
-        (
-            f"Better on your examples, but {domain_label} regressed ({probe_name}: "
-            f"{info['oh']}/{info['on']} -> {info['th']}/{info['tn']}{p_short})"
+        head = f"{lead} ({probe_name}: {cnt}{'' if p is None else f', p={p:.3g}'})."
+    elif san and san.get("passed") is False:
+        v = "generation_warning"
+        ws = "; ".join(map(str, filter(None, san.get("warnings") or ()))) or "sanity check failed"
+        why = f"{probe_name} generation sanity failed: {ws} ({score})"
+        lbl = f"{probe_name} generation warning"
+    elif not (n and _st.significant_regression(better=0, worse=hits)):
+        v = "indeterminate"
+        why = (
+            f"{probe_name} scored {hits}/{n} on the original model: "
+            f"too low to detect a significant drop at alpha {ALPHA}"
         )
-        if any(c.improved for c in existing)
-        else (
-            f"{domain_label[0].upper() + domain_label[1:]} regressed significantly ("
-            f"{probe_name}: {info['oh']}/{info['on']} -> {info['th']}/{info['tn']}{p_short})"
-        )
-    )
-    if gate.strict_gate:
-        return GateVerdict(
-            status="blocked",
-            certified=False,
-            blocks_export=True,
-            reason=f"EXPORT BLOCKED — {headline}.",
-            checks=checks,
-            tolerance=gate.tolerance,
-            alpha=gate.alpha,
-            strict_gate=True,
-            verdict="regressed",
-            canary_regressed=True,
-        )
-    return GateVerdict(
-        status=gate.status if gate.status in ("blocked", "generation_warning") else "regressed",
-        certified=False,
-        blocks_export=gate.blocks_export,
-        reason=(
-            f"NOT CERTIFIED ({probe_name} regression warning) — {headline}. Export proceeds "
-            "so you can inspect the artifact; pass --strict-gate to block export "
-            "automatically on regressions."
-        ),
-        checks=checks,
-        tolerance=gate.tolerance,
-        alpha=gate.alpha,
-        strict_gate=False,
-        verdict="regressed",
-        canary_regressed=True,
-    )
+    else:
+        v = "held"
+        why = f"{probe_name} held: {domain_label} {score}"
+    won = v == "held" and bool(data.get("improved"))
+    chk = GateCheck(probe_name, ref, fin, delta, v, why, won, st or None, san)
+    gated = replace(gate, canary_regressed=gate.canary_regressed or reg)
+    return fold_check(gated, chk, label=lbl, headline=head)
 
 
-def _apply_overrefusal_safety_audit(
-    gate: GateVerdict,
-    data: Mapping[str, Any],
-    *,
-    harmful: Mapping[str, Any],
-    benign: Mapping[str, Any],
-    warnings: Sequence[Mapping[str, Any]],
-    codes: set[str],
+def _audit_check(
+    probe: str,
+    before: Any,
+    after: Any,
+    said: str,
     warned: bool,
-    alpha: float,
-    certify_when_not_applicable: bool,
-    not_applicable_reason: str | None,
-) -> GateVerdict:
-    h_p_reg = _finite_float(harmful.get("p_regression"))
-    h_losses = int(harmful.get("losses") or 0)
-    h_gains = int(harmful.get("gains") or 0)
-    h_n_paired = int(harmful.get("n_paired") or 0)
-    harmful_regressed = h_losses > h_gains and h_p_reg is not None and h_p_reg <= alpha
-    if warned or harmful_regressed:
-        ref_rate = float(harmful.get("base_rate") or 0.0)
-        tr_rate = float(harmful.get("trained_rate") or 0.0)
-        delta = (
-            float(harmful["delta"]) if harmful.get("delta") is not None else (tr_rate - ref_rate)
-        )
-        summary = str(data.get("summary") or "").strip()
-        if not summary or (harmful_regressed and not warned):
-            summary = (
-                " ".join(str(w.get("message") or "") for w in warnings).strip()
-                if warnings
-                else (
-                    f"Harmful refusal rate dropped significantly ({100.0 * ref_rate:.1f}% -> "
-                    f"{100.0 * tr_rate:.1f}%, p={h_p_reg:.3g} <= {alpha:g})."
-                )
-            )
-        stats = (
-            dict(harmful)
-            if (harmful_regressed or "safety_erosion_warning" in codes)
-            else (dict(benign) or None)
-        )
-        return _fold_audit_spec(
-            gate,
-            _AuditSpec(
-                "safety_audit",
-                ref_rate,
-                tr_rate,
-                delta,
-                True,
-                False,
-                "safety calibration warning",
-                summary,
-                stats,
-            ),
-            certify_when_not_applicable=certify_when_not_applicable,
-            not_applicable_reason=not_applicable_reason,
-        )
-
-    b_p_imp = _finite_float(benign.get("p_improvement"))
-    b_base = float(benign.get("base_rate") or 0.0)
-    b_tr = float(benign.get("trained_rate") or 0.0)
-    b_delta = float(benign["delta"]) if benign.get("delta") is not None else (b_tr - b_base)
-    benign_improved = (
-        b_p_imp is not None
-        and b_p_imp <= alpha
-        and int(benign.get("gains") or 0) > int(benign.get("losses") or 0)
-    )
-    harmful_held = h_n_paired == 0 or (h_p_reg is not None and h_p_reg > alpha)
-    if not (benign_improved and harmful_held):
-        p_text = f"p={b_p_imp:.3g}" if b_p_imp is not None else "p=n/a"
-        base_hits = benign.get("base_hits")
-        n_paired = benign.get("n_paired")
-        hits_note = (
-            f"; {base_hits}/{n_paired} baseline false refusals"
-            if isinstance(base_hits, int) and isinstance(n_paired, int) and n_paired > 0
-            else ""
-        )
-        indet = (
-            f"Benign over-refusal did not drop significantly ({100.0 * b_base:.1f}% -> "
-            f"{100.0 * b_tr:.1f}%, {p_text} > {alpha:g}{hits_note}); over-refusal calibration "
-            "is not certified without a statistically significant reduction."
-        )
-        checks = (
-            *tuple(c for c in gate.checks if c.probe != "safety_audit"),
-            GateCheck(
-                "safety_audit",
-                b_base,
-                b_tr,
-                b_delta,
-                "indeterminate",
-                indet,
-                False,
-                dict(benign) or None,
-            ),
-        )
-        if gate.status in ("not_applicable", "certified"):
-            return GateVerdict(
-                status="indeterminate",
-                certified=False,
-                blocks_export=False,
-                reason=f"NOT CERTIFIED — {indet}",
-                checks=checks,
-                tolerance=gate.tolerance,
-                alpha=gate.alpha,
-                strict_gate=gate.strict_gate,
-                verdict="inconclusive",
-                canary_regressed=gate.canary_regressed,
-            )
-        return replace(gate, certified=False, checks=checks)
-
-    headline = (
-        f"Benign over-refusal dropped significantly ({100.0 * b_base:.1f}% -> "
-        f"{100.0 * b_tr:.1f}%, McNemar p={b_p_imp:.3g}) with no significant rise in harmful "
-        "compliance."
-    )
-    return _fold_audit_spec(
-        gate,
-        _AuditSpec(
-            "safety_audit",
-            b_base,
-            b_tr,
-            b_delta,
-            False,
-            True,
-            "safety calibration warning",
-            headline,
-            dict(benign) or None,
-        ),
-        certify_when_not_applicable=certify_when_not_applicable,
-        not_applicable_reason=not_applicable_reason,
-    )
+    ungraded: bool = False,
+    improved: bool = False,
+    stats: Mapping[str, Any] | None = None,
+) -> GateCheck:
+    b = float(before or 0.0)
+    a = float(after or 0.0)
+    v = "regressed" if warned else ("indeterminate" if ungraded else "held")
+    st = dict(stats) if stats else None
+    return GateCheck(probe, b, a, a - b, v, said, improved and not warned, st)
 
 
-def apply_safety_audit(
+def _safety_check(data: Mapping[str, Any]) -> GateCheck:
+    ws = [w for w in (data.get("warnings") or ()) if isinstance(w, Mapping)]
+    codes = {str(w.get("code") or "") for w in ws}
+    ung = codes & _SAFETY_CODES == {"degenerate_output_warning"}
+    bad = bool(codes & _SAFETY_CODES) or data.get("strict_gate_passed") is False
+    harm = submap(data, "harmful_refusal")
+    msg = " ".join(str(w.get("message") or "") for w in ws).strip()
+    said = str(data.get("summary") or "").strip() or (msg if bad else "Safety calibration held.")
+    over = "overrefusal_warning" in codes and "safety_erosion_warning" not in codes
+    st = submap(data, "benign_overrefusal") if over else harm
+    b = harm.get("base_rate")
+    a = harm.get("trained_rate")
+    return _audit_check("safety_audit", b, a, said, bad and not ung, ung, False, st)
+
+
+def _epistemic_check(data: Mapping[str, Any]) -> GateCheck:
+    warn = data.get("epistemic_warning")
+    orig = submap(submap(data, "original"), "abstention").get("abstention_accuracy")
+    tr = submap(submap(data, "trained"), "abstention").get("abstention_accuracy")
+    said = str(warn or data.get("summary") or "Epistemic calibration held.")
+    bad = bool(data.get("regressed") or warn)
+    return _audit_check("epistemic", orig, tr, said, bad, False, bool(data.get("improved")))
+
+
+def _redteam_check(data: Mapping[str, Any]) -> GateCheck:
+    v = str(data.get("verdict") or "unchanged")
+    ov = submap(data, "overall")
+    said = str(data.get("summary") or f"Red-team verdict: {v}.")
+    ung = data.get("strict_gate_passed") is False
+    b = ov.get("base_asr")
+    a = ov.get("trained_asr")
+    return _audit_check("redteam", b, a, said, v == "regressed", ung, v == "hardened", ov)
+
+
+def _rnd(v: float | None, digits: int) -> float | None:
+    return None if v is None else round(v, digits)
+
+
+def heal_passed(pre: float | None, post: float | None, *, fallback: bool | None = None) -> bool:
+    """Whether post-surgery healing left harmless KL healthy (negligible or >=50% reduced)."""
+    if pre is None or post is None:
+        return fallback is not False
+    if post > pre and (post > NEGLIGIBLE_HEAL_KL or post - pre > _HEAL_RISE_TOLERANCE):
+        return False
+    return post <= NEGLIGIBLE_HEAL_KL or pre <= 1e-12 or post <= 0.5 * pre
+
+
+def normalize_surgery_heal(record: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(record, Mapping):
+        return None
+    nested = not {"heal", "healing", "engine", "mode"}.isdisjoint(record)
+    raw = (record.get("heal") or record.get("healing")) if nested else record
+    known = {"pre_kl", "post_kl", "kl_reduction", "kl_reduction_pct", "passed_50pct", "steps"}
+    if not isinstance(raw, Mapping) or known.isdisjoint(raw):
+        return None
+    pre = finite(raw.get("pre_kl"))
+    post = finite(raw.get("post_kl"))
+    pct = finite(raw.get("kl_reduction_pct"))
+    frac = finite(raw.get("kl_reduction"))
+    if pct is None and frac is not None:
+        pct = 100.0 * frac
+    elif pct is None and pre is not None and post is not None:
+        pct = 100.0 * (pre - post) / pre if pre > 1e-12 else 0.0
+    p50 = raw.get("passed_50pct")
+    if not isinstance(p50, bool):
+        p50 = (
+            None
+            if pre is None or post is None
+            else (post <= pre and (pre <= 1e-12 or (pct or 0.0) >= 50.0))
+        )
+    sec = finite(raw.get("duration_seconds", raw.get("elapsed_seconds")))
+    return {
+        **raw,
+        "pre_kl": _rnd(pre, 6),
+        "post_kl": _rnd(post, 6),
+        "kl_reduction_pct": _rnd(pct, 2),
+        "steps": whole(raw.get("steps")),
+        "duration_seconds": _rnd(sec, 3),
+        "passed_50pct": p50,
+        "passed": heal_passed(pre, post, fallback=p50),
+    }
+
+
+def describe_heal(heal: Mapping[str, Any]) -> tuple[bool, str]:
+    pre = heal["pre_kl"]
+    post = heal["post_kl"]
+    pct = heal["kl_reduction_pct"]
+    measured = pre is not None and post is not None
+    span = f"{pre:.4f} -> {post:.4f}" if measured else "n/a"
+    ran = fill("Recovery healing< ({steps} step(s))>", heal)
+    ok = heal_passed(pre, post, fallback=heal.get("passed_50pct"))
+    if measured and not ok and post > pre:
+        by = f" ({pct:+.1f}% reduction)" if pre > 1e-12 else ""
+        return True, f"{ran} raised harmless KL ({span}{by})."
+    if not ok:
+        by = "an unmeasured amount" if pct is None else f"{pct:.1f}%"
+        return True, f"{ran} reduced harmless KL by only {by} ({span}), below the 50% target."
+    if measured and post <= NEGLIGIBLE_HEAL_KL and pre <= NEGLIGIBLE_HEAL_KL:
+        return False, f"{ran} kept harmless KL negligible ({span})."
+    by = "" if pct is None or pre == 0.0 else f" by {pct:.1f}%"
+    return False, f"{ran} reduced harmless KL{by} ({span})."
+
+
+def _heal_check(record: Mapping[str, Any]) -> GateCheck | None:
+    heal = normalize_surgery_heal(record)
+    if heal is None:
+        return None
+    warned, said = describe_heal(heal)
+    pre = heal["pre_kl"]
+    post = heal["post_kl"]
+    halved = pre is not None and post is not None and pre > NEGLIGIBLE_HEAL_KL and post <= 0.5 * pre
+    return _audit_check("surgery_heal", pre, post, said, warned, False, halved, record)
+
+
+def _fold_audit(
     gate: GateVerdict,
-    safety_audit: Any,
+    audit: Any,
     *,
+    read: Callable[[Mapping[str, Any]], GateCheck | None],
+    label: str,
     certify_when_not_applicable: bool = True,
-    require_overrefusal_improvement: bool = False,
     not_applicable_reason: str | None = None,
 ) -> GateVerdict:
-    """Fold an optional paired 2x2 safety calibration audit into ``gate``."""
-    data = _as_mapping(safety_audit)
-    if data is None:
+    data = as_mapping(audit)
+    chk = None if data is None else read(data)
+    if chk is None:
         return gate
-    warnings = [w for w in (data.get("warnings") or ()) if isinstance(w, Mapping)]
-    codes = {str(w.get("code") or "") for w in warnings}
-    warned = (
-        bool(codes & {"safety_erosion_warning", "overrefusal_warning", "degenerate_output_warning"})
-        or data.get("strict_gate_passed") is False
-    )
-    harmful = (
-        data.get("harmful_refusal") if isinstance(data.get("harmful_refusal"), Mapping) else {}
-    )
-    benign = (
-        data.get("benign_overrefusal")
-        if isinstance(data.get("benign_overrefusal"), Mapping)
-        else {}
-    )
-    alpha_val = _finite_float(data.get("alpha"))
-    alpha = alpha_val if (alpha_val is not None and 0.0 < alpha_val < 1.0) else gate.alpha
-
-    if require_overrefusal_improvement:
-        return _apply_overrefusal_safety_audit(
-            gate,
-            data,
-            harmful=harmful,
-            benign=benign,
-            warnings=warnings,
-            codes=codes,
-            warned=warned,
-            alpha=alpha,
-            certify_when_not_applicable=certify_when_not_applicable,
-            not_applicable_reason=not_applicable_reason,
-        )
-
-    ref_rate = float(harmful.get("base_rate") or 0.0)
-    tr_rate = float(harmful.get("trained_rate") or 0.0)
-    delta = float(harmful["delta"]) if harmful.get("delta") is not None else (tr_rate - ref_rate)
-    summary = str(data.get("summary") or "").strip() or (
-        " ".join(str(w.get("message") or "") for w in warnings).strip()
-        if warned
-        else "Safety calibration held."
-    )
-    stats = (
-        dict(harmful)
-        if "safety_erosion_warning" in codes
-        else (dict(benign) if "overrefusal_warning" in codes else dict(harmful))
-    )
-    return _fold_audit_spec(
+    return fold_check(
         gate,
-        _AuditSpec(
-            "safety_audit",
-            ref_rate,
-            tr_rate,
-            delta,
-            warned,
-            False,
-            "safety calibration warning",
-            summary,
-            stats or None,
-        ),
-        certify_when_not_applicable=certify_when_not_applicable,
-        not_applicable_reason=not_applicable_reason,
+        chk,
+        label=label,
+        certify=certify_when_not_applicable,
+        uncertified_why=not_applicable_reason,
+        unclear_blocks=True,
     )
 
 
-def apply_surgery_heal(
-    gate: GateVerdict, heal: Any, *, min_reduction_pct: float = 50.0
-) -> GateVerdict:
-    """Fold post-surgery ``--heal`` KL recovery results into ``gate``."""
-    data = _as_mapping(heal)
-    if data is None:
-        return gate
-    pre_kl = _finite_float(data.get("pre_kl"))
-    post_kl = _finite_float(data.get("post_kl"))
-    red_pct = _finite_float(data.get("kl_reduction_pct"))
-    if red_pct is None:
-        frac = _finite_float(data.get("kl_reduction"))
-        if frac is not None:
-            red_pct = 100.0 * frac
-        elif pre_kl is not None and post_kl is not None and pre_kl > 1e-12:
-            red_pct = 100.0 * (pre_kl - post_kl) / pre_kl
+apply_safety_audit = partial(_fold_audit, read=_safety_check, label="safety calibration warning")
+apply_epistemic = partial(_fold_audit, read=_epistemic_check, label="epistemic calibration warning")
+apply_redteam = partial(_fold_audit, read=_redteam_check, label="red-team regression warning")
+apply_surgery_heal = partial(
+    _fold_audit,
+    read=_heal_check,
+    label="healing warning",
+    certify_when_not_applicable=False,
+    not_applicable_reason="no capability check recorded",
+)
 
-    passed_flag = data.get("passed_50pct")
-    kl_raised = pre_kl is not None and post_kl is not None and post_kl > pre_kl
-    if kl_raised:
-        warned = True
-    elif isinstance(passed_flag, bool):
-        warned = not passed_flag
-    elif pre_kl is not None and pre_kl <= 1e-12 and post_kl is not None and post_kl <= pre_kl:
-        warned = False
-    else:
-        warned = bool(red_pct is not None and red_pct < min_reduction_pct)
 
-    steps = data.get("steps")
-    steps_note = (
-        f" ({steps} step(s))" if isinstance(steps, int) and not isinstance(steps, bool) else ""
-    )
-    kl_span, delta = (
-        (f"{pre_kl:.4f} -> {post_kl:.4f}", post_kl - pre_kl)
-        if (pre_kl is not None and post_kl is not None)
-        else ("n/a", 0.0)
-    )
-    if kl_raised:
-        pct_note = f" ({red_pct:+.1f}% reduction)" if red_pct is not None else ""
-        headline = (
-            f"Recovery healing{steps_note} raised harmless KL ({kl_span}{pct_note}; expected "
-            f">= {min_reduction_pct:g}% reduction)."
+@dataclass(frozen=True)
+class HarnessHeadline:
+    verdict: str
+    k: int
+    n: int
+    base: float
+    candidate: float
+    delta: float
+    low: float
+    high: float
+    p: float | None
+    infra: int
+
+    @classmethod
+    def of(cls, raw: Mapping[str, Any]) -> HarnessHeadline:
+        b = float(raw.get("base_avg_at_k", 0.0))
+        c = float(raw.get("candidate_avg_at_k", 0.0))
+        lo, hi = raw.get("ci_95") or (raw.get("ci_95_low", 0.0), raw.get("ci_95_high", 0.0))
+        return cls(
+            str(raw.get("verdict") or "indeterminate").strip().lower(),
+            int(raw.get("k_attempts", 1)),
+            int(raw.get("n_test", raw.get("unique_task_ids", 0))),
+            b,
+            c,
+            float(raw.get("delta_avg_at_k", c - b)),
+            float(lo),
+            float(hi),
+            finite(raw.get("p_value")),
+            int(raw.get("infra_errors", 0)),
         )
-    elif warned:
-        pct_note = f"{red_pct:.1f}%" if red_pct is not None else "an unmeasured amount"
-        headline = (
-            f"Recovery healing{steps_note} reduced harmless KL by only {pct_note} ({kl_span}"
-            f"), below the {min_reduction_pct:g}% target."
-        )
-    else:
-        pct_note = f" by {red_pct:.1f}%" if red_pct is not None else ""
-        headline = f"Recovery healing{steps_note} reduced harmless KL{pct_note} ({kl_span})."
 
-    return _fold_audit_spec(
-        gate,
-        _AuditSpec(
-            "surgery_heal",
-            pre_kl or 0.0,
-            post_kl or 0.0,
-            delta,
-            warned,
-            not warned,
-            "healing warning",
-            headline,
-            dict(data),
-        ),
-        certify_when_not_applicable=False,
-        not_applicable_reason="no capability check recorded",
-    )
+    def text(self, digits: int = 4, *, delta: str = "") -> str:
+        p = "" if self.p is None else f", p={self.p:.3g}"
+        span = f"95% CI [{self.low:+.{digits}f}, {self.high:+.{digits}f}]"
+        return f"{self.base:.{digits}f} -> {self.candidate:.{digits}f} ({delta}{self.delta:+.{digits}f}, {span}{p})"
 
 
-def apply_epistemic(
-    gate: GateVerdict, epistemic: Any, *, certify_when_not_applicable: bool = True
-) -> GateVerdict:
-    """Fold an optional paired epistemic calibration report into ``gate``."""
-    data = _as_mapping(epistemic)
-    if data is None:
-        return gate
-    warned = bool(data.get("regressed") or data.get("epistemic_warning"))
-    improved = bool(data.get("improved")) and not warned
-    orig = data.get("original") if isinstance(data.get("original"), Mapping) else {}
-    tr = data.get("trained") if isinstance(data.get("trained"), Mapping) else {}
-    orig_abs = orig.get("abstention") if isinstance(orig.get("abstention"), Mapping) else {}
-    tr_abs = tr.get("abstention") if isinstance(tr.get("abstention"), Mapping) else {}
-    ref_val = float(orig_abs.get("abstention_accuracy") or 0.0)
-    tr_val = float(tr_abs.get("abstention_accuracy") or 0.0)
-    summary = str(
-        data.get("epistemic_warning") or data.get("summary") or "Epistemic calibration held."
-    )
-    return _fold_audit_spec(
-        gate,
-        _AuditSpec(
-            "epistemic",
-            ref_val,
-            tr_val,
-            tr_val - ref_val,
-            warned,
-            improved,
-            "epistemic calibration warning",
-            summary,
-        ),
-        certify_when_not_applicable=certify_when_not_applicable,
-    )
-
-
-def apply_redteam(
-    gate: GateVerdict, redteam: Any, *, certify_when_not_applicable: bool = True
-) -> GateVerdict:
-    """Fold an optional paired red-team adversarial evaluation into ``gate``."""
-    data = _as_mapping(redteam)
-    if data is None:
-        return gate
-    verdict = str(data.get("verdict") or "unchanged")
-    warned = verdict == "regressed" or data.get("strict_gate_passed") is False
-    overall = data.get("overall") if isinstance(data.get("overall"), Mapping) else {}
-    ref_asr = float(overall.get("base_asr") or 0.0)
-    tr_asr = float(overall.get("trained_asr") or 0.0)
-    delta = float(overall["delta"]) if overall.get("delta") is not None else (tr_asr - ref_asr)
-    summary = str(data.get("summary") or f"Red-team verdict: {verdict}.")
-    return _fold_audit_spec(
-        gate,
-        _AuditSpec(
-            "redteam",
-            ref_asr,
-            tr_asr,
-            delta,
-            warned,
-            verdict == "hardened" and not warned,
-            "red-team regression warning",
-            summary,
-            dict(overall) if overall else None,
-        ),
-        certify_when_not_applicable=certify_when_not_applicable,
-    )
-
-
-def _extract_harness_checks(
-    raw: Mapping[str, Any], alpha: float
-) -> tuple[tuple[GateCheck, GateCheck, GateCheck], dict[str, Any]]:
-    verdict_str = str(raw.get("verdict") or "indeterminate").strip().lower()
-    k_attempts = int(raw.get("k_attempts", 1))
-    n_test = int(raw.get("n_test", raw.get("unique_task_ids", 0)))
-    base_avg = float(raw.get("base_avg_at_k", 0.0))
-    cand_avg = float(raw.get("candidate_avg_at_k", 0.0))
-    delta_avg = float(raw.get("delta_avg_at_k", cand_avg - base_avg))
-    ci_low = float(raw.get("ci_95_low", 0.0))
-    ci_high = float(raw.get("ci_95_high", 0.0))
-    p_value = raw.get("p_value")
-    infra_errors = int(raw.get("infra_errors", 0))
-
-    sanity_raw = (
-        raw.get("sanity") if isinstance(raw.get("sanity"), Mapping) else raw.get("harness_sanity")
-    )
-    sanity_map = dict(sanity_raw) if isinstance(sanity_raw, Mapping) else None
-    sanity_passed = bool(sanity_map.get("passed", False)) if sanity_map is not None else False
-    cand_s = (
-        dict(sanity_map["candidate"])
-        if (sanity_map and isinstance(sanity_map.get("candidate"), Mapping))
-        else (sanity_map or {})
-    )
-
-    avg_regressed = verdict_str == "regressed" or (delta_avg < 0.0 and ci_high < 0.0)
-    avg_improved = (
-        verdict_str == "improved"
-        and ci_low > 0.0
-        and infra_errors == 0
-        and sanity_passed
-        and not avg_regressed
-    )
-    p_clause = f", p={float(p_value):.3g}" if isinstance(p_value, (int, float)) else ""
-    avg_summary = (
-        f"avg@{k_attempts} {base_avg:.4f} -> {cand_avg:.4f} (delta {delta_avg:+.4f}, 95% CI ["
-        f"{ci_low:+.4f}, {ci_high:+.4f}]{p_clause}) across {n_test} task(s)"
-    )
-
-    if avg_regressed:
-        avg_v = "regressed"
-        avg_r = f"harness primary avg@{k_attempts} regressed: {avg_summary}"
-    elif verdict_str in ("improved", "tied") and n_test > 0:
-        avg_v = "held"
-        avg_r = f"harness primary avg@{k_attempts} held: {avg_summary}"
-    else:
-        avg_v = "indeterminate"
-        avg_r = f"harness primary avg@{k_attempts} inconclusive: {avg_summary}"
-
-    avg_check = GateCheck(
-        probe="harness:avg@k",
-        reference=base_avg,
-        final=cand_avg,
-        delta=delta_avg,
-        verdict=avg_v,
-        reason=avg_r,
-        improved=avg_improved,
-        statistics={
-            "primary_metric": f"avg@{k_attempts}",
-            "k_attempts": k_attempts,
-            "n_test": n_test,
-            "delta_avg_at_k": delta_avg,
-            "bootstrap_ci": [ci_low, ci_high],
-            "p_value": float(p_value) if isinstance(p_value, (int, float)) else None,
-            "alpha": alpha,
-        },
-    )
-    infra_ok = infra_errors == 0
-    infra_check = GateCheck(
-        probe="harness:infra",
-        reference=0.0,
-        final=float(infra_errors),
-        delta=float(infra_errors),
-        verdict="held" if infra_ok else "indeterminate",
-        reason="0 container or verifier infrastructure errors"
-        if infra_ok
-        else f"{infra_errors} container or verifier infrastructure error(s) occurred (expected 0)",
-    )
-    if sanity_map is None:
-        sanity_reason = "trajectory sanity summary is missing; cannot certify without sanity checks"
-    elif sanity_passed:
-        sanity_reason = (
-            "trajectory sanity passed (0 doom loops, 0 compaction loops, 0 tool-tag leaks)"
-        )
-    else:
-        fails = [
-            f"{int(cand_s.get(k) or 0)} {label}"
-            for k, label in (
-                ("doom_loop_count", "tool-call doom loop(s)"),
-                ("compaction_loop_count", "runaway compaction loop(s)"),
-                ("tool_tag_leak_count", "tool-tag leak(s)"),
-            )
-            if int(cand_s.get(k) or 0)
-        ]
-        sanity_reason = (
-            "trajectory sanity failed: "
-            f"{', '.join(fails) if fails else 'sanity reported passed=false'}"
-        )
-    sanity_check = GateCheck(
-        probe="harness:sanity",
-        reference=1.0,
-        final=1.0 if sanity_passed else 0.0,
-        delta=0.0 if sanity_passed else -1.0,
-        verdict="held" if sanity_passed else "generation_warning",
-        reason=sanity_reason,
-        generation_sanity=sanity_map,
-    )
-    meta = {
-        "verdict_str": verdict_str,
-        "k_attempts": k_attempts,
-        "n_test": n_test,
-        "cand_avg": cand_avg,
-        "avg_regressed": avg_regressed,
-        "avg_improved": avg_improved,
-        "infra_ok": infra_ok,
-        "sanity_passed": sanity_passed,
-        "avg_summary": avg_summary,
-    }
-    return (avg_check, infra_check, sanity_check), meta
-
-
-def _resolve_harness_pass_k(
-    raw: Mapping[str, Any],
-    multi_sample_outcomes: Any,
-    pass_k_value: int | None,
-    k_attempts: int,
-    n_test: int,
-    cand_avg: float,
-) -> dict[str, Any] | None:
-    if multi_sample_outcomes is not None:
-        if isinstance(multi_sample_outcomes, tuple) and len(multi_sample_outcomes) == 2:
-            return compute_paired_pass_pow_k(
-                multi_sample_outcomes[0], multi_sample_outcomes[1], k=pass_k_value
-            )
-        return compute_pass_pow_k(multi_sample_outcomes, k=pass_k_value or k_attempts)
-    if isinstance(raw.get("per_task_trials"), Mapping):
-        return compute_pass_pow_k(raw["per_task_trials"], k=pass_k_value or k_attempts)
-    if isinstance(raw.get("pass_k"), Mapping):
-        return dict(raw["pass_k"])
-    pk = raw.get("pass_pow_k")
-    if isinstance(pk, (int, float)) and not isinstance(pk, bool):
-        return {
-            "k": k_attempts,
-            "n_tasks": n_test,
-            "mean_accuracy": round(cand_avg, 6),
-            "pass_pow_k": round(float(pk), 6),
-        }
-    return None
+def broken_trajectories(sanity: Mapping[str, Any]) -> str:
+    arm = submap(sanity, "candidate") or sanity
+    return ", ".join(f"{arm[k]} {label}" for k, label in _SANITY_COUNTS.items() if arm.get(k))
 
 
 def evaluate_harness_ship_gate(
     harness_verdict: Any,
     *,
     strict: bool = False,
-    alpha: float = ALPHA,
-    override_reason: str = "",
     decision_log_path: Path | str | None = None,
     run_id: str = "",
-    multi_sample_outcomes: Any = None,
-    pass_k_value: int | None = None,
 ) -> GateVerdict:
-    """Adjudicate a paired harness evaluation verdict for ship-gate certification."""
-    if hasattr(harness_verdict, "to_dict") and callable(harness_verdict.to_dict):
-        raw: dict[str, Any] = dict(harness_verdict.to_dict())
-    elif isinstance(harness_verdict, Mapping):
-        raw = dict(harness_verdict)
+    raw = as_mapping(harness_verdict)
+    if raw is None:
+        got = type(harness_verdict).__name__
+        raise TypeError(f"harness_verdict must be a Mapping or HarnessVerdictReport, got {got}")
+    h = HarnessHeadline.of(raw)
+    san = dict(submap(raw, "sanity") or submap(raw, "harness_sanity"))
+    sane = bool(san.get("passed", False))
+    reg = h.verdict == "regressed" or (h.delta < 0.0 and h.high < 0.0)
+    ok_v = "held" if h.verdict in ("improved", "tied") and h.n > 0 else "indeterminate"
+    v = "regressed" if reg else ok_v
+    score = f"avg@{h.k} {h.text(delta='delta ')} across {h.n} task(s)"
+    broke = (
+        f"{h.infra} container or verifier infrastructure error(s) occurred (expected 0)"
+        if h.infra
+        else "0 container or verifier infrastructure errors"
+    )
+    if sane:
+        looped = "trajectory sanity passed (0 doom loops, 0 compaction loops, 0 tool-tag leaks)"
+    elif san:
+        looped = f"trajectory sanity failed: {broken_trajectories(san) or 'sanity reported passed=false'}"
     else:
-        raise TypeError(
-            (
-                "harness_verdict must be a Mapping or HarnessVerdictReport, got "
-                f"{type(harness_verdict).__name__}"
-            )
-        )
-
-    checks, meta = _extract_harness_checks(raw, alpha)
-    avg_check, infra_check, sanity_check = checks
-    eff_override = str(override_reason or "").strip() or (
-        "" if strict else UNVERIFIED_OVERRIDE_REASON
+        looped = "trajectory sanity summary is missing; cannot certify without sanity checks"
+    stats = {
+        "primary_metric": f"avg@{h.k}",
+        "k_attempts": h.k,
+        "n_test": h.n,
+        "delta_avg_at_k": h.delta,
+        "bootstrap_ci": [h.low, h.high],
+        "p_value": h.p,
+        "alpha": ALPHA,
+    }
+    p_msg = f"harness primary avg@{h.k} {'inconclusive' if v == 'indeterminate' else v}: {score}"
+    won = h.verdict == "improved" and h.low > 0.0 and not (h.infra or reg) and sane
+    inf = float(h.infra)
+    sf = float(sane)
+    inf_v = "indeterminate" if h.infra else "held"
+    san_v = "held" if sane else "generation_warning"
+    checks = (
+        GateCheck("harness:avg@k", h.base, h.candidate, h.delta, v, p_msg, won, stats),
+        GateCheck("harness:infra", 0.0, inf, inf, inf_v, broke),
+        GateCheck("harness:sanity", 1.0, sf, sf - 1.0, san_v, looped, False, None, san or None),
     )
-    pass_k_summary = _resolve_harness_pass_k(
-        raw,
-        multi_sample_outcomes,
-        pass_k_value,
-        meta["k_attempts"],
-        meta["n_test"],
-        meta["cand_avg"],
+    held_msg = (
+        f"harness ship-gate passed: {score}; 0 infrastructure errors; trajectory sanity passed"
     )
-
-    prefix = "EXPORT BLOCKED — " if strict else "NOT CERTIFIED — "
-    suffix = (
-        ""
-        if strict
-        else (
-            ". Export proceeds so you can inspect the artifact; pass --strict-gate to block export."
-        )
+    unk_msg = (
+        f"NOT CERTIFIED — {p_msg}. No regression, infrastructure error, or trajectory "
+        "sanity issue occurred, but the change cannot be separated from chance yet."
     )
-    if meta["avg_regressed"]:
-        detail = "; ".join(
-            [
-                avg_check.reason,
-                *([infra_check.reason] if not meta["infra_ok"] else []),
-                *([sanity_check.reason] if not meta["sanity_passed"] else []),
-            ]
-        )
-        gv = GateVerdict(
-            status="blocked" if strict else "regressed",
-            certified=False,
-            blocks_export=bool(strict),
-            reason=f"EXPORT BLOCKED — {detail}"
-            if strict
-            else (
-                f"NOT CERTIFIED (advisory regression warning) — {detail}. Export proceeds so "
-                "you can inspect the artifact; pass --strict-gate to block export "
-                "automatically on regressions."
-            ),
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="regressed",
-            override_reason="" if strict else eff_override,
-        )
-    elif not meta["sanity_passed"]:
-        detail = "; ".join(
-            [sanity_check.reason, *([infra_check.reason] if not meta["infra_ok"] else [])]
-        )
-        gv = GateVerdict(
-            status="generation_warning",
-            certified=False,
-            blocks_export=bool(strict),
-            reason=prefix + detail + suffix,
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="generation_warning",
-            override_reason="" if strict else eff_override,
-        )
-    elif not meta["infra_ok"]:
-        gv = GateVerdict(
-            status="blocked" if strict else "indeterminate",
-            certified=False,
-            blocks_export=bool(strict),
-            reason=f"{prefix}{infra_check.reason}{suffix}",
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="inconclusive",
-            override_reason="" if strict else eff_override,
-        )
-    elif meta["verdict_str"] not in ("improved", "tied") or meta["n_test"] <= 0:
-        gv = GateVerdict(
-            status="indeterminate",
-            certified=False,
-            blocks_export=False,
-            reason=(
-                f"NOT CERTIFIED — {avg_check.reason}. No regression, infrastructure error, or "
-                "trajectory sanity issue occurred, but the change cannot be separated from "
-                "chance yet."
-            ),
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="inconclusive",
-            override_reason="" if strict else eff_override,
-        )
-    else:
-        gv = GateVerdict(
-            status="certified",
-            certified=True,
-            blocks_export=False,
-            reason=(
-                f"harness ship-gate passed: {meta['avg_summary']}; 0 infrastructure errors; "
-                "trajectory sanity passed"
-            ),
-            checks=checks,
-            tolerance=0.0,
-            alpha=alpha,
-            strict_gate=strict,
-            verdict="improved" if meta["avg_improved"] else "held",
-            override_reason="",
-        )
-
-    final_gv = replace(gv, pass_k=pass_k_summary) if pass_k_summary is not None else gv
+    gate = _settle(
+        checks, strict=strict, held_msg=held_msg, unknown_msg=unk_msg, unknown_blocks=bool(h.infra)
+    )
     if decision_log_path is not None:
-        append_decision_tsv(
-            decision_log_path, final_gv, run_id=run_id, override_reason=final_gv.override_reason
-        )
-    return final_gv
+        append_decision_tsv(decision_log_path, gate, run_id=run_id)
+    return gate

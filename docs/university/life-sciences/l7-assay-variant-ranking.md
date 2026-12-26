@@ -152,7 +152,7 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
 
 export:

@@ -18,24 +18,9 @@ from typing import Any
 
 import pytest
 
-from actuator.audit.spend import (
-    SPEND_LEDGER_PATH_ENV,
-    ModelPrice,
-    SpendLedger,
-    SpendLimitExceededError,
-    UnknownPriceError,
-    active_spend_ledger,
-    use_spend_ledger,
-)
+from actuator.audit import spend
 from actuator.errors import ActuatorRefusal
-from actuator.io.checkpoints import (
-    checkpoint_problem,
-    is_fsdp_checkpoint,
-    is_torch_archive_whole,
-    refuse_unresumable,
-    safetensors_tensors,
-    whole_checkpoint,
-)
+from actuator.io import checkpoints as ckpt
 from actuator.probes.group_judge import GroupJudge
 from actuator.probes.judge import LLMJudge
 from actuator.server.api import _extract_pipeline_doc
@@ -47,7 +32,7 @@ def _write_valid_safetensors(path: Path) -> None:
     payload = b"\x00\x00\x80\x3f" * 4
     header = json.dumps(
         {"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, len(payload)]}}
-    ).encode("utf-8")
+    ).encode()
     path.write_bytes(len(header).to_bytes(8, "little") + header + payload)
 
 
@@ -83,53 +68,48 @@ def _load_modal_path_helpers() -> tuple[Any, Any]:
     return ns["resolve_run_dir"], ns["_parse_extra_args"]
 
 
-# ---------------------------------------------------------------------------
-# 1. SpendLedger Hard USD Cap & Unknown-Price Fail-Closed
-# ---------------------------------------------------------------------------
-
-
 def test_spend_ledger_hard_cap_and_unknown_price_fail_closed(tmp_path: Path) -> None:
-    # gpt-4o: $2.50/1M in + $10.00/1M out -> 100k in + 50k out = $0.75
-    ledger = SpendLedger(max_cost_usd=1.00)
-    cost = ledger.reserve_and_record("gpt-4o", input_tokens=100_000, output_tokens=50_000)
-    assert math.isclose(cost, 0.75, rel_tol=1e-6)
+    def call(meter: spend.SpendLedger, model: str, inp: int, out: int) -> float:
+        held = meter.reserve(model, max_input_tokens=inp, max_output_tokens=out)
+        return meter.settle(held, actual_input_tokens=inp, actual_output_tokens=out)
+
+    ledger = spend.SpendLedger(max_cost_usd=1.00)
+    assert math.isclose(
+        call(ledger, "gpt-4o", 100_000, 50_000),
+        0.75,
+        rel_tol=1e-6,
+    )
     assert not ledger.stopped_budget
 
-    # Second identical call projects $1.50 > $1.00 -> refused BEFORE committing
-    with pytest.raises(SpendLimitExceededError) as cap_exc:
-        ledger.reserve_and_record("gpt-4o", input_tokens=100_000, output_tokens=50_000)
-    assert cap_exc.value.code == "spend_limit_exceeded"
-    assert ledger.stopped_budget is True
+    with pytest.raises(spend.SpendLimitExceededError) as cap_exc:
+        call(ledger, "gpt-4o", 100_000, 50_000)
+    assert cap_exc.value.code == "spend_limit_exceeded" and ledger.stopped_budget is True
     snap = ledger.snapshot()
     assert snap["calls"] == 1 and math.isclose(snap["total_usd"], 0.75, rel_tol=1e-6)
 
-    # Unknown model and unpriced GPU rate fail closed BEFORE committing
-    unk = SpendLedger(max_cost_usd=5.00)
-    with pytest.raises(UnknownPriceError) as unk_exc:
-        unk.reserve_and_record("unknown-proprietary-model-x", input_tokens=1000, output_tokens=100)
-    assert unk_exc.value.code == "unknown_price"
-    assert unk.snapshot()["calls"] == 0
-    with pytest.raises(UnknownPriceError):
+    unk = spend.SpendLedger(max_cost_usd=5.00)
+    with pytest.raises(spend.UnknownPriceError) as unk_exc:
+        call(unk, "unknown-proprietary-model-x", 1000, 100)
+    assert unk_exc.value.code == "unknown_price" and unk.snapshot()["calls"] == 0
+    with pytest.raises(spend.UnknownPriceError):
         unk.record_gpu_seconds(120.0)
 
-    # Explicit pricing unblocks and writes spend.json cleanly
-    priced = SpendLedger(
+    priced = spend.SpendLedger(
         max_cost_usd=5.00,
-        price_table={"unknown-proprietary-model-x": ModelPrice(1.0, 2.0)},
+        price_table={"unknown-proprietary-model-x": spend.ModelPrice(1.0, 2.0)},
         gpu_hourly_usd=3.60,
     )
     assert math.isclose(
-        priced.reserve_and_record("unknown-proprietary-model-x", 500_000, 250_000),
+        call(priced, "unknown-proprietary-model-x", 500_000, 250_000),
         1.0,
         rel_tol=1e-6,
     )
     assert math.isclose(priced.record_gpu_seconds(1800.0), 1.8, rel_tol=1e-6)
-    out = priced.write_json(tmp_path / "spend.json")
-    loaded = json.loads(out.read_text(encoding="utf-8"))
-    assert loaded["schema"] == "actuator.spend/v1"
-    assert math.isclose(loaded["total_usd"], 2.8, rel_tol=1e-5)
+    loaded = json.loads(priced.write_json(tmp_path / "spend.json").read_text(encoding="utf-8"))
+    assert loaded["schema"] == "actuator.spend/v1" and math.isclose(
+        loaded["total_usd"], 2.8, rel_tol=1e-5
+    )
 
-    # Paid judges fail closed BEFORE firing transport
     fired = 0
 
     def _counting_transport(url: str, payload: Any, headers: Any, timeout: float) -> dict[str, Any]:
@@ -140,32 +120,28 @@ def test_spend_ledger_hard_cap_and_unknown_price_fail_closed(tmp_path: Path) -> 
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         }
 
-    tiny = SpendLedger(max_cost_usd=0.000001)
-    with pytest.raises(SpendLimitExceededError):
+    tiny = spend.SpendLedger(max_cost_usd=0.000001)
+    with pytest.raises(spend.SpendLimitExceededError):
         LLMJudge.from_spec(
             "judge:gpt-4o?max_tokens=256", transport=_counting_transport, spend_ledger=tiny
         ).grade_batch_sync(["p"], ["c"])
-    with pytest.raises(UnknownPriceError):
+    with pytest.raises(spend.UnknownPriceError):
         GroupJudge.from_spec(
             "judge:group:unlisted-paid-model?permutations=2",
             transport=_counting_transport,
             spend_ledger=unk,
-        ).grade_group_sync(prompt="p", completions=["a", "b"])
+        ).grade_groups([("p", ["a", "b"], None, None)])
     assert fired == 0
 
-    with use_spend_ledger(tiny):
-        assert active_spend_ledger() is tiny
-    assert active_spend_ledger() is None
-
-
-# ---------------------------------------------------------------------------
-# 2. Thread-Safe & Cross-Process flock Hard Cap
-# ---------------------------------------------------------------------------
+    with spend.use_spend_ledger(tiny):
+        assert spend.active_spend_ledger() is tiny
+    assert spend.active_spend_ledger() is None
 
 
 def test_spend_ledger_thread_and_cross_process_flock_cap(tmp_path: Path) -> None:
-    # 6 threads racing to reserve $0.40 each against $1.00 cap -> at most 2 succeed
-    ledger = SpendLedger(max_cost_usd=1.00, price_table={"paid-m": ModelPrice(1.0, 1.0)})
+    ledger = spend.SpendLedger(
+        max_cost_usd=1.00, price_table={"paid-m": spend.ModelPrice(1.0, 1.0)}
+    )
     successes = 0
     refusals = 0
     lock = threading.Lock()
@@ -179,7 +155,7 @@ def test_spend_ledger_thread_and_cross_process_flock_cap(tmp_path: Path) -> None
             with lock:
                 successes += 1
             ledger.settle(res, actual_input_tokens=200_000, actual_output_tokens=200_000)
-        except SpendLimitExceededError:
+        except spend.SpendLimitExceededError:
             with lock:
                 refusals += 1
 
@@ -191,9 +167,8 @@ def test_spend_ledger_thread_and_cross_process_flock_cap(tmp_path: Path) -> None
     assert successes == 2 and refusals == 4
     assert ledger.total_usd <= 1.00 + 1e-9 and ledger.stopped_budget is True
 
-    # Cross-process flock cap: 5 child processes each try to spend $0.40 against $1.00 cap
     ledger_file = tmp_path / "shared-spend.json"
-    parent = SpendLedger.from_env_or_create(
+    parent = spend.SpendLedger.from_env_or_create(
         max_cost_usd=1.00, gpu_hourly_usd=3.60, ledger_path=ledger_file
     )
     worker_py = tmp_path / "spend_child.py"
@@ -209,18 +184,17 @@ def test_spend_ledger_thread_and_cross_process_flock_cap(tmp_path: Path) -> None
         "    sys.exit(42)\n",
         encoding="utf-8",
     )
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), SPEND_LEDGER_PATH_ENV: str(ledger_file)}
-    procs = [subprocess.Popen([sys.executable, str(worker_py)], env=env) for _ in range(5)]
-    codes = [p.wait(timeout=30) for p in procs]
-    assert codes.count(0) == 2
-    assert codes.count(42) == 3
-    assert parent.total_usd == pytest.approx(0.80, rel=1e-4)
-    assert parent.total_usd <= 1.00 + 1e-9
-
-
-# ---------------------------------------------------------------------------
-# 3. Studio _extract_pipeline_doc Preserving budget.max_cost_usd
-# ---------------------------------------------------------------------------
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT),
+        spend.SPEND_LEDGER_PATH_ENV: str(ledger_file),
+    }
+    codes = [
+        p.wait(timeout=30)
+        for p in [subprocess.Popen([sys.executable, str(worker_py)], env=env) for _ in range(5)]
+    ]
+    assert codes.count(0) == 2 and codes.count(42) == 3
+    assert parent.total_usd == pytest.approx(0.80, rel=1e-4) and parent.total_usd <= 1.00 + 1e-9
 
 
 def test_studio_extract_pipeline_doc_preserves_budget_max_cost_usd() -> None:
@@ -242,71 +216,49 @@ def test_studio_extract_pipeline_doc_preserves_budget_max_cost_usd() -> None:
     extracted = _extract_pipeline_doc(raw)
     assert extracted["budget"] == {"max_cost_usd": 2.50, "steps": 50}
     assert extracted["run"] == {"id": "cap-run", "seed": 42}
-    assert extracted["report"] == "runs/cap-run/"
-    assert extracted["deliver"] == "train_step"
-    # Mutating extracted budget must not mutate caller input
+    assert extracted["report"] == "runs/cap-run/" and extracted["deliver"] == "train_step"
     extracted["budget"]["max_cost_usd"] = 999.0
     assert raw["budget"]["max_cost_usd"] == 2.50
 
 
-# ---------------------------------------------------------------------------
-# 4. Checkpoint Integrity: Reject Weightless, Torn FSDP, Truncated Zip/Safetensors
-# ---------------------------------------------------------------------------
-
-
 def test_checkpoints_reject_weightless_torn_fsdp_and_truncated_archives(tmp_path: Path) -> None:
-    # Intact checkpoint passes
-    good = tmp_path / "checkpoint-10"
-    good.mkdir()
-    (good / "trainer_state.json").write_text(json.dumps({"global_step": 10}), encoding="utf-8")
-    (good / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    def _mk_ckpt(name: str, step: int, *, with_config: bool = True) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "trainer_state.json").write_text(json.dumps({"global_step": step}), encoding="utf-8")
+        if with_config:
+            (d / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+        return d
+
+    good = _mk_ckpt("checkpoint-10", 10)
     _write_valid_safetensors(good / "model.safetensors")
     _write_valid_zip_archive(good / "optimizer.pt")
-    assert whole_checkpoint(good) is True
-    assert checkpoint_problem(good) is None
-    refuse_unresumable(good)
+    assert ckpt.checkpoint_problem(good) is None
+    ckpt.refuse_unresumable(good)
 
-    # Weightless checkpoint (metadata only, zero model/adapter/FSDP weights) refused
-    weightless = tmp_path / "checkpoint-weightless"
-    weightless.mkdir()
-    (weightless / "trainer_state.json").write_text(json.dumps({"global_step": 5}), encoding="utf-8")
-    (weightless / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
-    assert whole_checkpoint(weightless) is False
-    assert checkpoint_problem(weightless) is not None
+    weightless = _mk_ckpt("checkpoint-weightless", 5)
+    assert ckpt.checkpoint_problem(weightless) is not None
     with pytest.raises(ActuatorRefusal):
-        refuse_unresumable(weightless)
+        ckpt.refuse_unresumable(weightless)
 
-    # Torn FSDP checkpoint (intact model shard, truncated optimizer_0_rank0.bin) refused
-    fsdp = tmp_path / "checkpoint-fsdp"
-    fsdp.mkdir()
-    (fsdp / "trainer_state.json").write_text(json.dumps({"global_step": 8}), encoding="utf-8")
+    fsdp = _mk_ckpt("checkpoint-fsdp", 8, with_config=False)
     _write_valid_zip_archive(fsdp / "pytorch_model_fsdp_rank0.bin")
     (fsdp / "optimizer_0_rank0.bin").write_bytes(b"PK\x03\x04truncated-fsdp-optimizer")
-    assert is_fsdp_checkpoint(fsdp) is True
-    assert whole_checkpoint(fsdp) is False
+    assert ckpt.is_fsdp_checkpoint(fsdp) is True and ckpt.checkpoint_problem(fsdp) is not None
     with pytest.raises(ActuatorRefusal):
-        refuse_unresumable(fsdp)
+        ckpt.refuse_unresumable(fsdp)
 
-    # Truncated zip archive in optimizer.pt refused
-    trunc_zip = tmp_path / "checkpoint-trunc-zip"
-    trunc_zip.mkdir()
-    (trunc_zip / "trainer_state.json").write_text(json.dumps({"global_step": 12}), encoding="utf-8")
+    trunc_zip = _mk_ckpt("checkpoint-trunc-zip", 12)
     _write_valid_safetensors(trunc_zip / "model.safetensors")
     (trunc_zip / "optimizer.pt").write_bytes(b"PK\x03\x04" + b"\x00" * 32)
-    assert is_torch_archive_whole(trunc_zip / "optimizer.pt") is False
-    assert whole_checkpoint(trunc_zip) is False
+    assert ckpt.is_torch_archive_whole(trunc_zip / "optimizer.pt") is False
+    assert ckpt.checkpoint_problem(trunc_zip) is not None
     with pytest.raises(ActuatorRefusal):
-        refuse_unresumable(trunc_zip)
+        ckpt.refuse_unresumable(trunc_zip)
 
-    # Truncated safetensors header/body refused
     bad_st = tmp_path / "broken.safetensors"
     bad_st.write_bytes((100).to_bytes(8, "little") + b'{"w":{"dtype":"F32"}}')
-    assert safetensors_tensors(bad_st) is None
-
-
-# ---------------------------------------------------------------------------
-# 5. deploy/modal_actuator.py Rejects --out Outside /workspace
-# ---------------------------------------------------------------------------
+    assert ckpt.safetensors_tensors(bad_st) is None
 
 
 def test_modal_actuator_rejects_out_outside_workspace() -> None:
@@ -322,8 +274,7 @@ def test_modal_actuator_rejects_out_outside_workspace() -> None:
             parse_extra_args(bad_extra)
         assert extra_exc.value.code == 2
 
-    rel_ok = resolve_run_dir("my-run", "Qwen/Qwen3-4B")
-    assert rel_ok.is_relative_to(Path("/workspace").resolve())
-    abs_ok = resolve_run_dir("/workspace/runs/my-run", "Qwen/Qwen3-4B")
-    assert abs_ok.is_relative_to(Path("/workspace").resolve())
+    ws = Path("/workspace").resolve()
+    assert resolve_run_dir("my-run", "Qwen/Qwen3-4B").is_relative_to(ws)
+    assert resolve_run_dir("/workspace/runs/my-run", "Qwen/Qwen3-4B").is_relative_to(ws)
     assert parse_extra_args("--steps 20 --eval fast") == ["--steps", "20", "--eval", "fast"]

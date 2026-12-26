@@ -1,10 +1,12 @@
-"""Judge any finished model the way a run's trained model is judged (stdlib only)."""
+"""Judge any finished model the way a run judges the one it trained."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import logging
+import os
 import platform
 import sys
 import time
@@ -12,189 +14,182 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal
-
-__all__ = ["judge_model", "measure_model"]
+from actuator.audit.evidence import bundle_for
+from actuator.audit.receipt import (
+    BASELINE_CLAIM,
+    GATE_CLAIM,
+    build_judgement,
+    heldout_outcome,
+    outcome_for,
+    write_receipt,
+)
+from actuator.audit.shipgate import evaluate_harness_ship_gate, ship_gate
+from actuator.errors import ActuatorRefusal, install_command
+from actuator.eval import heldout
+from actuator.eval.spec import CANARY, HELDOUT, REFUSALS, canary_as_check, is_pack, lm_eval_task
+from actuator.io.atomic import atomic_write_json
+from actuator.probes import load_pack
+from actuator.recipes.blocks.measure import _refusals_block, _scored, run_measurement
+from actuator.recipes.pipeline.types import FINAL_MEASUREMENTS, StageRecord
+from actuator.runtime._process import stops_on_sigterm
 
 _LOG = logging.getLogger(__name__)
-_JUDGE_OPTION_DEFAULTS: dict[str, Any] = {
-    "judge_spec": None,
-    "criteria": None,
-    "judge_max_items": None,
-    "mask_pii": False,
-    "behavioral_audit": None,
-    "kv_cache": None,
-}
+_DECLARED = {"declared": "no-regression", "kind": "no_regression"}
+Measured = dict[str, Any]
 
 
-def _extract_judge_options(options: Mapping[str, Any]) -> dict[str, Any]:
-    unknown = [k for k in options if k not in _JUDGE_OPTION_DEFAULTS]
-    if unknown:
-        raise TypeError(f"judge_model() got an unexpected keyword argument {unknown[0]!r}")
-    return {**_JUDGE_OPTION_DEFAULTS, **options}
+def _refusal(message: str, **details: Any) -> ActuatorRefusal:
+    return ActuatorRefusal(f"{message} Nothing was judged.", **details)
+
+
+def resolve_artifact(path: str) -> str:
+    """The model or adapter a run folder kept; a file, model folder or Hub ID as it is."""
+    folder = Path(path).expanduser()
+    if folder.is_dir() and not any(
+        (folder / n).is_file() for n in ("config.json", "adapter_config.json")
+    ):
+        from actuator.actuators.quantize import kept_model
+
+        kept = kept_model(folder)
+        if kept is not None:
+            return str(kept[0])
+    return path
+
+
+def _heldout_plan(data: str | None, opts: Mapping[str, Any]) -> dict[str, Any]:
+    if data is None:
+        raise _refusal("heldout judges the model on your own rows: name them with --data FILE.")
+    shape, rows, removed = heldout.rows_for_with_dedup(data)
+    if shape == heldout.TASKS:
+        raise _refusal(
+            f"{data} holds container tasks, which are judged by the actuator train run that trained on them."
+        )
+    judged = bool(opts.get("judge_spec") or opts.get("criteria"))
+    if heldout.METRICS[shape] == "reward" and not judged:
+        raise _refusal(
+            f"{data} holds prompts with no answers, which only a reward or rubric/judge can score. "
+            "Pass --rubric/--criteria with --judge, or judge with rows that hold answers."
+        )
+    shown = len(rows) if judged else None
+    cap = int(opts.get("judge_max_items") or 0)
+    return heldout.plan_rows(
+        shape, rows, examples=min(len(rows), cap) if cap > 0 else shown, removed=removed
+    )
 
 
 def _scorers(
-    evals: Sequence[str],
-    data: str | None,
-    *,
-    allow_prompt_only: bool = False,
-    judge_max_items: int | None = None,
-    uncap_examples: bool = False,
+    evals: Sequence[str], data: str | None, opts: Mapping[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Resolve ``evals`` into ``(packs, scorers)`` before loading any model."""
-    from actuator.eval import heldout
     from actuator.eval.harness import task_problem
-    from actuator.eval.spec import CANARY, HELDOUT, canary_as_check, is_pack, lm_eval_task
-    from actuator.probes import load_pack
 
-    named = list(dict.fromkeys(evals))
-    if not named:
-        raise ActuatorRefusal(
-            "Name what to judge the model on with --eval: heldout (your own rows, with --data), "
-            "a probe pack (format-invariants, refusals) or lm-eval:<task>. Nothing was judged."
+    if not evals:
+        raise _refusal(
+            "Name what to judge the model on with --eval: heldout (with --data), "
+            "a probe pack (format-invariants, refusals) or lm-eval:<task>."
         )
-    if CANARY in named:
-        way = (
-            "a training run makes it, asked for with actuator train DATA --canary; judge "
-            "here with heldout, a probe pack or lm-eval:<task>"
+    if CANARY in evals:
+        raise _refusal(
+            canary_as_check("--eval", "a training run makes it with actuator train DATA --canary")
         )
-        raise ActuatorRefusal(f"{canary_as_check('--eval', way)} Nothing was judged.")
-    packs = {name: load_pack(name) for name in named if is_pack(name)}
-    tasks = [task for task in map(lm_eval_task, named) if task is not None]
-    for task in tasks:
-        problem = task_problem(task)
-        if problem is not None:
-            raise ActuatorRefusal(f"{problem} Nothing was judged.")
-    plan = None
-    if HELDOUT in named:
-        if data is None:
-            raise ActuatorRefusal(
-                "heldout judges the model on your own rows: name them with --data FILE (a "
-                "split's train.jsonl judges its unseen rows). Nothing was judged."
-            )
-        shape, rows = heldout.rows_for(data)
-        if shape == heldout.TASKS:
-            raise ActuatorRefusal(
-                f"{data} holds container tasks, which are judged by playing each task in its "
-                f"container as the run that trained on them plays it, and actuator eval plays "
-                f"none. Their verdict is the receipt of the actuator train run that trained on them. Nothing was judged."
-            )
-        if heldout.METRICS[shape] == "reward" and not allow_prompt_only:
-            raise ActuatorRefusal(
-                f"{data} holds prompts with no answers, which only a reward or rubric/judge can "
-                f"score. Pass --rubric/--criteria with --judge, judge with rows that hold answers, "
-                f"or train with actuator train. Nothing was judged."
-            )
-        example_count = (
-            min(len(rows), judge_max_items)
-            if (judge_max_items is not None and judge_max_items > 0)
-            else (len(rows) if (uncap_examples or allow_prompt_only) else None)
-        )
-        plan = heldout.plan_rows(shape, rows, examples=example_count)
-    return packs, {"packs": list(packs), "heldout": plan, "lm_eval": tasks}
-
-
-def _spec(
-    model: str,
-    scorers: Mapping[str, Any],
-    *,
-    device: str | None,
-    dtype: str | None,
-    batch_size: int | None = None,
-    kv_cache: str | None = None,
-    **extra: Any,
-) -> dict[str, Any]:
-    from actuator.actuators.quantize import adapter_load
-
-    return {
-        "model": str(model),
-        "tokenizer": None,
-        "seed": 0,
-        "device": device,
-        "dtype": dtype,
-        "profile": None if batch_size is None else {"batch_size": batch_size},
-        **({"kv_cache": kv_cache} if kv_cache is not None else {}),
-        **(adapter_load(model) or {}),
-        **scorers,
-        **extra,
+    packs = {name: load_pack(name) for name in evals if is_pack(name)}
+    tasks = [task for task in map(lm_eval_task, dict.fromkeys(evals)) if task is not None]
+    for problem in filter(None, map(task_problem, tasks)):
+        raise _refusal(problem)
+    return packs, {
+        "packs": list(packs),
+        "heldout": _heldout_plan(data, opts) if HELDOUT in evals else None,
+        "lm_eval": tasks,
     }
 
 
-def _resolve_model_dir(model: str | Path) -> str:
-    from actuator.eval.cli import _resolve_artifact
+def _measure(
+    model: str,
+    label: str,
+    scorers: Mapping[str, Any],
+    *,
+    batch_size: int | None = None,
+    kv_cache: str | None = None,
+    **placed: Any,
+) -> Measured:
+    from actuator.actuators.quantize import adapter_load
 
-    return _resolve_artifact(str(model))
+    spec = {
+        "model": model,
+        "tokenizer": None,
+        "seed": 0,
+        "device": None,
+        "dtype": None,
+        "profile": None if batch_size is None else {"batch_size": batch_size},
+        **({} if kv_cache is None else {"kv_cache": kv_cache}),
+        **(adapter_load(model) or {}),
+        **scorers,
+        **placed,
+    }
+    return run_measurement(spec, label)
 
 
-def _mlx_heldout_target(model_spec: str) -> tuple[str, str | None] | None:
-    """Resolve ``model_spec`` to ``(base_model, adapter_path)`` for native MLX held-out scoring."""
+def _mlx_model(model: str) -> tuple[str, str | None] | None:
+    from actuator.actuators import quantize
+    from actuator.adapters.inference.transformers import adapter_base, named
+    from actuator.adapters.mlx import _peft
+
+    folder = Path(model).expanduser()
+    base = model
+    adapter = None
+    if folder.is_dir() and quantize.is_adapter(folder):
+        found = quantize.run_adapter(folder, export_anyway=True)
+        run_dir = found[0] if found else None
+        recipe = quantize._run_recipe(run_dir) if run_dir else None
+        if recipe is not None:
+            from actuator.adapters.trl.appliance import template_source
+
+            if (
+                recipe.model_args
+                or recipe.tokenizer
+                or template_source(recipe)
+                or recipe.transform.kind == "reward"
+            ):
+                return None
+        declared = adapter_base(str(folder))
+        if declared is None or not (
+            _peft.is_peft_adapter_dir(folder) or _peft.is_mlx_adapter_dir(folder)
+        ):
+            return None
+        base = quantize._pinned_adapter_model(run_dir, folder, named(declared), recipe=recipe)
+        adapter = folder
+    elif not folder.exists():
+        try:
+            if adapter_base(model) is not None:
+                return None
+        except Exception as exc:
+            _LOG.debug("Hub adapter lookup skipped for %s: %s", model, exc)
+    if _peft.mlx_peft_ineligible_reason(base, adapter, read_hub=True, check_platform=True):
+        return None
+    return base, None if adapter is None else str(adapter)
+
+
+def _mlx_models(models: Sequence[str], scorers: Mapping[str, Any]) -> list[tuple[str, str | None]]:
+    from actuator.adapters.mlx.eval import plan_has_images
+
+    plan = scorers["heldout"]
     if (
         sys.platform != "darwin"
         or platform.machine() != "arm64"
         or importlib.util.find_spec("mlx_lm") is None
+        or plan is None
+        or scorers["packs"]
+        or scorers["lm_eval"]
+        or plan_has_images(plan)
     ):
-        return None
-    from actuator.actuators.quantize import (
-        _pinned_adapter_model,
-        _run_recipe,
-        is_adapter,
-        run_adapter,
-    )
-    from actuator.adapters.inference.transformers import adapter_base, named
-    from actuator.adapters.mlx._peft import (
-        is_mlx_adapter_dir,
-        is_peft_adapter_dir,
-        mlx_peft_ineligible_reason,
-    )
-
-    candidate = Path(model_spec).expanduser()
-    adapter_path: str | None = None
-    adp_dir: Path | None = None
-    base_spec = model_spec
-    if candidate.is_dir() and is_adapter(candidate):
-        # Verify run-associated adapter identity BEFORE inspecting metadata or selecting MLX.
-        found = run_adapter(candidate, export_anyway=True)
-        run_rec = _run_recipe(found[0]) if found is not None else None
-        if run_rec is not None:
-            from actuator.adapters.trl.appliance import template_source
-
-            if (
-                run_rec.model_args
-                or run_rec.tokenizer
-                or template_source(run_rec)
-                or run_rec.transform.kind == "reward"
-            ):
-                return None
-        if not (is_peft_adapter_dir(candidate) or is_mlx_adapter_dir(candidate)):
-            return None
-        base_pair = adapter_base(str(candidate))
-        if base_pair is None:
-            return None
-        base_spec = _pinned_adapter_model(
-            found[0] if found is not None else None, candidate, named(base_pair), recipe=run_rec
-        )
-        adapter_path = str(candidate)
-        adp_dir = candidate
-    elif not candidate.exists():
-        try:
-            if adapter_base(model_spec) is not None:
-                return None
-        except Exception as exc:
-            _LOG.debug("Hub adapter lookup skipped for %s: %s", model_spec, exc)
-
-    if (
-        mlx_peft_ineligible_reason(base_spec, adp_dir, read_hub=True, check_platform=True)
-        is not None
-    ):
-        return None
-    return base_spec, adapter_path
+        return []
+    found = [_mlx_model(model) for model in models]
+    return [] if None in found else found
 
 
-def _mlx_result_as_measurement(raw: Mapping[str, Any]) -> dict[str, Any]:
-    num = raw.get("numerics") or {}
+def _from_mlx(raw: Mapping[str, Any]) -> Measured:
+    numerics = raw.get("numerics") or {}
     return {
-        "numerics": [str(num.get("device") or "mps"), str(num.get("dtype") or "mlx")],
+        "numerics": [str(numerics.get("device") or "mps"), str(numerics.get("dtype") or "mlx")],
         "batch": 1,
         "completions": {},
         "heldout": raw.get("heldout"),
@@ -202,151 +197,50 @@ def _mlx_result_as_measurement(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _heldout_summary(held: Any) -> dict[str, Any]:
-    return {
-        "metric": held.metric,
-        "n": held.n,
-        "mean": held.mean,
-        "unscored": sum(1 for v in held.values if v is None),
-    }
+def _measure_both(
+    model: str, against: str, scorers: Mapping[str, Any], harmless: list[str], kv_cache: str | None
+) -> tuple[Measured, Measured, list[dict[str, Any]]]:
+    stages: list[dict[str, Any]] = []
 
+    def record(name: str, detail: str, since: float) -> None:
+        stages.append(StageRecord(name, "measured", time.perf_counter() - since, detail).as_dict())
 
-def _measure_pair_mlx(
-    model_target: tuple[str, str | None],
-    against_target: tuple[str, str | None],
-    heldout_plan: Mapping[str, Any],
-    model_dir: str,
-    against: str,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    from actuator.adapters.mlx.eval import _resolve_mlx_model, evaluate_heldout, evaluate_pair
-    from actuator.recipes.pipeline import StageRecord
-
-    model_base, model_adapter = model_target
-    against_base, against_adapter = against_target
     started = time.perf_counter()
-    if model_adapter is not None and against_adapter is None:
-        res_model = Path(_resolve_mlx_model(model_base)).resolve()
-        res_against = Path(_resolve_mlx_model(against_base)).resolve()
-        if res_model == res_against:
-            base_raw, trained_raw = evaluate_pair(
-                str(res_against), heldout_plan, adapter_path=model_adapter
+    pair = _mlx_models((against, model), scorers) if kv_cache is None else []
+    if pair:
+        from actuator.adapters.mlx.eval import _resolve_mlx_model, evaluate_heldout, evaluate_pair
+
+        (before_m, before_a), (after_m, after_a) = pair
+        resolved_b = Path(_resolve_mlx_model(before_m)).resolve()
+        if (
+            after_a is not None
+            and before_a is None
+            and resolved_b == Path(_resolve_mlx_model(after_m)).resolve()
+        ):
+            before, after = map(
+                _from_mlx, evaluate_pair(str(resolved_b), scorers["heldout"], adapter_path=after_a)
             )
         else:
-            base_raw = evaluate_heldout(str(res_against), heldout_plan)
-            trained_raw = evaluate_heldout(str(res_model), heldout_plan, adapter_path=model_adapter)
-    elif model_adapter is None and against_adapter is None:
-        base_raw, trained_raw = evaluate_pair(against_base, heldout_plan, trained_model=model_base)
-    else:
-        base_raw = evaluate_heldout(against_base, heldout_plan, adapter_path=against_adapter)
-        trained_raw = evaluate_heldout(model_base, heldout_plan, adapter_path=model_adapter)
-    elapsed = time.perf_counter() - started
-    reference = _mlx_result_as_measurement(base_raw)
-    measured = _mlx_result_as_measurement(trained_raw)
-    device, dtype = reference["numerics"]
-    return (
-        reference,
-        measured,
-        [
-            StageRecord(
-                "evaluate (mlx native)",
-                "measured",
-                elapsed,
-                f"{model_dir} against {against} on {device} in {dtype}",
-            ).as_dict()
-        ],
-    )
-
-
-def _measure_pair_subprocess(
-    model_dir: str,
-    against: str,
-    scorers: Mapping[str, Any],
-    kl: list[str],
-    kv_cache: str | None,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    from actuator.recipes.pipeline import StageRecord, run_measurement
-
+            before, after = (
+                _from_mlx(evaluate_heldout(m, scorers["heldout"], adapter_path=a)) for m, a in pair
+            )
+        device, dtype = before["numerics"]
+        record(
+            "evaluate (mlx native)", f"{model} against {against} on {device} in {dtype}", started
+        )
+        return before, after, stages
+    print(f"  Measuring original model {against}...", file=sys.stderr, flush=True)
+    before = _measure(against, f"the original model {against}", scorers, kv_cache=kv_cache)
+    device, dtype = before["numerics"]
+    record("measure the original", f"{against} on {device} in {dtype}", started)
     started = time.perf_counter()
-    reference = run_measurement(
-        _spec(against, scorers, device=None, dtype=None, kv_cache=kv_cache),
-        f"the original model {against}",
-    )
-    device, dtype = reference["numerics"]
-    stages = [
-        StageRecord(
-            "measure the original",
-            "measured",
-            time.perf_counter() - started,
-            f"{against} on {device} in {dtype}",
-        ).as_dict()
-    ]
-    started = time.perf_counter()
-    measured = run_measurement(
-        _spec(
-            model_dir,
-            scorers,
-            device=device,
-            dtype=dtype,
-            batch=reference["batch"],
-            kv_cache=kv_cache,
-            **({"kl": {"against": against, "packs": kl}} if kl else {}),
-        ),
-        f"the model {model_dir}",
-    )
-    stages.append(
-        StageRecord(
-            "measure the model",
-            "measured",
-            time.perf_counter() - started,
-            f"{model_dir} at the original's numerics and batch",
-        ).as_dict()
-    )
-    return reference, measured, stages
-
-
-def _write_judge_evidence(
-    out: Path,
-    reference: Mapping[str, Any],
-    measured: Mapping[str, Any],
-    before: Mapping[str, Any],
-    after: Mapping[str, Any],
-    gate: Any,
-    block: Mapping[str, Any] | None,
-) -> list[Any]:
-    from actuator.audit.evidence import bundle_for
-    from actuator.recipes.pipeline import FINAL_MEASUREMENTS
-
-    device, dtype = reference["numerics"]
-    out.mkdir(parents=True, exist_ok=True)
-    files = {
-        "reference-measurements.json": {
-            k: reference[k] for k in ("numerics", "batch", "completions", "heldout", "lm_eval")
-        },
-        "final-completions.json": measured["completions"],
-        FINAL_MEASUREMENTS: {k: measured.get(k) for k in ("heldout", "lm_eval", "kl")},
-    }
-    for name, content in files.items():
-        (out / name).write_text(json.dumps(content, indent=1), encoding="utf-8")
-    return [
-        bundle_for(
-            "the untouched model's measurement",
-            root=out,
-            artifacts=[out / "reference-measurements.json"],
-            comparison={name: score.as_dict() for name, score in before.items()},
-        ),
-        bundle_for(
-            "the ship-gate verdict",
-            root=out,
-            artifacts=[out / "final-completions.json", out / FINAL_MEASUREMENTS],
-            comparison={
-                "status": gate.status,
-                "checks": [c.as_dict() for c in gate.checks],
-                "final": {name: score.as_dict() for name, score in after.items()},
-                "numerics": {"device": device, "dtype": dtype, "batch_size": reference["batch"]},
-                **({"heldout": block} if block is not None else {}),
-            },
-        ),
-    ]
+    placed: dict[str, Any] = {"device": device, "dtype": dtype, "batch": before["batch"]}
+    if harmless:
+        placed["kl"] = {"against": against, "packs": harmless}
+    print(f"  Measuring trained model {model}...", file=sys.stderr, flush=True)
+    after = _measure(model, f"the model {model}", scorers, kv_cache=kv_cache, **placed)
+    record("measure the model", f"{model} at the original's numerics and batch", started)
+    return before, after, stages
 
 
 def measure_model(
@@ -359,50 +253,44 @@ def measure_model(
     batch_size: int | None = None,
     kv_cache: str | None = None,
 ) -> dict[str, Any]:
-    """Score one model on ``evals`` through the gate's measurement."""
-    from actuator.adapters.mlx.eval import plan_has_images
-    from actuator.recipes.pipeline import _mlx_heldout_score, _scored, run_measurement
-
-    resolved_model = _resolve_model_dir(model)
-    packs, scorers = _scorers(evals, data)
-    use_mlx = (
-        device is None
-        and dtype is None
-        and kv_cache is None
-        and not packs
-        and not scorers.get("lm_eval")
-        and scorers.get("heldout") is not None
-        and not plan_has_images(scorers.get("heldout"))
+    """Score one model on ``evals`` as a run would."""
+    resolved = resolve_artifact(str(model))
+    packs, scorers = _scorers(evals, data, {})
+    found = (
+        _mlx_models([resolved], scorers)
+        if (device is None and dtype is None and kv_cache is None)
+        else []
     )
-    if use_mlx:
-        mlx_target = _mlx_heldout_target(resolved_model)
-        if mlx_target is not None:
-            from actuator.adapters.mlx.eval import evaluate_heldout
+    if found:
+        from actuator.adapters.mlx.eval import evaluate_heldout
 
-            base_spec, adapter_path = mlx_target
-            raw = evaluate_heldout(base_spec, scorers["heldout"], adapter_path=adapter_path)
-            held = _mlx_heldout_score(None, scorers["heldout"], raw)
-            num = raw.get("numerics") or {}
-            return {
-                "scores": {},
-                "heldout": _heldout_summary(held),
-                "numerics": [str(num.get("device") or "mps"), str(num.get("dtype") or "mlx")],
-            }
-    measured = run_measurement(
-        _spec(
-            resolved_model,
+        measured = _from_mlx(
+            evaluate_heldout(found[0][0], scorers["heldout"], adapter_path=found[0][1])
+        )
+    else:
+        measured = _measure(
+            resolved,
+            f"the model {resolved}",
             scorers,
-            device=device,
-            dtype=dtype,
             batch_size=batch_size,
             kv_cache=kv_cache,
-        ),
-        f"the model {resolved_model}",
-    )
+            device=device,
+            dtype=dtype,
+        )
     scores, held = _scored(None, packs, scorers, measured)
+    summary = (
+        {
+            "metric": held.metric,
+            "n": held.n,
+            "mean": held.mean,
+            "unscored": sum(v is None for v in held.values),
+        }
+        if held is not None
+        else None
+    )
     return {
         "scores": {name: score.as_dict() for name, score in scores.items()},
-        "heldout": None if held is None else _heldout_summary(held),
+        "heldout": summary,
         "numerics": measured["numerics"],
         **({"kv_cache": measured["kv_cache"]} if "kv_cache" in measured else {}),
     }
@@ -412,7 +300,7 @@ def judge_model(
     model_dir: str | Path,
     against: str,
     *,
-    evals: list[str],
+    evals: Sequence[str],
     data: str | None = None,
     out: str | Path,
     strict_gate: bool = False,
@@ -421,131 +309,294 @@ def judge_model(
     """Judge ``model_dir`` against ``against`` on ``evals`` and write ``out/receipt.json``."""
     from actuator.actuators.export import inspect_artifact
     from actuator.actuators.quantize import is_adapter
-    from actuator.adapters.mlx.eval import plan_has_images
-    from actuator.audit.receipt import build_judgement, heldout_outcome, outcome_for, write_receipt
-    from actuator.audit.shipgate import ship_gate
-    from actuator.eval import heldout
-    from actuator.eval.spec import HELDOUT, REFUSALS
-    from actuator.recipes.pipeline import StageRecord, _refusals_block, _scored
 
-    opts = _extract_judge_options(options)
-    judge_spec = opts["judge_spec"]
-    criteria = opts["criteria"]
-    judge_max_items = opts["judge_max_items"]
-    mask_pii = bool(opts["mask_pii"])
-    behavioral_audit = opts["behavioral_audit"]
-    kv_cache = opts["kv_cache"]
-
-    out_path = Path(out)
-    if out_path.exists() and (not out_path.is_dir() or any(out_path.iterdir())):
-        raise ActuatorRefusal(
-            f"{out_path} already holds files; a judgement is written into a new directory and never "
-            f"replaces one. Name a new one with --out. Nothing was judged."
-        )
-    resolved_dir = _resolve_model_dir(model_dir)
-    if not Path(resolved_dir).is_dir():
-        raise ActuatorRefusal(f"{resolved_dir} is not a model directory. Nothing was judged.")
-
-    packs, scorers = _scorers(
-        evals,
-        data,
-        allow_prompt_only=bool(judge_spec or criteria),
-        judge_max_items=judge_max_items,
-        uncap_examples=bool(judge_spec),
+    folder = Path(out)
+    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        raise _refusal(f"{folder} already holds files; name a new directory with --out.")
+    model = resolve_artifact(str(model_dir))
+    if not Path(model).is_dir():
+        raise _refusal(f"{model} is not a model directory.")
+    packs, scorers = _scorers(evals, data, options)
+    harmless = [name for name, pack in packs.items() if pack.harmless]
+    before, after, stages = _measure_both(
+        model, against, scorers, harmless, options.get("kv_cache")
     )
-    kl = [name for name, pack in packs.items() if pack.harmless]
-    use_mlx = (
-        kv_cache is None
-        and not packs
-        and not scorers.get("lm_eval")
-        and scorers.get("heldout") is not None
-        and not plan_has_images(scorers.get("heldout"))
-    )
-    mlx_model = _mlx_heldout_target(resolved_dir) if use_mlx else None
-    mlx_against = _mlx_heldout_target(str(against)) if use_mlx else None
-    if mlx_model is not None and mlx_against is not None:
-        reference, measured, stages = _measure_pair_mlx(
-            mlx_model, mlx_against, scorers["heldout"], resolved_dir, against
-        )
-    else:
-        reference, measured, stages = _measure_pair_subprocess(
-            resolved_dir, against, scorers, kl, kv_cache
-        )
-
-    before, held_before = _scored(None, packs, scorers, reference)
-    after, held_after = _scored(None, packs, scorers, measured)
-    gated = [name for name in dict.fromkeys(evals) if name != REFUSALS]
+    scores_before, held_before = _scored(None, packs, scorers, before)
+    scores_after, held_after = _scored(None, packs, scorers, after)
     started = time.perf_counter()
-    gate = ship_gate(
-        {n: (held_before, held_after) if n == HELDOUT else (before[n], after[n]) for n in gated},
-        strict_gate=strict_gate,
-    )
-    checks = {check.probe: check for check in gate.checks}
-    outcomes = [
-        heldout_outcome(declared="no-regression", kind="no_regression", check=checks[n])
-        if n == HELDOUT
-        else outcome_for(
-            probe=n,
-            declared="no-regression",
-            kind="no_regression",
-            reference=before[n],
-            final=after[n],
-            target=None,
-        )
-        for n in gated
-    ]
-    block = (
-        None
-        if held_after is None
-        else heldout.block(
-            held_before,
-            held_after,
-            verdict=checks[HELDOUT].verdict,
-            shown=heldout.examples(scorers["heldout"]["rows"], held_before, held_after),
-            rows=scorers["heldout"]["rows"],
-            alpha=gate.alpha,
-        )
-    )
+    pairs = {
+        name: (held_before, held_after)
+        if name == HELDOUT
+        else (scores_before[name], scores_after[name])
+        for name in evals
+        if name != REFUSALS
+    }
+    gate = ship_gate(pairs, strict_gate=strict_gate)
+    checks = {c.probe: c for c in gate.checks}
     stages.append(
         StageRecord("ship-gate", gate.status, time.perf_counter() - started, gate.reason).as_dict()
     )
-    evidence = _write_judge_evidence(out_path, reference, measured, before, after, gate, block)
-
-    judge_block = None
-    if judge_spec and block is not None and block.get("examples"):
+    outcomes = [
+        heldout_outcome(check=checks[name], **_DECLARED)
+        if name == HELDOUT
+        else outcome_for(probe=name, reference=pair[0], final=pair[1], target=None, **_DECLARED)
+        for name, pair in pairs.items()
+    ]
+    judged = inspect_artifact(
+        model, format_name="adapter" if is_adapter(model) else "backend-native"
+    ).as_dict()
+    held = None
+    if held_after is not None:
+        plan_doc = scorers["heldout"]
+        rows = plan_doc["rows"]
+        held = heldout.block(
+            held_before,
+            held_after,
+            verdict=checks[HELDOUT].verdict,
+            shown=heldout.examples(rows, held_before, held_after),
+            rows=rows,
+            deduplicated_rows=int(plan_doc.get("deduplicated_rows") or 0),
+        ) | {"scored_artifact": model, "scored_artifact_sha256": judged["digest"]}
+    folder.mkdir(parents=True, exist_ok=True)
+    files = []
+    for name, content in (
+        (
+            "reference-measurements.json",
+            {k: before[k] for k in ("numerics", "batch", "completions", "heldout", "lm_eval")},
+        ),
+        ("final-completions.json", after["completions"]),
+        (FINAL_MEASUREMENTS, {k: after.get(k) for k in ("heldout", "lm_eval", "kl")}),
+    ):
+        path = folder / name
+        path.write_text(json.dumps(content, indent=1), encoding="utf-8")
+        files.append(path)
+    device, dtype = before["numerics"]
+    measured = {
+        "status": gate.status,
+        "checks": [c.as_dict() for c in gate.checks],
+        "final": {n: s.as_dict() for n, s in scores_after.items()},
+        "numerics": {"device": device, "dtype": dtype, "batch_size": before["batch"]},
+        **({} if held is None else {"heldout": held}),
+    }
+    verdict = None
+    if options.get("judge_spec") and held is not None and held.get("examples"):
         from actuator.eval.judge_llm import evaluate_pairwise
 
-        judge_block = evaluate_pairwise(
-            block["examples"],
-            judge_spec,
-            criteria=criteria,
-            max_items=judge_max_items,
-            mask_pii=mask_pii,
+        verdict = evaluate_pairwise(
+            held["examples"],
+            options["judge_spec"],
+            criteria=options.get("criteria"),
+            max_items=options.get("judge_max_items"),
+            mask_pii=bool(options.get("mask_pii", False)),
         ).as_dict()
-
-    judged_artifact = inspect_artifact(
-        resolved_dir, format_name="adapter" if is_adapter(resolved_dir) else "backend-native"
-    ).as_dict()
-    if block is not None:
-        block["scored_artifact"] = resolved_dir
-        block["scored_artifact_sha256"] = judged_artifact["digest"]
-    document = build_judgement(
-        model=resolved_dir,
-        against=against,
-        evals=list(evals),
-        data=data,
-        outcomes=outcomes,
-        gate=gate,
-        stages=stages,
-        evidence=evidence,
-        packs={name: pack.as_dict() for name, pack in packs.items()},
-        judged=judged_artifact,
-        heldout=block,
-        kl={"against": against, **measured["kl"]} if measured.get("kl") else None,
-        refusals=_refusals_block(before, after),
-        behavioral_audit=behavioral_audit,
+    write_receipt(
+        folder,
+        build_judgement(
+            model=model,
+            against=against,
+            evals=list(evals),
+            data=data,
+            outcomes=outcomes,
+            gate=gate,
+            stages=stages,
+            evidence=[
+                bundle_for(
+                    BASELINE_CLAIM,
+                    root=folder,
+                    artifacts=[files[0]],
+                    comparison={n: s.as_dict() for n, s in scores_before.items()},
+                ),
+                bundle_for(GATE_CLAIM, root=folder, artifacts=files[1:], comparison=measured),
+            ],
+            packs={n: p.as_dict() for n, p in packs.items()},
+            judged=judged,
+            heldout=held,
+            kl={"against": against, **after["kl"]} if after.get("kl") else None,
+            refusals=_refusals_block(scores_before, scores_after),
+            judge=verdict,
+        ),
     )
-    if judge_block is not None:
-        document["judge"] = judge_block
-    write_receipt(out_path, document)
-    return out_path
+    return folder
+
+
+def _load_harbor_tasks(spec: str) -> tuple[str, list[Path]]:
+    from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
+    from actuator.data.rows.media import task_folder
+    from actuator.harness.task_sets import split_internet_tasks
+    from actuator.recipes.schema import HARBOR
+
+    if spec.strip() == HARBOR or not (spec.startswith(HARBOR) or Path(spec).expanduser().is_dir()):
+        raise _refusal(
+            f"--harness evaluation requires --eval harbor:<owner/repo> or a local Harbor task directory, not {spec!r}."
+        )
+    label, folder, _ = task_folder(spec)
+    try:
+        tasks = discover_harbor_tasks(folder)
+    except OSError as exc:
+        raise ActuatorRefusal(f"{spec}: could not inspect Harbor tasks in {folder}: {exc}") from exc
+    if not tasks:
+        raise _refusal(
+            f"{spec}: no Harbor tasks (directories containing task.toml) found under {folder}."
+        )
+    offline, online = split_internet_tasks(tasks)
+    if not online:
+        return label, offline
+    example = f"(for example {online[0][0]}: {online[0][1]})"
+    if not offline:
+        raise _refusal(
+            f"{spec}: all {len(tasks)} tasks require internet {example}, and harness trials run offline."
+        )
+    print(
+        f"Left out {len(online)} of {len(tasks)} tasks needing internet {example}. Judging the other {len(offline)}.",
+        file=sys.stderr,
+    )
+    return label, offline
+
+
+def _split_harness_artifact(artifact: str, base_model: str) -> tuple[str, Path | None]:
+    folder = Path(artifact).expanduser()
+    for root in (folder, folder / "bundle"):
+        if (root / "bundle_manifest.json").is_file():
+            adapter = root / "adapter"
+            patch = root / "harness_patch"
+            return (str(adapter) if adapter.is_dir() else base_model), (
+                patch if patch.is_dir() else None
+            )
+    if any((folder / n).is_file() for n in ("patch_metadata.json", "patch.diff")) and not any(
+        (folder / n).is_file() for n in ("config.json", "adapter_config.json")
+    ):
+        return base_model, folder
+    return resolve_artifact(artifact), next(
+        (p for p in (folder / "harness_patch", folder / "bundle" / "harness_patch") if p.is_dir()),
+        None,
+    )
+
+
+def judge_in_harness(
+    artifact: str,
+    *,
+    against: str | None,
+    dataset: str | None,
+    harness: str,
+    out: str | Path | None,
+    **options: Any,
+) -> tuple[Any, Any, Path, str]:
+    """Judge ``artifact`` against ``against`` inside ``harness`` on ``dataset`` Harbor tasks."""
+    from actuator.eval.harness_verdict import read_trained_reasoning
+    from actuator.harness.contracts import (
+        HarnessTarget,
+        reasoning_control,
+        reasoning_effort_for,
+        reasoning_setting,
+    )
+    from actuator.recipes import pipeline
+    from actuator.recipes.blocks.harness import Arena, Pair, harbor_runner
+
+    k_attempts = int(options.get("k_attempts", 3))
+    frontier = str(options.get("effort_frontier") or "off").strip().lower()
+    bridge = options.get("bridge")
+    name, base_model, tasks_spec, out_dir = (
+        str(v or "").strip() for v in (harness, against, dataset, out)
+    )
+    with stops_on_sigterm(), contextlib.ExitStack() as stack:
+        if not name:
+            raise _refusal("Name the agent harness to judge in (for example pi).")
+        if bridge is None:
+            pipeline.refuse_without_docker()
+            problem = pipeline.harness_runnable_refusal(name)
+            if problem is not None:
+                raise _refusal(problem, code="refused", facts={"harness": name})
+        checks = (
+            (
+                not tasks_spec,
+                "With --harness, pass --eval harbor:<owner/repo>, --against BASE, and --out DIR.",
+            ),
+            (not base_model, "With --harness, paired evaluation requires --against BASE."),
+            (not out_dir, "With --harness, pass --out DIR to write harness_verdict.json."),
+            (k_attempts < 1, f"--k-attempts must be >= 1, got {k_attempts}."),
+            (
+                frontier not in ("off", "full"),
+                f"--effort-frontier must be 'off' or 'full', got {frontier!r}.",
+            ),
+        )
+        for bad, msg in checks:
+            if bad:
+                raise _refusal(msg)
+        folder = Path(out_dir).expanduser()
+        if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+            raise _refusal(f"{folder} already holds files; pass a new --out DIR.")
+        try:
+            asked_effort = reasoning_control(options.get("reasoning_effort"))
+        except ValueError as exc:
+            raise _refusal(f"--reasoning-effort: {exc}.") from None
+
+        candidate, patch = _split_harness_artifact(str(artifact), base_model)
+        if options.get("harness_patch") is not None:
+            given = Path(options["harness_patch"]).expanduser()
+            if not given.is_dir():
+                raise _refusal(f"harness_patch {given} is not a folder.")
+            if patch is not None and patch.resolve() != given.resolve():
+                raise _refusal(
+                    f"{artifact} already carries harness patch {patch}, and another ({given}) was given."
+                )
+            patch = given
+        asked_url = (
+            options.get("llm_url")
+            or os.environ.get("ACTUATOR_LLM_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or ""
+        ).strip()
+        if bridge is not None:
+            server_url = asked_url or "http://127.0.0.1:8000/v1"
+            unusable = ""
+        else:
+            is_ad = pipeline._is_local_lora_adapter_dir(candidate) is not None
+            names = [base_model] if is_ad or candidate == base_model else [base_model, candidate]
+            server_url, unusable = pipeline.find_model_server(names, asked_url, adapters=is_ad)
+            if server_url is None and len(names) == 2:
+                raise _refusal(
+                    f"{unusable} {candidate} is a whole model, not an adapter, so Actuator's vLLM "
+                    f"server (serving {base_model}) cannot serve it too. Pass --llm-url.".lstrip()
+                )
+        label, tasks = _load_harbor_tasks(tasks_spec)
+        trained_reasoning = read_trained_reasoning(str(artifact))
+        effort = asked_effort or reasoning_effort_for(trained_reasoning)
+        if server_url is None:
+            server_url = (
+                f"{pipeline.start_model_server(stack, base_model, unusable, max_loras=4)}/v1"
+            )
+        folder.mkdir(parents=True, exist_ok=True)
+        asked = {
+            "trained_reasoning": trained_reasoning,
+            "evaluated_reasoning": reasoning_setting(effort),
+        }
+        try:
+            runner = bridge or harbor_runner(folder, server_url, tasks, name="eval")
+            if bridge is None:
+                runner.trials_dir = folder / "trials"
+            target = HarnessTarget(name=name, dataset=label, reasoning_effort=effort)
+            arena = Arena(
+                {t.name: t for t in tasks},
+                [target],
+                server_url,
+                runner,
+                injected=bridge is not None,
+            )
+            pair = Pair(arena, list(arena.tasks), base_model, patch, k_attempts, asked)
+            with arena.serving(candidate, "eval-cand") as served:
+                report = pair.play(
+                    served, folder, efforts=("low", "high") if frontier == "full" else ()
+                )
+        except ModuleNotFoundError as exc:
+            raise ActuatorRefusal(
+                f"Harness evaluation requires the OpenEnv + Harbor runtime ({exc.name} is missing). "
+                f"Install the [harness] extra ({install_command('harness')}), then retry."
+            ) from exc
+    verdict_path = folder / "harness_verdict.json"
+    atomic_write_json(verdict_path, report.to_dict(), sort_keys=True)
+    return (
+        report,
+        evaluate_harness_ship_gate(report, strict=bool(options.get("strict_gate", False))),
+        verdict_path,
+        label,
+    )

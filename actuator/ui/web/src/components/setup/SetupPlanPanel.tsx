@@ -2,7 +2,6 @@
 // Copyright 2026 Iluvatar Labs
 
 import { Fragment, useState, type Dispatch, type SetStateAction } from "react";
-import { compatNotes } from "../../compat";
 import { useApp } from "../../context";
 import { MOD } from "../../desktop";
 import { awaitsModel, draftModel, examplesName, FIT_WORDS, needsMark } from "../../draft";
@@ -26,7 +25,7 @@ const depthRank = (name: string) => { const i = ["fast", "balanced", "best"].ind
 const METHOD_WORDS: Record<string, string> = {
   sft: "SFT", dpo: "DPO", grpo: "GRPO", kto: "KTO", orpo: "ORPO", simpo: "SimPO", distill: "Distillation",
   self_distill: "Self-Distillation", "self-distill": "Self-Distillation", reward: "Reward model", embed: "Embeddings",
-  rerank: "Reranker", es: "Evolution Strategies (ES)", circuit_breaker: "Circuit breaker", "circuit-breaker": "Circuit breaker",
+  rerank: "Reranker", circuit_breaker: "Circuit breaker", "circuit-breaker": "Circuit breaker",
   decision: "Decision / Classifier", router: "Model Router",
 };
 
@@ -294,9 +293,9 @@ export function RunPreview(props: RunPreviewProps) {
   const method = preview?.settings?.find((s) => /(^|\.)method$/.test(s.key))?.value ?? preview?.settings?.find((s) => s.key === "transform.kind")?.value;
   const methodLabel = typeof method === "string" ? (METHOD_WORDS[method] ?? words(method)) : method !== undefined ? showValue(method) : null;
   const pendingPreview = Boolean(preview && !preview.plan && !preview.recipe && !preview.refused && preview.command);
-  const findings = (preview?.compatibility?.findings ?? []).filter((f) => !f.blocking && !f.blocks_run && f.state !== "compatible" && f.level !== "compatible");
+  const findings = (preview?.compatibility?.findings ?? []).filter((f) => !f.blocks_run && f.state !== "compatible");
   const weigh = harnessSrc ? [] : findings.filter((f) => !compatQuiet(f) && compatSentence(f));
-  const notes = [...(plan?.notes ?? []), ...(harnessSrc ? [] : [...compatNotes(preview?.compatibility), ...findings.filter(compatQuiet).map(compatSentence)])].filter((n, i, all) => n && all.indexOf(n) === i);
+  const notes = [...(plan?.notes ?? []), ...(harnessSrc ? [] : findings.filter(compatQuiet).map(compatSentence))].filter((n, i, all) => n && all.indexOf(n) === i);
 
   return (
     <aside className="run-preview" aria-label="Run preview">
@@ -349,7 +348,7 @@ export function RunPreview(props: RunPreviewProps) {
       </dl>
 
       {notes.length > 0 && <ul className="rp-notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
-      {weigh.map((f, i) => <CompatWarning key={f.rule_id ? `${f.rule_id}:${f.block_a ?? ""}:${f.block_b ?? ""}` : `${f.code ?? i}`} finding={f} act={props.onRemedy} />)}
+      {weigh.map((f, i) => <CompatWarning key={`${f.code}-${i}`} finding={f} act={props.onRemedy} />)}
       {harnessSrc && compat && <CompatibilityNotes report={compat} skip={new Set((readiness ?? []).map((r) => r.code))} onImproveHarness={() => setDraft((d) => ({ ...d, values: withMode(d.values, "harness_only") }))} />}
       {shownRefusal && <Refusal record={shownRefusal} where="start" act={props.onRemedy} />}
       {previewError && <div className="banner banner-bad" role="alert">{previewError}</div>}

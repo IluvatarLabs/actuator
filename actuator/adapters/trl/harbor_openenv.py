@@ -1,931 +1,691 @@
-"""Hardened local-Docker bridge between Actuator and OpenEnv + Harbor external harnesses.
-
-Pure stdlib at import time; re-exports sandbox auditing (:mod:`_harbor_sandbox`) and
-guarded capture ASGI / HMAC auth (:mod:`_harbor_capture`), and orchestrates
-:class:`HarborOpenEnvBridge`.
-"""
+"""Runs agent harnesses on Harbor tasks in local Docker, through OpenEnv, behind the capture guard."""
 
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import hashlib
+import itertools
 import json
+import logging
 import math
-import os
 import re
 import secrets
 import shutil
-import sys
+import signal
 import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, Sequence
+import uuid
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from actuator.adapters.trl._harbor_capture import (
-    ALLOWED_UPSTREAM_PATHS,
-    DENIED_CONTROL_PATHS,
-    SENSITIVE_HEADERS,
-    TrajectoryAuthManager,
-    VerifiedTrajectoryToken,
-    _HardenedCaptureRuntime,
-    _MappedSessionRegistry,
-    _probe_served_max_model_len,
-    _usage_tokens_from_obj,
-    build_guarded_capture_asgi,
-    extract_bearer_token,
-    is_allowed_upstream_path,
-    normalize_openenv_llm_url,
-    sanitize_headers_and_secrets,
-    write_sanitized_trace,
-)
+from actuator.adapters.trl._grpo_shared import run_async, slug_name
+from actuator.adapters.trl.tito_proxy import AgentProxy, _refused
 from actuator.adapters.trl._harbor_sandbox import (
-    ALLOWED_PATCH_FILES,
-    ISOLATION_POLICY,
-    MAX_IMAGE_LABEL_LEN,
-    MINIMAL_CONTAINER_ENV_KEYS,
-    RELAY_IMAGE,
-    RESERVED_PATCH_ENV_KEYS,
-    RESERVED_PROXY_ENV_KEYS,
-    TASK_CAP_DROP,
-    HarborPolicyUnavailable,
-    SandboxSecurityError,
-    _DEFAULT_CONTAINER_ENV,
-    _RELAY_ALIAS,
-    _RELAY_SOCKET,
     _refuse_container_runs,
     assert_task_sandbox_safe,
     build_container_env,
     build_hardened_compose_overlay,
-    build_request_sampling_overrides,
     cleanup_run_containers,
+    CONTAINER_ENV,
     create_run_network,
-    discover_harbor_tasks,
+    discover_harbor_tasks as discover_harbor_tasks,
     ensure_network_isolation_probe,
     ensure_secure_dir,
-    environment_links,
-    isolated_task_config,
-    load_harness_patch_overlay,
-    sanitize_compose_and_task,
+    HarborPolicyUnavailable,
+    ISOLATION_POLICY as ISOLATION_POLICY,
+    read_harness_patch,
+    RELAY_ALIAS,
+    RELAY_SOCKET,
+    SandboxSecurityError,
+    sanitize_compose_and_task as sanitize_compose_and_task,
+    scrub_host_llm_env as scrub_host_llm_env,
     stage_isolated_task,
     stage_trials_dir,
-    start_capture_relay,
-    stop_capture_relay,
-    stop_cleanly_on_sigterm,
-    validate_harness_patch_dir,
+    start_relay,
+    TASK_CAP_DROP as TASK_CAP_DROP,
     verify_trial_network_policy,
     write_secure_json,
-    write_secure_text,
 )
 from actuator.errors import ActuatorRefusal
-from actuator.harness.contracts import RolloutRequest, RolloutResult, RolloutTurn
-from actuator.net.auth import generate_token
-
-__all__ = [
-    "ALLOWED_PATCH_FILES",
-    "ALLOWED_UPSTREAM_PATHS",
-    "DENIED_CONTROL_PATHS",
-    "ISOLATION_POLICY",
-    "MAX_IMAGE_LABEL_LEN",
-    "MINIMAL_CONTAINER_ENV_KEYS",
-    "RELAY_IMAGE",
-    "RESERVED_PATCH_ENV_KEYS",
-    "RESERVED_PROXY_ENV_KEYS",
-    "SENSITIVE_HEADERS",
-    "TASK_CAP_DROP",
-    "HarborOpenEnvBridge",
-    "HarborPolicyUnavailable",
-    "SandboxSecurityError",
-    "TrajectoryAuthManager",
-    "VerifiedTrajectoryToken",
-    "assert_task_sandbox_safe",
-    "build_container_env",
-    "build_guarded_capture_asgi",
-    "build_hardened_compose_overlay",
-    "build_request_sampling_overrides",
-    "cleanup_run_containers",
-    "create_run_network",
-    "discover_harbor_tasks",
-    "ensure_network_isolation_probe",
-    "ensure_secure_dir",
-    "environment_links",
-    "extract_bearer_token",
-    "is_allowed_upstream_path",
-    "isolated_task_config",
-    "load_harness_patch_overlay",
-    "normalize_openenv_llm_url",
-    "sanitize_compose_and_task",
-    "sanitize_headers_and_secrets",
-    "stage_isolated_task",
-    "stage_trials_dir",
-    "start_capture_relay",
-    "stop_capture_relay",
-    "stop_cleanly_on_sigterm",
-    "validate_harness_patch_dir",
-    "verify_trial_network_policy",
-    "write_sanitized_trace",
-    "write_secure_json",
-    "write_secure_text",
-]
-
-_SHUTDOWN_ERROR_MARKERS: tuple[str, ...] = (
-    "sandbox supervisor is shutting down",
-    "supervisor is shutting down",
+from actuator.harness.contracts import (
+    RolloutRequest,
+    RolloutResult,
+    RolloutTurn,
+    resolve_harness_version,
 )
+from actuator.net.redact import SENSITIVE_HEADERS, redact_headers, redact_mapping, redact_text
+from actuator.proxy.policy import CHAT_PATH, MODELS_PATH
+from actuator.proxy.relay import json_response
+from actuator.runtime._process import stops_on_sigterm
+from actuator.runtime.vllm_server import VllmControl
+
+logger = logging.getLogger(__name__)
+_REPLY_TIMEOUT_S = 600.0
+_SAFE_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
-def _sanitize_id_segment(raw: str, *, max_len: int = 40) -> str:
-    return (re.sub(r"[^A-Za-z0-9_-]", "_", str(raw)).strip("_-") or "item")[:max_len]
-
-
-def _is_supervisor_shutting_down() -> bool:
-    sup_mod = sys.modules.get("openenv.harbor.supervisor")
-    sup = getattr(sup_mod, "_supervisor", None) if sup_mod is not None else None
-    return (
-        bool(getattr(sup, "_closing", False) or getattr(sup, "_handling", False))
-        if sup is not None
-        else False
-    )
-
-
-def _is_supervisor_shutdown_error(exc_or_text: Any) -> bool:
-    return exc_or_text is not None and any(
-        m in str(exc_or_text).lower() for m in _SHUTDOWN_ERROR_MARKERS
-    )
-
-
-def _chain_pending_supervisor_sigterm() -> None:
-    import signal
-
-    sup_mod = sys.modules.get("openenv.harbor.supervisor")
-    sup = getattr(sup_mod, "_supervisor", None) if sup_mod is not None else None
-    if sup is None:
-        return
-    cleanup = getattr(sup, "_cleanup", None)
-    if cleanup is not None and cleanup.done() and not cleanup.cancelled():
-        exc: BaseException | None = None
-        with contextlib.suppress(asyncio.InvalidStateError, asyncio.CancelledError):
-            exc = cleanup.exception()
-        if isinstance(exc, BaseException):
-            with contextlib.suppress(AttributeError, TypeError):
-                sup._cleanup = None
-            raise exc
-    if threading.current_thread() is threading.main_thread() and bool(
-        getattr(sup, "_handling", False)
-    ):
-        previous = getattr(sup, "_previous", None)
-        chain = getattr(sup, "_chain", None)
-        if isinstance(previous, dict) and signal.SIGTERM in previous and callable(chain):
-            chain(signal.SIGTERM)
-
-
-def _watch_trial_exceptions(trial: Any, seen: list[str]) -> None:
-    original = getattr(trial, "_record_exception", None)
-    if not callable(original):
-        return
-
-    def _record(exc: BaseException) -> Any:
-        seen.append(type(exc).__name__)
-        return original(exc)
-
-    with contextlib.suppress(AttributeError, TypeError):
-        trial._record_exception = _record
-
-
-def _trial_exception_types(trial: Any, seen: Sequence[str]) -> list[str]:
-    if seen:
-        return list(seen)
-    kind = getattr(
-        getattr(getattr(trial, "result", None), "exception_info", None), "exception_type", None
-    )
-    return [str(kind)] if kind else []
-
-
-def _convert_harbor_rollout(
-    raw: Any,
+def sanitize_headers_and_secrets(
+    headers: Mapping[str, str] | None,
+    body_text: str | None = None,
     *,
-    req: RolloutRequest,
-    trace_path: Path | None = None,
-    trial_exceptions: Sequence[str] = (),
-    usage_override: Mapping[str, int] | None = None,
-) -> RolloutResult:
-    """Convert an OpenEnv ``HarborRolloutResult`` into Actuator's frozen ``RolloutResult``."""
-    turns: list[RolloutTurn] = []
-    n_tool_calls = output_tokens = reasoning_tokens = 0
-    final_text = ""
-    for idx, turn in enumerate(getattr(raw, "turns", None) or ()):
-        out_ids = tuple(int(x) for x in (getattr(turn, "completion_token_ids", None) or ()))
-        tcalls = tuple(dict(tc) for tc in (getattr(turn, "tool_calls", None) or ()))
-        text = str(getattr(turn, "text", "") or "")
-        if text:
-            final_text = text
-        n_tool_calls += max(len(tcalls), int(getattr(turn, "n_tools", 0) or 0))
-        output_tokens += len(out_ids)
-        turns.append(
-            RolloutTurn(
-                turn_idx=int(getattr(turn, "turn", idx)),
-                prompt_ids=tuple(int(x) for x in (getattr(turn, "prompt_token_ids", None) or ())),
-                output_ids=out_ids,
-                output_logprobs=tuple(
-                    float(x) for x in (getattr(turn, "per_token_logps", None) or ())
-                ),
-                tool_calls=tcalls,
-                assistant_text=text,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[dict[str, str], str]:
+    kept = {k: v for k, v in (headers or {}).items() if k.strip().lower() not in SENSITIVE_HEADERS}
+    return (
+        redact_headers(kept, extra_secrets=extra_secrets)[0],
+        redact_text(body_text or "", extra_secrets=extra_secrets)[0],
+    )
+
+
+def write_sanitized_trace(
+    trace_path: Path,
+    *,
+    headers: Mapping[str, str] | None,
+    body_text: str | None,
+    metadata: Mapping[str, Any] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> Path:
+    clean, body = sanitize_headers_and_secrets(headers, body_text, extra_secrets=extra_secrets)
+    record: dict[str, Any] = {"headers": clean, "body": body}
+    if metadata is not None:
+        record["metadata"] = redact_mapping(dict(metadata), extra_secrets=extra_secrets)[0]
+    return write_secure_json(trace_path, record)
+
+
+def openenv_llm_url(url: str) -> str:
+    """The base address OpenEnv wants, whichever route of it ``url`` names."""
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"invalid OpenEnv llm_url {url!r}")
+    path = parts.path.rstrip("/")
+    for route in ("/chat/completions", "/completions", "/responses", "/messages"):
+        path = path.removesuffix(route)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path or "/v1", "", ""))
+
+
+def served_context_length(llm_url: str, model: str | None) -> int | None:
+    """The longest sequence the server at ``llm_url`` takes, when it says."""
+    models = VllmControl(openenv_llm_url(llm_url), timeout=2.0, headers={}).models() or []
+    models.sort(key=lambda served: served.get("id") != model)
+    lengths = [served.get("max_model_len") for served in models]
+    return next((length for length in lengths if isinstance(length, int) and length > 0), None)
+
+
+class RolloutProxy(AgentProxy):
+    """The agent proxy for harnesses in containers, reached over a Unix socket.
+
+    OpenEnv keeps each reply in its rollout's session, and checks and exports the rollout from
+    there. ``overlays`` holds, by rollout, what the run adds to its calls: a ``text`` for the
+    system turn, and the fields of its ``body``.
+    """
+
+    def __init__(
+        self, llm_url: str, *, socket: Path, level: str, context: int | None, **asked: Any
+    ):
+        self.level = level
+        sampling: Mapping[str, Any] = {}
+        if level == "tokens":
+            from openenv.core.harness.capture.upstream import NON_POLICY_SAMPLING as sampling
+        super().__init__(
+            llm_url, sampling=sampling, policy_version=lambda: 0, timeout=_REPLY_TIMEOUT_S, **asked
+        )
+        self.store = self
+        self.overlays: dict[str, dict[str, Any]] = {}
+        self.usage: dict[str, dict[str, Any]] = defaultdict(Counter)
+        self._context = context
+        self._runner.uds_path = socket
+
+    def sessions(self, name: str) -> Any:
+        """The registry a rollout must use so that its container's key is that of ``name``."""
+        from openenv.core.harness.capture.sessions import SessionRegistry
+
+        registry = SessionRegistry()
+        key = self.auth.issue_session_token(name)
+
+        def create(session_id: None, **asked: Any) -> Any:
+            self._playing[name] = registry.create(key, **asked)
+            return self._playing[name]
+
+        return SimpleNamespace(create=create, delete=lambda _key: self._playing.pop(name, None))
+
+    def _left(self, episode: Any) -> int:
+        return self._max_tokens
+
+    async def accept_request(self, request: Any) -> Any:
+        if request.url.query:
+            raise _refused(403, "no query is allowed")
+        call = await super().accept_request(request)
+        if call.path != CHAT_PATH:
+            return call
+        from openenv.core.harness.capture.upstream import prepare_request
+
+        overlay = self.overlays[call.turn.session_id]
+        body = {**call.turn.request_body, **overlay["body"]}
+        if overlay["text"]:
+            text = overlay["text"]
+            msgs = body["messages"]
+            sys_i = next(
+                (i for i, m in enumerate(msgs) if m.get("role") in ("system", "developer")), None
+            )
+            if sys_i is None:
+                body["messages"] = [{"role": "system", "content": text}, *msgs]
+            else:
+                cur = msgs[sys_i].get("content")
+                if isinstance(cur, list):
+                    added: Any = [*cur, {"type": "text", "text": text}]
+                elif not isinstance(cur, str) or not cur.strip():
+                    added = text
+                else:
+                    added = cur if text in cur else f"{cur}\n\n{text}"
+                body["messages"] = [
+                    *msgs[:sys_i],
+                    {**msgs[sys_i], "content": added},
+                    *msgs[sys_i + 1 :],
+                ]
+        call.turn.request_body = body
+        if self._context:
+            texts = [body[k] for k in ("messages", "tools") if body.get(k) is not None]
+            prompt = sum(len(json.dumps(t, separators=(",", ":"))) for t in texts) // 3 + 256
+            body = {**body, "max_tokens": min(body["max_tokens"], max(64, self._context - prompt))}
+        if self.level != "tokens":  # not every server knows these
+            body = {k: v for k, v in body.items() if k not in ("return_token_ids", "logprobs")}
+        call.body = json.dumps(prepare_request(dict(body), capture_level=self.level)).encode()
+        return call
+
+    async def _ask(self, call: Any, pool: Any) -> Any:
+        """The reply, or one that ends the agent's loop: out of steps, or of context."""
+        from openenv.core.harness.capture import server
+
+        if call.path == MODELS_PATH:
+            return await super()._ask(call, pool)
+        session = self._playing[call.turn.session_id]
+        if not session.over_budget:
+            session.model_calls += 1
+            answer = await super()._ask(call, pool)
+            said = json.loads(answer.body)
+            full = answer.status_code == 400 and "maximum context length" in str(said).lower()
+            if not full and not server.context_window_ran_out(call.turn.request_body, said):
+                return answer
+            why = str(said)[:300] if full else "the reply reached the end of the context"
+            session.findings.append(f"[WARN] context_budget_exhausted: {why}")
+        session.budget_stop_count += 1
+        return json_response(server._budget_stop_response(self.model))
+
+    async def forward_request(self, call: Any, pool: Any) -> Any:
+        from openenv.core.harness.capture import sse
+        from openenv.core.harness.capture.detection import APIType
+
+        answer = super().forward_request(call, pool)
+        if not call.turn.streamed:
+            return await answer
+        return await sse.keepalive_response(
+            answer, call.translated.kind if call.translated else APIType.OPENAI_CHAT
+        )
+
+    def flush(self, timeout_s: float = 0.0) -> bool:
+        return True
+
+    def enqueue_turn(self, turn: Any) -> bool:
+        """Add one reply to its rollout's session."""
+        from openenv.core.harness.capture import graph, server, validate
+
+        session = self._playing.get(turn.session_id)
+        if session is None:
+            return False
+        totals = self.usage[turn.session_id]
+        if turn.status_code != 200:
+            totals["error"] = f"HTTP {turn.status_code}: {turn.error[:400]}"
+            return False
+        asked = turn.request_body
+        if server.context_window_ran_out(asked, turn.response_body):
+            return False
+        totals["output"] += turn.usage.get("completion_tokens", 0)
+        totals["reasoning"] += turn.usage.get("reasoning_tokens", 0)
+        msg = turn.response_body["choices"][0]["message"]
+        prompt = turn.prompt_token_ids or []
+        written = turn.completion_token_ids or []
+        logprobs = [at.get("logprob") for at in (turn.logprobs or {}).get("content") or ()]
+        if None in logprobs:
+            logprobs = []
+        ended = {"finish_reason": turn.finish_reason, "index": session.graph.stats()["n_turns"]}
+        report = (
+            validate.check_turn(prompt, written, logprobs or None, **ended)
+            if self.level == "tokens"
+            else validate.check_turn_eval(msg, **ended)
+        )
+        session.findings += map(str, report.findings)
+        session.last_turn_at = time.time()
+        session.graph.add_turn(
+            graph.TurnNode(
+                node_id=uuid.uuid4().hex[:12],
+                prompt_ids=prompt,
+                sampled_ids=written,
+                sampled_logprobs=logprobs if report.ok and logprobs else None,
+                model=turn.model,
+                finish_reason=turn.finish_reason,
+                system_digest=server._system_digest(asked["messages"]),
+                n_tools=len(asked.get("tools") or ()),
+                request_messages=asked["messages"],
+                request_tools=asked.get("tools"),
+                sampling_params={k: asked[k] for k in server.SAMPLING_KEYS if k in asked},
+                response_message=msg,
             )
         )
-    if output_tokens == 0:
-        output_tokens = int(getattr(raw, "n_trainable_tokens", 0) or 0)
-    if output_tokens == 0:
-        raw_usage = getattr(raw, "usage", None)
-        if isinstance(raw_usage, Mapping):
-            u_out, u_reas = _usage_tokens_from_obj({"usage": raw_usage})
-            output_tokens = u_out or output_tokens
-            reasoning_tokens = u_reas or reasoning_tokens
-    if usage_override is not None:
-        output_tokens = output_tokens or max(0, int(usage_override.get("output_tokens", 0) or 0))
-        reasoning_tokens = reasoning_tokens or max(
-            0, int(usage_override.get("reasoning_tokens", 0) or 0)
+        return True
+
+
+_THINKING = {"off": False, "none": False, "on": True}
+_EFFORTS = ("low", "medium", "high", "xhigh")
+
+
+class RolloutsStopped(RuntimeError):
+    """The run was cancelled or is being shut down: no rollout of this batch counts."""
+
+
+def _name(text: str, limit: int = 40) -> str:
+    return slug_name(text, limit, "item", sep="_")
+
+
+def _requested(request: RolloutRequest) -> dict[str, Any]:
+    """The seed and reasoning ``request`` wants every model call to carry."""
+    asked: dict[str, Any] = {} if request.seed is None else {"seed": int(request.seed)}
+    effort = str(request.harness.reasoning_effort or "").strip().lower()
+    if effort in _THINKING:
+        asked["chat_template_kwargs"] = {"enable_thinking": _THINKING[effort]}
+    elif effort in _EFFORTS:
+        asked["reasoning_effort"] = effort
+    elif effort:
+        raise ActuatorRefusal(f"Unsupported reasoning_effort {effort!r}.")
+    return asked
+
+
+def _result(
+    request: RolloutRequest,
+    raw: Any,
+    *,
+    raised: Sequence[str],
+    usage: dict[str, Any],
+    trace: Path | None,
+) -> RolloutResult:
+    """OpenEnv's result as ours: who is to blame for a failure decides whether it counts."""
+    turns: list[RolloutTurn] = []
+    before = 0
+    for turn in raw.turns:
+        read = len(turn.prompt_token_ids)
+        turns.append(
+            RolloutTurn(
+                turn.turn,
+                tuple(turn.prompt_token_ids),
+                tuple(turn.completion_token_ids),
+                tuple(turn.per_token_logps),
+                tuple(turn.tool_calls),
+                turn.text,
+                compacted=0 < read < before,
+            )
         )
-
-    findings = [str(f) for f in (getattr(raw, "findings", None) or ())]
-    turn_mismatch = sum(1 for f in findings if "mismatch" in f.lower())
-    if str(getattr(raw, "atif", "") or "").upper() == "MISMATCH":
-        turn_mismatch = max(turn_mismatch, 1)
-
-    raw_ok = bool(getattr(raw, "ok", False))
-    raw_reward = getattr(raw, "reward", None)
-    raw_error = getattr(raw, "error", None)
-    raw_exc = getattr(raw, "exception_type", None)
-    exc_types = set(trial_exceptions) | ({str(raw_exc)} if raw_exc else set())
-    common = {
-        "task_id": req.task_id,
-        "group_id": req.group_id,
-        "attempt_idx": req.attempt_idx,
-        "harness_name": req.harness.name,
-        "n_tool_calls": n_tool_calls,
-        "output_tokens": output_tokens,
-        "reasoning_tokens": reasoning_tokens,
-        "wall_s": float(getattr(raw, "wall_s", 0.0) or 0.0),
-        "turns": tuple(turns),
-        "turn_mismatch": turn_mismatch,
-        "final_text": final_text,
-        "atif_path": trace_path,
-    }
-
-    timed_out = None
-    to_reward = 0.0
-    if "VerifierTimeoutError" in exc_types:
+        before = read or before
+    findings = [finding.lower() for finding in raw.findings]
+    written = sum(len(turn.output_ids) for turn in turns) or raw.n_trainable_tokens
+    reward = None if raw.reward is None or not math.isfinite(raw.reward) else float(raw.reward)
+    timed_out = error = None
+    if "VerifierTimeoutError" in raised:
         timed_out = "verifier"
-    elif (
-        "AgentTimeoutError" in exc_types
-        and raw_reward is not None
-        and not isinstance(raw_reward, bool)
-    ):
-        with contextlib.suppress(TypeError, ValueError):
-            val = float(raw_reward)
-            if math.isfinite(val):
-                timed_out = "agent"
-                to_reward = val
-    if timed_out is not None:
-        return RolloutResult(
-            ok=False,
-            reward=to_reward,
-            correctness=to_reward,
-            infra_error=None,
-            timed_out=timed_out,
-            **common,
-        )
-    if not raw_ok or raw_reward is None:
-        if raw_error:
-            err = f"{raw_exc}: {raw_error}" if raw_exc else str(raw_error)
-        elif raw_reward is None:
-            err = "verifier produced no reward (container or verifier failure)"
+        reward = 0.0
+    elif "AgentTimeoutError" in raised and reward is not None:
+        timed_out = "agent"
+    elif not raw.ok or reward is None:
+        kind = f"{raw.exception_type}: " if raw.exception_type else ""
+        error = f"{kind}{raw.error}" if raw.error else "verifier produced no reward"
+        reward = 0.0
+    elif not turns and "error" in usage:
+        error = f"the model server answered none of its calls ({usage['error']})"
+        reward = 0.0
+    return RolloutResult(
+        task_id=request.task_id,
+        group_id=request.group_id,
+        attempt_idx=request.attempt_idx,
+        harness_name=request.harness.name,
+        ok=timed_out is None and error is None,
+        reward=reward,
+        correctness=reward,
+        n_tool_calls=sum(len(turn.tool_calls) for turn in turns),
+        output_tokens=written or usage.get("output", 0),
+        reasoning_tokens=usage.get("reasoning", 0),
+        wall_s=raw.wall_s,
+        turns=tuple(turns),
+        infra_error=error,
+        compaction_count=max(
+            sum(turn.compacted for turn in turns), sum("compact" in f for f in findings)
+        ),
+        turn_mismatch=max(
+            sum("mismatch" in f for f in findings), int(raw.atif.upper() == "MISMATCH")
+        ),
+        final_text=next((turn.assistant_text for turn in turns[::-1] if turn.assistant_text), ""),
+        atif_path=trace,
+        timed_out=timed_out,
+    )
+
+
+class RolloutSession:
+    """The folder, network, relay and guard that rollouts share, and the rollouts playing now."""
+
+    def __init__(self, bridge: HarborOpenEnvBridge, name: str | None) -> None:
+        self.bridge = bridge
+        self.id = name or f"{bridge.run_id[:48]}-{secrets.token_hex(4)}"
+        self.keeps_trials = bridge.trials_dir is not None
+        if bridge.trials_dir is not None:
+            self.folder = ensure_secure_dir(bridge.trials_dir) / self.id
+            self.folder.mkdir(mode=0o700)
         else:
-            err = "rollout reported ok=False without error message"
-        return RolloutResult(ok=False, reward=0.0, correctness=0.0, infra_error=err, **common)
-    rval = float(raw_reward)
-    return RolloutResult(ok=True, reward=rval, correctness=rval, infra_error=None, **common)
+            self.folder = stage_trials_dir(self.id)
+        self.network = f"actuator-{self.id}"
+        self.relay_dir = Path(tempfile.mkdtemp(prefix="actuator-relay-"))  # made with mode 0700
+        self.proxy: RolloutProxy | None = None
+        self.url = ""
+        self._slots = asyncio.Semaphore(bridge.max_concurrent_containers)
+        self._numbers = itertools.count()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._running: set[asyncio.Task[RolloutResult]] = set()
 
+    def start(self, first: RolloutRequest) -> None:
+        """Open the network and serve the capture proxy into it, for rollouts like ``first``."""
+        _refuse_container_runs()
+        # Harbor logs every command at DEBUG; each trial's log keeps them, a terminal need not
+        logging.getLogger("harbor.utils.logger").propagate = False
+        ensure_network_isolation_probe()
+        create_run_network(self.id)
+        model = first.model_name or first.harness.model
+        context = served_context_length(first.llm_url, model)
+        limit = self.bridge.max_output_tokens
+        self.proxy = RolloutProxy(
+            openenv_llm_url(first.guard_url or first.llm_url).removesuffix("/v1"),
+            socket=self.relay_dir / RELAY_SOCKET,
+            level="tokens" if first.capture_tokens else "text",
+            context=context,
+            model=model,
+            max_completion_tokens=min(limit, max(256, context // 2)) if context else limit,
+            run_id=self.bridge.run_id,
+        )
+        self.proxy.start()
+        self.url = start_relay(self.id, self.network, self.relay_dir / RELAY_SOCKET)
 
-def _run_coroutine_sync(coro: Any) -> Any:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    def close(self) -> None:
+        """Remove everything the session started. Every step runs even when one fails."""
+        steps: list[Callable[[], Any]] = [
+            lambda: cleanup_run_containers(self.id, self.folder),
+            lambda: shutil.rmtree(self.relay_dir, ignore_errors=True),
+            lambda: shutil.rmtree(
+                self.folder / "tasks" if self.keeps_trials else self.folder, ignore_errors=True
+            ),
+        ]
+        if self.proxy is not None:
+            steps.insert(0, self.proxy.stop)
+        for step in steps:
+            try:
+                step()
+            except (ActuatorRefusal, OSError, RuntimeError) as exc:
+                logger.warning("Cleaning up rollout session %s: %s", self.id, exc)
+
+    def cancel(self) -> None:
+        if self._loop is not None and not self._loop.is_closed():
+            for task in list(self._running):
+                self._loop.call_soon_threadsafe(task.cancel)
+
+    async def play_all(self, requests: Sequence[RolloutRequest]) -> list[RolloutResult]:
+        try:
+            return await asyncio.gather(*map(self.play, requests))
+        finally:
+            await self.settle()
+
+    async def play(self, request: RolloutRequest) -> RolloutResult:
+        """Play one rollout, once a container is free for it, until it ends or is cancelled."""
+        self._loop = asyncio.get_running_loop()
+        task = asyncio.create_task(self._play(request))
+        self._running.add(task)
+        task.add_done_callback(self._running.discard)
+        return await task
+
+    async def settle(self) -> None:
+        """End the rollouts still playing, before the event loop they play in ends."""
+        left = list(self._running)
+        for task in left:
+            task.cancel()
+        await asyncio.gather(*left, return_exceptions=True)
+        if self.bridge.cancelled:  # docker commands left running must end before their loop
+            await asyncio.to_thread(cleanup_run_containers, self.id, self.folder)
+            await asyncio.sleep(0.1)
+
+    async def _play(self, request: RolloutRequest) -> RolloutResult:
+        async with self._slots:
+            self.bridge.check_running()
+            if self.bridge.on_rollout_start is not None:
+                self.bridge.on_rollout_start()
+            result = await self._rollout(next(self._numbers), request)
+        if self.bridge.on_rollout_complete is not None:
+            self.bridge.on_rollout_complete(result)
+        return result
+
+    async def _rollout(self, number: int, request: RolloutRequest) -> RolloutResult:
+        from openenv.harbor.rollout import run_rollout
+
+        harness = request.harness
+        model = request.model_name or harness.model
+        proxy = self.proxy
+        assert proxy is not None
+        name = _name(f"{number}-{request.task_id}", 44) + f"-a{request.attempt_idx}"
+        token = proxy.auth.issue_session_token(name)
+        patch = text = None
+        if request.harness_patch_dir is not None:
+            patch, text = read_harness_patch(request.harness_patch_dir)
+        # the model too is a rollout's own: a run trains on while its rollouts play
+        proxy.overlays[name] = {"text": text, "body": {"model": model, **_requested(request)}}
+        image, agent = self.bridge.harness_image(request)
+        overlay = write_secure_json(
+            self.folder / f"actuator-hardening-{name}.json",
+            build_hardened_compose_overlay(
+                harness, run_id=self.id, run_network=self.network, harness_patch_dir=patch
+            ),
+        )
+        raised: list[str] = []
+        refusals: list[ActuatorRefusal] = []
+
+        def check(trial: Any) -> None:
+            """Refuse a trial whose agent can reach anything but the relay."""
+            from harbor.models.task.config import normalize_allowed_hosts
+
+            record = trial._record_exception
+
+            def seen(exc: BaseException) -> None:  # Harbor itself keeps only the first
+                raised.append(type(exc).__name__)
+                record(exc)
+
+            trial._record_exception = seen
+            trial.config.agent.extra_allowed_hosts = normalize_allowed_hosts([RELAY_ALIAS])
+            try:
+                verify_trial_network_policy(trial, agent_hosts=[RELAY_ALIAS])
+            except (SandboxSecurityError, HarborPolicyUnavailable) as exc:
+                refusals.append(exc)
+                raise
+
+        started = time.monotonic()
+        try:
+            with scrub_host_llm_env(keep=harness.allow_task_env):
+                raw = await run_rollout(
+                    task_dir=self._staged(request.task_dir, image),
+                    harness=agent,
+                    sandbox=harness.sandbox,
+                    registry=proxy.sessions(name),
+                    intercept_url=self.url,
+                    local_intercept_url=proxy.url,
+                    model=model,
+                    trials_dir=self.folder,
+                    dataset=harness.dataset,
+                    agent_timeout_sec=harness.agent_timeout_sec,
+                    agent_step_limit=harness.agent_step_limit,
+                    capture_level="tokens" if request.capture_tokens else "text",
+                    on_trial_created=check,
+                    environment_kwargs={
+                        "extra_docker_compose": [str(overlay)],
+                        "override_memory_mb": int(harness.memory_mb),
+                        "persistent_env": build_container_env(
+                            harness, proxy_url=self.url, traj_token=token, harness_patch_dir=patch
+                        ),
+                    },
+                )
+        finally:
+            proxy.overlays.pop(name, None)
+            usage = proxy.usage.pop(name, {})
+        if refusals:
+            raise refusals[0]
+        if "supervisor is shutting down" in (raw.error or ""):
+            raise RolloutsStopped(raw.error)
+        self.bridge.check_running()
+        raw.wall_s = raw.wall_s or round(time.monotonic() - started, 3)
+        if raw.exception_type and raw.exception_type not in raised:
+            raised.append(raw.exception_type)
+        trace = self._trace(request, raw, raised, token)
+        return _result(request, raw, raised=raised, usage=usage, trace=trace)
+
+    def _staged(self, task: Path, image: str | None) -> Path:
+        """The session's own offline copy of a task, on the image that already holds the harness."""
+        task = Path(task).resolve()
+        key = hashlib.sha256(f"{task}\0{image or ''}".encode()).hexdigest()[:16]
+        copy = self.folder / "tasks" / key / task.name
+        return copy if copy.is_dir() else stage_isolated_task(task, copy, docker_image=image)
+
+    def _trace(
+        self, request: RolloutRequest, raw: Any, raised: list[str], token: str
+    ) -> Path | None:
+        if self.bridge.trace_dir is None:
+            return None
+        said = {
+            "task_id": request.task_id,
+            "group_id": request.group_id,
+            "attempt_idx": request.attempt_idx,
+            "harness": request.harness.name,
+            "ok": raw.ok,
+            "reward": raw.reward,
+            "error": raw.error,
+            "harbor_exceptions": raised,
+        }
+        fname = f"{_name(request.task_id, 48)}-{_name(request.group_id, 48)}-a{request.attempt_idx}-{secrets.token_hex(4)}.json"
+        return write_sanitized_trace(
+            self.bridge.trace_dir / fname,
+            headers={},
+            body_text=json.dumps(said, sort_keys=True),
+            metadata={"run_id": self.bridge.run_id, "task_id": request.task_id},
+            extra_secrets=(self.proxy.auth.bearer_token, token),
+        )
 
 
 class HarborOpenEnvBridge:
-    """In-process hardened OpenEnv + Harbor bridge implementing ``HarnessRolloutProtocol``."""
+    """Runs batches of rollouts and reports each as a :class:`RolloutResult`.
+
+    ``on_rollout_start`` is called as each rollout's container is about to be made, and
+    ``on_rollout_complete`` with every result as it arrives.
+    """
 
     def __init__(
         self,
         *,
         run_id: str | None = None,
-        port: int = 0,
         trials_dir: Path | None = None,
         trace_dir: Path | None = None,
-        reward_key: str = "",
-        force_build: bool = False,
-        keep_sandbox: bool = False,
         max_output_tokens: int = 2048,
-        provider: str = "openai",
-        api_key: str | None = None,
-        auth_header: str = "Authorization",
-        sampling: dict[str, Any] | None = None,
-        eval_sampling: dict[str, Any] | None = None,
-        purpose: str = "auto",
-        capture_level: str = "tokens",
         max_concurrent_containers: int = 1,
-        on_rollout_complete: Callable[[RolloutResult], None] | None = None,
-        rollout_fn: Callable[..., Any] | None = None,
-        capture_factory: Callable[..., Any] | None = None,
     ) -> None:
-        self.auth = TrajectoryAuthManager(run_id=run_id)
-        self.run_id = self.auth.run_id
-        self._port = port
-        self._trials_dir = trials_dir
-        self._trace_dir = trace_dir
-        self._reward_key = reward_key
-        self._force_build = force_build
-        self._keep_sandbox = keep_sandbox
-        self._max_output_tokens = max_output_tokens
-        self._provider = provider
-        self._api_key = api_key
-        self._auth_header = auth_header
-        self._sampling = dict(sampling) if sampling is not None else None
-        self._eval_sampling = dict(eval_sampling) if eval_sampling is not None else None
-        self._purpose = purpose
-        self._capture_level = capture_level
-        self._max_concurrent_containers = max(1, int(max_concurrent_containers))
-        self._on_rollout_complete = on_rollout_complete
-        self._rollout_fn = rollout_fn
-        self._capture_factory = capture_factory
-        self._harness_images: dict[str, Any] = {}
-        self._prebaked: dict[tuple[str, str, str], Any] = {}
-        self._cancel_event = threading.Event()
-        self._active_lock = threading.Lock()
-        self._active_batches: dict[str, dict[str, Any]] = {}
-
-    def reset_cancel(self) -> None:
-        self._cancel_event.clear()
-
-    def request_cancel(self) -> None:
-        """Signal any in-flight rollout batch to abort promptly so shutdown cleans its containers."""
-        self._cancel_event.set()
-        with self._active_lock:
-            records = list(self._active_batches.values())
-        for rec in records:
-            abort = rec.get("shutdown_abort")
-            if isinstance(abort, threading.Event):
-                abort.set()
-            loop = rec.get("loop")
-            tasks = rec.get("tasks")
-            if loop is not None and tasks and not loop.is_closed():
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(
-                        lambda tl=tasks: [t.cancel() for t in list(tl) if not t.done()]
-                    )
-
-    def _cleanup_batch_resources(self, batch_id: str, record: dict[str, Any]) -> None:
-        runtime = record.get("runtime")
-        if runtime is not None:
-            with contextlib.suppress(Exception):
-                runtime.stop()
-        relay_dir = record.get("relay_dir")
-        if relay_dir is not None or record.get("relay_started"):
-            with contextlib.suppress(Exception):
-                stop_capture_relay(batch_id)
-            if relay_dir is not None:
-                shutil.rmtree(relay_dir, ignore_errors=True)
-        if not self._keep_sandbox:
-            staged_dir = record.get("staged_dir")
-            with contextlib.suppress(Exception):
-                cleanup_run_containers(batch_id, staged_dir, network_name=record.get("run_network"))
-            if staged_dir is not None:
-                shutil.rmtree(
-                    staged_dir if record.get("owns_staged_dir") else staged_dir / "tasks",
-                    ignore_errors=True,
-                )
-
-    def cleanup_active_batches(self) -> None:
-        with self._active_lock:
-            pending = list(self._active_batches.items())
-        for bid, rec in pending:
-            self._cleanup_batch_resources(bid, rec)
-            with self._active_lock:
-                self._active_batches.pop(bid, None)
-        if not self._keep_sandbox:
-            with contextlib.suppress(Exception):
-                cleanup_run_containers(self.run_id)
+        self.run_id = f"run-{secrets.token_hex(8)}" if run_id is None else run_id
+        if not _SAFE_PART.fullmatch(self.run_id):
+            raise ValueError(f"invalid run_id {run_id!r}")
+        self.trials_dir = trials_dir
+        self.trace_dir = trace_dir
+        self.max_output_tokens = max_output_tokens
+        self.max_concurrent_containers = max(1, max_concurrent_containers)
+        self.on_rollout_start: Callable[[], None] | None = None
+        self.on_rollout_complete: Callable[[RolloutResult], None] | None = None
+        self._images: dict[tuple[Path, str], Any] = {}
+        self._cancelled = threading.Event()
+        self._sessions: list[RolloutSession] = []
 
     @property
     def harness_images(self) -> list[dict[str, Any]]:
-        return [img.to_dict() for img in self._harness_images.values()]
+        """The images harnesses were installed into, for the receipt."""
+        return list({made.image: made.to_dict() for made in self._images.values() if made}.values())
 
-    def _prebake_requests(
-        self, req_list: Sequence[RolloutRequest]
-    ) -> tuple[dict[int, str], dict[int, str]]:
-        from actuator.adapters.trl.harbor_prebake import (
-            HarnessImageError,
-            ensure_harness_image,
-            harness_install_class,
-            prebaked_harness_name,
-        )
-        from actuator.harness.contracts import resolve_harness_version
+    def harness_image(self, request: RolloutRequest) -> tuple[str | None, str]:
+        """The task image that already holds the request's harness, and what Harbor calls it there."""
+        from actuator.adapters.trl import harbor_prebake as _bake
 
-        harness_by_idx: dict[int, str] = {}
-        image_by_idx: dict[int, str] = {}
-        installs: dict[str, bool] = {}
-        for idx, req in enumerate(req_list):
-            name = req.harness.name
-            if name not in installs:
-                try:
-                    installs[name] = harness_install_class(name) is not None
-                except KeyError as exc:
-                    raise HarnessImageError(f"Unknown harness {name!r}: {exc}") from None
-            if not installs[name]:
-                continue
+        name = request.harness.name
+        key = (Path(request.task_dir), name)
+        if key not in self._images:
+            made = None
+            if _bake.harness_install_class(name) is not None:
+                version = resolve_harness_version(name, request.harness.version)
+                if version is None:
+                    raise _bake.HarnessImageError(f"No release is pinned for harness {name!r}.")
+                made = _bake.ensure_harness_image(*key, version, container_env=CONTAINER_ENV)
+            self._images[key] = made
+        made = self._images[key]
+        if made is None:  # the harness runs on this machine, outside the container
+            return None, name
+        return made.image, _bake.prebaked_harness_name(name, made.version)
+
+    def request_cancel(self) -> None:
+        self._cancelled.set()
+        for session in list(self._sessions):
+            session.cancel()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def check_running(self) -> None:
+        if self.cancelled:
+            raise RolloutsStopped("The rollouts were cancelled.")
+
+    @contextlib.contextmanager
+    def session(
+        self, requests: Sequence[RolloutRequest], name: str | None = None
+    ) -> Iterator[RolloutSession]:
+        """What ``requests``, once checked, play in; ``name`` labels everything it starts."""
+        for request in requests:
+            assert_task_sandbox_safe(
+                request.task_dir, allow_task_env=request.harness.allow_task_env
+            )
+            _requested(request)
+        with stops_on_sigterm():
+            self.check_running()
+            session = RolloutSession(self, name)
+            self._sessions.append(session)
             try:
-                version = resolve_harness_version(name, req.harness.version)
-            except ValueError as exc:
-                raise HarnessImageError(str(exc)) from None
-            if version is None:
-                raise HarnessImageError(
-                    (
-                        f"No release pinned for harness {name!r}; set harness_versions. "
-                        "Nothing was run."
-                    )
-                )
-            ck = (str(req.task_dir), name, version)
-            image = self._prebaked.get(ck)
-            if image is None:
-                image = ensure_harness_image(
-                    req.task_dir,
-                    name,
-                    version,
-                    container_env=_DEFAULT_CONTAINER_ENV,
-                    rebuild=self._force_build,
-                )
-                if image is None:
-                    continue
-                self._prebaked[ck] = image
-                self._harness_images.setdefault(image.image, image)
-            harness_by_idx[idx], image_by_idx[idx] = (
-                prebaked_harness_name(name, version),
-                image.image,
-            )
-        return harness_by_idx, image_by_idx
-
-    @staticmethod
-    def _stage_requests(
-        req_list: Sequence[RolloutRequest], staged_dir: Path, image_by_idx: Mapping[int, str]
-    ) -> dict[int, Path]:
-        staged: dict[tuple[str, str], Path] = {}
-        by_idx: dict[int, Path] = {}
-        for idx, req in enumerate(req_list):
-            src = Path(req.task_dir).resolve()
-            image = image_by_idx.get(idx, "")
-            key = (str(src), image)
-            dest = staged.get(key)
-            if dest is None:
-                digest = hashlib.sha256(f"{src}\0{image}".encode()).hexdigest()[:16]
-                dest = stage_isolated_task(
-                    src, staged_dir / "tasks" / digest / src.name, docker_image=image or None
-                )
-                staged[key] = dest
-            by_idx[idx] = dest
-        return by_idx
-
-    def _load_openenv(self) -> tuple[Callable[..., Any], Callable[..., Any]]:
-        cap = self._capture_factory
-        roll = self._rollout_fn
-        if cap is None:
-            from openenv.core.harness.capture import CaptureServer
-
-            cap = CaptureServer
-        if roll is None:
-            from openenv.harbor.rollout import run_rollout
-
-            roll = run_rollout
-        return cap, roll
-
-    def _persist_trace(
-        self,
-        req: RolloutRequest,
-        raw_result: Any,
-        *,
-        traj_token: str,
-        exception_types: Sequence[str] = (),
-    ) -> Path | None:
-        if self._trace_dir is None:
-            return None
-        identity = json.dumps(
-            [
-                req.group_id,
-                req.task_id,
-                req.attempt_idx,
-                req.harness.name,
-                str(req.harness_patch_dir or ""),
-                req.model_name,
-                req.seed,
-            ],
-            default=str,
-        )
-        stem = (
-            f"{_sanitize_id_segment(req.task_id, max_len=48)}-"
-            f"{_sanitize_id_segment(req.group_id, max_len=48)}-a{req.attempt_idx}-"
-            f"{hashlib.sha256(identity.encode()).hexdigest()[:10]}"
-        )
-        trace_path = self._trace_dir / f"{stem}.json"
-        n = 1
-        while trace_path.exists():
-            n += 1
-            trace_path = self._trace_dir / f"{stem}-{n}.json"
-        body_payload = {
-            "task_id": req.task_id,
-            "group_id": req.group_id,
-            "attempt_idx": req.attempt_idx,
-            "harness": req.harness.name,
-            "ok": bool(getattr(raw_result, "ok", False)),
-            "reward": getattr(raw_result, "reward", None),
-            "error": getattr(raw_result, "error", None),
-            "harbor_exceptions": list(exception_types),
-            "findings": list(getattr(raw_result, "findings", None) or ()),
-            "turns": [
-                {
-                    "turn": int(getattr(t, "turn", i)),
-                    "text": str(getattr(t, "text", "") or ""),
-                    "tool_calls": list(getattr(t, "tool_calls", None) or ()),
-                }
-                for i, t in enumerate(getattr(raw_result, "turns", None) or ())
-            ],
-        }
-        return write_sanitized_trace(
-            trace_path,
-            headers={},
-            body_text=json.dumps(body_payload, sort_keys=True),
-            metadata={"run_id": self.run_id, "task_id": req.task_id},
-            extra_secrets=(self.auth.run_secret, traj_token),
-        )
-
-    @staticmethod
-    def _validate_requests(
-        req_list: Sequence[RolloutRequest],
-    ) -> tuple[dict[int, tuple[Path, str]], dict[int, dict[str, Any]]]:
-        patch_overlays: dict[int, tuple[Path, str]] = {}
-        sampling_overrides: dict[int, dict[str, Any]] = {}
-        for idx, req in enumerate(req_list):
-            assert_task_sandbox_safe(req.task_dir, allow_task_env=req.harness.allow_task_env)
-            if req.harness_patch_dir is not None:
-                rp = validate_harness_patch_dir(req.harness_patch_dir)
-                patch_overlays[idx] = (rp, load_harness_patch_overlay(rp))
-            ov = build_request_sampling_overrides(
-                seed=req.seed, reasoning_effort=req.harness.reasoning_effort
-            )
-            if ov:
-                sampling_overrides[idx] = ov
-        return patch_overlays, sampling_overrides
-
-    def _prepare_batch_env(
-        self,
-        req_list: Sequence[RolloutRequest],
-        batch_id: str,
-        staged_dir: Path,
-        batch_record: dict[str, Any],
-        real_harbor: bool,
-    ) -> dict[str, Any]:
-        if _is_supervisor_shutting_down() or self._cancel_event.is_set():
-            raise RuntimeError("rollout bridge or supervisor is shutting down; not starting batch")
-        capture_factory, rollout_fn = self._load_openenv()
-        first = req_list[0]
-        upstream_url = normalize_openenv_llm_url(first.guard_url or first.llm_url)
-        model_name = first.model_name or first.harness.model
-        served_max = _probe_served_max_model_len(
-            first.llm_url, model_name=model_name, api_key=self._api_key
-        )
-        if served_max is None and first.guard_url and first.guard_url != first.llm_url:
-            served_max = _probe_served_max_model_len(
-                upstream_url, model_name=model_name, api_key=self._api_key
-            )
-        eff_max_out = (
-            min(self._max_output_tokens, max(256, served_max // 2))
-            if served_max is not None
-            else self._max_output_tokens
-        )
-
-        prebaked_harness: dict[int, str] = {}
-        task_by_idx: dict[int, Path] = {}
-        run_network = batch_record["run_network"]
-        relay_dir = None
-        if real_harbor:
-            _refuse_container_runs()
-            ensure_network_isolation_probe()
-            prebaked_harness, image_by_idx = self._prebake_requests(req_list)
-            task_by_idx = self._stage_requests(req_list, staged_dir, image_by_idx)
-            if _is_supervisor_shutting_down() or self._cancel_event.is_set():
-                raise RuntimeError("rollout bridge or supervisor is shutting down")
-            run_network = create_run_network(batch_id)
-            relay_dir = Path(tempfile.mkdtemp(prefix="actuator-relay-"))
-            os.chmod(relay_dir, 0o700)
-            with self._active_lock:
-                batch_record["run_network"], batch_record["relay_dir"] = run_network, relay_dir
-
-        capture = capture_factory(
-            llm_url=upstream_url,
-            model=model_name,
-            port=self._port,
-            max_output_tokens=eff_max_out,
-            api_key=self._api_key,
-            auth_header=self._auth_header,
-            capture_level=self._capture_level if first.capture_tokens else "text",
-            provider=self._provider,
-            admin_key=generate_token(32),
-            max_model_calls=first.harness.agent_step_limit,
-        )
-        runtime: _HardenedCaptureRuntime | None = None
-        if hasattr(capture, "app") and self._capture_factory is None:
-            runtime = _HardenedCaptureRuntime(
-                capture=capture,
-                auth_manager=self.auth,
-                port=self._port,
-                uds_path=relay_dir / _RELAY_SOCKET if relay_dir is not None else None,
-                served_max_model_len=served_max,
-            )
-            runtime.start()
-            with self._active_lock:
-                batch_record["runtime"] = runtime
-            local_url = runtime.url
-            token_map = runtime.token_map
-            overlays = runtime.trajectory_overlays
-            usage = runtime.usage_totals
-        else:
-            local_url = getattr(capture, "url", "http://127.0.0.1:0")
-            token_map = {}
-            overlays = {}
-            usage = {}
-
-        if real_harbor:
-            if runtime is None or relay_dir is None:
-                raise ActuatorRefusal(
-                    "Real Harbor rollouts need Actuator's own capture proxy behind the relay.",
-                    code="relay_unavailable",
-                )
-            if _is_supervisor_shutting_down() or self._cancel_event.is_set():
-                raise RuntimeError("rollout bridge or supervisor is shutting down")
-            with self._active_lock:
-                batch_record["relay_started"] = True
-            container_url = start_capture_relay(
-                batch_id, run_network, relay_dir / _RELAY_SOCKET, health_token=runtime.health_token
-            )
-            proxy_host = _RELAY_ALIAS
-        else:
-            container_url = local_url
-            proxy_host = str(urllib.parse.urlsplit(local_url).hostname or "")
-
-        return {
-            "capture": capture,
-            "rollout_fn": rollout_fn,
-            "prebaked_harness": prebaked_harness,
-            "task_by_idx": task_by_idx,
-            "run_network": run_network,
-            "local_url": local_url,
-            "container_url": container_url,
-            "proxy_host": proxy_host,
-            "token_map": token_map,
-            "overlays": overlays,
-            "usage": usage,
-        }
-
-    async def _execute_one(
-        self, idx: int, req: RolloutRequest, sem: asyncio.Semaphore, ctx: Mapping[str, Any]
-    ) -> RolloutResult:
-        shutdown_abort: threading.Event = ctx["shutdown_abort"]
-        policy_errors: list[ActuatorRefusal] = ctx["policy_errors"]
-        async with sem:
-            if (
-                _is_supervisor_shutting_down()
-                or shutdown_abort.is_set()
-                or self._cancel_event.is_set()
-            ):
-                shutdown_abort.set()
-                raise RuntimeError(
-                    "rollout bridge or supervisor is shutting down; aborting remaining rollouts"
-                )
-            safe_group = _sanitize_id_segment(req.group_id, max_len=48)
-            safe_traj = _sanitize_id_segment(f"{idx}-{req.task_id}-a{req.attempt_idx}", max_len=64)
-            traj_token = self.auth.issue_token(safe_group, safe_traj)
-            patch_info = ctx["patch_overlays"].get(idx)
-            resolved_patch = patch_info[0] if patch_info is not None else None
-            overlay_text = patch_info[1] if patch_info is not None else ""
-            sampling_ov = ctx["sampling_overrides"].get(idx)
-            if overlay_text or sampling_ov:
-                ctx["overlays"][traj_token] = {
-                    "overlay_text": overlay_text,
-                    "sampling_overrides": dict(sampling_ov or {}),
-                }
-
-            overlay_path = ctx["staged_dir"] / f"actuator-hardening-{safe_traj}.json"
-            write_secure_json(
-                overlay_path,
-                build_hardened_compose_overlay(
-                    req.harness,
-                    run_id=ctx["batch_id"],
-                    run_network=ctx["run_network"],
-                    harness_patch_dir=resolved_patch,
-                ),
-            )
-            container_env = build_container_env(
-                req.harness,
-                proxy_url=ctx["container_url"],
-                traj_token=traj_token,
-                harness_patch_dir=resolved_patch,
-            )
-            reg_proxy = _MappedSessionRegistry(
-                ctx["capture"].registry, ctx["token_map"], lambda tok=traj_token: tok
-            )
-            started = time.monotonic()
-            seen_excs = []
-            trials_seen = []
-
-            def _on_trial(trial: Any) -> None:
-                trials_seen.append(trial)
-                _watch_trial_exceptions(trial, seen_excs)
-                try:
-                    from harbor.models.task.config import normalize_allowed_hosts
-
-                    trial.config.agent.extra_allowed_hosts = normalize_allowed_hosts(
-                        [ctx["proxy_host"]]
-                    )
-                    verify_trial_network_policy(trial, agent_hosts=[ctx["proxy_host"]])
-                except (SandboxSecurityError, HarborPolicyUnavailable) as exc:
-                    policy_errors.append(exc)
-                    raise
-
-            try:
-                raw = await ctx["rollout_fn"](
-                    task_dir=ctx["task_by_idx"].get(idx, req.task_dir),
-                    harness=ctx["prebaked_harness"].get(idx, req.harness.name),
-                    sandbox=req.harness.sandbox,
-                    registry=reg_proxy,
-                    intercept_url=ctx["container_url"],
-                    local_intercept_url=ctx["local_url"],
-                    model=req.model_name or req.harness.model,
-                    trials_dir=ctx["staged_dir"],
-                    dataset=req.harness.dataset,
-                    reward_key=self._reward_key,
-                    require_reward=True,
-                    keep_sandbox=self._keep_sandbox,
-                    agent_timeout_sec=req.harness.agent_timeout_sec,
-                    agent_step_limit=req.harness.agent_step_limit,
-                    force_build=self._force_build and idx not in ctx["prebaked_harness"],
-                    capture_level=self._capture_level if req.capture_tokens else "text",
-                    inference=getattr(ctx["capture"], "inference", None),
-                    sampling=self._sampling,
-                    eval_sampling=self._eval_sampling,
-                    purpose=self._purpose,
-                    on_trial_created=_on_trial if ctx["real_harbor"] else None,
-                    environment_kwargs={
-                        "extra_docker_compose": [str(overlay_path)],
-                        "override_memory_mb": int(req.harness.memory_mb),
-                        "persistent_env": container_env,
-                    },
-                )
-            except (SandboxSecurityError, HarborPolicyUnavailable):
-                raise
-            except Exception as exc:
-                if (
-                    _is_supervisor_shutdown_error(exc)
-                    or _is_supervisor_shutting_down()
-                    or self._cancel_event.is_set()
-                    or shutdown_abort.is_set()
-                ):
-                    shutdown_abort.set()
-                    raise
-                res = RolloutResult(
-                    task_id=req.task_id,
-                    group_id=req.group_id,
-                    attempt_idx=req.attempt_idx,
-                    harness_name=req.harness.name,
-                    ok=False,
-                    reward=0.0,
-                    correctness=0.0,
-                    n_tool_calls=0,
-                    output_tokens=0,
-                    wall_s=round(time.monotonic() - started, 3),
-                    infra_error=f"{type(exc).__name__}: {str(exc)[:400]}",
-                )
-            else:
-                if policy_errors:
-                    raise policy_errors[0]
-                raw_err = getattr(raw, "error", None)
-                if not bool(getattr(raw, "ok", False)) and (
-                    _is_supervisor_shutdown_error(raw_err) or _is_supervisor_shutting_down()
-                ):
-                    shutdown_abort.set()
-                    raise RuntimeError(
-                        str(raw_err or "sandbox supervisor is shutting down; rollout aborted")
-                    )
-                exc_types = (
-                    _trial_exception_types(trials_seen[-1], seen_excs) if trials_seen else []
-                )
-                trace_path = self._persist_trace(
-                    req, raw, traj_token=traj_token, exception_types=exc_types
-                )
-                res = _convert_harbor_rollout(
-                    raw,
-                    req=req,
-                    trace_path=trace_path,
-                    trial_exceptions=exc_types,
-                    usage_override=ctx["usage"].pop(traj_token, None),
-                )
+                session.start(requests[0])
+                yield session
             finally:
-                ctx["overlays"].pop(traj_token, None)
-                ctx["token_map"].pop(traj_token, None)
-                ctx["usage"].pop(traj_token, None)
+                with contextlib.suppress(ValueError):
+                    self._sessions.remove(session)
+                session.close()
+                from openenv.harbor.supervisor import get_supervisor
 
-            if self._on_rollout_complete is not None:
-                self._on_rollout_complete(res)
-            return res
+                sup = get_supervisor()
+                cl = sup._cleanup
+                if cl is not None and cl.done() and not cl.cancelled() and cl.exception():
+                    sup._cleanup = None
+                    raise cl.exception()
+                if sup._handling and threading.current_thread() is threading.main_thread():
+                    sup._chain(signal.SIGTERM)
 
     def run_rollouts(self, requests: Sequence[RolloutRequest]) -> list[RolloutResult]:
-        """Execute a batch of rollout requests through the hardened OpenEnv + Harbor bridge."""
-        with stop_cleanly_on_sigterm():
-            return self._run_rollouts(requests)
-
-    def _run_rollouts(self, requests: Sequence[RolloutRequest]) -> list[RolloutResult]:
-        req_list = list(requests)
-        if not req_list:
+        requests = list(requests)
+        if not requests:
             return []
-        patch_overlays, sampling_overrides = self._validate_requests(req_list)
-        batch_id = f"{self.run_id[:48]}-{secrets.token_hex(4)}"
-        if self._trials_dir is not None:
-            staged_dir = ensure_secure_dir(self._trials_dir) / batch_id
-            staged_dir.mkdir(mode=0o700)
-        else:
-            staged_dir = stage_trials_dir(batch_id)
-
-        shutdown_abort = threading.Event()
-        batch_record: dict[str, Any] = {
-            "staged_dir": staged_dir,
-            "owns_staged_dir": self._trials_dir is None,
-            "run_network": f"actuator-{batch_id}",
-            "relay_dir": None,
-            "relay_started": False,
-            "runtime": None,
-            "shutdown_abort": shutdown_abort,
-            "loop": None,
-            "tasks": [],
-        }
-        with self._active_lock:
-            self._active_batches[batch_id] = batch_record
-        try:
-            real_harbor = self._rollout_fn is None
-            env_ctx = self._prepare_batch_env(
-                req_list, batch_id, staged_dir, batch_record, real_harbor
-            )
-            ctx = {
-                **env_ctx,
-                "batch_id": batch_id,
-                "staged_dir": staged_dir,
-                "real_harbor": real_harbor,
-                "patch_overlays": patch_overlays,
-                "sampling_overrides": sampling_overrides,
-                "shutdown_abort": shutdown_abort,
-                "policy_errors": [],
-            }
-
-            async def _execute_all() -> list[RolloutResult]:
-                sem = asyncio.Semaphore(self._max_concurrent_containers)
-                tasks = [
-                    asyncio.create_task(self._execute_one(i, r, sem, ctx))
-                    for i, r in enumerate(req_list)
-                ]
-                with self._active_lock:
-                    batch_record["loop"], batch_record["tasks"] = asyncio.get_running_loop(), tasks
-                if self._cancel_event.is_set() or shutdown_abort.is_set():
-                    for t in tasks:
-                        t.cancel()
-                try:
-                    return list(await asyncio.gather(*tasks))
-                except BaseException:
-                    shutdown_abort.set()
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
-
-            return _run_coroutine_sync(_execute_all())
-        finally:
-            with self._active_lock:
-                batch_record["loop"], batch_record["tasks"] = None, []
-            self._cleanup_batch_resources(batch_id, batch_record)
-            with self._active_lock:
-                self._active_batches.pop(batch_id, None)
-            _chain_pending_supervisor_sigterm()
+        with self.session(requests) as session:
+            for request in requests:  # installs run before any rollout's clock starts
+                self.harness_image(request)
+            return run_async(session.play_all(requests))

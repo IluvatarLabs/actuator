@@ -4,3 +4,16 @@ budget:
 training:
   expandable_segments: true
   use_vllm: true
+grpo:
+  budget:
+    epochs: 3
+# Tasks that are played, and the examples a circuit breaker brings itself, have no passes to count.
+tasks:
+  budget:
+    steps: 50
+environment:
+  budget:
+    steps: 50
+own_examples:
+  budget:
+    steps: 80

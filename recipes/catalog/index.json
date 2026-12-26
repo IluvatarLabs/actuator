@@ -864,7 +864,7 @@
       "min_vram_gb": null,
       "hardware": "Linux, macOS, or Windows (CPU or GPU, no Docker required)",
       "path": "recipes/catalog/harness/sleep-skillopt-offline.yaml",
-      "description": "Harvests captured traces offline, clusters recurring tool and verification failures without task-ID leakage, and proposes bounded 300-1500 token skill updates under skills/ behind leakage scanning and optional Semantic Floor + dev gating."
+      "description": "Harvests captured traces offline, clusters recurring tool and verification failures without task-ID leakage, and proposes skill updates of at most 1500 tokens under skills/ behind leakage scanning and optional Semantic Floor + dev gating."
     },
     {
       "id": "harness/mlx-harness-adapter-mac",

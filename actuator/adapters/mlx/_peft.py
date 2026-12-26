@@ -1,15 +1,11 @@
-"""Zero-torch MLX <-> PEFT LoRA safetensors bridge.
-
-Converts bit-identically between ``mlx-lm`` LoRA adapters and Hugging Face PEFT LoRA
-adapters using raw safetensors framing + NumPy byte-view transposes (zero ``torch``/``mlx``).
-"""
+"""LoRA adapters between MLX and PEFT, and fusing a PEFT adapter on a Mac, without PyTorch."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
-import math
 import platform
+import re
 import shutil
 import sys
 import tempfile
@@ -17,271 +13,232 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from actuator.adapters.mlx._peft_safetensors import (
-    _DTYPE_ELEMENT_BYTES as _DTYPE_ELEMENT_BYTES,
-    _FINITE_CHUNK_BYTES as _FINITE_CHUNK_BYTES,
-    _FLOAT_DTYPE_BYTES as _FLOAT_DTYPE_BYTES,
-    _LAYER_INDEX_RE as _LAYER_INDEX_RE,
-    TOKENIZER_FILES,
-    _base_num_layers,
-    _check_shard_finite as _check_shard_finite,
-    _chunk_has_non_finite as _chunk_has_non_finite,
-    _collect_safetensors_shards as _collect_safetensors_shards,
-    _copy_tokenizer_files,
-    _read_safetensors_header,
-    _read_safetensors_raw,
-    _strip_peft_prefix,
-    _transpose_2d_raw,
-    _valid_int_list as _valid_int_list,
-    _write_safetensors_raw,
-    base_tensor_shapes,
-    has_non_mlx_quantization,
-    is_mlx_adapter_dir,
-    is_peft_adapter_dir,
-    overlay_adapter_tokenizer,
-    verify_safetensors_finite,
-)
 from actuator.errors import ActuatorRefusal
-from actuator.io.atomic import atomic_write_json
+from actuator.io.atomic import atomic_stage_dir, atomic_write_json, read_json
+from actuator.io.checkpoints import read_safetensors_header
+from actuator.modeling.probes import (
+    extract_lora_pairs,
+    parse_lora_key,
+    resolve_lora_scale,
+    strip_peft_prefix,
+)
+from actuator.recipes.gguf_header import cached_file
+from actuator.recipes.schema import hub_source, is_gguf_source
+from actuator.recipes.traits import stored_as, text_config
 
-__all__ = [
-    "TOKENIZER_FILES",
-    "base_tensor_shapes",
-    "fuse_peft_adapter_mlx",
-    "has_non_mlx_quantization",
-    "is_mlx_adapter_dir",
-    "is_peft_adapter_dir",
-    "mlx_peft_ineligible_reason",
-    "mlx_to_peft_adapter",
-    "overlay_adapter_tokenizer",
-    "peft_adapter_mlx_ineligible_reason",
-    "peft_to_mlx_adapter",
-    "verify_safetensors_finite",
-]
+_VOCAB_FILES = (
+    ("added_tokens.json", True),
+    ("tokenizer_config.json", True),
+    ("tokenizer.json", False),
+    ("vocab.json", False),
+    ("merges.txt", False),
+    ("tokenizer.model", False),
+    ("spiece.model", False),
+    ("sentencepiece.bpe.model", False),
+)
+TOKENIZER_FILES = (
+    *(name for name, _ in _VOCAB_FILES),
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "chat_template.json",
+)
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_PEFT_UNSUPPORTED = (
+    "use_dora",
+    "fan_in_fan_out",
+    "modules_to_save",
+    "rank_pattern",
+    "alpha_pattern",
+    "alora_invocation_tokens",
+    "layer_replication",
+)
+
+
+def is_peft_adapter_dir(path: Path) -> bool:
+    if (
+        not (path.is_dir() and (path / "adapter_model.safetensors").is_file())
+        or (path / "config.json").is_file()
+    ):
+        return False
+    cfg = read_json(path / "adapter_config.json")
+    return cfg is not None and isinstance(cfg.get("peft_type"), str)
+
+
+def is_mlx_adapter_dir(path: Path) -> bool:
+    if not path.is_dir() or not (path / "adapters.safetensors").is_file():
+        return False
+    cfg = read_json(path / "adapter_config.json")
+    return cfg is not None and "peft_type" not in cfg
+
+
+def mlx_adapter_refusal(adapter_dir: str | Path, *, why: str = "") -> ActuatorRefusal:
+    """Actionable refusal when a PyTorch/PEFT path receives a Mac-format MLX adapter."""
+    folder = Path(adapter_dir)
+    sibling = folder.parent / "export-adapter"
+    hint = (
+        f" Use the exported PEFT adapter at {sibling} instead."
+        if sibling != folder and is_peft_adapter_dir(sibling)
+        else " Run on Apple Silicon with mlx-lm installed, or convert it to PEFT with "
+        "mlx_to_peft_adapter."
+    )
+    detail = f" ({why})" if why else ""
+    return ActuatorRefusal(
+        f"{folder} is a Mac/MLX-format adapter (adapters.safetensors){detail}, which PEFT/PyTorch "
+        f"cannot load directly.{hint}",
+        code="mlx_adapter_format",
+        facts={"adapter_dir": str(folder)},
+    )
+
+
+def _collect_shards(directory: Path) -> list[Path]:
+    wmap = (read_json(directory / "model.safetensors.index.json") or {}).get("weight_map")
+    if isinstance(wmap, dict):
+        named = [directory / r for r in dict.fromkeys(wmap.values()) if isinstance(r, str)]
+        shards = [shard for shard in named if shard.is_file()]
+        if shards:
+            return shards
+    return sorted(directory.glob("model*.safetensors")) or sorted(
+        p for p in directory.glob("*.safetensors") if p.name != "adapters.safetensors"
+    )
+
+
+def base_tensor_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
+    return {
+        k: t.shape
+        for s in _collect_shards(Path(directory))
+        for k, t in read_safetensors_header(s).tensors.items()
+    }
+
+
+def verify_safetensors_finite(directory: Path) -> None:
+    """Verify every float tensor across safetensors shards is finite."""
+    import mlx.core as mx
+
+    shards = _collect_shards(Path(directory))
+    if not shards:
+        raise ActuatorRefusal(
+            f"Checkpoint {directory} has no safetensors shards. Nothing was exported."
+        )
+    bad: list[str] = []
+    for shard in shards:
+        tensors = mx.load(str(shard))
+        for name in list(tensors):
+            tensor = tensors.pop(name)
+            if mx.issubdtype(tensor.dtype, mx.floating) and not mx.isfinite(tensor).all():
+                bad.append(
+                    f"{name} ({str(tensor.dtype).removeprefix('mlx.core.')} in {shard.name})"
+                )
+    if bad:
+        raise ActuatorRefusal(
+            f"Fused checkpoint has non-finite weights in {', '.join(bad[:4])}. Nothing was exported.",
+            code="non_finite_weights",
+            facts={"tensors": bad[:4]},
+        )
+
+
+def overlay_adapter_tokenizer(adapter_dir: Path, target_dir: Path) -> list[str]:
+    """Copy the adapter's tokenizer files over the target's; its chat template replaces theirs."""
+    copied: list[str] = []
+    for name in TOKENIZER_FILES:
+        src = adapter_dir / name
+        if src.is_file():
+            dst = target_dir / name
+            dst.unlink(missing_ok=True)
+            shutil.copyfile(src, dst)
+            copied.append(name)
+    if (read_json(adapter_dir / "tokenizer_config.json") or {}).get("chat_template") and not (
+        adapter_dir / "chat_template.jinja"
+    ).is_file():
+        (target_dir / "chat_template.jinja").unlink(missing_ok=True)
+    return copied
+
+
+def has_non_mlx_quantization(config: Any) -> str | None:
+    if not isinstance(config, Mapping):
+        return None
+    method = stored_as(text_config(config)).method
+    if method in ("", "mlx"):
+        return None
+    return "bitsandbytes" if method == "nf4" else method
 
 
 def peft_adapter_mlx_ineligible_reason(peft_adapter_dir: Path) -> str | None:
-    """Return plain-English reason why a PEFT adapter cannot be loaded/fused by MLX, else ``None``."""
-    peft_dir = Path(peft_adapter_dir)
-    cfg_p = peft_dir / "adapter_config.json"
-    w_p = peft_dir / "adapter_model.safetensors"
+    pdir = Path(peft_adapter_dir)
+    cfg_p = pdir / "adapter_config.json"
+    w_p = pdir / "adapter_model.safetensors"
     if not cfg_p.is_file() or not w_p.is_file():
-        return (
-            f"{peft_dir} is not a complete PEFT adapter directory (needs adapter_config.json "
-            "and adapter_model.safetensors)."
-        )
-    try:
-        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return f"Unreadable PEFT adapter_config.json at {cfg_p}: {exc}"
-    if not isinstance(cfg, dict) or str(cfg.get("peft_type") or "").upper() != "LORA":
-        return (
-            "MLX native adapter loading supports PEFT LORA adapters only; got "
-            f"{cfg.get('peft_type') if isinstance(cfg, dict) else None!r}."
-        )
-    unsupported = [
-        (
-            cfg.get("use_dora"),
-            f"PEFT adapter {peft_dir} uses DoRA (use_dora=true), unsupported by MLX PEFT bridge.",
-        ),
-        (
-            cfg.get("fan_in_fan_out"),
-            f"PEFT adapter {peft_dir} uses fan_in_fan_out=true, unsupported by MLX PEFT bridge.",
-        ),
-        (
-            cfg.get("modules_to_save"),
-            (
-                f"PEFT adapter {peft_dir} specifies modules_to_save="
-                f"{cfg.get('modules_to_save')!r}, unsupported by mlx_lm."
-            ),
-        ),
-        (
-            cfg.get("rank_pattern") or cfg.get("alpha_pattern"),
-            (
-                f"PEFT adapter {peft_dir} uses per-module rank_pattern/alpha_pattern, "
-                "unsupported by mlx_lm."
-            ),
-        ),
-        (
-            cfg.get("bias") not in (None, "", "none"),
-            (
-                f"PEFT adapter {peft_dir} sets bias={cfg.get('bias')!r}, unsupported by MLX "
-                "PEFT bridge."
-            ),
-        ),
-        (
-            cfg.get("alora_invocation_tokens") not in (None, [], ()),
-            (
-                f"PEFT adapter {peft_dir} is an Activated LoRA (alora_invocation_tokens), "
-                "unsupported by mlx_lm."
-            ),
-        ),
-        (
-            cfg.get("layer_replication") not in (None, [], ()),
-            f"PEFT adapter {peft_dir} specifies layer_replication, unsupported by MLX PEFT bridge.",
-        ),
-    ]
-    for flag, msg in unsupported:
-        if flag:
-            return msg
+        return f"{pdir} is not a complete PEFT adapter directory."
+    cfg = read_json(cfg_p)
+    if cfg is None or str(cfg.get("peft_type") or "").upper() != "LORA":
+        return f"MLX PEFT bridge requires readable PEFT LORA adapter_config.json at {cfg_p}."
+    used = [k for k in _PEFT_UNSUPPORTED if cfg.get(k)] + (
+        ["bias"] if cfg.get("bias") not in (None, "", "none") else []
+    )
+    if used:
+        return f"PEFT adapter {pdir} uses {used[0]}, unsupported by MLX PEFT bridge."
     r = cfg.get("r")
     alpha = cfg.get("lora_alpha")
-    if (
-        isinstance(r, bool)
-        or not isinstance(r, int)
+    bad_ra = (
+        type(r) is not int
         or r <= 0
         or isinstance(alpha, bool)
-        or not isinstance(alpha, (int, float))
-    ):
-        return f"PEFT adapter {cfg_p} has invalid LoRA parameters r={r!r}, lora_alpha={alpha!r}."
+        or not isinstance(alpha, int | float)
+    )
+    if bad_ra:
+        return f"PEFT adapter {cfg_p} has invalid r={r!r} / lora_alpha={alpha!r}."
     try:
-        header, _, _ = _read_safetensors_header(w_p)
+        names = list(read_safetensors_header(w_p).tensors)
     except ActuatorRefusal as exc:
-        return str(exc)
-    names = [k for k in header if k != "__metadata__"]
+        return f"Unreadable PEFT weights {w_p}: {exc}"
     if not names:
-        return f"PEFT adapter weights file {w_p} contains zero tensors."
-    for key in names:
-        if not _strip_peft_prefix(key).endswith(
-            (".lora_A.weight", ".lora_A.default.weight", ".lora_B.weight", ".lora_B.default.weight")
-        ):
-            return (
-                f"PEFT adapter {w_p} contains non-LoRA tensor {key!r}, which cannot be loaded "
-                "or fused by mlx_lm."
-            )
+        return f"PEFT adapter weights {w_p} contain zero tensors."
+    for name in names:
+        parsed = parse_lora_key(name)
+        if parsed is None or parsed[2]:
+            return f"PEFT adapter {w_p} contains non-LoRA tensor {name!r}."
     return None
 
 
-def _read_base_file_bytes(
-    base_spec: str, filename: str, *, read_hub: bool
-) -> tuple[bytes | None, bool]:
-    from actuator.recipes.schema import hub_source
-
-    source, rev = hub_source(str(base_spec))
-    local = Path(source).expanduser()
+def _read_base_bytes(base_spec: str, fname: str, *, read_hub: bool) -> tuple[bytes | None, bool]:
+    """A base model file's bytes, or None when it has no such file; False when that is unknown."""
+    src, rev = hub_source(str(base_spec))
+    local = Path(src).expanduser()
     if local.is_dir():
-        target = local / filename
-        if not target.is_file():
+        try:
+            return (local / fname).read_bytes(), True
+        except FileNotFoundError:
             return None, True
-        try:
-            return target.read_bytes(), True
         except OSError:
             return None, False
     try:
-        from huggingface_hub import hf_hub_download, try_to_load_from_cache
-        from huggingface_hub.errors import EntryNotFoundError
-    except ImportError:
-        return None, False
-    cached = try_to_load_from_cache(source, filename, revision=rev)
-    if isinstance(cached, str):
-        try:
-            return Path(cached).read_bytes(), True
-        except OSError:
+        cached = cached_file(src, fname, rev)
+        if cached is not None:
+            return cached.read_bytes(), True
+        if not read_hub:
             return None, False
-    if not read_hub:
-        return None, False
-    try:
-        return Path(hf_hub_download(source, filename, revision=rev)).read_bytes(), True
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+
+        return Path(hf_hub_download(src, fname, revision=rev)).read_bytes(), True
     except EntryNotFoundError:
         return None, True
-    except OSError:
+    except (ImportError, LocalEntryNotFoundError, OSError):
         return None, False
 
 
-def _compare_json_vocab(
-    base_spec: str, adp: Path, filename: str, field: str | None, *, read_hub: bool
-) -> str | None:
-    p = adp / filename
-    if not p.is_file():
-        return None
-    try:
-        adp_doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return f"Adapter {adp} has an unreadable {filename}."
-    adp_val = adp_doc.get(field) if (field and isinstance(adp_doc, dict)) else adp_doc
-    if not isinstance(adp_val, dict) or not adp_val:
-        return None
-    base_raw, resolved = _read_base_file_bytes(base_spec, filename, read_hub=read_hub)
-    if not resolved:
-        return (
-            f"Adapter {adp} defines {field or filename} and base {filename} could not be "
-            f"verified against {base_spec}."
-        )
-    base_val: dict[str, Any] = {}
-    if base_raw is not None:
-        try:
-            parsed = json.loads(base_raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            return f"Base model {base_spec} has an unreadable {filename}."
-        cand = parsed.get(field) if (field and isinstance(parsed, dict)) else parsed
-        if isinstance(cand, dict):
-            base_val = cand
-    if adp_val != base_val:
-        return (
-            f"Adapter {adp} modifies {field or filename} relative to {base_spec}, so "
-            "vocabulary changes must be handled by TRL."
-        )
-    return None
-
-
-def _adapter_tokenizer_vocab_changed(
-    base_spec: str, adapter_dir: Path, *, read_hub: bool
-) -> str | None:
-    adp = Path(adapter_dir)
-    err = _compare_json_vocab(base_spec, adp, "added_tokens.json", None, read_hub=read_hub)
-    if err:
-        return err
-    err = _compare_json_vocab(
-        base_spec, adp, "tokenizer_config.json", "added_tokens_decoder", read_hub=read_hub
-    )
-    if err:
-        return err
-    adp_tj = adp / "tokenizer.json"
-    if adp_tj.is_file():
-        try:
-            adp_raw = adp_tj.read_bytes()
-        except OSError:
-            return f"Adapter {adp} has an unreadable tokenizer.json."
-        base_raw, resolved = _read_base_file_bytes(base_spec, "tokenizer.json", read_hub=read_hub)
-        if not resolved or base_raw is None:
-            return (
-                f"Adapter {adp} supplies tokenizer.json not verified against base {base_spec}"
-                ", so vocabulary compatibility must be handled by TRL."
-            )
-        if adp_raw != base_raw:
-            try:
-                adp_d = json.loads(adp_raw.decode("utf-8"))
-                base_d = json.loads(base_raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                return f"Unreadable tokenizer.json in {adp} or {base_spec}."
-            if (
-                not (isinstance(adp_d, dict) and isinstance(base_d, dict))
-                or adp_d.get("added_tokens") != base_d.get("added_tokens")
-                or (adp_d.get("model") or {}).get("vocab")
-                != (base_d.get("model") or {}).get("vocab")
-                or (adp_d.get("model") or {}).get("merges")
-                != (base_d.get("model") or {}).get("merges")
-            ):
-                return (
-                    f"Adapter {adp} modifies tokenizer.json vocabulary or added_tokens "
-                    f"relative to {base_spec}, so it must be handled by TRL."
-                )
-    for vf in (
-        "vocab.json",
-        "merges.txt",
-        "tokenizer.model",
-        "spiece.model",
-        "sentencepiece.bpe.model",
-    ):
-        adp_vf = adp / vf
-        if adp_vf.is_file():
-            base_raw, resolved = _read_base_file_bytes(base_spec, vf, read_hub=read_hub)
-            if not resolved or base_raw is None or adp_vf.read_bytes() != base_raw:
-                return (
-                    f"Adapter {adp} modifies {vf} relative to {base_spec}, so vocabulary "
-                    "changes must be handled by TRL."
-                )
-    return None
+def _vocabulary(fname: str, raw: bytes) -> Any:
+    """The part of a tokenizer file that decides token ids."""
+    if not fname.endswith(".json") or fname == "vocab.json":
+        return raw
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{fname} is not a JSON object")
+    if fname == "added_tokens.json":
+        return doc
+    if fname == "tokenizer_config.json":
+        return doc.get("added_tokens_decoder") or {}
+    model = doc.get("model") or {}
+    return doc.get("added_tokens"), model.get("vocab"), model.get("merges")
 
 
 def mlx_peft_ineligible_reason(
@@ -291,22 +248,22 @@ def mlx_peft_ineligible_reason(
     read_hub: bool = True,
     check_platform: bool = True,
 ) -> str | None:
-    """Shared MLX eligibility check used by native MLX merge, eval, and PEFT fusion."""
-    if check_platform:
-        if sys.platform != "darwin" or platform.machine() != "arm64":
-            return "Native MLX execution requires Apple Silicon macOS."
-        if importlib.util.find_spec("mlx_lm") is None:
-            return "mlx-lm is not installed."
-    from actuator.recipes.schema import hub_source, is_gguf_source
+    if check_platform and (sys.platform != "darwin" or platform.machine() != "arm64"):
+        return "Native MLX execution requires Apple Silicon macOS."
+    if check_platform and importlib.util.find_spec("mlx_lm") is None:
+        return "mlx-lm is not installed."
+    from actuator.adapters.mlx import _config, model_mlx_ineligible
 
     base_text = str(base_spec or "").strip()
     if not base_text:
         return "Base model specifier is empty."
-    source_only, _ = hub_source(base_text)
-    if is_gguf_source(base_text) or source_only.lower().endswith(".gguf"):
-        return f"Base model {base_text} is a GGUF file/repo, which mlx-lm cannot load."
-    if Path(source_only).expanduser().is_file():
-        return f"Base model {base_text} is a file rather than an MLX/HF checkpoint directory."
+    src = hub_source(base_text)[0]
+    if (
+        is_gguf_source(base_text)
+        or src.lower().endswith(".gguf")
+        or Path(src).expanduser().is_file()
+    ):
+        return f"Base model {base_text} is a GGUF/file source unsupported by mlx-lm."
     if adapter_dir is not None:
         adp = Path(adapter_dir)
         if is_peft_adapter_dir(adp):
@@ -314,100 +271,44 @@ def mlx_peft_ineligible_reason(
             if reason:
                 return reason
         elif not is_mlx_adapter_dir(adp):
-            return f"{adp} is neither a standard PEFT nor an MLX adapter directory."
-    from actuator.adapters.mlx import _config, _experts, _unsupported_model_type, parts_refusal
-
+            return f"{adp} is neither a PEFT nor an MLX adapter directory."
     try:
         cfg = _config(base_text, read_hub=read_hub)
-    except (OSError, ValueError) as exc:
-        return f"Could not read config.json for {base_text}: {exc}"
-    if cfg is None:
-        return f"Base model {base_text} has no readable config.json."
-    non_mlx = has_non_mlx_quantization(cfg)
-    if non_mlx:
-        return (
-            f"Base model {base_text} uses non-MLX quantization ({non_mlx}), which mlx-lm "
-            "cannot load or fuse."
-        )
-    try:
-        parts = parts_refusal(base_text, read_hub=read_hub)
-        if parts:
-            return str(parts)
-        experts = _experts(base_text, read_hub=read_hub)
-        if experts:
-            return f"Base model {base_text} is a mixture-of-experts model ({experts})."
-        bad_type = _unsupported_model_type(base_text, read_hub=read_hub)
-        if bad_type:
-            return f"Base model {base_text} uses unsupported MLX model_type {bad_type!r}."
+        if cfg is None:
+            return f"Base model {base_text} has no readable config.json."
+        non_mlx = has_non_mlx_quantization(cfg)
+        if non_mlx:
+            return f"Base model {base_text} uses non-MLX quantization ({non_mlx})."
+        problem = model_mlx_ineligible(base_text, read_hub=read_hub, config=cfg)
+        if problem:
+            return problem
     except (OSError, ValueError, ActuatorRefusal) as exc:
         return str(exc)
-    return (
-        _adapter_tokenizer_vocab_changed(base_text, Path(adapter_dir), read_hub=read_hub)
-        if adapter_dir is not None
-        else None
-    )
-
-
-def _convert_mlx_tensors_to_peft(
-    raw_tensors: Mapping[str, tuple[str, tuple[int, ...], bytes]],
-    base_shapes: Mapping[str, tuple[int, ...]],
-    lora_r: int,
-    label: str,
-) -> tuple[dict[str, tuple[str, tuple[int, ...], bytes]], list[str]]:
-    grouped: dict[str, dict[str, tuple[str, tuple[int, ...], bytes]]] = {}
-    unexpected: list[str] = []
-    for key, entry in raw_tensors.items():
-        if key.endswith(".lora_a"):
-            grouped.setdefault(key[:-7], {})["a"] = entry
-        elif key.endswith(".lora_b"):
-            grouped.setdefault(key[:-7], {})["b"] = entry
-        else:
-            unexpected.append(key)
-    if unexpected:
-        raise ActuatorRefusal(
-            (
-                f"mlx-lm saved non-LoRA adapter tensor(s) ({', '.join(sorted(unexpected)[:4])}"
-                f") for {label}. Export with --export merged or train with training.engine: "
-                "trl. Nothing was exported."
-            )
-        )
-    peft_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
-    errors = []
-    adapted = []
-    for mod_path in sorted(grouped):
-        pair = grouped[mod_path]
-        base_key = f"{mod_path}.weight"
-        if "a" not in pair or "b" not in pair:
-            errors.append(f"{mod_path} (missing lora_a or lora_b)")
+    if adapter_dir is None:
+        return None
+    for fname, opt_base in _VOCAB_FILES:
+        af = adp / fname
+        if not af.is_file():
             continue
-        if base_key not in base_shapes or len(base_shapes[base_key]) != 2:
-            errors.append(f"{base_key} (missing or non-2D in base safetensors headers)")
+        try:
+            araw = af.read_bytes()
+            aval = _vocabulary(fname, araw)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return f"Adapter {adp} has unreadable {fname}."
+        if opt_base and not aval:
             continue
-        out_dim, in_dim = base_shapes[base_key]
-        (a_dt, a_sh, a_b), (b_dt, b_sh, b_b) = pair["a"], pair["b"]
-        if a_sh != (in_dim, lora_r) or b_sh != (lora_r, out_dim):
-            errors.append(
-                (
-                    f"{mod_path} (MLX shapes {a_sh}/{b_sh} do not match base "
-                    f"{base_shapes[base_key]} with r={lora_r})"
-                )
-            )
+        braw, ok = _read_base_bytes(base_text, fname, read_hub=read_hub)
+        if not ok or (not opt_base and braw is None):
+            return f"Adapter {adp} {fname} cannot be verified against {base_text}."
+        if braw == araw:
             continue
-        pa_sh, pa_b = _transpose_2d_raw(f"{mod_path}.lora_a", a_dt, a_sh, a_b)
-        pb_sh, pb_b = _transpose_2d_raw(f"{mod_path}.lora_b", b_dt, b_sh, b_b)
-        peft_tensors[f"base_model.model.{mod_path}.lora_A.weight"] = (a_dt, pa_sh, pa_b)
-        peft_tensors[f"base_model.model.{mod_path}.lora_B.weight"] = (b_dt, pb_sh, pb_b)
-        adapted.append(mod_path)
-    if errors:
-        more = f" (+{len(errors) - 4} more)" if len(errors) > 4 else ""
-        raise ActuatorRefusal(
-            (
-                f"mlx-lm saved adapter weights for {label} that do not match the Hugging Face "
-                f"base layout ({'; '.join(errors[:4])}{more}). Train with training.engine: "
-                "trl or use --export merged. Nothing was exported."
-            )
-        )
-    return peft_tensors, adapted
+        try:
+            bval = {} if braw is None else _vocabulary(fname, braw)
+        except (UnicodeDecodeError, ValueError):
+            return f"Base model {base_text} has unreadable {fname}."
+        if aval != bval:
+            return f"Adapter {adp} modifies {fname} relative to {base_text}; use TRL."
+    return None
 
 
 def mlx_to_peft_adapter(
@@ -422,168 +323,111 @@ def mlx_to_peft_adapter(
     num_layers: int | None = None,
     spec: str = "",
 ) -> dict[str, Any]:
-    """Convert an MLX-native adapter folder to a verified standard PEFT ``export-adapter/``."""
-    from actuator.recipes.schema import hub_source
+    """Convert an MLX adapter folder to a standard PEFT adapter checked against its base model."""
+    import mlx.core as mx
 
-    src_weights = mlx_adapter_dir / "adapters.safetensors"
-    if not src_weights.is_file():
+    from actuator.adapters.loading import write_adapter_config
+
+    weights = Path(mlx_adapter_dir) / "adapters.safetensors"
+    if not weights.is_file():
+        raise ActuatorRefusal(f"MLX adapter weights not found at {weights}. Nothing was exported.")
+    if num_layers is None:
+        config = read_json(Path(mlx_adapter_dir) / "adapter_config.json") or {}
+        num_layers = int(config.get("num_layers") or -1)
+    tensors = mx.load(str(weights))
+    shapes = base_tensor_shapes(base_model_dir)
+    if not tensors or not shapes:
         raise ActuatorRefusal(
-            f"MLX adapter weights not found at {src_weights}. Nothing was exported."
+            f"Empty adapter or unreadable base headers ({base_model_dir}). Nothing was exported."
         )
-    mlx_cfg: dict[str, Any] = {}
-    cfg_p = mlx_adapter_dir / "adapter_config.json"
-    if cfg_p.is_file():
-        try:
-            loaded = json.loads(cfg_p.read_text(encoding="utf-8"))
-            mlx_cfg = loaded if isinstance(loaded, dict) else {}
-        except (OSError, ValueError):
-            mlx_cfg = {}
-    eff_nl = (
-        num_layers
-        if num_layers is not None
-        else (
-            int(raw)
-            if isinstance(raw := mlx_cfg.get("num_layers", -1), int) and not isinstance(raw, bool)
-            else -1
-        )
-    )
-    raw_tensors, _ = _read_safetensors_raw(src_weights)
-    if not raw_tensors:
+    unexpected = sorted(k for k in tensors if not k.endswith((".lora_a", ".lora_b")))
+    if unexpected:
         raise ActuatorRefusal(
-            f"MLX adapter weights file {src_weights} contains zero tensors. Nothing was exported."
+            f"Non-LoRA tensor(s) ({', '.join(unexpected[:4])}) for "
+            f"{spec or base_model_id}. Nothing was exported."
         )
-    base_shapes = base_tensor_shapes(base_model_dir)
-    if not base_shapes:
+    converted: dict[str, Any] = {}
+    errors: list[str] = []
+    adapted = sorted({name.rpartition(".")[0] for name in tensors})
+    for module in adapted:
+        down = tensors.get(f"{module}.lora_a")
+        up = tensors.get(f"{module}.lora_b")
+        base = shapes.get(f"{module}.weight", ())
+        if down is None or up is None or len(base) != 2:
+            errors.append(f"{module} (unpaired or missing 2D {module}.weight)")
+        elif down.shape != (base[1], lora_r) or up.shape != (lora_r, base[0]):
+            errors.append(f"{module} ({down.shape}/{up.shape} != {base}, r={lora_r})")
+        else:
+            name = f"base_model.model.{module}"
+            converted[f"{name}.lora_A.weight"] = down.T
+            converted[f"{name}.lora_B.weight"] = up.T
+    if errors:
         raise ActuatorRefusal(
-            (
-                f"Base model directory {base_model_dir} has no readable safetensors headers. "
-                "Nothing was exported."
-            )
+            f"MLX adapter layout mismatch ({'; '.join(errors[:4])}). Nothing was exported."
         )
-    peft_tensors, adapted = _convert_mlx_tensors_to_peft(
-        raw_tensors, base_shapes, lora_r, spec or base_model_id
-    )
-    target_modules = sorted({p.rsplit(".", 1)[-1] for p in adapted})
-    layers_to_transform: list[int] | None = None
-    if isinstance(eff_nl, int) and eff_nl > 0:
-        total_layers = _base_num_layers(base_model_dir, base_shapes)
-        if total_layers is None or eff_nl > total_layers:
+    targets = sorted({module.rsplit(".", 1)[-1] for module in adapted})
+    layers = None
+    if num_layers > 0:
+        bcfg = read_json(Path(base_model_dir) / "config.json") or {}
+        total = text_config(bcfg).get("num_hidden_layers") or (
+            max((int(m.group(1)) for m in map(_LAYER_RE.search, shapes) if m), default=-1) + 1
+        )
+        if num_layers > total:
             raise ActuatorRefusal(
-                (
-                    f"Cannot compute PEFT layers_to_transform for num_layers={eff_nl} "
-                    f"(detected: {total_layers}). Nothing was exported."
-                )
+                f"Invalid num_layers={num_layers} (total={total}). Nothing was exported."
             )
-        layers_to_transform = list(range(total_layers - eff_nl, total_layers))
-    base_source, base_revision = hub_source(str(base_model_id))
-    alpha_val: int | float = (
-        int(lora_alpha)
-        if isinstance(lora_alpha, int)
-        or (isinstance(lora_alpha, float) and lora_alpha.is_integer())
-        else float(lora_alpha)
-    )
-    peft_cfg: dict[str, Any] = {
-        "peft_type": "LORA",
-        "auto_mapping": None,
-        "base_model_name_or_path": base_source,
-        "revision": base_revision,
-        "task_type": "CAUSAL_LM",
-        "inference_mode": True,
-        "r": int(lora_r),
-        "lora_alpha": alpha_val,
-        "lora_dropout": float(lora_dropout),
-        "bias": "none",
-        "fan_in_fan_out": False,
-        "target_modules": target_modules,
-        "layers_to_transform": layers_to_transform,
-        "layers_pattern": None,
-        "modules_to_save": None,
-        "rank_pattern": {},
-        "alpha_pattern": {},
-    }
-    out_dir = Path(out_dir)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        _write_safetensors_raw(
-            out_dir / "adapter_model.safetensors", peft_tensors, metadata={"format": "pt"}
+        layers = list(range(total - num_layers, total))
+    with atomic_stage_dir(out_dir) as staged:
+        mx.save_safetensors(str(staged / "adapter_model.safetensors"), converted, {"format": "pt"})
+        config = write_adapter_config(
+            staged,
+            str(base_model_id),
+            rank=int(lora_r),
+            targets=targets,
+            lora_alpha=int(lora_alpha) if float(lora_alpha).is_integer() else float(lora_alpha),
+            lora_dropout=float(lora_dropout),
+            layers_to_transform=layers,
         )
-        atomic_write_json(out_dir / "adapter_config.json", peft_cfg)
-        copied_tok = _copy_tokenizer_files(base_model_dir, out_dir)
-    except BaseException:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise
+        tokenizer_files = overlay_adapter_tokenizer(Path(base_model_dir), staged)
     return {
-        "adapter_config": peft_cfg,
+        "adapter_config": config,
         "adapted_modules": len(adapted),
-        "target_modules": target_modules,
-        "layers_to_transform": layers_to_transform,
-        "tokenizer_files": copied_tok,
+        "target_modules": targets,
+        "layers_to_transform": layers,
+        "tokenizer_files": tokenizer_files,
     }
 
 
 def peft_to_mlx_adapter(peft_adapter_dir: Path, out_dir: Path) -> Path:
-    """Reverse-convert a standard PEFT LoRA adapter folder into an MLX adapter folder."""
-    peft_dir = Path(peft_adapter_dir)
-    reason = peft_adapter_mlx_ineligible_reason(peft_dir)
+    """Convert a standard PEFT LoRA adapter folder into an MLX adapter folder."""
+    import mlx.core as mx
+
+    folder = Path(peft_adapter_dir)
+    reason = peft_adapter_mlx_ineligible_reason(folder)
     if reason:
         raise ActuatorRefusal(reason)
-    cfg = json.loads((peft_dir / "adapter_config.json").read_text(encoding="utf-8"))
-    r = int(cfg["r"])
-    alpha = float(cfg["lora_alpha"])
-    scale = alpha / (math.sqrt(r) if bool(cfg.get("use_rslora", False)) else float(r))
-    raw_tensors, _ = _read_safetensors_raw(peft_dir / "adapter_model.safetensors")
-    if not raw_tensors:
-        raise ActuatorRefusal(
-            (
-                f"PEFT adapter weights file {peft_dir / 'adapter_model.safetensors'} contains "
-                "zero tensors."
-            )
-        )
-    mlx_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
-    adapted: set[str] = set()
-    suffixes = (
-        (".lora_A.weight", "lora_a"),
-        (".lora_A.default.weight", "lora_a"),
-        (".lora_B.weight", "lora_b"),
-        (".lora_B.default.weight", "lora_b"),
-    )
-    for key, (dt, sh, payload) in raw_tensors.items():
-        clean = _strip_peft_prefix(key)
-        matched = next(
-            ((clean[: -len(suf)], tgt) for suf, tgt in suffixes if clean.endswith(suf)), None
-        )
-        if matched is None:
-            raise ActuatorRefusal(
-                f"PEFT adapter contains non-LoRA tensor {key!r}, which cannot be loaded by mlx_lm."
-            )
-        mod_path, tgt = matched
-        m_sh, m_b = _transpose_2d_raw(key, dt, sh, payload)
-        mlx_tensors[f"{mod_path}.{tgt}"] = (dt, m_sh, m_b)
-        adapted.add(mod_path)
-    missing = [
-        p
-        for p in sorted(adapted)
-        if f"{p}.lora_a" not in mlx_tensors or f"{p}.lora_b" not in mlx_tensors
-    ]
-    if missing:
-        raise ActuatorRefusal(f"PEFT adapter has unpaired LoRA weight(s), e.g. {missing[0]}.")
+    cfg = read_json(folder / "adapter_config.json") or {}
+    pairs, _ = extract_lora_pairs(mx.load(str(folder / "adapter_model.safetensors")), source=folder)
+    converted: dict[str, Any] = {}
+    adapted: list[str] = []
+    for module, (_, a, b) in pairs.items():
+        clean = strip_peft_prefix(module)
+        adapted.append(clean)
+        converted[f"{clean}.lora_a"] = a.T
+        converted[f"{clean}.lora_b"] = b.T
+    rank, _, scale = resolve_lora_scale("", cfg, int(cfg["r"]))
+    parameters = {
+        "rank": rank,
+        "scale": scale,
+        "dropout": float(cfg.get("lora_dropout") or 0.0),
+        "keys": adapted,
+    }
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    _write_safetensors_raw(out_dir / "adapters.safetensors", mlx_tensors)
+    mx.save_safetensors(str(out_dir / "adapters.safetensors"), converted)
     atomic_write_json(
         out_dir / "adapter_config.json",
-        {
-            "fine_tune_type": "lora",
-            "num_layers": -1,
-            "lora_parameters": {
-                "rank": r,
-                "scale": scale,
-                "dropout": float(cfg.get("lora_dropout") or 0.0),
-                "keys": sorted(adapted),
-            },
-        },
+        {"fine_tune_type": "lora", "num_layers": -1, "lora_parameters": parameters},
     )
     return out_dir
 
@@ -591,45 +435,19 @@ def peft_to_mlx_adapter(peft_adapter_dir: Path, out_dir: Path) -> Path:
 def fuse_peft_adapter_mlx(
     base_model_dir: Path, peft_adapter_dir: Path, out_dir: Path, *, spec: str = ""
 ) -> Path:
-    """Fuse a PEFT LoRA adapter onto its 16-bit base model using ``mlx_lm fuse --dequantize``."""
-    from actuator.adapters.mlx import _foreign_layout, _run
+    """Fuse a PEFT LoRA adapter onto its 16-bit base model with ``mlx_lm fuse --dequantize``."""
+    from actuator.adapters.mlx import fuse_adapter
 
-    base_dir = Path(base_model_dir)
-    adapter_dir = Path(peft_adapter_dir)
-    reason = mlx_peft_ineligible_reason(
-        str(base_dir), adapter_dir, read_hub=False, check_platform=False
-    )
+    base = Path(base_model_dir)
+    adapter = Path(peft_adapter_dir)
+    reason = mlx_peft_ineligible_reason(str(base), adapter, read_hub=False, check_platform=False)
     if reason:
         raise ActuatorRefusal(f"{reason} Nothing was exported.")
-    target = Path(out_dir)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.mlx-fuse-", dir=str(target.parent)))
-    try:
-        with tempfile.TemporaryDirectory(prefix="actuator-mlx-fuse-") as scratch:
-            mlx_adp = peft_to_mlx_adapter(adapter_dir, Path(scratch) / "mlx-adapter")
-            _run(
-                "mlx-lm's fuse",
-                [
-                    "mlx_lm.cli",
-                    "fuse",
-                    "--model",
-                    str(base_dir),
-                    "--adapter-path",
-                    str(mlx_adp),
-                    "--save-path",
-                    str(staging),
-                    "--dequantize",
-                ],
-            )
-        foreign = _foreign_layout(base_dir, staging, spec or str(base_dir))
-        if foreign:
-            raise ActuatorRefusal(foreign)
-        verify_safetensors_finite(staging)
-        overlay_adapter_tokenizer(adapter_dir, staging)
-        if target.exists():
-            shutil.rmtree(target)
-        staging.replace(target)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return target
+    with (
+        atomic_stage_dir(out_dir) as staged,
+        tempfile.TemporaryDirectory(prefix="actuator-mlx-fuse-") as scratch,
+    ):
+        converted = peft_to_mlx_adapter(adapter, Path(scratch) / "mlx-adapter")
+        fuse_adapter(base, converted, staged, spec=spec or str(base))
+        overlay_adapter_tokenizer(adapter, staged)
+    return Path(out_dir)

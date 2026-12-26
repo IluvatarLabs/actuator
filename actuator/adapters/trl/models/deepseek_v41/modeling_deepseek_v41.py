@@ -6,19 +6,21 @@ residual mixing, 384-expert SwiGLU MoE (dense + packed-GGUF), and Engram layers.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import initialization as init
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from actuator.adapters.trl.fastpath.gguf_kernels import gguf_grouped_mm, gguf_linear
+from actuator.adapters.trl.fastpath import experts
+from actuator.adapters.trl.fastpath.gguf_kernels import gguf_linear
 from actuator.adapters.trl.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41Config
-from actuator.compress._gguf_contracts import is_packed_expert_param
 
 __all__ = [
     "DeepseekV41Attention",
@@ -323,93 +325,39 @@ class DeepseekV41Attention(nn.Module):
         self.compressor = DeepseekV41Compressor(config, layer_id) if self.is_kv_source else None
         self.indexer = DeepseekV41Indexer(config, layer_id) if self.is_index_source else None
 
+    def _by_group(self, x: torch.Tensor, weight: torch.Tensor, bias: Any = None) -> torch.Tensor:
+        """Each group's rows of ``weight`` over that group's features ``x[:, :, g]``."""
+        rows = weight.to(x.dtype).unflatten(0, (self.o_groups, -1))
+        out = torch.einsum("bsgd,grd->bsgr", x, rows)
+        return out if bias is None else out + bias.to(x.dtype).unflatten(0, (self.o_groups, -1))
+
     def _project_wo_a(self, o: torch.Tensor) -> torch.Tensor:
-        """Apply grouped low-rank output projection ``wo_a`` (dense, packed-GGUF, and LoRA)."""
-        bsz, seqlen, _, _ = o.shape
-        o_grouped = o.reshape(bsz, seqlen, self.o_groups, -1)
-        r = self.o_lora_rank
-        mod = self.wo_a
-        if isinstance(mod, nn.Linear) and mod.weight.is_floating_point():
-            w = mod.weight.to(o_grouped.dtype).view(self.o_groups, r, -1)
-            out = torch.einsum("bsgd,grd->bsgr", o_grouped, w)
-            if mod.bias is not None:
-                out = out + mod.bias.to(out.dtype).view(1, 1, self.o_groups, r)
-            return out.reshape(bsz, seqlen, -1)
-        base = mod.get_base_layer() if hasattr(mod, "get_base_layer") else mod
-        is_peft_lora = (
-            base is not mod
-            and hasattr(mod, "lora_A")
-            and hasattr(mod, "lora_B")
-            and hasattr(mod, "active_adapters")
-        )
-        base_is_gguf = bool(getattr(base, "is_gguf_linear", False))
-        base_is_dense = isinstance(base, nn.Linear) and base.weight.is_floating_point()
-        if base_is_gguf or base_is_dense:
-            if base_is_dense:
-                w = base.weight.to(o_grouped.dtype).view(self.o_groups, r, -1)
-                base_out = torch.einsum("bsgd,grd->bsgr", o_grouped, w)
-                if base.bias is not None:
-                    base_out = base_out + base.bias.to(base_out.dtype).view(1, 1, self.o_groups, r)
-                chunks = [base_out[:, :, g, :] for g in range(self.o_groups)]
-            else:
-                base_off = int(getattr(base, "row_offset", 0))
-                total_out = int(getattr(base, "total_out_features", base.out_features))
-                in_f = int(base.in_features)
-                cdtype = getattr(base, "compute_dtype", o_grouped.dtype)
-                b_bias = getattr(base, "bias", None)
-                w_scale = getattr(base, "weight_scale", None)
-                chunks = []
-                for g in range(self.o_groups):
-                    g_bias = b_bias[g * r : (g + 1) * r] if b_bias is not None else None
-                    chunks.append(
-                        gguf_linear(
-                            o_grouped[:, :, g, :],
-                            base.weight,
-                            base.ggml_type,
-                            (total_out, in_f),
-                            bias=g_bias,
-                            compute_dtype=cdtype,
-                            row_offset=base_off + g * r,
-                            row_count=r,
-                            weight_scale=w_scale,
-                        )
-                    )
-            if (
-                is_peft_lora
-                and not getattr(mod, "disable_adapters", False)
-                and not getattr(mod, "merged", False)
-            ):
-                for active_adapter in mod.active_adapters:
-                    if active_adapter not in mod.lora_A:
-                        continue
-                    lora_a = mod.lora_A[active_adapter]
-                    lora_b = mod.lora_B[active_adapter]
-                    dropout = mod.lora_dropout[active_adapter]
-                    scaling = mod.scaling[active_adapter]
-                    b_w = lora_b.weight
-                    b_b = lora_b.bias
-                    for g in range(self.o_groups):
-                        x_g = o_grouped[:, :, g, :].to(
-                            device=lora_a.weight.device, dtype=lora_a.weight.dtype
-                        )
-                        h_g = lora_a(dropout(x_g))
-                        delta_g = (
-                            F.linear(
-                                h_g,
-                                b_w[g * r : (g + 1) * r],
-                                b_b[g * r : (g + 1) * r] if b_b is not None else None,
-                            )
-                            * scaling
-                        )
-                        chunks[g] = chunks[g] + delta_g.to(
-                            device=chunks[g].device, dtype=chunks[g].dtype
-                        )
-            return torch.cat(chunks, dim=-1)
-        chunks = []
-        for g in range(self.o_groups):
-            out_g = mod(o_grouped[:, :, g, :])
-            chunks.append(out_g[..., g * r : (g + 1) * r])
-        return torch.cat(chunks, dim=-1)
+        x = o.flatten(2).unflatten(-1, (self.o_groups, -1))
+        layer = self.wo_a
+        base = layer.get_base_layer() if hasattr(layer, "get_base_layer") else layer
+        rank = self.o_lora_rank
+        starts = range(0, self.o_groups * rank, rank)
+        if getattr(base, "is_gguf_linear", False):
+            dtype = base.compute_dtype
+            parts = [
+                gguf_linear(x[:, :, g], base.rows(start, rank), compute_dtype=dtype)
+                for g, start in enumerate(starts)
+            ]
+            out = torch.stack(parts, dim=2)
+        elif base.weight.is_floating_point():
+            out = self._by_group(x, base.weight)
+        else:  # other quantized layers give the rows of all groups at once
+            parts = [layer(x[:, :, g])[..., i : i + rank] for g, i in enumerate(starts)]
+            return torch.cat(parts, dim=-1)
+        if base is not layer and not (layer.disable_adapters or layer.merged):
+            for name in layer.active_adapters:
+                if name in layer.lora_A:
+                    down = layer.lora_A[name]
+                    up = layer.lora_B[name]
+                    low = down(layer.lora_dropout[name](x.to(down.weight.dtype)))
+                    delta = self._by_group(low, up.weight, up.bias) * layer.scaling[name]
+                    out = out + delta.to(out.dtype)
+        return out.flatten(2)
 
     @staticmethod
     def _apply_attention_mask_to_indices(
@@ -529,6 +477,13 @@ class DeepseekV41Attention(nn.Module):
         return self.wo_b(o_proj), new_cache, new_compress_kv, new_topk_idxs, new_index_k
 
 
+def _clamped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
+    if limit > 0.0:
+        up = up.clamp(min=-limit, max=limit)
+        gate = gate.clamp(max=limit)
+    return F.silu(gate) * up
+
+
 class DeepseekV41MLP(nn.Module):
     """Clamped SwiGLU FFN (shared expert)."""
 
@@ -540,19 +495,13 @@ class DeepseekV41MLP(nn.Module):
         self.swiglu_limit = float(swiglu_limit)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
         gate = self.gate_proj(x).float()
-        up = self.up_proj(x).float()
-        if self.swiglu_limit > 0.0:
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-            gate = gate.clamp(max=self.swiglu_limit)
-        return self.down_proj((F.silu(gate) * up).to(dtype))
+        hidden = _clamped_swiglu(gate, self.up_proj(x).float(), self.swiglu_limit)
+        return self.down_proj(hidden.to(x.dtype))
 
 
 class DeepseekV41Experts(nn.Module):
-    """3D MoE expert stack supporting dense float weights AND packed ``ActuatorGGUFExpertParam``."""
-
-    _actuator_native_packed_experts: bool = True
+    """The routed experts, dense or packed, as GGUF stores them: ``(experts, out, in)``."""
 
     def __init__(self, config: DeepseekV41Config) -> None:
         super().__init__()
@@ -572,94 +521,10 @@ class DeepseekV41Experts(nn.Module):
             torch.empty(self.num_experts, self.hidden_size, self.intermediate_size)
         )
 
-    def _apply_proj(self, name: str, x_sorted: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
-        weight = getattr(self, name)
-        counts_list = counts.detach().to("cpu").tolist()
-        if is_packed_expert_param(weight):
-            p_shape = (
-                weight.packed_shape
-                if hasattr(weight, "packed_shape")
-                else tuple(int(d) for d in weight.logical_shape)
-            )
-            out = gguf_grouped_mm(
-                x_sorted,
-                weight.data,
-                counts,
-                weight.ggml_type,
-                p_shape,
-                compute_dtype=x_sorted.dtype,
-                weight_scale=getattr(weight, "packed_scales", None),
-            )
-        else:
-            out_dim = weight.shape[2] if self.is_transposed else weight.shape[1]
-            out = torch.empty(
-                (x_sorted.shape[0], out_dim), dtype=x_sorted.dtype, device=x_sorted.device
-            )
-            w_cast = weight.to(x_sorted.dtype)
-            pos = 0
-            for e_idx, cnt in enumerate(counts_list):
-                c = int(cnt)
-                if c > 0:
-                    if self.is_transposed:
-                        out[pos : pos + c] = torch.mm(x_sorted[pos : pos + c], w_cast[e_idx])
-                    else:
-                        out[pos : pos + c] = torch.mm(x_sorted[pos : pos + c], w_cast[e_idx].t())
-                    pos += c
+    def gated(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return _clamped_swiglu(gate.float(), up.float(), self.swiglu_limit)
 
-        # Optional separated PEFT ParamWrapper LoRA slot
-        lora = getattr(self, f"{name}_lora", None)
-        if lora is not None:
-            lhs, rhs, scaling = lora
-            delta_parts: list[torch.Tensor] = []
-            pos = 0
-            for e_idx, cnt in enumerate(counts_list):
-                c = int(cnt)
-                if c > 0:
-                    x_e = x_sorted[pos : pos + c]
-                    if self.is_transposed:
-                        # ParamWrapper returns lhs = weight_A^T (E, in, r), rhs = weight_B^T (E, r, out)
-                        d_e = torch.mm(
-                            torch.mm(x_e, lhs[e_idx].to(device=x_e.device, dtype=x_e.dtype)),
-                            rhs[e_idx].to(device=x_e.device, dtype=x_e.dtype),
-                        )
-                    else:
-                        # ParamWrapper returns lhs = weight_B (E, out, r), rhs = weight_A (E, r, in);
-                        # base forward is x_e @ W_e^T so delta is (x_e @ rhs^T) @ lhs^T.
-                        d_e = torch.mm(
-                            torch.mm(x_e, rhs[e_idx].to(device=x_e.device, dtype=x_e.dtype).t()),
-                            lhs[e_idx].to(device=x_e.device, dtype=x_e.dtype).t(),
-                        )
-                    delta_parts.append(d_e)
-                    pos += c
-            if delta_parts:
-                out = out + scaling * torch.cat(delta_parts, dim=0)
-        return out
-
-    def forward(
-        self,
-        x_flat: torch.Tensor,
-        topk_indices: torch.Tensor,
-        topk_weights: torch.Tensor,
-    ) -> torch.Tensor:
-        num_tokens, hidden_dim = x_flat.shape
-        top_k = topk_indices.size(-1)
-        expert_ids, perm = torch.sort(topk_indices.reshape(-1))
-        x_sorted = x_flat[perm // top_k]
-        w_sorted = topk_weights.reshape(-1)[perm]
-        counts = torch.bincount(expert_ids, minlength=self.num_experts).to(torch.int32)
-
-        gate = self._apply_proj("gate_proj", x_sorted, counts).float()
-        up = self._apply_proj("up_proj", x_sorted, counts).float()
-        if self.swiglu_limit > 0.0:
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-            gate = gate.clamp(max=self.swiglu_limit)
-        act = (F.silu(gate) * up * w_sorted.float().unsqueeze(-1)).to(x_flat.dtype)
-        down = self._apply_proj("down_proj", act, counts)
-
-        inv = torch.empty_like(perm)
-        inv[perm] = torch.arange(perm.numel(), device=perm.device)
-        out = down[inv].view(num_tokens, top_k, hidden_dim).sum(dim=1)
-        return out.to(x_flat.dtype)
+    forward = experts.forward
 
 
 class DeepseekV41Gate(nn.Module):
@@ -827,23 +692,17 @@ class DeepseekV41DecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         pre_mix: torch.Tensor,
+        compress_kv: torch.Tensor | None = None,
+        topk_idxs: torch.Tensor | None = None,
+        index_k: torch.Tensor | None = None,
         *,
         attention_mask: torch.Tensor | None = None,
         past_key_value: dict[str, torch.Tensor] | None = None,
         use_cache: bool = False,
-        compress_kv: torch.Tensor | None = None,
-        topk_idxs: torch.Tensor | None = None,
-        index_k: torch.Tensor | None = None,
         engram_hash_ids: torch.Tensor | None = None,
         shared_engram_table: nn.Module | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        dict[str, torch.Tensor] | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ]:
+    ) -> tuple[Any, ...]:
+        """The first five arguments as the next layer takes them, and this layer's cache."""
         h = hidden_states
         if self.engram is not None:
             h = self.engram(h, engram_hash_ids, shared_table=shared_engram_table)
@@ -871,7 +730,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.post_attention_layernorm(self.hc_pre(h, attn_pre))
         mlp_out = self.mlp(x)
         h = self.hc_post(mlp_out, residual, ffn_post, ffn_comb)
-        return h, ffn_pre, new_cache, new_compress_kv, new_topk_idxs, new_index_k
+        return h, ffn_pre, new_compress_kv, new_topk_idxs, new_index_k, new_cache
 
 
 class DeepseekV41PreTrainedModel(PreTrainedModel):
@@ -879,15 +738,14 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules: ClassVar[list[str]] = ["DeepseekV41DecoderLayer"]
+    _keep_in_fp32_modules_strict = ("hc_attn", "hc_ffn", "attn_sink", "gate.bias")
 
     def _init_weights(self, module: nn.Module) -> None:
-        std = self.config.initializer_range
-        if isinstance(module, nn.Linear):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.bias is not None:
-                module.bias.data.zero_()
-        elif isinstance(module, nn.Embedding):
-            module.weight.data.normal_(mean=0.0, std=std)
+        super()._init_weights(module)
+        if isinstance(module, (DeepseekV41Gate, DeepseekV41Experts)):
+            for name, weight in module.named_parameters(recurse=False):
+                if name != "bias":
+                    init.normal_(weight, mean=0.0, std=self.config.initializer_range)
 
 
 class DeepseekV41Model(DeepseekV41PreTrainedModel):
@@ -895,7 +753,6 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
 
     def __init__(self, config: DeepseekV41Config) -> None:
         super().__init__(config)
-        self.config = config
         self.hc_mult = config.hc_mult
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
@@ -906,12 +763,6 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         self.per_layer_token_embd: nn.Module | None = None
         self.gradient_checkpointing = False
         self.post_init()
-
-    def get_input_embeddings(self) -> nn.Module:
-        return self.embed_tokens
-
-    def set_input_embeddings(self, value: nn.Module) -> None:
-        self.embed_tokens = value
 
     def _compute_engram_hashes(self, input_ids: torch.Tensor) -> torch.Tensor | None:
         """Compute per-layer n-gram hash IDs from GGUF engram KV metadata when available."""
@@ -1007,9 +858,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         pre_mix = h.new_zeros((bsz, seqlen, self.hc_mult), dtype=torch.float32)
         pre_mix[:, :, 0] = 1.0
 
-        compress_kv: torch.Tensor | None = None
-        topk_idxs: torch.Tensor | None = None
-        index_k: torch.Tensor | None = None
+        state: tuple[Any, ...] = (h_stream, pre_mix, None, None, None)
         next_cache: list[dict[str, torch.Tensor]] | None = [] if use_cache else None
         all_hidden_states = (h,) if output_hidden_states else None
 
@@ -1024,73 +873,25 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 if engram_hashes is not None and layer.engram is not None
                 else None
             )
-            is_stream_managed = bool(getattr(layer, "_actuator_stream_managed", False))
-            if (
-                self.gradient_checkpointing
-                and self.training
-                and not use_cache
-                and not is_stream_managed
-            ):
-
-                def _run_layer(
-                    hs: torch.Tensor,
-                    pm: torch.Tensor,
-                    ckv: torch.Tensor | None,
-                    tidxs: torch.Tensor | None,
-                    ik: torch.Tensor | None,
-                    _layer: DeepseekV41DecoderLayer = layer,
-                    _lh: torch.Tensor | None = layer_hashes,
-                    _amask: torch.Tensor | None = attention_mask,
-                ) -> tuple[
-                    torch.Tensor,
-                    torch.Tensor,
-                    torch.Tensor | None,
-                    torch.Tensor | None,
-                    torch.Tensor | None,
-                ]:
-                    out_h, out_pm, _, out_ckv, out_tidxs, out_ik = _layer(
-                        hs,
-                        pm,
-                        attention_mask=_amask,
-                        past_key_value=None,
-                        use_cache=False,
-                        compress_kv=ckv,
-                        topk_idxs=tidxs,
-                        index_k=ik,
-                        engram_hash_ids=_lh,
-                        shared_engram_table=self.per_layer_token_embd,
-                    )
-                    return out_h, out_pm, out_ckv, out_tidxs, out_ik
-
-                h_stream, pre_mix, compress_kv, topk_idxs, index_k = (
-                    self._gradient_checkpointing_func(
-                        _run_layer, h_stream, pre_mix, compress_kv, topk_idxs, index_k
-                    )
-                )
-                new_layer_cache = None
+            run = functools.partial(
+                layer,
+                attention_mask=attention_mask,
+                past_key_value=layer_past,
+                use_cache=use_cache,
+                engram_hash_ids=layer_hashes,
+                shared_engram_table=self.per_layer_token_embd,
+            )
+            replays = self.gradient_checkpointing and self.training and not use_cache
+            if replays and not getattr(layer, "_actuator_stream_managed", False):
+                *state, new_layer_cache = self._gradient_checkpointing_func(run, *state)
             else:
-                h_stream, pre_mix, new_layer_cache, compress_kv, topk_idxs, index_k = layer(
-                    h_stream,
-                    pre_mix,
-                    attention_mask=attention_mask,
-                    past_key_value=layer_past,
-                    use_cache=use_cache,
-                    compress_kv=compress_kv,
-                    topk_idxs=topk_idxs,
-                    index_k=index_k,
-                    engram_hash_ids=layer_hashes,
-                    shared_engram_table=self.per_layer_token_embd,
-                )
+                *state, new_layer_cache = run(*state)
             if next_cache is not None and new_layer_cache is not None:
                 next_cache.append(new_layer_cache)
             if all_hidden_states is not None:
-                all_hidden_states = (
-                    *all_hidden_states,
-                    DeepseekV41DecoderLayer.hc_pre(h_stream, pre_mix),
-                )
+                all_hidden_states = (*all_hidden_states, DeepseekV41DecoderLayer.hc_pre(*state[:2]))
 
-        final_h = DeepseekV41DecoderLayer.hc_pre(h_stream, pre_mix)
-        final_h = self.norm(final_h)
+        final_h = self.norm(DeepseekV41DecoderLayer.hc_pre(*state[:2]))
         return BaseModelOutputWithPast(
             last_hidden_state=final_h,
             past_key_values=next_cache,
@@ -1108,18 +909,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         self.model = DeepseekV41Model(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.post_init()
-
-    def get_input_embeddings(self) -> nn.Module:
-        return self.model.embed_tokens
-
-    def set_input_embeddings(self, value: nn.Module) -> None:
-        self.model.embed_tokens = value
-
-    def get_output_embeddings(self) -> nn.Module:
-        return self.lm_head
-
-    def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
-        self.lm_head = new_embeddings
 
     def forward(
         self,
@@ -1152,52 +941,27 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
 
         loss = None
         logits = None
-        if labels is not None or shift_labels is not None:
-            # Use chunked packed loss when lm_head is a packed GGUF output head
-            if getattr(self.lm_head, "is_gguf_output_head", False):
-                from actuator.adapters.trl.fastpath.loss import packed_chunked_causal_lm_loss
+        learns = labels is not None or shift_labels is not None
+        if learns and getattr(self.lm_head, "is_gguf_output_head", False):
+            from actuator.adapters.trl.fastpath.loss import packed_chunked_causal_lm_loss
 
-                loss = packed_chunked_causal_lm_loss(
-                    self.lm_head,
-                    hidden_states,
-                    labels,
-                    shift_labels=shift_labels,
-                    num_items_in_batch=num_items_in_batch,
-                )
-            else:
-                logits = self.lm_head(hidden_states)
-                if shift_labels is not None:
-                    use_logits = logits
-                    use_labels = shift_labels
-                else:
-                    assert labels is not None
-                    use_logits = logits[..., :-1, :].contiguous()
-                    use_labels = labels[..., 1:].contiguous()
-                if num_items_in_batch is not None:
-                    div = (
-                        num_items_in_batch.to(
-                            device=use_logits.device, dtype=torch.float32
-                        ).clamp_min(1.0)
-                        if isinstance(num_items_in_batch, torch.Tensor)
-                        else float(max(num_items_in_batch, 1))
-                    )
-                    loss = (
-                        F.cross_entropy(
-                            use_logits.view(-1, use_logits.size(-1)).float(),
-                            use_labels.view(-1).to(use_logits.device),
-                            ignore_index=-100,
-                            reduction="sum",
-                        )
-                        / div
-                    )
-                else:
-                    loss = F.cross_entropy(
-                        use_logits.view(-1, use_logits.size(-1)).float(),
-                        use_labels.view(-1).to(use_logits.device),
-                        ignore_index=-100,
-                    )
+            loss = packed_chunked_causal_lm_loss(
+                self.lm_head,
+                hidden_states,
+                labels,
+                shift_labels=shift_labels,
+                num_items_in_batch=num_items_in_batch,
+            )
         else:
             logits = self.lm_head(hidden_states)
+            if learns:
+                loss = self.loss_function(
+                    logits,
+                    labels,
+                    self.config.vocab_size,
+                    num_items_in_batch=num_items_in_batch,
+                    shift_labels=shift_labels,
+                )
 
         return CausalLMOutputWithPast(
             loss=loss,
@@ -1223,14 +987,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         }
 
 
-_REGISTERED = False
-
-
+@functools.cache
 def register_deepseek_v41() -> None:
     """Register ``deepseek_v41`` with ``AutoConfig`` & ``AutoModelForCausalLM`` only when absent."""
-    global _REGISTERED
-    if _REGISTERED:
-        return
     from transformers import AutoConfig, AutoModelForCausalLM
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
     from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
@@ -1239,4 +998,3 @@ def register_deepseek_v41() -> None:
         AutoConfig.register("deepseek_v41", DeepseekV41Config)
     if "deepseek_v41" not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
         AutoModelForCausalLM.register(DeepseekV41Config, DeepseekV41ForCausalLM)
-    _REGISTERED = True

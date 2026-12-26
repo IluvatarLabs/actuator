@@ -256,7 +256,7 @@ export function ChatView({ client, job, runNumber, finishedRuns = [], onSelectJo
     try {
       const record = await client.chatThread(threadId);
       let nextKey = key;
-      const isExtArt = Boolean(record.artifact && (/^(ollama:|ollama\/|cli:|openai:|openai\/|anthropic:|anthropic\/|openrouter:|openrouter\/|vllm:|vllm\/|https?:\/\/)/i.test(record.artifact) || /@https?:\/\//i.test(record.artifact) || (record.backend && record.backend !== "transformers")));
+      const isExtArt = Boolean(record.artifact && (/^(ollama:|ollama\/|cli:|openai:|openai\/|anthropic:|anthropic\/|openrouter:|openrouter\/|vllm:|vllm\/|https?:\/\/)/i.test(record.artifact) || /@https?:\/\//i.test(record.artifact) || (record.backend && record.backend !== "transformers" && record.backend !== "mlx")));
       if (isExtArt && record.artifact) { setBackendFor(jobId, record.artifact); nextKey = `backend:${record.artifact}`; }
       else if (record.job_id) { setBackendFor(jobId, null); setFolderFor(jobId, null); const m = finishedRuns.find((r) => r.id === record.job_id); if (m && onSelectJob) onSelectJob(m); nextKey = `job:${record.job_id}`; }
       else if (record.artifact) { setBackendFor(jobId, null); setFolderFor(jobId, record.artifact); nextKey = `folder:${record.artifact}`; }

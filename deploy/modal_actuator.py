@@ -1,15 +1,7 @@
-"""Run Actuator training jobs on Modal GPUs with persistent workspace storage.
+"""Run Actuator training jobs on Modal GPUs with persistent ``/workspace`` storage.
 
 Usage:
-    modal run deploy/modal_actuator.py \\
-        --data example:tiny-sft \\
-        --model Qwen/Qwen3-4B \\
-        --gpu A10G
-
-Override ``--gpu`` with any GPU Modal supports (for example ``A10G`` or ``L40S``),
-pass extra ``actuator train`` flags via ``--extra-args``, attach a Modal secret
-holding ``HF_TOKEN`` via ``--hf-secret``, or push the trained artifact straight
-to Hugging Face Hub via ``--push-repo owner/model``.
+    modal run deploy/modal_actuator.py --data example:tiny-sft --model Qwen/Qwen3-4B --gpu A10G
 """
 
 from __future__ import annotations
@@ -30,16 +22,11 @@ DEFAULT_TIMEOUT = 3600
 TORCH_BACKEND = os.environ.get("UV_TORCH_BACKEND", "cu126")
 
 app = modal.App("actuator-train")
-
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
-
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("gcc", "libc6-dev", "libgomp1", "git", "curl", "ca-certificates")
-    .uv_pip_install(
-        "actuator-train[cuda]",
-        extra_options=f"--torch-backend={TORCH_BACKEND}",
-    )
+    .uv_pip_install("actuator-train[cuda]", extra_options=f"--torch-backend={TORCH_BACKEND}")
     .env(
         {
             "HF_HOME": f"{WORKSPACE_DIR}/.cache/huggingface",
@@ -50,12 +37,7 @@ image = (
 )
 
 
-def resolve_run_dir(
-    out: str,
-    model: str,
-    *,
-    workspace_dir: str = WORKSPACE_DIR,
-) -> Path:
+def resolve_run_dir(out: str, model: str, *, workspace_dir: str = WORKSPACE_DIR) -> Path:
     """Resolve ``--out`` under ``workspace_dir``; exit 2 if it escapes the persisted volume."""
     workspace_root = Path(workspace_dir).resolve()
     runs_root = workspace_root / "runs"
@@ -65,8 +47,7 @@ def resolve_run_dir(
         if run_dir == workspace_root or not run_dir.is_relative_to(workspace_root):
             print(
                 f"error: --out {out!r} resolves to {run_dir}, outside persistent "
-                f"{workspace_root}; Modal only commits {workspace_root}, so pass a "
-                f"relative path or a subdirectory under {workspace_root}.",
+                f"{workspace_root}; pass a relative path or subdirectory under {workspace_root}.",
                 file=sys.stderr,
             )
             raise SystemExit(2)
@@ -80,8 +61,7 @@ def _parse_extra_args(extra_args: str) -> list[str]:
     tokens = shlex.split(extra_args) if extra_args.strip() else []
     if any(tok == "--out" or tok.startswith("--out=") for tok in tokens):
         print(
-            "error: pass --out as a top-level option instead of inside --extra-args "
-            f"so outputs are verified under {WORKSPACE_DIR}.",
+            f"error: pass --out as a top-level option so outputs stay under {WORKSPACE_DIR}.",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -107,28 +87,17 @@ def run_train(
     """Run ``actuator train`` on a Modal GPU and return the plain-English Verdict."""
     run_dir = resolve_run_dir(out, model)
     extra_tokens = _parse_extra_args(extra_args)
-
-    runs_root = Path(WORKSPACE_DIR) / "runs"
-    runs_root.mkdir(parents=True, exist_ok=True)
+    (Path(WORKSPACE_DIR) / "runs").mkdir(parents=True, exist_ok=True)
     Path(os.environ.get("HF_HOME", f"{WORKSPACE_DIR}/.cache/huggingface")).mkdir(
         parents=True, exist_ok=True
     )
 
-    cmd = [
-        "actuator",
-        "train",
-        data,
-        "--model",
-        model,
-        "--out",
-        str(run_dir),
-    ]
+    cmd = ["actuator", "train", data, "--model", model, "--out", str(run_dir)]
     if goal and goal != "auto":
         cmd.extend(["--goal", goal])
     if steps is not None:
         cmd.extend(["--steps", str(steps)])
-    if extra_tokens:
-        cmd.extend(extra_tokens)
+    cmd.extend(extra_tokens)
 
     is_dry_run = "--dry-run" in cmd or "--plan" in cmd
     verdict = ""
@@ -157,7 +126,6 @@ def run_train(
             print("$", shlex.join(push_cmd), flush=True)
             subprocess.run(push_cmd, check=True)
     finally:
-        # Persist Hugging Face cache, rolling checkpoints, and finished exports even on error.
         volume.commit()
 
     return verdict
@@ -186,8 +154,7 @@ def main(
     if hf_secret:
         options["secrets"] = [modal.Secret.from_name(hf_secret)]
 
-    fn = run_train.with_options(**options)
-    verdict = fn.remote(
+    verdict = run_train.with_options(**options).remote(
         data=data,
         model=model,
         goal=goal,

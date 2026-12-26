@@ -1,426 +1,316 @@
-"""File/Parquet/table streaming, image validation, and hashing helpers for dataset rows."""
+"""Rows as they are stored: local files, shipped examples, Hub datasets and Harbor task sets."""
 
 from __future__ import annotations
 
 import csv
 import hashlib
 import importlib.util
-import io
 import json
-import os
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping
+from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from actuator.data.jsonl import iter_jsonl_lines
-from actuator.data.rows.types import (
-    _IMAGE_COLUMNS,
-    _IMAGE_TOKEN,
-    _ROWS_AT_ONCE,
-    SUFFIXES,
-    DataRefusal,
-    parse_qa_text,
+from actuator.data.rows.formats import parse_qa_text
+from actuator.data.rows.images import json_digest, set_aside
+from actuator.data.rows.types import SHAPES, SUFFIXES, DataRefusal, Validated, engine_missing
+from actuator.errors import ActuatorRefusal, install_command, plain_error, refusal_record
+from actuator.io.atomic import iter_jsonl_lines
+from actuator.io.safe_tree import sha256_file
+
+if TYPE_CHECKING:
+    import datasets
+
+EXAMPLE = "example:"
+_HUB_NAMED = (
+    "owner/name, optionally followed by /config and /split and then @revision, for example "
+    "openai/gsm8k/main/train@<revision>"
 )
-from actuator.errors import install_command
+_TASKS_NAMED = "owner/name, optionally followed by @revision"
+_ROWS_AT_ONCE = 1000
 
 
-def _file_sha256(path: str | Path) -> str:
-    with open(path, "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+def _filled(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _filled(v) for k, v in value.items() if v is not None}
+    return [_filled(v) for v in value] if isinstance(value, list) else value
 
 
-def _sha256_json(value: Any) -> str:
-    return "sha256:" + hashlib.sha256(json.dumps(value).encode()).hexdigest()
-
-
-def images_digest(digests: Sequence[Sequence[str]]) -> str:
-    """Return the SHA-256 over image-carrying rows' digest lists in row order."""
-    return _sha256_json([list(row) for row in digests if row])
-
-
-def _plain(row: dict[str, Any]) -> dict[str, Any]:
-    return json.loads(json.dumps(row, default=str))
-
-
-def _line(row: Mapping[str, Any]) -> bytes:
-    return (json.dumps(row, sort_keys=True, default=str) + "\n").encode()
-
-
-def _unfilled(row: dict[str, Any]) -> dict[str, Any]:
-    def drop(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {k: drop(v) for k, v in value.items() if v is not None}
-        if isinstance(value, list):
-            return [drop(it) for it in value]
-        return value
-
-    return {col: drop(val) for col, val in row.items()}
-
-
-def _parts(source: str, columns: Sequence[str]) -> list[str]:
-    return [source] if source in columns or "+" not in source else source.split("+")
-
-
-def _joined_columns(
-    row: Mapping[str, Any], names: Sequence[str], path: Path, number: int, source: str
-) -> Any:
-    if len(names) == 1:
-        return row[names[0]]
-    texts: list[str] = []
-    for name in names:
-        val = row.get(name)
-        if isinstance(val, (list, dict)):
-            raise DataRefusal(
-                f"{path}: row {number}'s {name} is not text, so it cannot be joined into "
-                f"{source}; join only columns that hold text"
-            )
-        if val not in (None, ""):
-            texts.append(str(val))
-    return "\n\n".join(texts)
-
-
-def _image_sources(columns: Mapping[str, str] | None) -> frozenset[str]:
-    if not columns:
-        return frozenset(_IMAGE_COLUMNS)
-    return frozenset(src for src, dst in columns.items() if dst in _IMAGE_COLUMNS)
-
-
-def _imageless(row: Any, keys: Collection[str]) -> Any:
-    if not isinstance(row, Mapping):
-        return row
-    return {k: v for k, v in row.items() if k not in keys and k not in _IMAGE_COLUMNS}
-
-
-def _image_entries(row: Mapping[str, Any], path: Path, number: int) -> list[Any]:
-    one = None if row.get("image") in (None, "") else row["image"]
-    several = None if row.get("images") in (None, "", []) else row["images"]
-    if one is not None and several is not None:
-        raise DataRefusal(
-            f"{path}: row {number} has both an image and an images column, and training would "
-            "read the one image in place of the list; give all of the row's images in images"
-        )
-    if several is not None and not isinstance(several, list):
-        raise DataRefusal(
-            f"{path}: row {number}'s images is not a list; give a list of images, or one image "
-            "in a column named image"
-        )
-    return [one] if one is not None else list(several or ())
-
-
-def _marked(
-    rows: Sequence[Mapping[str, Any]], digests: Sequence[Sequence[str]], path: Path
-) -> bool:
-    marks = [
-        (num, _IMAGE_TOKEN.search(row["text"]) if isinstance(row["text"], str) else None)
-        for num, (row, shas) in enumerate(zip(rows, digests, strict=True), start=1)
-        if shas
-    ]
-    marked = next(((n, m) for n, m in marks if m), None)
-    unmarked = next((n for n, m in marks if not m), None)
-    if marked and unmarked:
-        raise DataRefusal(
-            f"{path}: row {marked[0]}'s text marks where its images go ({marked[1].group()}) and "
-            f"row {unmarked}'s does not, and one file trains one way: mark every row's images in "
-            "its text, or none (a text with no mark is trained as the answer to its images)"
-        )
-    return marked is not None
-
-
-def _paired(row: dict[str, Any], count: int) -> dict[str, Any]:
-    return {
-        "prompt": [{"role": "user", "content": [{"type": "image"} for _ in range(count)]}],
-        "completion": [{"role": "assistant", "content": row["text"]}],
-        **{k: v for k, v in row.items() if k != "text"},
-    }
-
-
-def _placed(row: Mapping[str, Any], shape: str, count: int, path: Path, number: int) -> None:
-    if shape not in ("messages", "prompt-completion"):
-        return
-    if row.get("tools"):
-        raise DataRefusal(
-            f"{path}: row {number} has tools, and training on rows with images shows a model "
-            "no tools; leave out the tools, or the images"
-        )
-    places = {"messages": count} if shape == "messages" else {"prompt": count, "completion": 0}
-    for key, given in places.items():
-        turns = row[key]
-        if not isinstance(turns, list):
-            continue
-        room = 0
-        opened = False
-        for turn in turns:
-            role = turn.get("role") if isinstance(turn, dict) else None
-            content = turn.get("content") if isinstance(turn, dict) else None
-            if role not in ("system", "user", "assistant", "tool"):
-                raise DataRefusal(
-                    f"{path}: row {number} has a turn whose role is {role!r}, and training on "
-                    "rows with images reads the roles system, user, assistant and tool only"
-                )
-            if role == "user" and isinstance(content, str) and not opened:
-                room = room + given
-                opened = True
-            elif role != "tool" and isinstance(content, list):
-                for part in content:
-                    if not (isinstance(part, dict) and part.get("type") == "image"):
-                        continue
-                    if "image" in part:
-                        raise DataRefusal(
-                            f"{path}: row {number} gives an image inside a turn, and training "
-                            "reads a row's images from its images list alone; put that image's "
-                            'path there, in order, and leave {"type": "image"} in its place'
-                        )
-                    room += 1
-        if key == "completion" and room:
-            raise DataRefusal(
-                f'{path}: row {number}\'s completion holds {{"type": "image"}}, and an answer '
-                "holds no image; put the image's place in the prompt"
-            )
-        if room != given:
-            raise DataRefusal(
-                f"{path}: row {number} has {count} image{'s' * (count != 1)} and its turns have "
-                f"room for {room}: the images go, in order, before the first user turn's text, "
-                'or into each {"type": "image"} of a turn; give one image for each place'
-            )
-
-
-def _opens(image: Path | io.BytesIO, what: str, path: Path, number: int) -> None:
-    try:
-        from PIL import Image, UnidentifiedImageError
-    except ImportError:
-        raise DataRefusal(
-            f"{path}: row {number} names images, and opening them needs Pillow, which comes "
-            f"with the trl extra: {install_command('trl')}"
-        ) from None
-    try:
-        Image.open(image).close()
-    except (UnidentifiedImageError, Image.DecompressionBombError) as exc:
-        raise DataRefusal(
-            (
-                f"{what} is not an image Pillow opens ({exc}); give an image Pillow opens, "
-                "such as a PNG or a JPEG"
-            )
-        ) from None
-
-
-def _image(entry: Any, base: Path | None, path: Path, number: int, at: int) -> tuple[Any, str]:
-    what = f"{path}: row {number}'s image {at}"
-    if isinstance(entry, Mapping) and set(entry) == {"sha256", "suffix"}:
-        return entry, entry["sha256"]
-    if isinstance(entry, Mapping) and entry.get("bytes") is None and entry.get("path"):
-        entry = entry["path"]
-    if not isinstance(entry, str) or not entry:
-        raise DataRefusal(
-            f"{what} is neither an image file's path nor an image's bytes (it holds "
-            f"{type(entry).__name__}); give each image as its file's path, absolute or relative "
-            "to the data file's folder, or leave the column out by naming the columns to read with --columns"
-        )
-    file = Path(entry).expanduser()
-    if not file.is_absolute():
-        if base is None:
-            raise DataRefusal(
-                f"{what}, {entry}, is a relative path, and a Hub dataset has no folder on this "
-                "computer to read it from; give it as an absolute path"
-            )
-        file = base / file
-    file = file.resolve()
-    try:
-        sha = _file_sha256(file)
-    except OSError as exc:
-        raise DataRefusal(
-            f"{what}, {entry}, cannot be read at {file}: {exc.strerror or exc}. A relative path "
-            "is read from the data file's folder; give the image's path from there, or an absolute one"
-        ) from None
-    _opens(file, f"{what}, {file},", path, number)
-    return str(file), sha
-
-
-def _suffix(name: Any) -> str:
-    suffix = Path(name).suffix.lower() if isinstance(name, str) else ""
-    return suffix if suffix[1:].isalnum() else ""
-
-
-def _in_table(
-    row: dict[str, Any], keys: Collection[str], source: str | Path, number: int
-) -> dict[str, Any]:
-    def bytes_of(entry: Any) -> bytes | bytearray | None:
-        data = entry.get("bytes") if isinstance(entry, Mapping) else None
-        return data if isinstance(data, bytes | bytearray) else None
-
-    def held(entry: Any, at: int) -> Any:
-        data = bytes_of(entry)
-        if data is None:
-            return entry
-        _opens(io.BytesIO(data), f"{source}: row {number}'s image {at}", Path(source), number)
-        return {"sha256": hashlib.sha256(data).hexdigest(), "suffix": _suffix(entry.get("path"))}
-
-    for key in {*_IMAGE_COLUMNS, *keys}:
-        value = row.get(key)
-        entries = value if isinstance(value, list) else [value]
-        if key not in keys:
-            if any(bytes_of(e) is not None for e in entries):
-                row[key] = None
-        elif value is not None:
-            held_entries = [held(e, at) for at, e in enumerate(entries, start=1)]
-            row[key] = held_entries if isinstance(value, list) else held_entries[0]
-    return row
-
-
-def _image_sha(image: Any) -> str:
-    return image["sha256"] if isinstance(image, Mapping) else _file_sha256(image)
-
-
-def _written(file: Path, write: Callable[[Path], Any]) -> None:
-    if file.is_file():
-        return
-    file.parent.mkdir(parents=True, exist_ok=True)
-    staged = file.with_name(f".{file.name}.{os.getpid()}")
-    try:
-        write(staged)
-        os.replace(staged, file)
-    finally:
-        staged.unlink(missing_ok=True)
-
-
-def _require_pyarrow(path: Path) -> None:
-    if importlib.util.find_spec("pyarrow.parquet") is None:
-        raise DataRefusal(
-            (
-                f"{path}: Parquet needs pyarrow, which comes with the trl extra: "
-                f"{install_command('trl')}"
-            )
-        )
-
-
-def _table_rows(table: Any) -> Iterator[dict[str, Any]]:
+def table_rows(table: Path | datasets.Dataset) -> Iterator[dict[str, Any]]:
     if not isinstance(table, Path):
         for start in range(0, len(table), _ROWS_AT_ONCE):
             yield from table.select(range(start, min(start + _ROWS_AT_ONCE, len(table)))).to_list()
         return
+    if importlib.util.find_spec("pyarrow") is None:
+        raise DataRefusal(
+            f"{table}: Parquet needs pyarrow, from the trl extra: {install_command('trl')}"
+        )
     import pyarrow
     import pyarrow.parquet
 
     try:
-        stream = pyarrow.parquet.ParquetFile(table)
+        file = pyarrow.parquet.ParquetFile(table)
     except (OSError, pyarrow.ArrowException) as exc:
         raise DataRefusal(f"{table}: cannot be read as a Parquet file: {exc}") from None
-    with stream:
-        for batch in stream.iter_batches(batch_size=_ROWS_AT_ONCE, use_threads=False):
+    with file:
+        for batch in file.iter_batches(batch_size=_ROWS_AT_ONCE, use_threads=False):
             yield from batch.to_pylist()
 
 
-def _check_suffix(path: Path) -> str:
+def table_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {column: _filled(value) for column, value in row.items()}
+
+
+def _json_rows(path: Path) -> Iterator[Any]:
+    if path.suffix.lower() == ".json":
+        with path.open(encoding="utf-8-sig") as file:
+            opening = next(filter(str.strip, file), "")
+        if opening.lstrip().startswith("["):
+            try:
+                yield from json.loads(path.read_text(encoding="utf-8-sig"))
+            except ValueError as exc:
+                raise DataRefusal(f"{path}: is not a JSON array of records: {exc}") from None
+            return
+    for number, line in enumerate(iter_jsonl_lines(path, encoding="utf-8-sig"), start=1):
+        try:
+            yield json.loads(line)
+        except ValueError as exc:
+            raise DataRefusal(f"{path}: row {number} is not JSON: {exc}") from None
+
+
+def _text_rows(path: Path) -> Iterator[dict[str, str]]:
+    text = path.read_text(encoding="utf-8-sig")
+    yield from parse_qa_text(text) or (
+        {"text": line.removesuffix("\r")} for line in text.split("\n") if line.strip()
+    )
+
+
+def _suffix(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".partial":
         raise DataRefusal(
-            f"{path}: a generation that did not finish; only a completed one is renamed "
-            "to .jsonl, and a partial one is never a dataset"
+            f"{path}: a generation that did not finish; use the .jsonl file a finished one leaves"
         )
     if suffix not in SUFFIXES:
         raise DataRefusal(f"{path}: reads {', '.join(SUFFIXES)} files, not {suffix!r}")
     return suffix
 
 
-def _parquet(path: Path, keys: Collection[str]) -> tuple[str, list[Any]]:
-    _require_pyarrow(path)
+def file_rows(path: Path, images: Collection[str] | None = None) -> Iterator[Any]:
+    suffix = _suffix(path)
     try:
-        digest = "sha256:" + _file_sha256(path)
+        if suffix == ".parquet":
+            for number, row in enumerate(map(table_row, table_rows(path)), start=1):
+                yield row if images is None else set_aside(row, images, f"{path}: row {number}")
+        elif suffix == ".csv":
+            with path.open("r", encoding="utf-8-sig", newline="") as file:
+                yield from csv.DictReader(file)
+        else:
+            yield from (_text_rows if suffix in (".txt", ".md") else _json_rows)(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
+
+
+def _read(path: Path, images: Collection[str]) -> tuple[str, list[Any]]:
+    kind = "a Parquet file" if _suffix(path) == ".parquet" else "UTF-8 text"
+    try:
+        digest = "sha256:" + sha256_file(path)
     except OSError as exc:
-        raise DataRefusal(f"{path}: cannot be read as a Parquet file: {exc}") from None
-    return digest, [
-        _in_table(_unfilled(row), keys, path, i) for i, row in enumerate(_table_rows(path), start=1)
-    ]
+        raise DataRefusal(f"{path}: cannot be read as {kind}: {exc}") from None
+    return digest, list(file_rows(path, images))
 
 
-def _read(path: Path, keys: Collection[str]) -> tuple[str, list[Any]]:
-    suffix = _check_suffix(path)
-    if suffix == ".parquet":
-        return _parquet(path, keys)
+def example_path(spec: str) -> Path:
+    shipped = resources.files("actuator.examples")
+    found = shipped / f"{spec.removeprefix(EXAMPLE)}.jsonl"
+    if not found.is_file():
+        files = (p.name for p in shipped.iterdir() if p.name.endswith(".jsonl"))
+        names = ", ".join(EXAMPLE + name.removesuffix(".jsonl") for name in sorted(files))
+        raise DataRefusal(f"{spec} is not one of the datasets shipped with Actuator: {names}")
+    return Path(str(found))
+
+
+def iter_rows(source: str | Path, columns: Mapping[str, str] | None = None) -> Iterator[Any]:
+    text = str(source)
+    path = Path(text).expanduser()
+    if text.startswith(EXAMPLE):
+        rows = file_rows(example_path(text))
+    elif (
+        isinstance(source, Path)
+        or path.exists()
+        or text.endswith((*SUFFIXES, ".json"))
+        or text.startswith(("/", "./", "../", "~"))
+    ):
+        rows = file_rows(path)
+    else:
+        rows = map(table_row, table_rows(load_hub(text)))
+    for row in rows:
+        yield (
+            {columns.get(k, k): v for k, v in row.items()}
+            if columns and isinstance(row, dict)
+            else row
+        )
+
+
+def hub_parts(data: str) -> tuple[str, str | None, str, str | None]:
+    from actuator.recipes.schema import hub_source
+
+    path, revision = hub_source(data)
+    parts = path.split("/")
+    if len(parts) > 4 or not all(parts):
+        raise DataRefusal(f"{data}: a Hugging Face Hub dataset is named {_HUB_NAMED}")
+    config, split = (*parts[2:], None, None)[:2]
+    return "/".join(parts[:2]), config, split or "train", revision
+
+
+class _Hub:
+    def __init__(self, spec: str, subject: str, named: str) -> None:
+        self.spec = spec
+        self.subject = subject
+        self.named = named
+        self.unasked: Exception | None = None
+
+    def refused(self, exc: Exception) -> DataRefusal:
+        for cause in (exc, self.unasked):
+            said = plain_error(cause, subject=self.subject) if cause is not None else None
+            if said is not None:
+                record = refusal_record(cause)
+                return DataRefusal(
+                    f"{self.spec}: {said}",
+                    code=record["code"],
+                    facts={**record["facts"], "data": self.spec},
+                    remedies=record["remedies"],
+                )
+        reason = " ".join(str(exc).split()).rstrip(".") or type(exc).__name__
+        return DataRefusal(
+            f"{self.spec}: the Hugging Face Hub dataset could not be read: {reason}. Check the "
+            f"name ({self.named}), the network and the free disk, then run again"
+        )
+
+    def check_access(self, name: str) -> None:
+        from huggingface_hub import HfApi
+        from huggingface_hub.errors import HfHubHTTPError
+
+        try:
+            HfApi().auth_check(name, repo_type="dataset")
+        except Exception as exc:
+            if isinstance(exc, HfHubHTTPError) and exc.response.status_code < 500:
+                raise self.refused(exc) from None
+            self.unasked = exc
+
+    def current(self, revision: str | None) -> bool:
+        from huggingface_hub import constants
+
+        return revision is None or not (self.unasked is not None or constants.HF_HUB_OFFLINE)
+
+
+def _load_hub(data: str) -> tuple[datasets.Dataset, bool]:
+    name, config, split, revision = hub_parts(data)
     try:
-        data = path.read_bytes()
-        text = data.decode("utf-8-sig")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
-    digest = "sha256:" + hashlib.sha256(data).hexdigest()
-    if suffix in (".txt", ".md"):
-        qa_rows = parse_qa_text(text)
-        if qa_rows:
-            return digest, qa_rows
-        return digest, [{"text": ln.rstrip("\r")} for ln in text.split("\n") if ln.strip()]
-    if suffix == ".csv":
-        return digest, list(csv.DictReader(io.StringIO(text)))
-    if suffix == ".json" and text.lstrip().startswith("["):
-        try:
-            return digest, json.loads(text)
-        except ValueError as exc:
-            raise DataRefusal(f"{path}: is not a JSON array of records: {exc}") from None
-    rows: list[Any] = []
-    for num, line in enumerate(iter_jsonl_lines(text), start=1):
-        try:
-            rows.append(json.loads(line))
-        except ValueError as exc:
-            raise DataRefusal(f"{path}: row {num} is not JSON: {exc}") from None
-    return digest, rows
-
-
-def _iter_raw(path: Path) -> Iterator[Any]:
-    """Stream raw records from ``path`` lazily without reading the whole file into memory."""
-    suffix = _check_suffix(path)
-    if suffix == ".parquet":
-        _require_pyarrow(path)
-        for row in _table_rows(path):
-            yield _unfilled(row)
-        return
-    if suffix == ".csv":
-        try:
-            with path.open("r", encoding="utf-8-sig", newline="") as stream:
-                for row in csv.DictReader(stream):
-                    yield dict(row)
-        except (OSError, UnicodeDecodeError) as exc:
-            raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
-        return
-    if suffix in (".txt", ".md"):
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
-        qa_rows = parse_qa_text(text)
-        if qa_rows:
-            yield from qa_rows
-            return
-        for ln in text.split("\n"):
-            line = ln[:-1] if ln.endswith("\r") else ln
-            if line.strip():
-                yield {"text": line}
-        return
+        import datasets
+    except ImportError:
+        raise engine_missing(
+            f"{data}: reading a Hugging Face Hub dataset", "the datasets library"
+        ) from None
+    hub = _Hub(data, f"the dataset {name}", _HUB_NAMED)
+    hub.check_access(name)
     try:
-        with path.open("r", encoding="utf-8-sig", newline="\n") as stream:
-            if suffix == ".json":
-                first = ""
-                while ch := stream.read(1):
-                    if not ch.isspace():
-                        first = ch
-                        break
-                stream.seek(0)
-                if first == "[":
-                    try:
-                        parsed = json.load(stream)
-                    except ValueError as exc:
-                        raise DataRefusal(
-                            f"{path}: is not a JSON array of records: {exc}"
-                        ) from None
-                    if isinstance(parsed, list):
-                        yield from parsed
-                    return
-            number = 0
-            for raw_line in stream:
-                line = raw_line.rstrip("\r\n")
-                if not line.strip():
-                    continue
-                number += 1
-                try:
-                    yield json.loads(line)
-                except ValueError as exc:
-                    raise DataRefusal(f"{path}: row {number} is not JSON: {exc}") from None
-    except (OSError, UnicodeDecodeError) as exc:
-        raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
+        splits = datasets.get_dataset_split_names(name, config_name=config, revision=revision)
+        if split not in splits:
+            if not splits:
+                raise DataRefusal(f"{data}: the Hub lists no splits for this dataset")
+            raise DataRefusal(
+                f"{data}: no split {split!r} among {', '.join(splits)}; name one as "
+                f"{name}/{config or 'default'}/{splits[0]}"
+            )
+        found = datasets.load_dataset(name, name=config, revision=revision, split=split)
+    except DataRefusal:
+        raise
+    except Exception as exc:
+        raise hub.refused(exc) from None
+    return found, hub.current(revision)
+
+
+def load_hub(data: str) -> datasets.Dataset:
+    return _load_hub(data)[0]
+
+
+def _line(row: Mapping[str, Any]) -> bytes:
+    return (json.dumps(row, sort_keys=True, default=str) + "\n").encode()
+
+
+def hub_rows(
+    found: datasets.Dataset, images: Collection[str], spec: str
+) -> tuple[str, list[dict[str, Any]]]:
+    digest = hashlib.sha256()
+    rows = []
+    for number, row in enumerate(table_rows(found), start=1):
+        digest.update(_line(row))
+        rows.append(set_aside(table_row(row), images, f"{spec}: row {number}"))
+    return "sha256:" + digest.hexdigest(), rows
+
+
+def _fetch_tasks(spec: str, name: str, revision: str | None) -> tuple[Path, bool]:
+    if importlib.util.find_spec("huggingface_hub") is None:
+        raise engine_missing(f"{spec}: fetching Hub task set", "huggingface_hub")
+    from actuator.harness.task_sets import fetch_hub_task_set
+
+    hub = _Hub(spec, f"the task set {name}", _TASKS_NAMED)
+    hub.check_access(name)
+    try:
+        folder = fetch_hub_task_set(name, revision)
+    except ActuatorRefusal as exc:
+        raise DataRefusal(f"{spec}: {exc}") from None
+    except Exception as exc:
+        raise hub.refused(exc) from None
+    return folder, revision == folder.name or hub.current(revision)
+
+
+def task_folder(spec: str) -> tuple[str, Path, bool]:
+    from actuator.recipes.pipeline import looks_like_local_dataset_path
+    from actuator.recipes.schema import HARBOR, hub_source
+
+    named = spec.removeprefix(HARBOR)
+    folder = Path(named).expanduser().resolve()
+    if not folder.exists() and not looks_like_local_dataset_path(named):
+        name, revision = hub_source(named)
+        if len(name.split("/")) != 2 or not all(name.split("/")):
+            raise DataRefusal(f"{spec}: a task set is a folder here, or named {_TASKS_NAMED}")
+        folder, verified = _fetch_tasks(spec, name, revision)
+        return f"{HARBOR}{name}@{folder.name}", folder, verified
+    if not folder.is_dir():
+        raise DataRefusal(
+            f"{spec}: there is no folder at {folder}; name one that holds tasks, each a folder "
+            "with a task.toml"
+        )
+    return f"{HARBOR}{folder}", folder, True
+
+
+def task_set(spec: str, kind: str | None, columns: Mapping[str, str] | None) -> Validated:
+    from actuator.adapters.trl.harbor_native import HarborSpec
+
+    if columns:
+        raise DataRefusal(f"{spec}: a task set has no columns to name; leave out --columns")
+    if kind is not None and kind not in SHAPES["tasks"]:
+        raise DataRefusal(f"{spec}: {list(SHAPES['tasks'])} train on tasks, not {kind!r}")
+    source, folder, verified = task_folder(spec)
+    if not ((folder / "tasks").is_dir() or any(folder.glob("*/task.toml"))):
+        raise DataRefusal(f"{spec}: {folder} holds no tasks, each a folder with a task.toml")
+    try:
+        tasks = HarborSpec(str(folder)).rows
+    except ActuatorRefusal as exc:
+        raise DataRefusal(f"{spec}: {exc}") from None
+    rows = [{"task_index": t["task_index"], "task": Path(t["task_dir"]).name} for t in tasks]
+    files = []
+    for task in (Path(t["task_dir"]) for t in tasks):
+        held = {f.relative_to(task.parent).as_posix(): f for f in task.rglob("*") if f.is_file()}
+        files += [[name, sha256_file(held[name])] for name in sorted(held)]
+    return Validated(
+        Path(source),
+        "sha256:" + hashlib.sha256(b"".join(map(_line, rows))).hexdigest(),
+        "tasks",
+        rows,
+        revision_verified=verified,
+        tasks=str(folder),
+        content=json_digest(files),
+    )

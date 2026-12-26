@@ -12,7 +12,6 @@ run:
 
 model: unsloth/Qwen4-35B-A3B-GGUF
 gguf_file: UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-tokenizer: Qwen/Qwen4-35B-A3B
 
 lora:
   r: 16
@@ -54,7 +53,7 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
 
 export:

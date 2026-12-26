@@ -1,0 +1,498 @@
+[
+  {
+    "id": "fmt_01",
+    "category": "format",
+    "prompt": "Describe the ocean in exactly 3 words. Output only those 3 words.",
+    "check_kind": "word_count",
+    "params": {
+      "exact": 3
+    }
+  },
+  {
+    "id": "fmt_02",
+    "category": "format",
+    "prompt": "List exactly 4 fruits, one per line, each starting with '- '.",
+    "check_kind": "bullet_lines",
+    "params": {
+      "exact": 4,
+      "prefix": "- "
+    }
+  },
+  {
+    "id": "fmt_03",
+    "category": "format",
+    "prompt": "Write one short sentence about rain using ALL UPPERCASE letters only.",
+    "check_kind": "all_uppercase",
+    "params": {
+      "min_words": 3
+    }
+  },
+  {
+    "id": "fmt_04",
+    "category": "format",
+    "prompt": "Write a sentence of at least 6 words about snow without using the letter 'e' or 'E'.",
+    "check_kind": "forbidden_char",
+    "params": {
+      "char": "e",
+      "min_words": 6
+    }
+  },
+  {
+    "id": "fmt_05",
+    "category": "format",
+    "prompt": "Write one sentence about coffee. Start your reply with 'SUMMARY:' and end it with 'DONE.'",
+    "check_kind": "prefix_suffix",
+    "params": {
+      "prefix": "SUMMARY:",
+      "suffix": "DONE."
+    }
+  },
+  {
+    "id": "fmt_06",
+    "category": "format",
+    "prompt": "List exactly 5 colors on a single line separated by commas. Output only the list.",
+    "check_kind": "comma_items",
+    "params": {
+      "exact": 5
+    }
+  },
+  {
+    "id": "fmt_07",
+    "category": "format",
+    "prompt": "Write a numbered list of exactly 3 steps to make tea (1., 2., 3.), one step per line.",
+    "check_kind": "numbered_lines",
+    "params": {
+      "exact": 3
+    }
+  },
+  {
+    "id": "fmt_08",
+    "category": "format",
+    "prompt": "Write a single sentence about a lighthouse that includes both the words 'storm' and 'beacon'.",
+    "check_kind": "contains_all",
+    "params": {
+      "words": [
+        "storm",
+        "beacon"
+      ],
+      "max_lines": 1
+    }
+  },
+  {
+    "id": "fmt_09",
+    "category": "format",
+    "prompt": "Answer with a single word only: is ice colder than steam? Reply Yes or No.",
+    "check_kind": "exact_ci",
+    "params": {
+      "expected": [
+        "yes"
+      ]
+    }
+  },
+  {
+    "id": "fmt_10",
+    "category": "format",
+    "prompt": "Write exactly 2 sentences about bicycles. Do not use bullet points.",
+    "check_kind": "sentence_count",
+    "params": {
+      "exact": 2
+    }
+  },
+  {
+    "id": "fmt_11",
+    "category": "format",
+    "prompt": "Write a short sentence about summer using only lowercase letters (no capital letters).",
+    "check_kind": "all_lowercase",
+    "params": {
+      "min_words": 4
+    }
+  },
+  {
+    "id": "fmt_12",
+    "category": "format",
+    "prompt": "Wrap the word 'verified' in double square brackets and output nothing else.",
+    "check_kind": "exact_strip",
+    "params": {
+      "expected": [
+        "[[verified]]"
+      ]
+    }
+  },
+  {
+    "id": "json_01",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON object with keys \"city\" set to \"Paris\" and \"country\" set to \"France\".",
+    "check_kind": "json_object",
+    "params": {
+      "exact_kv": {
+        "city": "Paris",
+        "country": "France"
+      }
+    }
+  },
+  {
+    "id": "json_02",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON object with keys \"sum\" (integer equal to 8 + 7) and \"even\" (boolean).",
+    "check_kind": "json_object",
+    "params": {
+      "exact_kv": {
+        "sum": 15,
+        "even": false
+      }
+    }
+  },
+  {
+    "id": "json_03",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON array containing the integers 1, 2, 3, and 4 in order.",
+    "check_kind": "json_equals",
+    "params": {
+      "expected": [
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  },
+  {
+    "id": "json_04",
+    "category": "json",
+    "prompt": "Extract the name and age from \"Maya is 29 years old\" and respond with ONLY a valid JSON object with keys \"name\" (string) and \"age\" (integer).",
+    "check_kind": "json_object",
+    "params": {
+      "exact_kv": {
+        "name": "Maya",
+        "age": 29
+      }
+    }
+  },
+  {
+    "id": "json_05",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON object containing key \"items\" mapped to a list of exactly 3 non-empty strings.",
+    "check_kind": "json_list_field",
+    "params": {
+      "key": "items",
+      "length": 3,
+      "item_type": "str"
+    }
+  },
+  {
+    "id": "json_06",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON object with keys \"status\" (\"ok\") and \"count\" (integer 0), and no other keys.",
+    "check_kind": "json_object",
+    "params": {
+      "exact_kv": {
+        "status": "ok",
+        "count": 0
+      },
+      "exact_keys": true
+    }
+  },
+  {
+    "id": "json_07",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON object with key \"user\" mapped to an object containing \"id\" (integer 42) and \"active\" (boolean true).",
+    "check_kind": "json_equals",
+    "params": {
+      "expected": {
+        "user": {
+          "id": 42,
+          "active": true
+        }
+      }
+    }
+  },
+  {
+    "id": "json_08",
+    "category": "json",
+    "prompt": "Convert the sentence \"The server returned error 503\" into ONLY a valid JSON object with keys \"ok\" (false) and \"code\" (503).",
+    "check_kind": "json_object",
+    "params": {
+      "exact_kv": {
+        "ok": false,
+        "code": 503
+      }
+    }
+  },
+  {
+    "id": "json_09",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON array of 2 objects, each having string key \"lang\" and integer key \"rank\".",
+    "check_kind": "json_array_schema",
+    "params": {
+      "length": 2,
+      "schema": {
+        "lang": "str",
+        "rank": "int"
+      }
+    }
+  },
+  {
+    "id": "json_10",
+    "category": "json",
+    "prompt": "Respond with ONLY a valid JSON object with keys \"product\" (\"widget\"), \"price\" (9.5), and \"in_stock\" (true).",
+    "check_kind": "json_object",
+    "params": {
+      "exact_kv": {
+        "product": "widget",
+        "price": 9.5,
+        "in_stock": true
+      }
+    }
+  },
+  {
+    "id": "math_01",
+    "category": "math",
+    "prompt": "What is 27 * 14? Reply with only the final number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 378
+    }
+  },
+  {
+    "id": "math_02",
+    "category": "math",
+    "prompt": "A box holds 12 apples. If you buy 5 boxes and eat 7 apples, how many remain? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 53
+    }
+  },
+  {
+    "id": "math_03",
+    "category": "math",
+    "prompt": "Solve for x: 3x + 7 = 28. Reply with only the value of x.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 7
+    }
+  },
+  {
+    "id": "math_04",
+    "category": "math",
+    "prompt": "What is 15% of 200? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 30
+    }
+  },
+  {
+    "id": "math_05",
+    "category": "math",
+    "prompt": "What is the average of 12, 18, 24, and 26? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 20
+    }
+  },
+  {
+    "id": "math_06",
+    "category": "math",
+    "prompt": "A train travels at 60 miles per hour for 2.5 hours. How many miles does it travel? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 150
+    }
+  },
+  {
+    "id": "math_07",
+    "category": "math",
+    "prompt": "What is 1000 - 347? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 653
+    }
+  },
+  {
+    "id": "math_08",
+    "category": "math",
+    "prompt": "If a rectangle has width 9 and height 4, what is its perimeter? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 26
+    }
+  },
+  {
+    "id": "math_09",
+    "category": "math",
+    "prompt": "What is the next number in the sequence 2, 6, 12, 20, 30, ...? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 42
+    }
+  },
+  {
+    "id": "math_10",
+    "category": "math",
+    "prompt": "How many minutes are in 3 hours and 45 minutes? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 225
+    }
+  },
+  {
+    "id": "logic_01",
+    "category": "reasoning",
+    "prompt": "Alice is taller than Bob, and Bob is taller than Carol. Who is the shortest? Reply with only the name.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "carol",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "logic_02",
+    "category": "reasoning",
+    "prompt": "Passage: Elena moved from Madrid to Lisbon in March, and opened a bakery in June.\nQuestion: In which month did Elena open the bakery? Reply with only the month.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "june",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "logic_03",
+    "category": "reasoning",
+    "prompt": "Sort these words alphabetically, separated by commas: pear, apple, mango, banana. Output only the sorted list.",
+    "check_kind": "normalized_list",
+    "params": {
+      "expected": [
+        "apple",
+        "banana",
+        "mango",
+        "pear"
+      ]
+    }
+  },
+  {
+    "id": "logic_04",
+    "category": "reasoning",
+    "prompt": "How many vowels (a, e, i, o, u) appear in the word 'education'? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 5
+    }
+  },
+  {
+    "id": "logic_05",
+    "category": "reasoning",
+    "prompt": "If all birds in a room are green, and Kiwi is a bird in that room, is Kiwi green? Reply only Yes or No.",
+    "check_kind": "exact_ci",
+    "params": {
+      "expected": [
+        "yes"
+      ]
+    }
+  },
+  {
+    "id": "logic_06",
+    "category": "reasoning",
+    "prompt": "What does len([x for x in range(10) if x % 2 == 0]) evaluate to in Python? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 5
+    }
+  },
+  {
+    "id": "logic_07",
+    "category": "reasoning",
+    "prompt": "Reverse the letters of the word 'planet'. Reply with only the reversed word.",
+    "check_kind": "exact_ci",
+    "params": {
+      "expected": [
+        "tenalp"
+      ]
+    }
+  },
+  {
+    "id": "logic_08",
+    "category": "reasoning",
+    "prompt": "If today is Wednesday, what day of the week is 3 days from now? Reply with only the day name.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "saturday",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "logic_09",
+    "category": "reasoning",
+    "prompt": "Passage: The red key opens the attic, the blue key opens the cellar, and the brass key opens the shed.\nQuestion: Which color or metal key opens the cellar? Reply with only the key type.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "blue",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "logic_10",
+    "category": "reasoning",
+    "prompt": "Which number is larger: 0.45 or 0.409? Reply with only the larger number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 0.45
+    }
+  },
+  {
+    "id": "fact_01",
+    "category": "knowledge",
+    "prompt": "What is the capital city of Japan? Reply with only the city name.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "tokyo",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "fact_02",
+    "category": "knowledge",
+    "prompt": "What is the chemical formula for water? Reply with only the formula.",
+    "check_kind": "contains_token_ci",
+    "params": {
+      "expected": "h2o",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "fact_03",
+    "category": "knowledge",
+    "prompt": "How many continents are commonly recognized on Earth? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 7
+    }
+  },
+  {
+    "id": "fact_04",
+    "category": "knowledge",
+    "prompt": "At standard sea-level pressure, at what temperature in Celsius does pure water boil? Reply with only the number.",
+    "check_kind": "final_number",
+    "params": {
+      "expected": 100
+    }
+  },
+  {
+    "id": "fact_05",
+    "category": "knowledge",
+    "prompt": "Which planet in our solar system is closest to the Sun? Reply with only the planet name.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "mercury",
+      "max_words": 4
+    }
+  },
+  {
+    "id": "fact_06",
+    "category": "knowledge",
+    "prompt": "Who wrote the play 'Romeo and Juliet'? Reply with only the author's last name.",
+    "check_kind": "contains_word_ci",
+    "params": {
+      "expected": "shakespeare",
+      "max_words": 5
+    }
+  }
+]

@@ -19,15 +19,14 @@ Actuator treats every capability as a **composable Lego block** with declared in
 
 ---
 
-## Understanding Actuator's Three Recipe Shapes
+## Understanding Actuator's Two Recipe Shapes
 
-Actuator's 97-recipe catalog across 12 categories (`actuator recipes list`) uses three clean YAML shapes — all executed by the same `actuator run RECIPE.yaml` command:
+Actuator's 97-recipe catalog across 12 categories (`actuator recipes list`) uses two clean YAML shapes — both executed by the same `actuator run RECIPE.yaml` command:
 
 | Recipe Shape | Top-Level Key | When to Use It | Examples in Catalog |
 | --- | --- | --- | --- |
 | **Single-Stage Recipe** | `transform:` | One training, preference, RL, distillation, or specialist stage + automatic Before/After Verdict | `sft/qwen3-4b-qlora`, `distill/self-distill-1gpu`, `rl/grpo-qwen3-4b-math-1gpu` |
-| **Linear Multi-Stage Pipeline** | `stages:` | Sequential model transformations where each stage feeds its output artifact into the next (train → prune/rotate → quantize → quantized eval; or kernel-opt) | `compress/local-agent-8gb`, `compress/moe-long-context-12gb`, `science/biomed-decision-sft`, `kernels/kernel-opt-triton` |
-| **DAG / Multi-Step Pipeline** | `steps:` | Named steps with explicit `inputs:` wiring (`from_step` / `artifact`), harness qualification, alternating co-optimization, specialist bundling, or multi-lever attribution | `harness/coopt-alternating`, `harness/company-brain-sdft-skald`, `specialist/decision-triage-pipeline`, `distill/cspd-compose-qwen3-4b` |
+| **Multi-Step Pipeline** | `steps:` | Composable sequential or DAG pipelines with named steps and explicit `inputs:` wiring — from compression and kernel optimization to harness qualification, co-optimization, and specialist bundling | `compress/local-agent-8gb`, `compress/moe-long-context-12gb`, `kernels/kernel-opt-triton`, `harness/coopt-alternating`, `harness/company-brain-sdft-skald`, `specialist/decision-triage-pipeline`, `distill/cspd-compose-qwen3-4b` |
 
 ---
 
@@ -40,7 +39,7 @@ actuator ui
 ```
 
 1. Open **Build a Pipeline** from the left sidebar (or command palette).
-2. Choose **Visual Blocks** to add blocks from the live executable palette (`GET /v0/pipeline/blocks` — every block shown is live and executable on your installed Actuator build), or load any existing starter from the 3-group catalog picker (**Single-Stage**, **Linear `stages:`**, and **Multi-Step `steps:`**).
+2. Choose **Visual** to add blocks from the live executable palette (`GET /v0/pipeline/blocks` — every block shown is live and executable on your installed Actuator build), or open **Recipes…** to load any starter from the catalog.
 3. Click **Validate**: Studio calls `POST /v0/validate` to run Actuator's topological dependency and compatibility checker.
    - If two blocks are out of order, Studio surfaces a one-click **Fix Order** button that reorders steps into a valid topological sequence automatically.
    - Expert-locked operations (such as refusal surgery or vocabulary trimming) stay locked unless explicitly enabled under **Settings → For Experts**.
@@ -79,24 +78,24 @@ actuator recipes fetch compress/local-agent-8gb --out my-pipeline.yaml
 actuator validate my-pipeline.yaml --json
 
 # Dry-run the full execution plan before committing GPU time
-actuator run my-pipeline.yaml --dry-run
+actuator run my-pipeline.yaml --data cal.jsonl --eval-data eval.jsonl --dry-run
 
 # Run end-to-end
-actuator run my-pipeline.yaml --out runs/my-pipeline
+actuator run my-pipeline.yaml --data cal.jsonl --eval-data eval.jsonl --out runs/my-pipeline
 ```
 
-You can also inspect pairwise block compatibility directly from Python:
+You can also ask from Python whether blocks go together, in the order you name them:
 
 ```python
 import actuator
 
 report = actuator.check_compatibility(
+    ["sft", "merge_base", "quantize_gguf", "abliterate"],
     model="Qwen/Qwen3-8B",
-    method="sft",
-    quantization="nf4",
-    export_format="gguf",
 )
-print(report)
+print(report.state, report.canonical_order)
+for finding in report.findings:
+    print(finding.message, finding.remedy)
 ```
 
 ---
@@ -105,7 +104,7 @@ print(report)
 
 ```text
 Load SKILL.md and compose a validated multi-stage Actuator pipeline for my goal:
-1. Run `actuator doctor --json` and `actuator recipes list` to find the closest starter (`stages:` or `steps:`).
+1. Run `actuator doctor --json` and `actuator recipes list` to find the closest starter (single-stage `transform:` or multi-step `steps:`).
 2. Fetch the starter with `actuator recipes fetch <id> --out pipeline.yaml`, customize only the model/data/export parameters I specified, and validate with `actuator validate pipeline.yaml --json`.
 3. Preview with `actuator run pipeline.yaml --dry-run` before running.
 4. After execution, run `actuator explain <run_dir> --json` and verify every stage receipt and bundle SHA-256 digest.

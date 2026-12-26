@@ -1,38 +1,18 @@
-"""Capability preservation: LoRA adapter-toggled KL anchor, A-GEM projection, and replay mixing."""
+"""Capability preservation: adapter-toggled KL anchor, A-GEM projection, and replay mixing."""
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import functools
-import logging
 import math
+import random
 import sys
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from actuator.control._preserve_helpers import (
-    _KL_TILE_ELEMENTS,
-    _backbone_of,
-    _caught_forward,
-    _causal_model,
-    _eval_mode,
-    _fused_head_model,
-    _head_of,
-    _output_head,
-    _project,
-    _record_fused_kl_sft_metrics,
-    _record_sft_tokens,
-    _restore_logits_forward,
-    _takes_logits_to_keep,
-    _unwrap_model,
-    _uses_fused_sft_loss,
-    apply_agem_step,
-    can_use_fused_kl,
-    mix_replay_dataset,
-    project_conflicting_gradients,
-)
-
-logger = logging.getLogger(__name__)
+from actuator.control.safety import Stateful, _unwrap_model
+from actuator.recipes.schema.control import PreservationAnchorConfig as PreservationAnchorConfig
 
 __all__ = [
     "PreservationAnchor",
@@ -43,7 +23,7 @@ __all__ = [
     "project_conflicting_gradients",
 ]
 
-_REF_FORWARD_KEYS = (
+_REF_KEYS = (
     "input_ids",
     "attention_mask",
     "position_ids",
@@ -60,268 +40,389 @@ _REF_FORWARD_KEYS = (
 )
 
 
-@dataclass(frozen=True)
-class PreservationAnchorConfig:
-    """Configuration for KL-to-reference preservation, A-GEM projection, and replay mixing."""
-
-    kl_coef: float = 0.0
-    every_n_steps: int = 1
-    temperature: float = 1.0
-    direction: str = "forward"
-    ignore_index: int = -100
-    replay_ratio: float = 0.0
-    replay_seed: int = 42
-    replay_dataset: str | None = None
-    step_mean: bool = True
-    fused: bool = True
-    project_conflicts: bool = False
-    safety_anchor: bool = False
-    safety_every_n_steps: int = 4
-    safety_dataset: str | None = None
-
-    def __post_init__(self) -> None:
-        if not math.isfinite(self.kl_coef) or self.kl_coef < 0.0:
-            raise ValueError(f"kl_coef must be finite and >= 0, got {self.kl_coef}")
-        for name, val in (
-            ("every_n_steps", self.every_n_steps),
-            ("safety_every_n_steps", self.safety_every_n_steps),
-        ):
-            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-                raise ValueError(f"{name} must be an int >= 1, got {val!r}")
-        if not math.isfinite(self.temperature) or self.temperature <= 0.0:
-            raise ValueError(f"temperature must be finite and > 0, got {self.temperature}")
-        if self.direction not in ("forward", "reverse"):
-            raise ValueError(f"direction must be 'forward' or 'reverse', got {self.direction!r}")
-        if not math.isfinite(self.replay_ratio) or not (0.0 <= self.replay_ratio < 1.0):
-            raise ValueError(f"replay_ratio must be in [0, 1), got {self.replay_ratio}")
-        for name, val in (
-            ("replay_dataset", self.replay_dataset),
-            ("safety_dataset", self.safety_dataset),
-        ):
-            if val is not None and (not isinstance(val, str) or not val.strip()):
-                raise ValueError(f"{name} must be a non-empty string or None")
-        for name, val in (
-            ("step_mean", self.step_mean),
-            ("fused", self.fused),
-            ("safety_anchor", self.safety_anchor),
-        ):
-            if not isinstance(val, bool):
-                raise TypeError(f"{name} must be a bool, got {val!r}")
+@contextlib.contextmanager
+def _eval_mode(module: Any):
+    flipped = [m for m in module.modules() if m.training is True]
+    for m in flipped:
+        m.training = False
+    try:
+        yield
+    finally:
+        for m in flipped:
+            m.training = True
 
 
-class PreservationAnchor:
-    """KL-to-reference penalty using LoRA ``disable_adapter()`` on the live batch."""
+def _head_info(model: Any) -> Any:
+    from actuator.adapters.trl.fastpath.chunked_lm_head import resolve_lm_head_and_softcap
+
+    info = resolve_lm_head_and_softcap(model)
+    weight = getattr(info.lm_head, "weight", None)
+    if not hasattr(weight, "full_tensor"):
+        return info
+    bias = getattr(info.lm_head, "bias", None)
+    gathered = (weight.full_tensor(), bias.full_tensor() if bias is not None else None)
+    return dataclasses.replace(info, lm_head=gathered, is_plain_linear=False)
+
+
+def _hidden(out: Any) -> Any:
+    states = getattr(out, "last_hidden_state", None)
+    return states if states is not None else out[0]
+
+
+def _uses_fused_sft(tr: Any) -> bool:
+    if "trl" not in sys.modules:
+        return False
+    from trl import SFTTrainer
+
+    return isinstance(tr, SFTTrainer) and (
+        type(tr).compute_loss is SFTTrainer.compute_loss
+        or getattr(tr, "_actuator_lean_step", None) is not None
+    )
+
+
+def can_use_fused_kl(trainer: Any, anchor: Any, *, ref_model: Any = None) -> bool:
+    """Can the fused SFT head also score the reference, so one chunked pass yields CE and KL?"""
+    args = getattr(trainer, "args", None)
+    model = getattr(trainer, "model", None)
+    if (
+        model is None
+        or not getattr(trainer, "_actuator_fused_loss_active", False)
+        or not anchor.config.fused
+        or anchor.config.project_conflicts
+        or not _uses_fused_sft(trainer)
+        or getattr(args, "loss_type", "nll") != "nll"
+        or getattr(args, "label_smoothing_factor", 0.0)
+        or getattr(trainer, "compute_loss_func", None) is not None
+        or getattr(trainer, "label_smoother", None) is not None
+        or getattr(trainer, "num_virtual_tokens", 0)
+    ):
+        return False
+    accelerator = getattr(trainer, "accelerator", None)
+    unwrapped = _unwrap_model(model, accelerator)
+    policy = _head_info(unwrapped)
+    weight = getattr(policy.lm_head, "weight", None)
+    if getattr(weight, "requires_grad", False) or policy.logit_scale != 1.0:
+        return False
+    if ref_model is None:
+        ref_model = getattr(trainer, "ref_model", None)
+    if ref_model is None:
+        return hasattr(unwrapped, "disable_adapter")
+    ref = _head_info(_unwrap_model(ref_model, accelerator))
+    ref_weight = getattr(ref.lm_head, "weight", None)
+    sharded = getattr(trainer, "is_fsdp_enabled", False) or any(
+        hasattr(m, "unshard") for m in (ref_model, ref.unwrapped)
+    )
+    if sharded or weight is None or ref_weight is None or ref.lm_head.bias is not None:
+        return False
+    return (
+        hasattr(ref.unwrapped, "base_model")
+        and weight.dim() == ref_weight.dim() == 2
+        and weight.size(0) == ref_weight.size(0)
+        and weight.device == ref_weight.device
+        and ref.logit_scale == 1.0
+        and (policy.softcap or 0.0) == (ref.softcap or 0.0)
+    )
+
+
+def _record_fused_metrics(tr: Any, inputs: Mapping[str, Any], out: Any) -> None:
+    """Log the entropy, token accuracy, and auxiliary loss TRL's own ``compute_loss`` would have."""
+    stats = getattr(out, "_actuator_fused_kl_stats", None)
+    if stats is None:
+        return
+    import torch
+
+    accelerator = getattr(tr, "accelerator", None)
+    gather = accelerator.gather_for_metrics if accelerator is not None else torch.Tensor.clone
+    with torch.no_grad():
+        correct, entropy, tokens = (gather(t.detach()).sum() for t in stats)
+        values = {
+            "entropy": torch.where(tokens > 0, entropy / tokens, 0.0),
+            "mean_token_accuracy": torch.where(tokens > 0, correct / tokens, 0.0),
+        }
+        if getattr(tr, "aux_loss_enabled", False) and out.aux_loss is not None:
+            values["aux_loss"] = gather(out.aux_loss.detach()).mean()
+        lean = getattr(tr, "_actuator_lean_step", None)
+        if lean is not None and hasattr(tr, "_actuator_token_count"):
+            lean.pending.append([*values.items(), ("num_tokens", tr._actuator_token_count(inputs))])
+            return
+        metrics = getattr(tr, "_metrics", None) or {}
+        if "train" in metrics and float(tokens) > 0:
+            for name, value in values.items():
+                metrics["train"].setdefault(name, []).append(float(value))
+
+
+def project_conflicting_gradients(
+    task_grads: Sequence[Any], retain_grads: Sequence[Any], *, eps: float = 1e-30
+) -> tuple[list[Any], bool]:
+    """Project ``task_grads`` orthogonal to ``retain_grads`` when ``dot < 0`` (A-GEM)."""
+    if len(task_grads) != len(retain_grads):
+        raise ValueError(
+            f"task_grads and retain_grads must have equal length, got {len(task_grads)} "
+            f"and {len(retain_grads)}"
+        )
+    if not task_grads:
+        return [], False
+    import torch
+
+    dot_acc = ret_acc = None
+    for gt, gr in zip(task_grads, retain_grads, strict=True):
+        if gr is None:
+            continue
+        gr_f = gr.detach().float()
+        r_sq = (gr_f * gr_f).sum()
+        ret_acc = r_sq if ret_acc is None else (ret_acc + r_sq.to(ret_acc.device))
+        if gt is not None:
+            d_val = (gt.detach().float().to(gr_f.device) * gr_f).sum()
+            dot_acc = d_val if dot_acc is None else (dot_acc + d_val.to(dot_acc.device))
+    if dot_acc is None or ret_acc is None:
+        return list(task_grads), False
+    dot_val, ret_norm_sq = torch.stack([dot_acc, ret_acc.to(dot_acc.device)]).tolist()
+    if (
+        not (math.isfinite(dot_val) and math.isfinite(ret_norm_sq))
+        or ret_norm_sq <= eps
+        or dot_val >= 0.0
+    ):
+        return list(task_grads), False
+    coeff = dot_val / max(ret_norm_sq, eps)
+    projected: list[Any] = []
+    with torch.no_grad():
+        for gt, gr in zip(task_grads, retain_grads, strict=True):
+            if gt is None and gr is None:
+                projected.append(None)
+            elif gr is None:
+                projected.append(gt)
+            elif gt is None:
+                projected.append((-coeff * gr.detach().float()).to(dtype=gr.dtype))
+            else:
+                gt_f = gt.detach().float()
+                projected.append(
+                    (gt_f - coeff * gr.detach().float().to(device=gt_f.device)).to(dtype=gt.dtype)
+                )
+    return projected, True
+
+
+def apply_agem_step(
+    task_loss: Any,
+    retain_loss: Any,
+    params: Iterable[Any],
+    *,
+    retain_graph: bool = False,
+    accumulate: bool = True,
+    eps: float = 1e-30,
+) -> bool:
+    """Backward both losses, dropping the part of the task gradient that opposes the retain one.
+
+    Adds the result to the gradients already accumulated and returns whether the two conflicted.
+    """
+    import torch
+
+    params_list = [p for p in params if getattr(p, "requires_grad", False)]
+    task_req = bool(getattr(task_loss, "requires_grad", False))
+    ret_req = bool(getattr(retain_loss, "requires_grad", False))
+    if not params_list or (not task_req and not ret_req):
+        return False
+    held = [p.grad for p in params_list] if accumulate else [None] * len(params_list)
+
+    def gradients(loss: Any, required: bool, keep: bool) -> list[Any]:
+        for p in params_list:
+            p.grad = None
+        if required:
+            loss.backward(retain_graph=keep)
+        return [p.grad.detach().clone() if p.grad is not None else None for p in params_list]
+
+    try:
+        task = gradients(task_loss, task_req, ret_req or retain_graph)
+        if task_req and all(g is None for g in task):
+            raise RuntimeError("A-GEM backward produced no gradients.")
+        retain = gradients(retain_loss, ret_req, retain_graph)
+        projected, conflict = project_conflicting_gradients(task, retain, eps=eps)
+        with torch.no_grad():
+            for p, prev, gp, gr in zip(params_list, held, projected, retain, strict=True):
+                total = gp.detach().to(p.device, p.dtype) if gp is not None else None
+                if gr is not None:
+                    r_cast = gr.detach().to(p.device, p.dtype)
+                    total = r_cast if total is None else total + r_cast
+                if total is None:
+                    p.grad = prev
+                else:
+                    p.grad = total.clone() if prev is None else prev.add_(total)
+    except Exception:
+        for p, prev in zip(params_list, held, strict=True):
+            p.grad = prev
+        raise
+    return conflict
+
+
+def mix_replay_dataset(
+    train_ds: Any, replay_ds: Any, ratio: float, *, seed: int = 42, shuffle: bool = True
+) -> Any:
+    """Add replay rows (repeating them if needed) until they make up ``ratio`` of the dataset."""
+    if not math.isfinite(ratio) or not (0.0 <= ratio < 1.0):
+        raise ValueError(f"ratio must be in [0, 1), got {ratio}")
+    if ratio == 0.0 or not replay_ds or not train_ds:
+        return train_ds
+    wanted = max(1, round(len(train_ds) * ratio / (1.0 - ratio)))
+    rng = random.Random(seed)
+    order: list[int] = []
+    while len(order) < wanted:
+        again = list(range(len(replay_ds)))
+        rng.shuffle(again)
+        order += again
+    order = order[:wanted]
+    if hasattr(train_ds, "select") and hasattr(replay_ds, "select"):
+        from datasets import concatenate_datasets
+
+        mixed = concatenate_datasets([train_ds, replay_ds.select(order)])
+        return mixed.shuffle(seed=seed) if shuffle else mixed
+    if not isinstance(train_ds, Sequence) or not isinstance(replay_ds, Sequence):
+        raise TypeError("train_ds and replay_ds must be Sequences or Hugging Face Datasets")
+    rows = [*train_ds, *(replay_ds[i] for i in order)]
+    if shuffle:
+        rng.shuffle(rows)
+    return rows
+
+
+class PreservationAnchor(Stateful):
+    """Adds ``kl_coef * KL(reference, policy)`` to a trainer's loss and tracks the per-step KL.
+
+    The reference is the policy with its adapter disabled, or ``ref_model`` where one is given.
+    """
+
+    _STATE = ("kl_coef", "last_kl", "last_step", "steps_applied", "agem_conflicts", "agem_steps")
+    _STATE += ("step_kl_sum", "step_token_count")
+    _NAN_FIELDS = ("last_kl",)
 
     def __init__(self, config: PreservationAnchorConfig | None = None) -> None:
         self.config = config or PreservationAnchorConfig()
-        self.kl_coef: float = float(self.config.kl_coef)
-        self.last_kl: float = float("nan")
-        self.last_penalty: float = 0.0
+        self.kl_coef = float(self.config.kl_coef)
+        self.last_kl = math.nan
+        self.last_penalty = 0.0
         self.last_step: int | None = None
-        self.steps_applied: int = 0
-        self.agem_conflicts: int = 0
-        self.agem_steps: int = 0
+        self.steps_applied = self.agem_conflicts = self.agem_steps = 0
+        self.step_kl_sum: Any = 0.0
+        self.step_token_count: Any = 0
+        # (model, task loss, KL term, trainer divides by accumulation, accumulation steps)
         self._pending_agem: tuple[Any, Any, Any, bool, int] | None = None
-        self._warned_missing_logits: bool = False
-        self._step_kl_sum: float = 0.0
-        self._step_token_count: int = 0
-        self._step_kl_sum_tensor: Any = None
-        self._step_token_count_tensor: Any = None
-        self._step_microbatches: int = 0
-        self._last_recorded_kl_coef: float = float(self.config.kl_coef)
+
+    def state_dict(self) -> dict[str, Any]:
+        kl = float(self.step_kl_sum)
+        state = {**super().state_dict(), "step_token_count": int(self.step_token_count)}
+        penalty = self.kl_coef * self.last_kl if math.isfinite(self.last_kl) else self.last_penalty
+        return {**state, "step_kl_sum": kl if math.isfinite(kl) else 0.0, "last_penalty": penalty}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        super().load_state_dict(state)
+        self.kl_coef = float(self.kl_coef)
+        self.last_penalty = float(state.get("last_penalty", 0.0))
+        if state.get("step_kl_sum") is None:
+            self.step_kl_sum = 0.0
+            self.step_token_count = 0
 
     @property
     def has_pending_step_kl(self) -> bool:
-        return (
-            self._step_microbatches > 0
-            or self._step_kl_sum_tensor is not None
-            or self._step_token_count > 0
-        )
-
-    def _clear_step_totals(self) -> None:
-        self._step_kl_sum = 0.0
-        self._step_token_count = 0
-        self._step_kl_sum_tensor = None
-        self._step_token_count_tensor = None
-
-    def _record_scalar_kl(self, kl_sum_val: float, n_tok: int) -> None:
-        if n_tok <= 0:
-            if not self.config.step_mean:
-                self._clear_step_totals()
-            self._step_microbatches += 1
-            self.last_kl = float("nan")
-            return
-        if self.config.step_mean:
-            self._step_kl_sum += kl_sum_val
-            self._step_token_count += n_tok
-        else:
-            self._step_kl_sum = kl_sum_val
-            self._step_token_count = n_tok
-            self._step_kl_sum_tensor = None
-            self._step_token_count_tensor = None
-        self._step_microbatches += 1
-        self.last_kl = kl_sum_val / float(n_tok)
+        return hasattr(self.step_kl_sum, "detach") or bool(self.step_token_count)
 
     def record_microbatch_kl(self, kl_sum: float, token_count: int) -> None:
         count = int(token_count)
         if count > 0 and math.isfinite(kl_sum):
-            self._step_kl_sum += float(kl_sum)
-            self._step_token_count += count
-            self._step_microbatches += 1
+            self.step_kl_sum = self.step_kl_sum + float(kl_sum)
+            self.step_token_count = self.step_token_count + count
 
     def should_apply(self, step: int) -> bool:
-        return self.kl_coef > 0.0 and (int(step) % self.config.every_n_steps == 0)
+        return self.kl_coef > 0.0 and step % self.config.every_n_steps == 0
 
     def record_fused_kl(self, kl_sum: Any, token_count: Any, *, step: int, kl_coef: float) -> None:
-        """Deposit device-side scalar ``(kl_sum, token_count)`` from the chunked Triton kernel."""
-        if hasattr(kl_sum, "detach"):
-            ks64 = kl_sum.detach().reshape(()).double()
-            tc64 = (
-                token_count.detach().reshape(()).to(device=ks64.device, dtype=ks64.dtype)
-                if hasattr(token_count, "detach")
-                else ks64.new_tensor(float(token_count))
-            )
-            if self.config.step_mean and self._step_kl_sum_tensor is not None:
-                self._step_kl_sum_tensor = self._step_kl_sum_tensor + ks64
-                self._step_token_count_tensor = self._step_token_count_tensor + tc64
-            else:
-                self._step_kl_sum_tensor = ks64
-                self._step_token_count_tensor = tc64
-                if not self.config.step_mean:
-                    self._step_kl_sum = 0.0
-                    self._step_token_count = 0
-        elif self.config.step_mean:
-            self._step_kl_sum += float(kl_sum)
-            self._step_token_count += int(token_count)
-        else:
-            self._step_kl_sum = float(kl_sum)
-            self._step_token_count = int(token_count)
-            self._step_kl_sum_tensor = None
-            self._step_token_count_tensor = None
-
-        self._step_microbatches += 1
-        self._last_recorded_kl_coef = float(kl_coef)
-        self.last_step = int(step)
+        """Add one micro-batch's summed KL. Tensors stay on their device until the step ends."""
+        if step != self.last_step or not self.config.step_mean:
+            self.step_kl_sum = 0.0
+            self.step_token_count = 0
+        self.step_kl_sum = self.step_kl_sum + kl_sum.detach().reshape(())
+        self.step_token_count = self.step_token_count + token_count
+        self.last_step = step
         self.steps_applied += 1
 
     def consume_step_kl(self, all_reduce: bool = True) -> float:
-        """Reduce accumulated token-weighted KL for the completed optimizer step across micro-batches and ranks."""
-        kl_sum_t = self._step_kl_sum_tensor
-        tok_cnt_t = self._step_token_count_tensor
-        kl_sum_py = self._step_kl_sum
-        tok_cnt_py = self._step_token_count
-        applied_coef = self._last_recorded_kl_coef
-        self._clear_step_totals()
-        self._step_microbatches = 0
-
-        has_tensor = kl_sum_t is not None and tok_cnt_t is not None
+        """Token-weighted mean KL of the finished step over every rank; resets the step totals."""
+        kl_sum = self.step_kl_sum
+        tokens = self.step_token_count
+        has_tensor = hasattr(kl_sum, "detach") or hasattr(tokens, "detach")
         if has_tensor or (all_reduce and "torch" in sys.modules):
             import torch
             import torch.distributed as dist
 
-            dist_active = (
+            if (
                 all_reduce
                 and dist.is_available()
                 and dist.is_initialized()
                 and dist.get_world_size() > 1
-            )
-            if has_tensor or dist_active:
-                if has_tensor:
-                    pair = torch.stack(
-                        [
-                            kl_sum_t.to(dtype=torch.float64) + float(kl_sum_py),
-                            tok_cnt_t.to(dtype=torch.float64) + float(tok_cnt_py),
-                        ]
-                    )
-                else:
-                    backend = str(dist.get_backend()).lower() if dist_active else ""
-                    use_cuda = torch.cuda.is_available() and (
-                        "nccl" in backend or "gloo" not in backend
-                    )
-                    dev = (
-                        torch.device("cuda", torch.cuda.current_device())
-                        if use_cuda
-                        else torch.device("cpu")
-                    )
-                    pair = torch.tensor(
-                        [float(kl_sum_py), float(tok_cnt_py)], dtype=torch.float64, device=dev
-                    )
-                if dist_active:
-                    dist.all_reduce(pair, op=dist.ReduceOp.SUM)
-                total_kl, total_tokens = pair.tolist()
-            else:
-                total_kl = float(kl_sum_py)
-                total_tokens = float(tok_cnt_py)
-        else:
-            total_kl = float(kl_sum_py)
-            total_tokens = float(tok_cnt_py)
-
-        if total_tokens > 0.0 and math.isfinite(total_kl):
-            self.last_kl = float(total_kl / total_tokens)
-            self.last_penalty = float(applied_coef * self.last_kl)
-        else:
-            self.last_kl = float("nan")
-            self.last_penalty = 0.0
+            ):
+                on_cuda = (
+                    torch.cuda.is_available() and "gloo" not in str(dist.get_backend()).lower()
+                )
+                device = torch.device("cuda", torch.cuda.current_device()) if on_cuda else "cpu"
+                totals = torch.zeros(2, dtype=torch.float64, device=device)
+                totals[0] = kl_sum
+                totals[1] = tokens
+                dist.all_reduce(totals)
+                kl_sum, tokens = totals.tolist()
+        mean = float(kl_sum) / float(tokens) if float(tokens) > 0 else math.nan
+        self.last_kl = mean if math.isfinite(mean) else math.nan
+        self.last_penalty = (
+            float(self.kl_coef * self.last_kl) if math.isfinite(self.last_kl) else 0.0
+        )
+        self.step_kl_sum = 0.0
+        self.step_token_count = 0
         return self.last_kl
 
     def _compute_kl_parts(
         self,
-        policy_logits: Any,
-        ref_logits: Any,
-        *,
-        labels: Any = None,
-        shift_labels: Any = None,
-        attention_mask: Any = None,
+        policy: Any,
+        ref: Any,
+        inputs: Mapping[str, Any],
+        policy_head: Any = None,
+        ref_head: Any = None,
     ) -> tuple[Any, int]:
-        import torch.nn.functional as F
+        """Mean KL over the tokens the loss counts, and how many there are.
 
+        ``policy`` and ``ref`` are hidden states when heads are given, logits otherwise.
+        """
+        from actuator.adapters.trl.fastpath.chunked_lm_head import chunked_kl_jsd
+
+        labels = inputs.get("labels")
+        shift_labels = inputs.get("shift_labels")
+        attention = inputs.get("attention_mask")
+        ignore = self.config.ignore_index
+        mask = None
         if shift_labels is not None:
-            p_logits = policy_logits
-            r_logits = ref_logits
-            mask = shift_labels != self.config.ignore_index
-            if (
-                attention_mask is not None
-                and getattr(attention_mask, "ndim", None) == shift_labels.ndim
-                and attention_mask.shape == shift_labels.shape
-            ):
-                mask = mask & attention_mask.bool()
-        elif labels is not None:
-            p_logits = policy_logits[..., :-1, :]
-            r_logits = ref_logits[..., :-1, :]
-            mask = labels[..., 1:] != self.config.ignore_index
-            if attention_mask is not None and getattr(attention_mask, "ndim", None) == labels.ndim:
-                mask = mask & attention_mask[..., 1:].bool()
-        elif attention_mask is not None:
-            p_logits = policy_logits[..., :-1, :]
-            r_logits = ref_logits[..., :-1, :]
-            mask = attention_mask[..., 1:].bool()
+            mask = shift_labels != ignore
+            if attention is not None and attention.shape == mask.shape:
+                mask = mask & attention.bool()
+        elif labels is not None or attention is not None:
+            policy = policy[..., :-1, :]
+            ref = ref[..., :-1, :]
+            masks = [labels[..., 1:] != ignore] if labels is not None else []
+            if attention is not None and (labels is None or attention.ndim == labels.ndim):
+                masks.append(attention[..., 1:].bool())
+            mask = functools.reduce(lambda a, b: a & b, masks)
+        if mask is None:
+            tokens = math.prod(policy.shape[:-1])
         else:
-            p_logits = policy_logits
-            r_logits = ref_logits
-            mask = None
-
-        if mask is not None:
-            n_tok = int(mask.sum().item())
-            if n_tok == 0:
-                self._record_scalar_kl(0.0, 0)
-                return policy_logits.sum().float() * 0.0, 0
-            p_sel = p_logits[mask]
-            r_sel = r_logits[mask]
-        else:
-            p_sel = p_logits.reshape(-1, p_logits.shape[-1])
-            r_sel = r_logits.reshape(-1, r_logits.shape[-1])
-            n_tok = int(p_sel.shape[0])
-            if n_tok == 0:
-                self._record_scalar_kl(0.0, 0)
-                return policy_logits.sum().float() * 0.0, 0
-
-        temp = self.config.temperature
-        inv_t = 1.0 / temp
-        log_p = F.log_softmax(p_sel.float() * inv_t, dim=-1)
-        log_r = F.log_softmax(r_sel.float() * inv_t, dim=-1)
-        kl_sum = self._token_kl(log_p, log_r).sum() * (temp * temp if temp != 1.0 else 1.0)
-        self._record_scalar_kl(float(kl_sum.detach().item()), n_tok)
-        return kl_sum, n_tok
+            if mask.shape != policy.shape[:-1] or ref.shape[:-1] != policy.shape[:-1]:
+                raise RuntimeError(f"PreservationAnchor mask {mask.shape} != {policy.shape}.")
+            mask = mask.to(policy.device)
+            tokens = int(mask.sum())
+        if tokens == 0:
+            return policy.sum().float() * 0.0, 0
+        mean = chunked_kl_jsd(
+            policy,
+            ref.to(policy.device),
+            student_head=policy_head,
+            teacher_head=ref_head,
+            mask=mask,
+            mode=f"{self.config.direction}_kl",
+            temperature=self.config.temperature,
+        )
+        return mean, tokens
 
     def compute_kl(
         self,
@@ -333,110 +434,22 @@ class PreservationAnchor:
         attention_mask: Any = None,
     ) -> Any:
         """Compute masked next-token KL in float32 (forward=KL(ref||pol), reverse=KL(pol||ref))."""
-        kl_sum, n_tok = self._compute_kl_parts(
-            policy_logits,
-            ref_logits,
-            labels=labels,
-            shift_labels=shift_labels,
-            attention_mask=attention_mask,
-        )
-        return kl_sum if n_tok == 0 else kl_sum / float(n_tok)
-
-    def _token_kl(self, log_p: Any, log_r: Any) -> Any:
-        if self.config.direction == "forward":
-            return (log_r.exp() * (log_r - log_p)).sum(dim=-1)
-        return (log_p.exp() * (log_p - log_r)).sum(dim=-1)
-
-    def _tile_kl_sum(self, hp: Any, hr: Any, policy_head: Any, ref_head: Any) -> Any:
-        import torch
-        import torch.nn.functional as F
-
-        inv_t = 1.0 / self.config.temperature
-        log_p = F.log_softmax(_project(hp, policy_head).float() * inv_t, dim=-1)
-        with torch.no_grad():
-            log_r = F.log_softmax(_project(hr, ref_head).float() * inv_t, dim=-1)
-        return self._token_kl(log_p, log_r).sum()
-
-    def compute_kl_from_hidden(
-        self,
-        policy_hidden: Any,
-        ref_hidden: Any,
-        policy_head: tuple[Any, Any, float, float | None],
-        ref_head: tuple[Any, Any, float, float | None],
-        *,
-        labels: Any = None,
-        attention_mask: Any = None,
-    ) -> Any:
-        """Chunked-tile :meth:`compute_kl` from final hidden states via gradient checkpointing."""
-        from torch.utils.checkpoint import checkpoint
-
-        if labels is not None or attention_mask is not None:
-            mask = (labels[..., 1:] != self.config.ignore_index) if labels is not None else None
-            if attention_mask is not None:
-                attended = attention_mask[..., 1:].bool()
-                mask = attended if mask is None else (mask & attended)
-            expected = (*policy_hidden.shape[:-2], policy_hidden.shape[-2] - 1)
-            if tuple(mask.shape) != expected or tuple(ref_hidden.shape) != tuple(
-                policy_hidden.shape
-            ):
-                raise RuntimeError(
-                    f"PreservationAnchor: the batch's mask {tuple(mask.shape)} does not line up with "
-                    f"the policy's hidden states {tuple(policy_hidden.shape)} and the reference's "
-                    f"{tuple(ref_hidden.shape)}; cannot compute the KL penalty."
-                )
-            mask = mask.to(policy_hidden.device)
-            if int(mask.sum().item()) == 0:
-                self._record_scalar_kl(0.0, 0)
-                return policy_hidden.sum() * 0.0
-            hp = policy_hidden[..., :-1, :][mask]
-            hr = ref_hidden.to(policy_hidden.device)[..., :-1, :][mask]
+        inputs = {"labels": labels, "shift_labels": shift_labels, "attention_mask": attention_mask}
+        mean, tokens = self._compute_kl_parts(policy_logits, ref_logits, inputs)
+        if tokens > 0:
+            val = float(mean.detach().item())
+            if self.config.step_mean:
+                self.record_microbatch_kl(val * tokens, tokens)
+            else:
+                self.step_kl_sum = val * tokens
+                self.step_token_count = tokens
+            self.last_kl = val
         else:
-            hp = policy_hidden.reshape(-1, policy_hidden.shape[-1])
-            hr = ref_hidden.to(policy_hidden.device).reshape(-1, ref_hidden.shape[-1])
-
-        tokens = int(hp.shape[0])
-        tile = max(1, _KL_TILE_ELEMENTS // int(policy_head[0].shape[0]))
-        total = None
-        for start in range(0, tokens, tile):
-            part = checkpoint(
-                self._tile_kl_sum,
-                hp[start : start + tile],
-                hr[start : start + tile],
-                policy_head,
-                ref_head,
-                use_reentrant=False,
-            )
-            total = part if total is None else total + part
-        temp = self.config.temperature
-        kl_sum_scaled = total * (temp * temp if temp != 1.0 else 1.0)
-        self._record_scalar_kl(float(kl_sum_scaled.detach().item()), tokens)
-        return kl_sum_scaled / tokens
-
-    def _reference_logits(
-        self,
-        model: Any,
-        inputs: Mapping[str, Any],
-        *,
-        ref_model: Any = None,
-        accelerator: Any = None,
-    ) -> Any:
-        import torch
-
-        fwd = {k: inputs[k] for k in _REF_FORWARD_KEYS if k in inputs and inputs[k] is not None}
-        fwd["use_cache"] = False
-        if ref_model is not None:
-            with _eval_mode(ref_model), torch.no_grad():
-                return ref_model(**fwd).logits
-        unwrapped = _unwrap_model(model, accelerator)
-        if not hasattr(unwrapped, "disable_adapter"):
-            raise ValueError(
-                (
-                    "PreservationAnchor requires a LoRA/PEFT model with disable_adapter() or "
-                    "an explicit ref_model="
-                )
-            )
-        with unwrapped.disable_adapter(), _eval_mode(model), torch.no_grad():
-            return model(**fwd).logits
+            if not self.config.step_mean:
+                self.step_kl_sum = 0.0
+                self.step_token_count = 0
+            self.last_kl = math.nan
+        return mean
 
     def penalty(
         self,
@@ -448,53 +461,149 @@ class PreservationAnchor:
         ref_model: Any = None,
         accelerator: Any = None,
         divisor: Any = None,
-    ) -> Any | None:
-        """Return ``kl_coef * KL`` on active steps, or ``None`` when skipped."""
+        head: Any = None,
+        backbone_call: tuple[tuple[Any, ...], dict[str, Any]] | None = None,
+    ) -> Any:
+        """The weighted KL term: from hidden states through ``head``, or from ``policy_logits``."""
         if not self.should_apply(step):
             self.last_penalty = 0.0
             return None
-        if self.last_step is not None and int(step) != self.last_step:
-            self._step_kl_sum = 0.0
-            self._step_token_count = 0
-        ref_logits = self._reference_logits(
-            model, inputs, ref_model=ref_model, accelerator=accelerator
-        )
-        kl_sum, n_tok = self._compute_kl_parts(
-            policy_logits,
-            ref_logits,
-            labels=inputs.get("labels"),
-            shift_labels=inputs.get("shift_labels"),
-            attention_mask=inputs.get("attention_mask"),
-        )
+        import torch
+
+        reference = ref_model if ref_model is not None else model
+        if ref_model is not None:
+            adapter_off: Any = contextlib.nullcontext()
+        else:
+            peft_model = _unwrap_model(model, accelerator)
+            if not hasattr(peft_model, "disable_adapter"):
+                raise ValueError("PreservationAnchor requires disable_adapter() or ref_model=")
+            adapter_off = peft_model.disable_adapter()
+        ref_head = head
+        with adapter_off, _eval_mode(reference), torch.no_grad():
+            if head is not None and backbone_call is not None:
+                if ref_model is not None:
+                    ref_head = _head_info(_unwrap_model(ref_model, accelerator))
+                args, kw = backbone_call
+                kw = {k: v for k, v in kw.items() if k != "output_router_logits"}
+                ref = _hidden(ref_head.backbone(*args, **{**kw, "use_cache": False}))
+            else:
+                forward = {k: inputs[k] for k in _REF_KEYS if inputs.get(k) is not None}
+                ref = reference(**forward, use_cache=False).logits
+        mean, tokens = self._compute_kl_parts(policy_logits, ref, inputs, head, ref_head)
+        self.record_fused_kl(mean * tokens, tokens, step=step, kl_coef=self.kl_coef)
         if divisor is not None:
+            divisor = divisor.to(mean.device) if hasattr(divisor, "to") else divisor
+            mean = mean * tokens / max(divisor, 1)
+        return mean * self.kl_coef
+
+    def _fused_loss(self, tr: Any, model: Any, inputs: Mapping[str, Any], step: int, items: Any):
+        """One forward through the fused head, which adds the KL term to its cross-entropy."""
+        aux_on = getattr(tr, "aux_loss_enabled", False)
+        call = {**inputs, "use_cache": False}
+        if aux_on:
+            call["output_router_logits"] = True
+        context = {"_actuator_live_model": model, "_actuator_fused_kl_context": (step, items)}
+        previous = {name: getattr(tr, name, None) for name in context}
+        vars(tr).update(context)
+        try:
+            out = model(**call, fused_lm_head=True)
+        finally:
+            vars(tr).update(previous)
+        loss = out.loss
+        if tr.args.average_tokens_across_devices and items is not None:
+            loss = loss * (tr.accelerator.num_processes // max(1, tr.get_tp_size()))
+        aux_weight = float(getattr(tr, "router_aux_loss_coef", 0.0) or 0.0)
+        if aux_on and aux_weight and out.aux_loss is not None:
+            steps = tr.current_gradient_accumulation_steps if items is not None else 1
+            loss = loss + aux_weight * out.aux_loss.to(loss.device) / max(1, steps)
+        _record_fused_metrics(tr, inputs, out)
+        return loss
+
+    def _loss_with_policy(self, run: Any, info: Any, return_outputs: bool) -> Any:
+        """The trainer's own ``(loss, outputs)`` plus what the KL needs from that same forward."""
+        import torch
+
+        if info.backbone is None or info.lm_head is None:
+            loss, outputs = run(return_outputs=True)
+            return loss, outputs, {"policy_logits": getattr(outputs, "logits", None)}
+        caught: list[dict[str, Any]] = []
+
+        def capture(_module: Any, a: Any, kw: Any, out: Any) -> None:
+            if not caught and torch.is_grad_enabled():
+                call = (tuple(a), dict(kw))
+                caught.append({"policy_logits": _hidden(out), "backbone_call": call, "head": info})
+
+        hook = info.backbone.register_forward_hook(capture, with_kwargs=True)
+        try:
+            # TRL's fused-head trainers build the outputs in a forward of their own: only on request
+            out = run(return_outputs=return_outputs)
+        finally:
+            hook.remove()
+        loss, outputs = out if return_outputs else (out, None)
+        return loss, outputs, caught[0] if caught else {"policy_logits": None}
+
+    def wrap_compute_loss(self, trainer: Any, *, ref_model: Any = None) -> None:
+        """Add this anchor to ``trainer.compute_loss`` (and A-GEM to its backward, when asked)."""
+        args = getattr(trainer, "args", None)
+        if getattr(args, "loss_type", "nll") == "dft" and _uses_fused_sft(trainer):
+            raise ValueError("PreservationAnchor requires loss_type='nll' with TRL's fused head.")
+        original = trainer.compute_loss
+        trainer._actuator_preserve_anchor = self
+        trainer._actuator_preserve_ref_model = ref_model
+        trainer._actuator_fused_kl_active = can_use_fused_kl(trainer, self, ref_model=ref_model)
+
+        @functools.wraps(original)
+        def compute_loss(
+            model: Any,
+            inputs: Mapping[str, Any],
+            return_outputs: bool = False,
+            num_items_in_batch: Any = None,
+        ) -> Any:
             import torch
 
-            denom: Any = (
-                divisor.to(device=kl_sum.device, dtype=torch.float32).clamp_min(1.0)
-                if isinstance(divisor, torch.Tensor)
-                else float(max(divisor, 1))
+            self._pending_agem = None
+            step = int(getattr(getattr(trainer, "state", None), "global_step", 0))
+            items = num_items_in_batch
+            run = functools.partial(original, model, inputs, num_items_in_batch=items)
+            if not (model.training and torch.is_grad_enabled() and self.should_apply(step)):
+                return run(return_outputs=return_outputs)
+            has_labels = any(inputs.get(k) is not None for k in ("labels", "shift_labels"))
+            if trainer._actuator_fused_kl_active and has_labels and not return_outputs:
+                return self._fused_loss(trainer, model, inputs, step, items)
+            accelerator = getattr(trainer, "accelerator", None)
+            kept = {k: inputs.get(k) for k in ("labels", "shift_labels", "attention_mask")}
+            info = _head_info(_unwrap_model(model, accelerator))
+            loss, outputs, policy = self._loss_with_policy(run, info, return_outputs)
+            if policy["policy_logits"] is None:
+                raise RuntimeError("PreservationAnchor found no differentiable policy forward.")
+            accumulation = int(getattr(trainer, "current_gradient_accumulation_steps", 1) or 1)
+            takes_items = getattr(trainer, "model_accepts_loss_kwargs", False) and items is not None
+            custom = getattr(trainer, "compute_loss_func", None) is not None
+            trainer_divides = not takes_items and not custom
+            per_token = "head" not in policy and not trainer_divides and items is not None
+            resolved_ref = (
+                ref_model if ref_model is not None else getattr(trainer, "ref_model", None)
             )
-            term = (kl_sum / denom) * self.kl_coef
-            self._last_recorded_kl_coef = float(self.kl_coef)
-            self.last_penalty = (
-                float(self.kl_coef * self.last_kl) if math.isfinite(self.last_kl) else 0.0
+            term = self.penalty(
+                model,
+                {**inputs, **{k: v for k, v in kept.items() if v is not None}},
+                step=step,
+                ref_model=resolved_ref,
+                accelerator=accelerator,
+                divisor=items if per_token else None,
+                **policy,
             )
-            self.last_step = int(step)
-            self.steps_applied += 1
-            return term
-        return self._term(kl_sum if n_tok == 0 else kl_sum / float(n_tok), step)
+            if not trainer_divides and not per_token:
+                term = term / accumulation
+            term = term.to(dtype=loss.dtype)
+            if self.config.project_conflicts:
+                self._pending_agem = (model, loss, term, trainer_divides, accumulation)
+            loss = loss + term
+            return (loss, outputs) if return_outputs else loss
 
-    def _term(self, kl: Any, step: int) -> Any:
-        term = kl * self.kl_coef
-        self._last_recorded_kl_coef = float(self.kl_coef)
-        self.last_penalty = (
-            float(self.kl_coef * self.last_kl)
-            if math.isfinite(self.last_kl)
-            else float(term.detach().item())
-        )
-        self.last_step = int(step)
-        self.steps_applied += 1
-        return term
+        trainer.compute_loss = compute_loss
+        if self.config.project_conflicts:
+            self._wrap_backward(trainer)
 
     def backward_with_agem(
         self,
@@ -509,488 +618,48 @@ class PreservationAnchor:
         retain_graph: bool = False,
     ) -> bool:
         """Run A-GEM projected backward pass for separable ``task_loss`` and ``retain_loss``."""
-        import torch
         from torch.nn.parallel import DistributedDataParallel
 
-        if isinstance(model, DistributedDataParallel):
-            raise RuntimeError(
-                "PreservationAnchor(project_conflicts=True) is not supported under "
-                "DistributedDataParallel (DDP), FSDP, or DeepSpeed because A-GEM runs two "
-                "separate .backward() passes per microbatch, which conflicts with distributed "
-                "gradient reduction hooks; disable project_conflicts or run single-GPU."
-            )
-        if accelerator is not None:
-            dist_type = str(getattr(accelerator, "distributed_type", "")).upper()
-            if any(
-                tag in dist_type
-                for tag in ("DEEPSPEED", "FSDP", "MULTI_GPU", "MULTI_CPU", "MULTI_XPU", "MULTI_NPU")
-            ):
-                raise RuntimeError(
-                    f"PreservationAnchor(project_conflicts=True) is not supported under "
-                    f"distributed training ({dist_type}); disable project_conflicts or run single-GPU."
-                )
-
-        t_loss = task_loss
-        r_loss = retain_loss
-        if n_gpu > 1:
-            t_loss = t_loss.mean()
-            r_loss = r_loss.mean()
-        if trainer_divides and grad_accum > 1:
-            t_loss = t_loss / grad_accum
-            r_loss = r_loss / grad_accum
-        if accelerator is not None:
-            scaler = getattr(accelerator, "scaler", None)
-            if scaler is not None:
-                t_loss = scaler.scale(t_loss)
-                r_loss = scaler.scale(r_loss)
-
-        params = [p for p in model.parameters() if p.requires_grad]
-        conflicted = apply_agem_step(
-            t_loss, r_loss, params, retain_graph=retain_graph, accumulate=True
-        )
-        self.agem_steps += 1
-        if conflicted:
-            self.agem_conflicts += 1
-
-        if (
-            torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-            and (accelerator is None or getattr(accelerator, "sync_gradients", True))
+        kind = str(getattr(accelerator, "distributed_type", "")).upper()
+        if isinstance(model, DistributedDataParallel) or any(
+            name in kind for name in ("DEEPSPEED", "FSDP", "MULTI_")
         ):
-            world_size = torch.distributed.get_world_size()
-            with torch.no_grad():
-                for param in params:
-                    if param.grad is not None:
-                        torch.distributed.all_reduce(param.grad, op=torch.distributed.ReduceOp.SUM)
-                        param.grad.div_(world_size)
+            raise RuntimeError("A-GEM unsupported under distributed training.")
+        scale = 1.0 / grad_accum if trainer_divides and grad_accum > 1 else 1.0
+        losses = [part.mean() if n_gpu > 1 else part for part in (task_loss, retain_loss)]
+        losses = [part * scale for part in losses]
+        if getattr(accelerator, "scaler", None) is not None:
+            losses = [accelerator.scaler.scale(part) for part in losses]
+        params = [p for p in model.parameters() if p.requires_grad]
+        conflicted = apply_agem_step(*losses, params, retain_graph=retain_graph)
+        self.agem_steps += 1
+        self.agem_conflicts += int(conflicted)
         return conflicted
 
-    def _reference_hidden(
-        self,
-        model: Any,
-        head_model: Any,
-        args: tuple,
-        kwargs: dict,
-        *,
-        ref_model: Any = None,
-        accelerator: Any = None,
-    ) -> tuple[Any, Any]:
-        import torch
-
-        fwd_kwargs = {k: v for k, v in kwargs.items() if k != "output_router_logits"}
-        fwd_kwargs["use_cache"] = False
-        if ref_model is not None:
-            ref_lm = _causal_model(_unwrap_model(ref_model, accelerator))
-            if _takes_logits_to_keep(ref_lm):
-                fwd_kwargs["logits_to_keep"] = 1
-            with _eval_mode(ref_model), torch.no_grad():
-                _, hidden, _, _ = _caught_forward(
-                    _backbone_of(ref_lm), lambda: ref_model(*args, **fwd_kwargs), grad=False
-                )
-            return hidden, _head_of(ref_lm)
-        unwrapped = _unwrap_model(model, accelerator)
-        if not hasattr(unwrapped, "disable_adapter"):
-            raise ValueError(
-                (
-                    "PreservationAnchor requires a LoRA/PEFT model with disable_adapter() or "
-                    "an explicit ref_model="
-                )
-            )
-        if _takes_logits_to_keep(head_model):
-            fwd_kwargs["logits_to_keep"] = 1
-        with unwrapped.disable_adapter(), _eval_mode(model), torch.no_grad():
-            _, hidden, _, _ = _caught_forward(
-                _backbone_of(head_model), lambda: model(*args, **fwd_kwargs), grad=False
-            )
-        return hidden, None
-
-    def penalty_from_hidden(
-        self,
-        model: Any,
-        head_model: Any,
-        inputs: Mapping[str, Any],
-        policy: tuple[Any, tuple, dict],
-        *,
-        step: int = 0,
-        ref_model: Any = None,
-        accelerator: Any = None,
-    ) -> Any | None:
-        if not self.should_apply(step):
-            self.last_penalty = 0.0
-            return None
-        if self.last_step is not None and int(step) != self.last_step:
-            self._step_kl_sum = 0.0
-            self._step_token_count = 0
-        hidden, args, kwargs = policy
-        ref_hidden, ref_head = self._reference_hidden(
-            model, head_model, args, kwargs, ref_model=ref_model, accelerator=accelerator
-        )
-        policy_head = _head_of(head_model)
-        kl = self.compute_kl_from_hidden(
-            hidden,
-            ref_hidden,
-            policy_head,
-            policy_head if ref_head is None else ref_head,
-            labels=inputs.get("labels"),
-            attention_mask=inputs.get("attention_mask"),
-        )
-        return self._term(kl, step)
-
-    def _run_fused_kl_step(
-        self,
-        trainer: Any,
-        model: Any,
-        inputs: Mapping[str, Any],
-        step: int,
-        num_items_in_batch: Any,
-    ) -> Any:
-        args = getattr(trainer, "args", None)
-        accelerator = getattr(trainer, "accelerator", None)
-        call_inputs = dict(inputs)
-        call_inputs["use_cache"] = False
-        if getattr(trainer, "aux_loss_enabled", False):
-            call_inputs["output_router_logits"] = True
-        prev_live = getattr(trainer, "_actuator_live_model", None)
-        prev_ctx = getattr(trainer, "_actuator_fused_kl_context", None)
-        trainer._actuator_live_model = model
-        trainer._actuator_fused_kl_context = (step, num_items_in_batch)
-        try:
-            fused_outputs = model(**call_inputs, fused_lm_head=True)
-        finally:
-            trainer._actuator_live_model = prev_live
-            trainer._actuator_fused_kl_context = prev_ctx
-
-        loss = fused_outputs.loss
-        if (
-            bool(getattr(args, "average_tokens_across_devices", False))
-            and num_items_in_batch is not None
-            and accelerator is not None
-        ):
-            tp_size = (
-                int(trainer.get_tp_size())
-                if hasattr(trainer, "get_tp_size")
-                else int(getattr(trainer, "_tp_size", 1) or 1)
-            )
-            loss = loss * (int(accelerator.num_processes) // max(1, tp_size))
-        if (
-            getattr(trainer, "aux_loss_enabled", False)
-            and getattr(fused_outputs, "aux_loss", None) is not None
-        ):
-            aux_coef = float(getattr(trainer, "router_aux_loss_coef", 0.0) or 0.0)
-            if aux_coef != 0.0:
-                gas = (
-                    int(getattr(trainer, "current_gradient_accumulation_steps", 1) or 1)
-                    if num_items_in_batch is not None
-                    else 1
-                )
-                loss = loss + (aux_coef * fused_outputs.aux_loss.to(loss.device)) / max(1, gas)
-        _record_fused_kl_sft_metrics(trainer, inputs, fused_outputs)
-        return loss
-
-    def _run_policy_forward(
-        self,
-        trainer: Any,
-        orig: Any,
-        model: Any,
-        inputs: Mapping[str, Any],
-        *,
-        return_outputs: bool,
-        num_items_in_batch: Any,
-        accelerator: Any,
-    ) -> tuple[Any, Any, Any, Any]:
-        target = _causal_model(_unwrap_model(model, accelerator))
-        uses_fused_sft = _uses_fused_sft_loss(trainer)
-        head_model = None if uses_fused_sft else _fused_head_model(model, accelerator)
-        policy = None
-        with _restore_logits_forward(target) as restored:
-            if head_model is not None:
-                out, hidden, call_args, call_kwargs = _caught_forward(
-                    _backbone_of(head_model),
-                    lambda: orig(
-                        model,
-                        inputs,
-                        return_outputs=return_outputs,
-                        num_items_in_batch=num_items_in_batch,
-                    ),
-                    grad=True,
-                )
-                policy = (hidden, call_args, call_kwargs)
-            elif uses_fused_sft or restored:
-                from trl import SFTTrainer
-
-                fwd_inputs = {
-                    k: v
-                    for k, v in inputs.items()
-                    if k not in ("_prediction_loss_only", "skip_logits")
-                }
-                fwd_inputs["use_cache"] = False
-                if getattr(trainer, "aux_loss_enabled", False):
-                    fwd_inputs["output_router_logits"] = True
-                out = super(SFTTrainer, trainer).compute_loss(
-                    model, fwd_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
-                _record_sft_tokens(trainer, inputs)
-            else:
-                try:
-                    out = orig(
-                        model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                    )
-                except ValueError as exc:
-                    if "return" in str(exc).lower() and "output" in str(exc).lower():
-                        from actuator.errors import ActuatorRefusal
-
-                        raise ActuatorRefusal(
-                            f"{type(trainer).__name__} does not support returning logits from compute_loss "
-                            "(needed for PreservationAnchor). For GRPO, use native KL via `training.beta` (or omit `--agem`).",
-                            code="compat_conflict",
-                        ) from exc
-                    raise
-        loss, outputs = (out[0], out[1]) if isinstance(out, tuple) else (out, None)
-        return loss, outputs, head_model, policy
-
-    def _scale_penalty_term(
-        self, term: Any, *, trainer: Any, used_divisor: bool, trainer_divides: bool, grad_accum: int
-    ) -> Any:
-        if not trainer_divides and not used_divisor and grad_accum > 1:
-            return term / grad_accum
-        args = getattr(trainer, "args", None)
-        accelerator = getattr(trainer, "accelerator", None)
-        model_accepts = bool(getattr(trainer, "model_accepts_loss_kwargs", False))
-        has_custom_loss = getattr(trainer, "compute_loss_func", None) is not None
-        if (
-            used_divisor
-            and bool(getattr(args, "average_tokens_across_devices", False))
-            and (model_accepts or has_custom_loss)
-        ):
-            loss_scale = int(getattr(accelerator, "num_processes", 1) or 1)
-            pc = getattr(accelerator, "parallelism_config", None)
-            if pc is not None:
-                tp_size = int(getattr(pc, "tp_size", 1) or 1)
-                if tp_size > 1:
-                    loss_scale //= tp_size
-            n_gpu = 1 if (raw := getattr(args, "n_gpu", 1)) is None else int(raw)
-            loss_scale = loss_scale if n_gpu <= 1 else n_gpu
-            if loss_scale != 1:
-                return term * loss_scale
-        return term
-
-    def _install_agem_backward(self, trainer: Any) -> None:
-        accelerator = getattr(trainer, "accelerator", None)
-        if not (
-            self.config.project_conflicts
-            and accelerator is not None
-            and hasattr(accelerator, "backward")
-            and not getattr(accelerator.backward, "_actuator_agem_wrapped", False)
-        ):
+    def _wrap_backward(self, trainer: Any) -> None:
+        accelerator = trainer.accelerator
+        original = accelerator.backward
+        if getattr(original, "_actuator_agem_wrapped", False):
             return
-        orig_backward = accelerator.backward
-        anchor = self
 
-        @functools.wraps(orig_backward)
-        def wrapped_backward(loss: Any, **kwargs: Any) -> Any:
-            pending = anchor._pending_agem
-            anchor._pending_agem = None
+        @functools.wraps(original)
+        def backward(loss: Any, **kw: Any) -> Any:
+            pending = self._pending_agem
+            self._pending_agem = None
             if pending is None:
-                return orig_backward(loss, **kwargs)
-            model, task_loss, retain_loss, trainer_divides, grad_accum = pending
+                return original(loss, **kw)
+            model, task, retain, trainer_divides, accumulation = pending
             n_gpu = int(getattr(getattr(trainer, "args", None), "n_gpu", 1) or 1)
-            try:
-                return anchor.backward_with_agem(
-                    model,
-                    task_loss,
-                    retain_loss,
-                    accelerator=accelerator,
-                    trainer_divides=trainer_divides,
-                    grad_accum=grad_accum,
-                    n_gpu=n_gpu,
-                    retain_graph=bool(kwargs.get("retain_graph", False)),
-                )
-            finally:
-                anchor._pending_agem = None
-
-        setattr(wrapped_backward, "_actuator_agem_wrapped", True)
-        accelerator.backward = wrapped_backward
-
-    def wrap_compute_loss(self, trainer: Any, *, ref_model: Any = None) -> None:
-        """Wrap ``trainer.compute_loss`` in place to fold in the live KL penalty."""
-        if (
-            _uses_fused_sft_loss(trainer)
-            and getattr(getattr(trainer, "args", None), "loss_type", "nll") == "dft"
-        ):
-            raise ValueError(
-                (
-                    "PreservationAnchor cannot run with SFT loss_type='dft' under TRL's "
-                    "fused LM head; use loss_type='nll'."
-                )
-            )
-        orig = trainer.compute_loss
-        anchor = self
-        trainer._actuator_preserve_anchor = anchor
-        trainer._actuator_preserve_ref_model = ref_model
-        trainer._actuator_fused_kl_active = can_use_fused_kl(trainer, anchor, ref_model=ref_model)
-
-        @functools.wraps(orig)
-        def wrapped(
-            model: Any,
-            inputs: Mapping[str, Any],
-            return_outputs: bool = False,
-            num_items_in_batch: Any = None,
-        ) -> Any:
-            anchor._pending_agem = None
-            training = bool(getattr(model, "training", True))
-            if training and "torch" in sys.modules:
-                import torch
-
-                if not torch.is_grad_enabled():
-                    training = False
-            step = int(getattr(getattr(trainer, "state", None), "global_step", 0))
-            if not training or not anchor.should_apply(step):
-                return orig(
-                    model,
-                    inputs,
-                    return_outputs=return_outputs,
-                    num_items_in_batch=num_items_in_batch,
-                )
-
-            accelerator = getattr(trainer, "accelerator", None)
-            args = getattr(trainer, "args", None)
-            pol_head = _output_head(_causal_model(_unwrap_model(model, accelerator)))
-            pol_head_frozen = not bool(
-                getattr(getattr(pol_head, "weight", None), "requires_grad", False)
-            )
-            has_labels = inputs.get("labels") is not None or inputs.get("shift_labels") is not None
-            if (
-                bool(getattr(trainer, "_actuator_fused_kl_active", False))
-                and anchor.config.fused
-                and not anchor.config.project_conflicts
-                and has_labels
-                and pol_head_frozen
-                and not return_outputs
-                and getattr(args, "loss_type", "nll") == "nll"
-            ):
-                return anchor._run_fused_kl_step(trainer, model, inputs, step, num_items_in_batch)
-
-            saved_keys = {
-                k: inputs[k]
-                for k in ("labels", "shift_labels", "attention_mask")
-                if inputs.get(k) is not None
-            }
-            loss, outputs, head_model, policy = anchor._run_policy_forward(
-                trainer,
-                orig,
+            self.backward_with_agem(
                 model,
-                inputs,
-                return_outputs=return_outputs,
-                num_items_in_batch=num_items_in_batch,
+                task,
+                retain,
                 accelerator=accelerator,
+                trainer_divides=trainer_divides,
+                grad_accum=accumulation,
+                n_gpu=n_gpu,
+                retain_graph=bool(kw.get("retain_graph", False)),
             )
-            policy_tensor = policy[0] if policy is not None else getattr(outputs, "logits", None)
-            if policy_tensor is None:
-                raise RuntimeError(
-                    (
-                        "PreservationAnchor requires full policy logits from compute_loss(), "
-                        f"got {type(outputs).__name__} without logits; cannot compute KL "
-                        "penalty."
-                    )
-                )
-            import torch
 
-            if torch.is_grad_enabled() and not getattr(policy_tensor, "requires_grad", False):
-                raise RuntimeError(
-                    "PreservationAnchor received a detached policy forward (requires_grad=False) "
-                    "during training; gradients would not flow through the KL penalty."
-                )
-
-            kl_inputs: Mapping[str, Any] = (
-                {**saved_keys, **inputs} if any(k not in inputs for k in saved_keys) else inputs
-            )
-            resolved_ref = (
-                ref_model if ref_model is not None else getattr(trainer, "ref_model", None)
-            )
-            grad_accum = int(getattr(trainer, "current_gradient_accumulation_steps", 1) or 1)
-            trainer_divides = (
-                not bool(getattr(trainer, "model_accepts_loss_kwargs", False))
-                or num_items_in_batch is None
-            ) and getattr(trainer, "compute_loss_func", None) is None
-            kl_divisor = (
-                num_items_in_batch
-                if (not trainer_divides and num_items_in_batch is not None)
-                else None
-            )
-            if policy is not None:
-                term = anchor.penalty_from_hidden(
-                    model,
-                    head_model,
-                    kl_inputs,
-                    policy,
-                    step=step,
-                    ref_model=resolved_ref,
-                    accelerator=accelerator,
-                )
-            else:
-                term = anchor.penalty(
-                    model,
-                    kl_inputs,
-                    policy_tensor,
-                    step=step,
-                    ref_model=resolved_ref,
-                    accelerator=accelerator,
-                    divisor=kl_divisor,
-                )
-            if term is not None:
-                term = anchor._scale_penalty_term(
-                    term,
-                    trainer=trainer,
-                    used_divisor=(policy is None and kl_divisor is not None),
-                    trainer_divides=trainer_divides,
-                    grad_accum=grad_accum,
-                )
-                term_cast = term.to(dtype=loss.dtype)
-                if anchor.config.project_conflicts:
-                    anchor._pending_agem = (model, loss, term_cast, trainer_divides, grad_accum)
-                loss = loss + term_cast
-            return (loss, outputs) if return_outputs else loss
-
-        trainer.compute_loss = wrapped
-        self._install_agem_backward(trainer)
-
-    def state_dict(self) -> dict[str, Any]:
-        step_kl_sum = self._step_kl_sum
-        step_tok_cnt = self._step_token_count
-        if self._step_kl_sum_tensor is not None and self._step_token_count_tensor is not None:
-            step_kl_sum += float(self._step_kl_sum_tensor.detach().item())
-            tc_val = float(self._step_token_count_tensor.detach().item())
-            if math.isfinite(tc_val):
-                step_tok_cnt += round(tc_val)
-            else:
-                step_kl_sum = float("nan")
-                step_tok_cnt = 0
-        finite_sum = math.isfinite(step_kl_sum)
-        return {
-            "kl_coef": self.kl_coef,
-            "last_kl": None if not math.isfinite(self.last_kl) else self.last_kl,
-            "last_penalty": self.last_penalty if math.isfinite(self.last_penalty) else 0.0,
-            "last_step": self.last_step,
-            "steps_applied": self.steps_applied,
-            "step_kl_sum": step_kl_sum if finite_sum else None,
-            "step_token_count": step_tok_cnt if finite_sum else 0,
-            "agem_conflicts": self.agem_conflicts,
-            "agem_steps": self.agem_steps,
-        }
-
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        self.kl_coef = float(state.get("kl_coef", self.config.kl_coef))
-        self.last_kl = float("nan") if state.get("last_kl") is None else float(state["last_kl"])
-        self.last_penalty = float(state.get("last_penalty", 0.0))
-        self.last_step = None if state.get("last_step") is None else int(state["last_step"])
-        self.steps_applied = int(state.get("steps_applied", 0))
-        raw_sum = state.get("step_kl_sum")
-        self._step_kl_sum = 0.0 if raw_sum is None else float(raw_sum)
-        self._step_token_count = 0 if raw_sum is None else int(state.get("step_token_count", 0))
-        self._step_kl_sum_tensor = None
-        self._step_token_count_tensor = None
-        self._step_microbatches = 1 if self._step_token_count > 0 else 0
-        self._last_recorded_kl_coef = self.kl_coef
-        self.agem_conflicts = int(state.get("agem_conflicts", 0))
-        self.agem_steps = int(state.get("agem_steps", 0))
+        backward._actuator_agem_wrapped = True
+        accelerator.backward = backward

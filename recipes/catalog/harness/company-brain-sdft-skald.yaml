@@ -82,7 +82,7 @@ steps:
         strict_gate: false
       control:
         safety:
-          nan_guard: true
+          interlock: true
           zclip: true
       export:
         format: adapter
