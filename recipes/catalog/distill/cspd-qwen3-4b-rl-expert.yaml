@@ -32,19 +32,18 @@ transform:
     insert_position: system_start
     prefix_robust_prob: 0.5
     prefix_robust_max_tokens: 256
-    optimizer: muon
-    lr: 2.0e-2
-    batch_size: 4
-    grad_accum_steps: 2
-    max_seq_len: 2048
     report_fraction: 0.15
-    enable_thinking: false
 
 budget:
   steps: 200
 
 training:
+  optim: muon
   learning_rate: 2.0e-2
+  max_length: 2048
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  enable_thinking: false
 
 eval:
   mode: fast

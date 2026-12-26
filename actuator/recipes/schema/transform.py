@@ -1,617 +1,502 @@
-"""TransformSection schema model and decomposed cross-field validators."""
+"""The ``transform:`` section: what a run does to the model, from what, and how it is scored."""
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
-from urllib.parse import urlparse
+from typing import Annotated, Any, ClassVar, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BeforeValidator, Field, field_validator, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, field_validator, model_validator
 
-from actuator.recipes.schema.constants import (
-    HARBOR,
-    INIT_ADAPTER_ALLOWED_KINDS,
-    _check_rules,
-    _is_managed_env,
-    _normalize_reward_normalization,
-)
-from actuator.recipes.schema.sections import (
-    CartridgeSection,
-    DecisionSection,
-    EmbedSection,
-    ExternalAgentSection,
-    MergeBack,
-    RewardHeadSection,
-    RouterSection,
-    SurgerySection,
-    _reject_bool,
-    _Strict,
+from actuator.recipes.schema.fields import (
+    HEADS,
+    METHODS,
+    OWN_TEACHER,
+    PREFERENCES,
+    TEXT,
+    Amount,
+    Count,
+    Int,
+    Names,
+    Number,
+    Positive,
+    Section,
+    Share,
+    Switch,
+    Text,
+    Whole,
+    own_section,
+    setting,
 )
 from actuator.recipes.stages import validate_acl_scope
 
-_ENV_OR_HARNESS_FIELDS = ("task_ids", "harness_patch_dir")
-_HARNESS_RUNTIME_FIELDS = (
-    "harnesses",
-    "execution_mode",
-    "vllm_sleep_level",
-    "vllm_lora_name",
-    "efficiency_weight",
-    "token_weight_mode",
-    "max_concurrent_containers",
-    "sandbox",
-    "guard_plugins",
-    "allow_task_env",
-    "agent_timeout_sec",
-    "agent_step_limit",
-)
-_SECTION_KIND_RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
-    ("surgery", ("abliterate",), "abliterate"),
-    ("embed", ("embed", "rerank"), "embed or rerank"),
-    ("decision", ("decision",), "decision"),
-    ("router", ("router",), "router"),
-    ("cartridge", ("cartridge",), "cartridge"),
-    ("reward_head", ("reward_head",), "reward_head"),
-)
+_TEACHERS = ("distill", "mopd")
+_SAMPLED = ("grpo", "distill", *OWN_TEACHER, "mopd", "cartridge")
+_HELD_BACK = Annotated[Number, Field(gt=0.0, lt=0.5)]
+_GOES_ON = ("sft", *PREFERENCES, "grpo", *OWN_TEACHER)
 
 
-class _RewardNeeded(ValueError):
-    """Marker raised when GRPO lacks a reward and has no managed environment."""
+def _bonus(value: Any) -> Any:
+    """A bonus that is only switched on is a tenth of the reward."""
+    return 0.1 if value is True else value or None
 
 
-def _clean_non_empty_map(
-    value: dict[str, str] | None, field: str, item_desc: str, *, require_url: bool = False
-) -> dict[str, str] | None:
-    if value is None:
-        return None
-    if not value:
-        raise ValueError(f"{field} must map at least one teacher id to a {item_desc}")
-    cleaned: dict[str, str] = {}
-    for tid, raw in value.items():
-        key = str(tid).strip()
-        val = str(raw).strip()
-        if not key or not val:
-            raise ValueError(
-                (
-                    f"{field} keys and {'URLs' if require_url else 'model values'} must be "
-                    "non-empty strings"
-                )
-            )
-        if require_url:
-            parsed = urlparse(val)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ValueError(
-                    f"{field}[{key!r}] must be an http:// or https:// URL, got {raw!r}"
-                )
-            val = val.rstrip("/")
-        cleaned[key] = val
-    return cleaned
+def _http_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"must be an http:// or https:// URL, got {value!r}")
+    return value.rstrip("/")
 
 
-def _validate_sections_and_harness(t: TransformSection) -> None:
-    for attr, allowed, label in _SECTION_KIND_RULES:
-        if t.kind not in allowed and getattr(t, attr) is not None:
-            raise ValueError(f"transform.{attr} applies only to {label}, not {t.kind!r}")
-    if t.kind == "rerank" and t.embed is not None and t.embed.matryoshka_dims:
-        raise ValueError(
-            "transform.embed.matryoshka_dims applies only to transform.kind: embed, not 'rerank'"
-        )
-    if t.kind != "circuit_breaker":
-        for cb_key in ("circuit_breaker_layers", "retain_dataset"):
-            if cb_key in t.model_fields_set and getattr(t, cb_key) is not None:
-                raise ValueError(
-                    f"transform.{cb_key} applies only to circuit_breaker, not {t.kind!r}"
-                )
-    has_harness = t.harness is not None or bool(t.harnesses)
-    for key in _ENV_OR_HARNESS_FIELDS:
-        if (
-            key in t.model_fields_set
-            and getattr(t, key) is not None
-            and not (t.kind in ("grpo", "sdpo") and (t.environment is not None or has_harness))
-        ):
-            raise ValueError(
-                (
-                    f"transform.{key} applies only to transform.kind: grpo/sdpo with "
-                    f"transform.environment or transform.harness set, not {t.kind!r}"
-                )
-            )
-    for key in _HARNESS_RUNTIME_FIELDS:
-        if key in t.model_fields_set:
-            val = getattr(t, key)
-            if (
-                val is not None
-                and not (key in ("guard_plugins", "harnesses", "allow_task_env") and val == ())
-                and not (t.kind == "grpo" and has_harness)
-            ):
-                raise ValueError(
-                    (
-                        f"transform.{key} applies only to transform.kind: grpo with "
-                        f"transform.harness set, not {t.kind!r}"
-                    )
-                )
-    _check_rules(
-        (
-            (
-                t.init_adapter_path is not None and t.kind not in INIT_ADAPTER_ALLOWED_KINDS,
-                (
-                    "transform.init_adapter_path applies only to "
-                    f"{', '.join(sorted(INIT_ADAPTER_ALLOWED_KINDS))}, not {t.kind!r}"
-                ),
-            ),
-            (
-                t.allow_init_adapter_mismatch and t.init_adapter_path is None,
-                (
-                    "transform.allow_init_adapter_mismatch requires "
-                    "transform.init_adapter_path to be set"
-                ),
-            ),
-            (
-                t.teacher_model_kind == "init_adapter" and t.init_adapter_path is None,
-                (
-                    "transform.teacher_model_kind: 'init_adapter' requires "
-                    "transform.init_adapter_path to be set"
-                ),
-            ),
-        )
+class MergeBack(Section):
+    method: Literal["linear", "slerp", "ties", "dare_ties"] = setting(..., "How they are blended.")
+    weight: Share = setting(..., "Share of the trained model; the rest stays the original's.")
+
+
+class ExternalAgentSection(Section):
+    tasks: Text = setting(..., "Folder of tasks, each with a task.md and a check.")
+    command: Text = setting(..., "Command that starts the agent on one task.")
+    timeout: Positive | None = setting(None, "Seconds one task may take.")
+
+
+class SurgerySection(Section):
+    """Editing a behavior directly, without training."""
+
+    read_by: ClassVar = ("abliterate",)
+    method: Literal["actuator", "spellbreaker", "heretic"] = setting(
+        "actuator",
+        "Program that edits: `actuator`, `spellbreaker` or `heretic`.",
+        was=("transform.surgery.engine", "transform.tool", "config.tool", "config.engine"),
+    )
+    mode: Literal["refusal", "overrefusal", "topic"] = setting(
+        "refusal", "What it removes: `refusal`, `overrefusal`, or a `topic`."
+    )
+    output: Literal["adapter", "merged"] = setting(
+        "merged",
+        "Write the edited model (`merged`), or the edit as an `adapter`.",
+        was=("export_mode", "export.format"),
+    )
+    trials: Count = setting(40, "Versions tried before the best is kept.")
+    rank: Count = setting(1, "Directions removed; Spellbreaker takes 32 when left out.")
+    biproject: bool = setting(True, "Keep what the direction shares with harmless prompts.")
+    norm_preserve: bool = setting(True, "Keep the length of each weight vector.")
+    heal: bool = setting(False, "Repair the edited model with a short training after it.")
+    heal_steps: Count = setting(30, "Steps of that training.")
+    topic_pos: Text | None = setting(None, "Examples of the topic.")
+    topic_neg: Text | None = setting(None, "Examples of other topics.")
+    protect: Text | None = setting(None, "Prompts whose answers must stay.")
+    eval_topic: Text | None = setting(None, "Prompts that measure the topic afterwards.")
+    topic_scorer: Text | None = setting(None, "What scores those answers.")
+    gate_behavior: bool = setting(False, "Hold the model back unless the edit worked.")
+    params: dict[str, Any] = setting({}, "Heretic's own settings.")
+    var_keep: Annotated[Share, Field(lt=1)] | None = setting(
+        None, "Spellbreaker: share of what harmless prompts use that is kept."
+    )
+    steps: Count | None = setting(None, "Spellbreaker: steps of its repair.")
+    lr: Positive | None = setting(None, "Spellbreaker: learning rate of its repair.")
+    lambda_kl: Amount | None = setting(None, "Spellbreaker: pull toward the original answers.")
+    dpo_beta: Positive | None = setting(None, "Spellbreaker: DPO beta of its repair.")
+    dpop_weight: Amount | None = setting(None, "Spellbreaker: weight of the DPO-positive term.")
+    ipo_tau: Positive | None = setting(None, "Spellbreaker: IPO tau of its repair.")
+    ans_window: Annotated[Int, Field(ge=4)] | None = setting(
+        None, "Spellbreaker: tokens of an answer it reads."
     )
 
 
-def _validate_cartridge_section(t: TransformSection) -> None:
-    if t.kind != "cartridge":
-        _check_rules(
-            (
-                (
-                    "cartridge_tokens" in t.model_fields_set,
-                    f"transform.cartridge_tokens applies only to cartridge, not {t.kind!r}",
-                ),
-                (
-                    t.cartridge_context_path is not None,
-                    f"transform.cartridge_context_path applies only to cartridge, not {t.kind!r}",
-                ),
-            )
-        )
-        return
-    cart = t.cartridge
-    cart_mode = cart.mode if cart is not None else "context"
-    if cart is not None and "cartridge_tokens" in t.model_fields_set:
-        if "num_prefix_tokens" in cart.model_fields_set and int(t.cartridge_tokens) != int(
-            cart.num_prefix_tokens or 0
-        ):
-            raise ValueError(
-                (
-                    f"transform.cartridge_tokens ({t.cartridge_tokens}) conflicts with "
-                    f"transform.cartridge.num_prefix_tokens ({cart.num_prefix_tokens}); "
-                    "specify one"
-                )
-            )
-        if "num_prefix_tokens" not in cart.model_fields_set:
-            object.__setattr__(cart, "num_prefix_tokens", int(t.cartridge_tokens))
-    if cart is not None and t.cartridge_context_path is not None:
-        if cart.context_file is not None and str(t.cartridge_context_path) != str(
-            cart.context_file
-        ):
-            raise ValueError(
-                (
-                    f"transform.cartridge_context_path ({t.cartridge_context_path!r}) "
-                    f"conflicts with transform.cartridge.context_file ({cart.context_file!r}"
-                    "); specify one"
-                )
-            )
-        if "context_file" not in cart.model_fields_set and cart.context_file is None:
-            object.__setattr__(cart, "context_file", str(t.cartridge_context_path))
-    if cart_mode == "rl_expert":
-        if t.dataset is None and not (
-            cart is not None and cart.teacher_completions_path is not None
-        ):
-            raise ValueError(
-                (
-                    "transform.kind: cartridge (mode: rl_expert) requires transform.dataset "
-                    "or transform.cartridge.teacher_completions_path"
-                )
-            )
-    elif (
-        t.dataset is None
-        and t.cartridge_context_path is None
-        and not (
-            cart is not None and (cart.context_file is not None or cart.context_text is not None)
-        )
-    ):
-        raise ValueError(
-            (
-                "transform.kind: cartridge requires transform.cartridge_context_path, "
-                "transform.cartridge.context_file/context_text, or transform.dataset"
-            )
-        )
-
-
-def _validate_external_agent(t: TransformSection) -> None:
-    if t.kind != "grpo":
-        raise ValueError(f"transform.external_agent applies only to grpo, not {t.kind!r}")
-    for key in ("dataset", "reward", "environment", "tools"):
-        if getattr(t, key) is not None:
-            raise ValueError(
-                (
-                    f"transform.{key} cannot combine with transform.external_agent: its tasks "
-                    "are the data and each task's own check is the reward"
-                )
-            )
-    if t.harness is not None or bool(t.harnesses):
-        ck = "harness" if t.harness is not None else "harnesses"
-        raise ValueError(
-            f"transform.{ck} cannot combine with transform.external_agent: external-harness GRPO runs inside a Harbor container task set "
-            "(transform.environment: harbor:...), while transform.external_agent runs an outside agent program over task.md tasks"
-        )
-    for key in ("efficiency_shaping", "guard"):
-        if getattr(t, key):
-            raise ValueError(
-                (
-                    f"transform.{key} applies only to external-harness GRPO "
-                    "(transform.harness), not transform.external_agent"
-                )
-            )
-
-
-def _validate_method_fields(t: TransformSection, managed_env: bool) -> None:
-    cart_has_src = t.kind == "cartridge" and (
-        t.cartridge_context_path is not None
-        or (
-            t.cartridge is not None
-            and (
-                t.cartridge.context_file is not None
-                or t.cartridge.context_text is not None
-                or (
-                    t.cartridge.mode == "rl_expert"
-                    and t.cartridge.teacher_completions_path is not None
-                )
-            )
-        )
+class EmbedSection(Section):
+    read_by: ClassVar = ("embed", "rerank")
+    loss: Literal[
+        "auto",
+        "mnrl",
+        "cached_mnrl",
+        "cosent",
+        "angle",
+        "cosine",
+        "triplet",
+        "gist",
+        "bce",
+        "cmnrl",
+        "mse",
+        "margin_mse",
+        "lambda",
+        "listnet",
+    ] = setting("auto", "Loss; `auto` follows the shape of the rows.", flag="--embed-loss")
+    matryoshka_dims: Annotated[tuple[Count, ...] | None, Names] = setting(
+        None,
+        "Shorter lengths the vectors must also work at, such as `256,512`.",
+        methods=("embed",),
+        flag="--matryoshka-dims",
     )
-    if t.dataset is None and not managed_env and t.kind != "circuit_breaker" and not cart_has_src:
-        raise ValueError(
-            (
-                "transform.dataset is required unless transform.environment names a managed "
-                "environment (env:, vf:, harbor:, or openenv:)"
-            )
-        )
-    if t.kind == "grpo" and t.reward is None and not managed_env:
-        raise _RewardNeeded(
-            (
-                f"transform.reward is required on transform.kind: {t.kind} unless using a "
-                "managed environment (env:, vf:, harbor:, or openenv:)"
-            )
-        )
-    _check_rules(
-        (
-            (
-                bool(
-                    t.environment
-                    and t.environment.startswith(HARBOR)
-                    and "reward" in t.model_fields_set
-                ),
-                (
-                    f"transform.reward beside {t.environment}: Harbor tasks are rewarded by "
-                    "their own test suites; drop transform.reward"
-                ),
-            ),
-            (
-                t.kind not in ("grpo", "distill", "sdpo") and "reward" in t.model_fields_set,
-                (
-                    "transform.reward applies only to grpo, sdpo, or on-policy distill, not "
-                    f"{t.kind!r}"
-                ),
-            ),
-            (
-                t.kind != "grpo" and "tools" in t.model_fields_set and t.tools is not None,
-                f"transform.tools applies only to grpo, not {t.kind!r}",
-            ),
-            (
-                t.kind not in ("grpo", "sdpo")
-                and "environment" in t.model_fields_set
-                and t.environment is not None,
-                f"transform.environment applies only to grpo or sdpo, not {t.kind!r}",
-            ),
-            *(
-                (
-                    t.kind != "grpo" and k in t.model_fields_set and getattr(t, k) is not None,
-                    f"transform.{k} applies only to grpo, not {t.kind!r}",
-                )
-                for k in ("rubric_mode", "reward_combinator", "reward_normalization")
-            ),
-            *(
-                (
-                    t.kind not in allowed and getattr(t, attr) is not None,
-                    f"transform.{attr} applies only to {label}, not {t.kind!r}",
-                )
-                for attr, allowed, label in (
-                    ("teacher_model_kind", ("self_distill", "sdpo"), "self_distill or sdpo"),
-                    ("ssd_jsd_threshold", ("self_distill",), "self_distill (sdft)"),
-                    ("teacher_models", ("distill", "mopd"), "on-policy distill or mopd"),
-                    ("teacher_server_urls", ("mopd",), "mopd"),
-                    ("harness", ("grpo",), "grpo"),
-                )
-            ),
-            *(
-                (
-                    bool(getattr(t, flag)) and t.kind not in allowed,
-                    f"transform.{flag} applies only to {label}, not {t.kind!r}",
-                )
-                for flag, allowed, label in (
-                    ("graceful_abstention", ("grpo",), "grpo"),
-                    (
-                        "antidoom_enabled",
-                        ("sft", "dpo", "simpo", "orpo", "kto"),
-                        "sft, dpo, simpo, orpo, or kto",
-                    ),
-                    ("efficiency_shaping", ("grpo",), "grpo"),
-                    ("guard", ("grpo",), "grpo"),
-                )
-            ),
-            (
-                t.teacher_weight is not None
-                and not (t.kind == "grpo" and t.teacher_model is not None),
-                (
-                    "transform.teacher_weight weighs GRPO's teacher guidance and needs "
-                    "transform.teacher_model on transform.kind: grpo"
-                )
-                + ("" if t.kind == "grpo" else f", not {t.kind!r}"),
-            ),
-            (
-                t.kind == "grpo" and t.teacher_model is not None and t.teacher_weight is None,
-                (
-                    "transform.teacher_model on grpo guides the answers by a frozen teacher, "
-                    "weighted by transform.teacher_weight; set it above 0 (for example 0.1)"
-                ),
-            ),
-            (
-                t.kind == "reward" and t.merge_back is not None,
-                "transform.merge_back cannot be used on a reward model",
-            ),
-        )
+    mini_batch_size: Annotated[Int, Field(ge=1, le=2048)] = setting(
+        16, "Rows of a large batch that are on the GPU at once.", flag="--embed-mini-batch"
     )
-    if t.kind == "distill":
-        missing = [
-            f
-            for f, bad in (
-                ("teacher_model", t.teacher_model is None and not t.teacher_models),
-                ("temperature", t.temperature is None),
-            )
-            if bad
-        ]
-        if missing:
-            raise ValueError(
-                (
-                    f"{', '.join(f'transform.{f}' for f in missing)} required for "
-                    "transform.kind: distill"
-                )
-            )
-    elif t.kind == "mopd":
-        if t.teacher_model is None and not t.teacher_models and not t.teacher_server_urls:
-            raise ValueError(
-                (
-                    "transform.teacher_model, transform.teacher_models, or "
-                    "transform.teacher_server_urls is required for transform.kind: mopd"
-                )
-            )
-    elif t.kind == "sdpo":
-        if "teacher_model" in t.model_fields_set and t.teacher_model is not None:
-            raise ValueError(
-                (
-                    "transform.teacher_model applies only to distill, mopd, or grpo (with "
-                    "teacher_weight), not 'sdpo'"
-                )
-            )
-    elif t.kind in ("grpo", "embed"):
-        if "temperature" in t.model_fields_set and t.temperature is not None:
-            raise ValueError(
-                (
-                    "transform.temperature applies only to distill, self_distill, sdpo, or "
-                    f"mopd, not {t.kind!r}"
-                )
-            )
-    else:
-        if t.kind != "self_distill":
-            distill_declared = t.model_fields_set & {"teacher_model", "temperature"}
-            if distill_declared:
-                raise ValueError(
-                    (
-                        f"transform.{min(distill_declared)} applies only to distillation transforms, "
-                        f"not {t.kind!r}"
-                    )
-                )
+    query_prefix: str = setting("", "Text put before each query.", flag="--query-prefix")
+    document_prefix: str = setting("", "Text put before each document.", flag="--document-prefix")
 
-
-class TransformSection(_Strict):
-    """Transform objective, dataset/environment, reward, and method-specific sub-blocks."""
-
-    kind: Literal[
-        "sft",
-        "dpo",
-        "distill",
-        "self_distill",
-        "sdpo",
-        "mopd",
-        "kto",
-        "orpo",
-        "simpo",
-        "grpo",
-        "embed",
-        "rerank",
-        "decision",
-        "router",
-        "reward",
-        "reward_head",
-        "cartridge",
-        "abliterate",
-        "circuit_breaker",
-    ]
-    dataset: str | None = Field(default=None, min_length=1)
-    reward: str | None = Field(default=None, min_length=1)
-    tools: str | None = Field(default=None, min_length=1)
-    environment: str | None = Field(default=None, min_length=1)
-    harness: str | None = Field(default=None, min_length=1)
-    harnesses: tuple[str, ...] = ()
-    efficiency_shaping: bool = False
-    guard: bool = False
-    task_ids: tuple[str, ...] | None = None
-    harness_patch_dir: str | None = Field(default=None, min_length=1)
-    execution_mode: Literal["sleep_wake_1gpu", "shared_vllm_async"] | None = None
-    vllm_sleep_level: int | None = Field(default=None, ge=1, le=2)
-    vllm_lora_name: str | None = Field(default=None, min_length=1)
-    efficiency_weight: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    token_weight_mode: Literal["uniform", "dr_grpo", "episode_token_norm"] | None = None
-    max_concurrent_containers: int | None = Field(default=None, ge=1)
-    sandbox: Literal["docker", "podman", "apple-container"] | None = None
-    guard_plugins: tuple[str, ...] = ()
-    allow_task_env: tuple[str, ...] = ()
-    agent_timeout_sec: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    agent_step_limit: int | None = Field(default=None, ge=1)
-    init_adapter_path: str | None = Field(default=None, min_length=1)
-    allow_init_adapter_mismatch: bool = False
-    cartridge_tokens: int = Field(default=256, gt=0)
-    cartridge_context_path: str | None = Field(default=None, min_length=1)
-    reward_loss: Literal["bradley_terry", "bce", "mixed"] = "bradley_terry"
-    acl_scope: str = "org"
-    system_prompt: str | None = Field(
-        default=None,
-        min_length=1,
-        description="Optional system prompt prepended to rows lacking one.",
-    )
-    merge_back: MergeBack | None = None
-    teacher_model: str | None = Field(default=None, min_length=1)
-    teacher_models: dict[str, str] | None = None
-    teacher_server_urls: dict[str, str] | None = None
-    teacher_model_kind: Literal["base", "ema", "live", "init_adapter"] | None = None
-    skald_enabled: bool = False
-    skald_skill_cards_dir: str | None = Field(default=None, min_length=1)
-    skald_max_chars: int = Field(default=2000, gt=0)
-    skald_tilt_init: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    skald_advantage_gate: bool = False
-    ssd_jsd_threshold: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    antidoom_enabled: bool = False
-    graceful_abstention: bool = False
-    uni_mopd_init_adapters: tuple[str, ...] = ()
-    uni_mopd_merge_method: Literal["svd", "cat"] = "svd"
-    uni_mopd_target_rank: int | None = Field(default=None, gt=0)
-    teacher_weight: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    rubric_mode: Literal["veto", "score"] | None = None
-    reward_combinator: dict[str, Any] | None = None
-    reward_normalization: Annotated[
-        Literal["group", "batch", "none", "per_reward"] | None,
-        BeforeValidator(_normalize_reward_normalization),
-    ] = None
-    external_agent: ExternalAgentSection | None = None
-    temperature: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    tool: str | None = Field(default=None, min_length=1)
-    circuit_breaker_layers: str | list[int] | None = None
-    retain_dataset: str | None = Field(default=None, min_length=1)
-    surgery: SurgerySection | None = None
-    embed: EmbedSection | None = None
-    decision: DecisionSection | None = None
-    router: RouterSection | None = None
-    cartridge: CartridgeSection | None = None
-    reward_head: RewardHeadSection | None = None
-    backend: Literal["trl"] = "trl"
-
-    @field_validator("teacher_model")
+    @field_validator("matryoshka_dims")
     @classmethod
-    def _teacher_not_blank(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("transform.teacher_model must be a non-empty model id or local path")
+    def _each_once(cls, value: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        return tuple(sorted(set(value))) if value else None
+
+
+class _HeadSection(Section):
+    """A small head trained on what a frozen model makes of each example."""
+
+    hidden_dim: Annotated[Int, Field(ge=16, le=4096)] = setting(256, "Width of the head.")
+    dropout: Annotated[Number, Field(ge=0.0, lt=1.0)] = setting(0.15, "Dropout in the head.")
+    select_fraction: _HELD_BACK = setting(0.15, "Share of the rows that choose the best head.")
+    report_fraction: _HELD_BACK = setting(0.15, "Share of the rows kept for the final score.")
+    lrs: Annotated[tuple[Positive, ...], Field(min_length=1)] = setting(
+        (3e-4, 1e-3), "Learning rates to try."
+    )
+
+
+class DecisionSection(_HeadSection):
+    read_by: ClassVar = ("decision",)
+    questions: dict[str, dict[str, Any]] | None = setting(
+        None, "Questions to answer, each with a type: `noul`, `choice` or `score`."
+    )
+    read_twice_max_tokens: Annotated[Int, Field(ge=0, le=32768)] = setting(
+        3000, "Rows up to this length are read twice."
+    )
+    inits: tuple[Literal["residual", "cold"], ...] = setting(
+        ("residual", "cold"), "Starts of the head to try."
+    )
+    thresholds: dict[str, Share] | None = setting(
+        None, "Score from which a question counts as yes, by question; else chosen on your rows."
+    )
+
+    @field_validator("questions")
+    @classmethod
+    def _valid_questions(cls, value: dict[str, dict[str, Any]] | None) -> Any:
+        if value is not None and not 1 <= len(value) <= 64:
+            raise ValueError(f"takes 1 to 64 questions, got {len(value)}")
+        for name, spec in (value or {}).items():
+            if not 1 <= len(name) <= 200 or "." in name:
+                raise ValueError(f"the name {name!r} must have 1 to 200 characters and no '.'")
+            kind = str(spec.get("type") or "").strip().lower()
+            if kind not in ("noul", "choice", "score", "bool", "boolean", "yes_no"):
+                raise ValueError(f"{name!r} needs a type: 'noul', 'choice' or 'score'")
         return value
 
-    @field_validator("teacher_models")
-    @classmethod
-    def _valid_teacher_models(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        return _clean_non_empty_map(value, "transform.teacher_models", "model id or path")
 
-    @field_validator("teacher_server_urls")
-    @classmethod
-    def _valid_teacher_server_urls(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        return _clean_non_empty_map(value, "transform.teacher_server_urls", "URL", require_url=True)
-
-    @field_validator(
-        "skald_skill_cards_dir",
-        "harness",
-        "harness_patch_dir",
-        "vllm_lora_name",
-        "init_adapter_path",
-        "cartridge_context_path",
+class RouterSection(_HeadSection):
+    read_by: ClassVar = ("router",)
+    candidates: tuple[str, ...] | None = setting(None, "Models to choose between.")
+    fallback: Text | None = setting(None, "The candidate that gets what is unclear.")
+    rubric: Text | None = setting(None, "What a good answer is, for the judge that scores them.")
+    pricing: dict[str, Amount] | None = setting(None, "Price of each candidate.")
+    max_quality_drop: Annotated[Number, Field(ge=0.0, le=0.5)] = setting(
+        0.02, "Quality that may be lost to save money."
     )
-    @classmethod
-    def _strip_non_blank(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("transform path/string field must be non-empty when provided")
-        return cleaned
-
-    @field_validator(
-        "uni_mopd_init_adapters", "task_ids", "guard_plugins", "harnesses", "allow_task_env"
+    score_range: tuple[Number, Number] | None = setting(None, "Lowest and highest score.")
+    layer: Annotated[Literal["auto"] | Count, Switch] = setting(
+        "auto", "Layer whose output the head reads."
     )
-    @classmethod
-    def _tuple_not_blank(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
-        if value is None:
-            return None
-        cleaned = [str(item).strip() for item in value]
-        if any(not text for text in cleaned):
-            raise ValueError("transform list field cannot contain blank entries")
-        return tuple(cleaned)
 
-    @field_validator(
-        "skald_max_chars",
-        "skald_tilt_init",
-        "ssd_jsd_threshold",
-        "uni_mopd_target_rank",
-        "cartridge_tokens",
-        mode="before",
-    )
+    @field_validator("candidates")
     @classmethod
-    def _reject_bool_numbers(cls, value: Any) -> Any:
-        return _reject_bool(value, "numeric transform setting must be a number, not a boolean")
+    def _named_candidates(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        named = tuple(filter(None, map(str.strip, value or ())))
+        if value is not None and len(set(named)) < 2:
+            raise ValueError("needs two different models or more")
+        return named or None
+
+    @field_validator("score_range")
+    @classmethod
+    def _low_to_high(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
+        if value is not None and not value[0] < value[1]:
+            raise ValueError("needs the lowest score first")
+        return value
+
+    @model_validator(mode="after")
+    def _falls_back_on_a_candidate(self) -> RouterSection:
+        if self.fallback and self.candidates and self.fallback not in self.candidates:
+            raise ValueError("fallback must be one of its candidates")
+        return self
+
+
+class CartridgeSection(Section):
+    """A soft prompt: numbers put before the words, learned while the model stays as it is."""
+
+    read_by: ClassVar = ("cartridge",)
+    mode: Literal["context", "rl_expert"] = setting(
+        "context", "What it learns: a long text (`context`), or good answers (`rl_expert`)."
+    )
+    context_text: Text | None = setting(None, "The text it stands for.")
+    context_file: Text | None = setting(
+        None, "File with that text.", was=("transform.cartridge_context_path",)
+    )
+    num_prefix_tokens: Annotated[Int, Field(ge=1, le=4096)] | None = setting(
+        None,
+        "Length of the soft prompt; 64 for a text and 256 for answers when left out.",
+        was=("transform.cartridge_tokens",),
+    )
+    insert_position: Literal["prepend", "system_start"] | None = setting(
+        None, "Where it stands: `prepend`, or `system_start` for answers."
+    )
+    prefix_robust_prob: Share = setting(0.5, "Share of the steps with other words before it.")
+    prefix_robust_max_tokens: Annotated[Int, Field(ge=1, le=4096)] = setting(
+        256, "Most of those words, in tokens."
+    )
+    teacher_completions_path: Text | None = setting(None, "File with answers to learn from.")
+    max_completion_tokens: Annotated[Int, Field(ge=16, le=16384)] = setting(
+        1024, "Longest answer it learns from."
+    )
+    top_k: Annotated[Int, Field(ge=1, le=2048)] = setting(20, "Tokens compared at each place.")
+    report_fraction: _HELD_BACK = setting(0.15, "Share of the rows kept for the final score.")
+    min_eval_items: Count = setting(6, "Rows the final score needs at least.")
+    strict_context: bool = setting(False, "Refuse a text longer than the model can read.")
+
+    @property
+    def of_answers(self) -> bool:
+        return self.mode == "rl_expert"
+
+    @model_validator(mode="after")
+    def _by_mode(self) -> CartridgeSection:
+        """The two settings that each mode has a value of its own for."""
+        prefix, place = (256, "system_start") if self.of_answers else (64, "prepend")
+        given = {"num_prefix_tokens": prefix, "insert_position": place}
+        for name, value in given.items():
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, value)
+        if not self.of_answers and self.insert_position != "prepend":
+            raise ValueError("insert_position: system_start goes with mode: rl_expert only")
+        return self
+
+
+class RewardHeadSection(Section):
+    read_by: ClassVar = ("reward_head",)
+    rubric: Text | None = setting(None, "What a good answer is.")
+    select_fraction: _HELD_BACK = setting(0.15, "Share of the rows that choose the best head.")
+    report_fraction: _HELD_BACK = setting(0.15, "Share of the rows kept for the final score.")
+    min_eval_items: Count = setting(8, "Rows the final score needs at least.")
+    min_pairwise_accuracy: Share = setting(0.55, "Lowest share of pairs put in the right order.")
+    min_auroc: Share = setting(0.55, "Lowest AUROC.")
+    max_ece: Share = setting(0.25, "Largest calibration error.")
+    pairwise_weight: Amount = setting(1.0, "Weight of the loss on pairs.")
+    pointwise_weight: Amount = setting(1.0, "Weight of the loss on single answers.")
+
+
+_OWN: dict[str, type[Section]] = {
+    "surgery": SurgerySection,
+    "embed": EmbedSection,
+    "decision": DecisionSection,
+    "router": RouterSection,
+    "cartridge": CartridgeSection,
+    "reward_head": RewardHeadSection,
+}
+
+
+class TransformSection(Section):
+    read_by: ClassVar = METHODS
+    kind: Literal[METHODS] = setting(
+        ..., "What a run does to the model.", owns=("lora_args.task_type",)
+    )
+    dataset: Text | None = setting(
+        None, "Rows to learn from: a file, `hf:NAME`, or a dataset on the Hub."
+    )
+    reward: Text | None = setting(
+        None,
+        "What scores the answers: `env:NAME`, `judge:MODEL`, or FILE.py:FUNCTION.",
+        methods=("grpo", "distill", "sdpo"),
+        flag="--reward",
+        file=True,
+    )
+    tools: Text | None = setting(
+        None, "File with the tools the model may call.", methods=("grpo",), file=True
+    )
+    environment: Text | None = setting(
+        None,
+        "Where answers are tried: `env:`, `vf:`, `harbor:` or `openenv:`.",
+        methods=("grpo", "sdpo"),
+    )
+    harness: Text | Annotated[tuple[Text, ...], Field(min_length=1)] | None = setting(
+        None,
+        "Agent program that plays the tasks, such as `pi`; several as a list.",
+        methods=("grpo",),
+        was=("transform.harnesses",),
+        flag="--harness",
+    )
+    guard: bool = setting(
+        False, "Stop an agent that touches its own tests.", methods=("grpo",), flag="--guard"
+    )
+    task_ids: tuple[Text, ...] | None = setting(
+        None, "Train on these tasks only.", methods=("grpo", "sdpo")
+    )
+    harness_patch_dir: Text | None = setting(
+        None, "Changes to the agent program that a step before made.", methods=("grpo", "sdpo")
+    )
+    execution_mode: Literal["sleep_wake_1gpu", "shared_vllm_async"] | None = setting(
+        None, "How an agent run shares GPUs with vLLM.", methods=("grpo",)
+    )
+    vllm_sleep_level: Annotated[Int, Field(ge=1, le=2)] | None = setting(
+        None, "How deep vLLM sleeps: 2 also frees main memory.", methods=("grpo",)
+    )
+    vllm_lora_name: Text | None = setting(
+        None, "Name of the adapter on the vLLM server.", methods=("grpo",)
+    )
+    efficiency_weight: Annotated[Share | None, BeforeValidator(_bonus)] = setting(
+        None,
+        "Extra reward a right answer earns for using fewer calls, such as 0.1.",
+        methods=("grpo",),
+        was=("transform.efficiency_shaping",),
+        flag="--efficiency-shaping",
+        bare=0.1,
+    )
+    token_weight_mode: Literal["uniform", "dr_grpo", "episode_token_norm"] | None = setting(
+        None, "How the tokens of an agent's answers are weighted.", methods=("grpo",)
+    )
+    max_concurrent_containers: Count | None = setting(
+        None, "Tasks played at a time.", methods=("grpo",)
+    )
+    sandbox: Literal["docker", "podman", "apple-container"] | None = setting(
+        None, "What runs the containers.", methods=("grpo",)
+    )
+    guard_plugins: Annotated[tuple[Text, ...], Names] = setting(
+        (), "More checks for the guard.", methods=("grpo",)
+    )
+    allow_task_env: Annotated[tuple[Text, ...], Names] = setting(
+        (), "Environment variables a task may read.", methods=("grpo",)
+    )
+    agent_timeout_sec: Positive | None = setting(
+        None, "Seconds one try may take.", methods=("grpo",), was=("config.timeout_sec",)
+    )
+    agent_step_limit: Count | None = setting(None, "Turns one try may take.", methods=("grpo",))
+    init_adapter_path: Text | None = setting(
+        None,
+        "Adapter to go on from.",
+        methods=_GOES_ON,
+        was=("config.init_adapter",),
+    )
+    allow_init_adapter_mismatch: bool = setting(
+        False, "Go on from it although its shape differs.", methods=_GOES_ON
+    )
+    acl_scope: Annotated[str, AfterValidator(validate_acl_scope)] = setting(
+        "org", "Who may read what is made of these rows: `public`, `org` or `team:NAME`."
+    )
+    system_prompt: Text | None = setting(
+        None,
+        "Instructions put before every example that has none.",
+        methods=(*TEXT, *HEADS),
+        was=("transform.cartridge.system_prompt",),
+        flag="--system-prompt",
+    )
+    merge_back: MergeBack | None = setting(
+        None, "Blend the trained model with the original.", methods=TEXT
+    )
+    teacher_model: Text | None = setting(
+        None,
+        "Model to learn from; `self` is the model itself.",
+        methods=("distill", "mopd", "grpo", "embed", "cartridge"),
+        flag="--teacher --distill-teacher",
+        was=("training.distill_teacher", "transform.cartridge.teacher_model"),
+    )
+    teacher_models: Annotated[dict[Text, Text], Field(min_length=1)] | None = setting(
+        None, "Several teachers by name; each row names its own.", methods=_TEACHERS
+    )
+    teacher_server_urls: (
+        Annotated[dict[Text, Annotated[Text, AfterValidator(_http_url)]], Field(min_length=1)]
+        | None
+    ) = setting(None, "Addresses of the teachers' servers.", methods=("mopd",))
+    teacher_model_kind: Literal["base", "ema", "live", "init_adapter"] | None = setting(
+        None,
+        "Which version of itself teaches the model.",
+        methods=OWN_TEACHER,
+        flag="--teacher-model-kind",
+    )
+    teacher_weight: Positive | None = setting(
+        None,
+        "Weight of a frozen teacher beside the reward.",
+        methods=("grpo",),
+        flag="--teacher-weight",
+    )
+    skald_enabled: bool = setting(False, "Show the teacher skill cards.", methods=OWN_TEACHER)
+    skald_skill_cards_dir: Text | None = setting(
+        None, "Folder with those cards.", methods=OWN_TEACHER, was=("config.skill_cards_dir",)
+    )
+    skald_max_chars: Count = setting(2000, "Longest text of the cards.", methods=OWN_TEACHER)
+    skald_tilt_init: Amount = setting(
+        0.0, "How far the cards shift the teacher's words at the start.", methods=OWN_TEACHER
+    )
+    skald_advantage_gate: bool = setting(
+        False, "Use the cards only where they help.", methods=("sdpo",)
+    )
+    ssd_jsd_threshold: Positive | None = setting(
+        None, "Learn only where teacher and student differ by this much.", methods=("self_distill",)
+    )
+    antidoom_enabled: bool = setting(
+        False, "Teach the model to leave endless loops.", methods=("sft", *PREFERENCES)
+    )
+    graceful_abstention: bool = setting(
+        False, "Reward `I do not know` above a wrong answer.", methods=("grpo",)
+    )
+    uni_mopd_init_adapters: tuple[Text, ...] = setting(
+        (), "Specialist adapters the student starts from.", methods=_TEACHERS
+    )
+    uni_mopd_merge_method: Literal["svd", "cat"] = setting(
+        "svd", "How they are joined.", methods=_TEACHERS
+    )
+    uni_mopd_target_rank: Count | None = setting(
+        None, "Rank of the joined adapter.", methods=_TEACHERS
+    )
+    rubric_mode: Literal["veto", "score"] | None = setting(
+        None,
+        "Whether a judge gives points (`score`) or only takes them (`veto`).",
+        methods=("grpo",),
+        flag="--rubric-mode",
+    )
+    reward_combinator: dict[str, Any] | None = setting(
+        None, "How several rewards become one.", methods=("grpo",)
+    )
+    reward_normalization: Annotated[
+        Literal["group", "batch", "none", "per_reward"] | None,
+        BeforeValidator(lambda v: "per_reward" if str(v).strip().lower() == "gdpo" else v),
+    ] = setting(
+        None, "How rewards are put on one scale.", methods=("grpo",), flag="--reward-normalization"
+    )
+    external_agent: ExternalAgentSection | None = setting(
+        None, "An agent program of your own that plays tasks.", methods=("grpo",)
+    )
+    temperature: Amount | None = setting(
+        None,
+        "Temperature of sampled answers, or of the teacher's scores.",
+        methods=_SAMPLED,
+        was=("trainer_args.temperature", "transform.cartridge.temperature"),
+        flag="--temperature",
+    )
+    circuit_breaker_layers: str | tuple[Whole, ...] | None = setting(
+        None, "Layers to change: `auto`, `START:END`, or a list.", methods=("circuit_breaker",)
+    )
+    retain_dataset: Text | None = setting(
+        None, "Rows whose answers must stay.", methods=("circuit_breaker",)
+    )
+    surgery: SurgerySection | None = setting(None, "How to edit.", methods=("abliterate",))
+    embed: EmbedSection | None = setting(None, "Embeddings.", methods=("embed", "rerank"))
+    decision: DecisionSection | None = setting(None, "The head.", methods=("decision",))
+    router: RouterSection | None = setting(None, "The head.", methods=("router",))
+    cartridge: CartridgeSection | None = setting(None, "The soft prompt.", methods=("cartridge",))
+    reward_head: RewardHeadSection | None = setting(None, "The head.", methods=("reward_head",))
+
+    @model_validator(mode="after")
+    def _with_own_section(self) -> TransformSection:
+        """A method that has a section of its own has it with its defaults when it is left out."""
+        name = own_section(self.kind)
+        if name in _OWN and getattr(self, name) is None:
+            object.__setattr__(self, name, _OWN[name]())
+        return self
+
+    @property
+    def harnesses(self) -> tuple[str, ...]:
+        """The agent programs, also when it is one."""
+        named = (self.harness,) if isinstance(self.harness, str) else self.harness or ()
+        return tuple(dict.fromkeys(named))
 
     @field_validator("circuit_breaker_layers")
     @classmethod
-    def _valid_cb_layers(cls, value: str | list[int] | None) -> str | list[int] | None:
-        if value is None:
-            return None
-        if isinstance(value, str):
-            text = value.strip()
-            if text == "auto":
-                return "auto"
-            if ":" in text:
-                parts = text.split(":")
-                if len(parts) == 2 and all(p.strip().isdigit() for p in parts):
-                    start = int(parts[0].strip())
-                    end = int(parts[1].strip())
-                    if start >= 0 and end >= start:
-                        return f"{start}:{end}"
-            raise ValueError(
-                (
-                    "transform.circuit_breaker_layers must be 'auto', 'START:END', or a list "
-                    f"of non-negative ints, got {value!r}"
-                )
-            )
-        if not value or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in value):
-            raise ValueError(
-                "transform.circuit_breaker_layers list must contain non-empty non-negative ints"
-            )
-        return list(value)
-
-    @field_validator("acl_scope")
-    @classmethod
-    def _valid_acl_scope(cls, value: str) -> str:
-        return validate_acl_scope(value)
-
-    @model_validator(mode="after")
-    def _validate_transform(self) -> TransformSection:
-        managed_env = _is_managed_env(self.environment)
-        _validate_sections_and_harness(self)
-        _validate_cartridge_section(self)
-        if self.kind != "reward" and "reward_loss" in self.model_fields_set:
-            raise ValueError(f"transform.reward_loss applies only to reward, not {self.kind!r}")
-        if self.kind == "abliterate":
-            return self
-        if self.external_agent is not None:
-            _validate_external_agent(self)
-            managed_env = True
-        _validate_method_fields(self, managed_env)
-        return self
+    def _layer_range(cls, value: str | tuple[int, ...] | None) -> str | tuple[int, ...] | None:
+        if not isinstance(value, str) or value.strip() == "auto":
+            return value.strip() if isinstance(value, str) else value or None
+        ends = [end.strip() for end in value.split(":")]
+        if len(ends) != 2 or not all(map(str.isdigit, ends)) or int(ends[0]) > int(ends[1]):
+            raise ValueError(f"takes 'auto', 'START:END' or a list of layers, got {value!r}")
+        return f"{int(ends[0])}:{int(ends[1])}"

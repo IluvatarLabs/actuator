@@ -4,26 +4,18 @@
 import type { RefusalRecord, RemedyItem } from "../types";
 
 export type CompatLevel = "incompatible" | "ordered" | "degraded" | "compatible";
-export type CompatState = CompatLevel;
 
 export interface CompatFinding {
-  level?: CompatLevel;
-  state?: CompatLevel;
   code: string;
-  rule_id?: string;
-  block_a?: string;
-  block_b?: string;
-  stage_ids?: string[];
-  blocks?: string[];
+  state: CompatLevel;
+  block: string;
+  other: string;
   message: string;
-  remedy?: string | null;
-  overridable?: boolean;
-  stage_order?: string[] | null;
-  blocking?: boolean;
-  plain?: string | null;
-  remedies?: RemedyItem[];
-  blocks_run?: boolean;
-  auto_action?: string | null;
+  remedy: string | null;
+  remedies: RemedyItem[];
+  facts: Record<string, unknown>;
+  stage_ids: string[];
+  blocks_run: boolean;
 }
 
 export interface CompatReport {
@@ -36,18 +28,34 @@ export interface CompatReport {
   warnings?: CompatFinding[];
 }
 
-export type ShownCompatibility = CompatReport;
-
-export interface CompatIssue {
-  state: CompatLevel;
-  code: string;
-  block: string;
-  message: string;
-  remedy: string;
-  facts?: Record<string, unknown>;
-}
-
-export type ArtifactKind = "model" | "harness_patch" | "bundle";
+export type ArtifactKind =
+  | "model"
+  | "harness_patch"
+  | "bundle"
+  | "adapter"
+  | "lora_gguf"
+  | "merged"
+  | "gguf"
+  | "mlx"
+  | "vllm"
+  | "torchao"
+  | "qualified_split"
+  | "quarantine_report"
+  | "synthesized_tasks"
+  | "acl_filtered_dataset"
+  | "company_brain_dataset"
+  | "traces"
+  | "decision_bundle"
+  | "router_bundle"
+  | "cartridge_bundle"
+  | "reward_head_bundle"
+  | "decision-bundle"
+  | "router-bundle"
+  | "cartridge-bundle"
+  | "reward-head-bundle"
+  | "serving_kit"
+  | "serving-kit"
+  | "verdict";
 
 export interface PipelineStepSummary {
   step_id: string;
@@ -259,7 +267,6 @@ export interface PipelineBlockMeta {
   description: string;
   stage_index: number;
   stage_label: string;
-  allowed_config_keys: string[];
   default_config: Record<string, unknown>;
   requires_recipe: boolean;
   requires_expert_abliteration: boolean;
@@ -309,8 +316,8 @@ export interface ValidateResponse {
   warnings: string[];
   refused?: RefusalRecord | null;
   compat_state?: string;
-  issues?: CompatIssue[];
-  compatibility?: CompatReport | ShownCompatibility | null;
+  issues?: CompatFinding[];
+  compatibility?: CompatReport | null;
   readiness?: ReadinessItem[] | null;
   pipeline?: PipelineDocument | null;
   suggested_order?: string[] | null;
@@ -374,7 +381,6 @@ export interface CatalogRecipe {
   path?: string;
   available?: boolean;
   hardware_note?: string | null;
-  stages?: { kind: string; config: Record<string, unknown> }[];
   steps?: PipelineDocument | null;
   preset?: HarnessPreset | null;
 }

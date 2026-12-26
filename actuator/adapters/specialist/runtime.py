@@ -1,9 +1,7 @@
-"""Local runtime handles for Actuator ``decision`` and ``router`` specialist bundles.
+"""The ``decision`` specialist: calibrated answers (``noul``, ``choice``, ``score``) to fixed
+questions, from small heads that start at the frozen model's own zero-shot answer.
 
-Strictly zero top-level PyTorch imports: bundle integrity verification (SHA-256 via
-``bundle_manifest.json``), contract validation (``ContractMismatch`` / ``IntegrityError``),
-multi-provider request normalization, and pure-NumPy head inference work with zero ``torch``.
-"""
+``actuator.decision`` and ``actuator.router`` open their bundles from here."""
 
 from __future__ import annotations
 
@@ -11,45 +9,488 @@ import dataclasses
 import json
 import logging
 import math
-import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Union, get_args, get_origin
+from typing import Any
 
-from actuator.adapters.specialist._common import (
-    forward_mlp_numpy,
-    load_safetensors_numpy,
-    load_verified_bundle_files,
-    normalize_role,
-    positive_int,
-    validate_mlp_tensors,
-    validate_positive_finite,
-)
-from actuator.adapters.specialist.policy import (
-    ContractMismatch,
-    IntegrityError,
-    RouterPolicy,
-    decision_fingerprint,
-    router_fingerprint,
-)
+from actuator.adapters.specialist import policy as pol
+from actuator.adapters.specialist.policy import ContractMismatch, IntegrityError
+from actuator.adapters.specialist.router import open_router
+from actuator.data.rows.splitting import names_of
+from actuator.errors import ActuatorRefusal
+from actuator.eval import stats
+from actuator.recipes.traits import _as_mapping
 
 log = logging.getLogger(__name__)
-_NUMBER_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+
+PROMPT_FORMAT = "actuator.decision@1"
+MAX_QUESTIONS = 64
+MIN_OPTIONS = 2
+MAX_OPTIONS = 255
+_ASK = "Respond with a single option label only.\n"
+_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_LABELS = (*_LETTERS, *(f"@{i}" for i in range(200)))
+_YES = ("true", "yes", "1")
+_NO = ("false", "no", "0")
+
+
+# Questions
+
+
+def _is_seq(v: Any) -> bool:
+    return isinstance(v, (list, tuple))
+
+
+def normalize_question(name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    """One question as ``{type, options, instructions, criteria}`` (plus a score's ``levels``)."""
+    qn = str(name).strip()
+    if not qn or "." in qn or len(qn) > 200:
+        raise ActuatorRefusal(f"Decision question {name!r} must be 1..200 chars without '.'.")
+    qt = str(raw.get("type") or "").strip().lower()
+    qt = "noul" if qt in ("bool", "boolean", "yes_no") else qt
+    crit = raw.get("criteria")
+    out: dict[str, Any] = {"type": qt, "instructions": raw.get("instructions"), "criteria": crit}
+    if qt == "noul":
+        if crit is not None and not isinstance(crit, Mapping):
+            raise ActuatorRefusal(f"Decision question {qn!r} (noul) criteria must be a mapping.")
+        return {**out, "options": ["true", "false"]}
+    if qt == "choice":
+        named = isinstance(crit, Mapping)
+        src = raw.get("options") or (list(crit) if named else None)
+        opts = list(map(str, src)) if _is_seq(src) else []
+        if not MIN_OPTIONS <= len(opts) <= MAX_OPTIONS or len(set(opts)) != len(opts):
+            raise ActuatorRefusal(
+                f"Decision choice {qn!r} needs {MIN_OPTIONS}..{MAX_OPTIONS} unique options."
+            )
+        text = {str(k): v for k, v in crit.items()} if named else {o: o for o in opts}
+        return {**out, "options": opts, "criteria": text}
+    if qt != "score":
+        raise ActuatorRefusal(f"Invalid decision question type {raw.get('type')!r} for {qn!r}.")
+    levels = raw.get("levels") or raw.get("options") or crit
+    if not _is_seq(levels) or not MIN_OPTIONS <= len(levels) <= MAX_OPTIONS:
+        raise ActuatorRefusal(f"Decision score {qn!r} needs {MIN_OPTIONS}..{MAX_OPTIONS} levels.")
+    opts = list(map(str, levels))
+    text = list(crit) if _is_seq(crit) else opts
+    if len(set(opts)) != len(opts):
+        opts = [str(i + 1) for i in range(len(opts))]
+    return {**out, "options": opts, "levels": list(levels), "criteria": text}
+
+
+def _question_of_values(values: Sequence[Any], what: str) -> dict[str, Any] | None:
+    """The question whose answers are ``values``, or ``None`` when there is nothing to choose."""
+    distinct = list(dict.fromkeys(values))
+    if all(isinstance(v, bool) for v in values):
+        return {"type": "noul", "instructions": f"Decide {what}."}
+    if len(distinct) < MIN_OPTIONS:
+        return None
+    if all(pol.is_number(v) for v in values):
+        return {"type": "score", "levels": distinct, "instructions": f"Score {what}."}
+    return {
+        "type": "choice",
+        "options": list(map(str, distinct)),
+        "instructions": f"Choose {what}.",
+    }
+
+
+def resolve_decision_questions(
+    rows: Sequence[Mapping[str, Any]], configured: Mapping[str, Mapping[str, Any]] | None = None
+) -> dict[str, dict[str, Any]]:
+    """The recipe's questions, else the rows' own ``questions``, else inferred from answers."""
+    raw: dict[str, Any] = dict(configured or {})
+    if not raw:
+        for row in rows:
+            raw = {**(row.get("questions") or {}), **raw}
+    if not raw:
+        seen: dict[str, list[Any]] = {}
+        for row in rows:
+            for name, value in (row.get("expected_output") or {}).items():
+                if value is not None:
+                    seen.setdefault(name, []).append(value)
+        for name, values in seen.items():
+            if all(isinstance(v, bool) or (isinstance(v, float) and 0 <= v <= 1) for v in values):
+                raw[name] = _question_of_values((True, False), name)
+            else:
+                whole = all(isinstance(v, int) and not isinstance(v, bool) for v in values)
+                raw[name] = _question_of_values(
+                    sorted(set(values) if whole else set(map(str, values))), name
+                )
+    raw = {name: spec for name, spec in raw.items() if spec}
+    if not 1 <= len(raw) <= MAX_QUESTIONS:
+        raise ActuatorRefusal(
+            f"Decision recipe requires 1..{MAX_QUESTIONS} questions, found {len(raw)}."
+        )
+    return {str(name): normalize_question(name, spec) for name, spec in raw.items()}
+
+
+def _questions_fingerprint(questions: Mapping[str, Mapping[str, Any]]) -> str:
+    keys = ("type", "options", "instructions", "criteria")
+    return pol.sha256_json({n: {k: q.get(k) for k in keys} for n, q in questions.items()})
+
+
+def _encode_target(name: str, q: Mapping[str, Any], raw: Any) -> float:
+    """The training target: a probability for ``noul``, else the option's index."""
+    word = str(raw).strip().lower()
+    if q["type"] == "noul":
+        if pol.is_number(raw) and 0 <= raw <= 1:
+            return float(raw)
+        if word in (*_YES, *_NO):
+            return float(word in _YES)
+        raise ActuatorRefusal(f"Invalid noul label {raw!r} for {name!r}.")
+    levels = q.get("levels") or q["options"]
+    if q["type"] == "score" and not isinstance(raw, bool):
+        same = [i for i, level in enumerate(levels) if _level(level) == _level(raw)]
+        if same:
+            return float(same[0])
+    elif str(raw) in q["options"]:
+        return float(q["options"].index(str(raw)))
+    raise ActuatorRefusal(f"Invalid {q['type']} label {raw!r} for {name!r}; expected {levels}.")
+
+
+def _level(v: Any) -> float | str:
+    """A score level as its number when it has one."""
+    try:
+        return str(v) if isinstance(v, bool) else float(v)
+    except (TypeError, ValueError):
+        return str(v)
+
+
+# Reading the frozen model
+
+
+def render_decision_prompt(
+    state: Any, name: str, q: Mapping[str, Any], label_tokens: Mapping[str, Any], *, twice: bool
+) -> str:
+    if isinstance(state, Mapping) and set(state) == {"messages"} and pol.is_chat(state["messages"]):
+        state = state["messages"]
+    plain = isinstance(state, str) or pol.is_chat(state)
+    text = (
+        pol.flatten_text(state)
+        if plain
+        else json.dumps(state, ensure_ascii=False, sort_keys=True, default=str)
+    )
+    crit = q.get("criteria")
+    notes = crit if isinstance(crit, (list, tuple)) else [(crit or {}).get(o) for o in q["options"]]
+    lines = []
+    for label, option, note in zip(label_tokens["labels"], q["options"], notes, strict=False):
+        said = f" — {note}" if note is not None and str(note) != option else ""
+        lines.append(f"{label}) {option}{said}")
+    ask = q.get("instructions")
+    header = f"Question ({name}): {ask}" if ask else f"Question: {name}"
+    again = f"\n\nInput (read again carefully):\n{text}" if twice else ""
+    options = "\n".join(lines)
+    ending = f"{_ASK}{label_tokens['answer_prefix']}"
+    return f"Input:\n{text}{again}\n\n{header}\nOptions:\n{options}\n\n{ending}"
+
+
+def _single_token_labels(tok: Any, count: int) -> dict[str, Any]:
+    """Option labels that each encode as one distinct next token after ``answer_prefix``."""
+    for pool in (_LABELS[:count], _LABELS):
+        for prefix in ("Answer: ", "\nAnswer:\n", "Answer:"):
+            stem = list(tok.encode(_ASK + prefix, add_special_tokens=False))
+            found: dict[int, str] = {}
+            for label in pool:
+                ids = list(tok.encode(_ASK + prefix + label, add_special_tokens=False))
+                if len(found) < count and ids[:-1] == stem:
+                    found.setdefault(int(ids[-1]), label)
+            if len(found) == count:
+                labels = list(found.values())
+                return {"answer_prefix": prefix, "labels": labels, "token_ids": list(found)}
+    raise ActuatorRefusal(f"Tokenizer could not encode {count} single-token option labels.")
+
+
+def _decision_ids(
+    tok: Any, state: Any, name: str, q: Mapping[str, Any], cfg: Mapping[str, Any], limit: int
+) -> list[int]:
+    """The question's prompt, showing the input twice when ``read_twice_max_tokens`` allows."""
+    label_tokens = cfg["label_tokens"][name]
+
+    def encode(twice: bool) -> list[int]:
+        text = render_decision_prompt(state, name, q, label_tokens, twice=twice)
+        return list(tok.encode(text, add_special_tokens=True))
+
+    ids = encode(False)
+    if len(ids) <= int(cfg.get("read_twice_max_tokens") or 0):
+        longer = encode(True)
+        ids = longer if len(longer) <= limit else ids
+    return ids[-limit:]
+
+
+def _zero_shot(q: Mapping[str, Any], logits: Any, token_ids: Sequence[int]) -> Any:
+    """The frozen model's own answer: its logits for the option labels (yes minus no)."""
+    z = logits[list(token_ids)]
+    return z[:1] - z[1:2] if q["type"] == "noul" else z
+
+
+# Training
+
+
+def _nll(kind: str, logits: Any, y: Any) -> Any:
+    import torch.nn.functional as F
+
+    if kind == "noul":
+        target = y.to(logits)
+        return F.binary_cross_entropy_with_logits(logits[:, 0], target, reduction="none")
+    return F.cross_entropy(logits, y.long(), reduction="none")
+
+
+def _ordinal_loss(kind: str, logits: Any, y: Any) -> Any:
+    """Cross-entropy; a score adds the earth mover's distance between its ordered levels."""
+    import torch
+
+    loss = _nll(kind, logits, y).mean()
+    if kind != "score":
+        return loss
+    truth = torch.arange(logits.shape[1], device=logits.device)[None] >= y.long()[:, None]
+    return loss + 0.5 * ((logits.softmax(-1).cumsum(-1) - truth.float()) ** 2).mean()
+
+
+def _probabilities(kind: str, logits: Any) -> Any:
+    return (logits.sigmoid() if kind == "noul" else logits.softmax(-1)).cpu().numpy()
+
+
+def _ratio(top: float, bottom: float) -> float:
+    return float(round(top / bottom, 6)) if bottom else 0.0
+
+
+def _best_threshold(probs: Any, truth: Any) -> dict[str, float]:
+    """The yes/no cut with the best F1 (ties go to the one nearest 0.5)."""
+    real = int(truth.sum())
+
+    def score(cut: float) -> dict[str, float]:
+        named = int((probs >= cut).sum())
+        hit = int(((probs >= cut) & truth).sum())
+        f1 = _ratio(2 * hit, named + real)
+        return {"f1": f1, "precision": _ratio(hit, named), "recall": _ratio(hit, real)}
+
+    cuts = {0.5, *(i / 100 for i in range(5, 96)), *(float(p) for p in probs if 0 < p < 1)}
+    scored = {c: score(c) for c in cuts}
+    cut = max(scored, key=lambda c: (scored[c]["f1"], -abs(c - 0.5)))
+    plain = {f"default_{k}": v for k, v in scored[0.5].items()}
+    return {"threshold": round(cut, 4), **scored[cut], "default_threshold": 0.5, **plain}
+
+
+def _question_metrics(q: Mapping[str, Any], probs: Any, y: Any, nll: float) -> dict[str, Any]:
+    import numpy as np
+
+    n = len(y)
+    if not np.isfinite(probs).all():
+        return {"type": q["type"], "examples": n, "nll": nll}
+    if q["type"] == "noul":
+        p = probs[:, 0]
+        yes = y >= 0.5
+        truth = np.where(yes, 0, 1)
+        pred = np.where(p >= 0.5, 0, 1)
+        said = p
+        seen = y
+        sure = np.maximum(p, 1 - p)
+        extra: dict[str, Any] = {
+            "brier": float(((p - y) ** 2).mean()),
+            "auroc": stats.auroc(p.tolist(), yes.tolist()),
+            "default_threshold": 0.5,
+            "recommended_threshold": _best_threshold(p, yes),
+        }
+    else:
+        truth = y.astype(int)
+        pred = probs.argmax(axis=1)
+        said = sure = probs.max(axis=1)
+        seen = (pred == truth).astype(float)
+        extra = {"brier": float(((probs - np.eye(probs.shape[1])[truth]) ** 2).sum(axis=1).mean())}
+    if q["type"] == "score":
+        grid = np.arange(probs.shape[1])
+        expected = probs @ grid
+        near = np.rint(expected).astype(int)
+        counts = [np.bincount(v, minlength=len(grid)) for v in (truth, near)]
+        chance = counts[0] @ ((grid[:, None] - grid[None]) ** 2) @ counts[1] / n
+        extra["mae"] = float(np.abs(expected - truth).mean())
+        extra["qwk"] = 1 - float(((truth - near) ** 2).sum()) / float(chance) if chance else None
+    bins = [
+        {
+            "lo": i / 10,
+            "hi": (i + 1) / 10,
+            "count": int(c),
+            "mean_predicted": _ratio(ps, c),
+            "mean_observed": _ratio(os_, c),
+        }
+        for i, (ps, os_, c) in enumerate(stats.calibration_bin_sums(said.tolist(), seen.tolist()))
+        if c
+    ]
+    per: dict[str, dict[str, Any]] = {}
+    for i, option in enumerate(q["options"]):
+        hit = int(((truth == i) & (pred == i)).sum())
+        named = int((pred == i).sum())
+        support = int((truth == i).sum())
+        per[option] = {
+            "precision": _ratio(hit, named),
+            "recall": _ratio(hit, support),
+            "f1": _ratio(2 * hit, named + support),
+            "support": support,
+        }
+    f1s = [row["f1"] for row in per.values() if row["support"]]
+    return {
+        "type": q["type"],
+        "examples": n,
+        "nll": nll,
+        "ece": stats.expected_calibration_error(
+            sure.tolist(), (pred == truth).astype(float).tolist()
+        ),
+        "calibration_bins": bins,
+        "accuracy": float((truth == pred).mean()),
+        "macro_f1": sum(f1s) / max(1, len(f1s)),
+        "per_option": per,
+        **extra,
+    }
+
+
+def _judge_question(
+    q: Mapping[str, Any], fit: Mapping[str, Any], zero_shot: Any, y: Any, folds: Any
+) -> tuple[dict[str, Any], dict[int, tuple[float, float]], dict[str, Any] | None]:
+    """The question's report, its held-out ``{row: (NLL before, after)}``, and its yes/no cut."""
+    kind = q["type"]
+    keys = ("lr", "init", "best_epoch", "select_loss", "temperature", "sweep")
+    report: dict[str, Any] = {
+        "type": kind,
+        "options": q["options"],
+        "training": {k: fit[k] for k in keys},
+    }
+    tuned = fit["logits"] / fit["temperature"]
+    select = folds["select"]
+    cut = None
+    if select:
+        zero = _ordinal_loss(kind, zero_shot[select], y[select])
+        report["training"]["zero_shot_select_loss"] = float(zero)
+        if kind == "noul":
+            probs = _probabilities(kind, tuned[select])[:, 0]
+            cut = _best_threshold(probs, y[select].cpu().numpy() >= 0.5)
+    held = folds["report"]
+    nlls = []
+    for label, logits in (("before", zero_shot.double()), ("after", tuned)) if held else ():
+        nlls.append(_nll(kind, logits[held], y[held]).tolist())
+        probs = _probabilities(kind, logits[held])
+        truth = y[held].double().cpu().numpy()
+        report[label] = _question_metrics(q, probs, truth, pol.mean(nlls[-1]))
+    if held and cut:
+        report["after"].update(recommended_threshold=cut, select_recommended_threshold=cut)
+    return report, dict(zip(held, zip(*nlls, strict=True), strict=True)) if held else {}, cut
+
+
+def run_decision_recipe(
+    recipe: Any,
+    *,
+    rows: Sequence[Mapping[str, Any]],
+    output_dir: Path,
+    eval_mode: str = "fast",
+    **_: Any,
+) -> Any:
+    """Train, calibrate, evaluate, and package a ``decision_bundle``."""
+    import torch
+
+    if not rows:
+        raise ActuatorRefusal("Decision recipe received 0 training rows.")
+    run = pol.Run(recipe, output_dir, eval_mode)
+    cfg = run.cfg
+    questions = resolve_decision_questions(rows, cfg["questions"])
+    asked_cuts = cfg["thresholds"] or {}
+    wrong = [n for n in asked_cuts if questions.get(n, {}).get("type") != "noul"]
+    if wrong:
+        raise ActuatorRefusal(f"transform.decision.thresholds: {wrong} are no yes-or-no questions.")
+    run.split(names_of(r, pol.prompt_key(r.get("state"))) for r in rows)
+    seen = {}
+    with run.backbone() as (model, tok):
+        cfg["label_tokens"] = {
+            n: _single_token_labels(tok, len(q["options"])) for n, q in questions.items()
+        }
+        longest = cfg["max_length"]
+        for name, q in questions.items():
+            raw_ans = {i: (r.get("expected_output") or {}).get(name) for i, r in enumerate(rows)}
+            answers = {i: _encode_target(name, q, a) for i, a in raw_ans.items() if a is not None}
+            if not answers:
+                raise ActuatorRefusal(f"Decision question {name!r} has 0 labeled rows.")
+            prompts = (
+                _decision_ids(tok, rows[i].get("state"), name, q, cfg, longest) for i in answers
+            )
+            ids = cfg["label_tokens"][name]["token_ids"]
+            read = [(h, _zero_shot(q, z, ids)) for h, z in pol.read_states(model, prompts)]
+            x, base = (torch.stack(part) for part in zip(*read, strict=True))
+            if not base.isfinite().all():
+                how = f"{model.device.type} / {str(model.dtype).removeprefix('torch.')}"
+                raise ActuatorRefusal(f"The original model scored non-finite values ({how}).")
+            y = torch.tensor(list(answers.values()), device=base.device)
+            seen[name] = (list(answers), x.to(base.device), base, y)
+
+    dealt = run.folds
+    tensors: dict[str, Any] = {}
+    heads: dict[str, Any] = {}
+    reports: dict[str, Any] = {}
+    fits = []
+    paired: dict[int, list[tuple[float, float]]] = {}
+    for name, (which, x, base, y) in seen.items():
+        q = questions[name]
+        at = {row: i for i, row in enumerate(which)}
+        run.folds = {k: [at[r] for r in v if r in at] for k, v in dealt.items()}
+        if not run.folds["train"]:
+            raise ActuatorRefusal(f"Decision question {name!r} has 0 training rows.")
+        kind = q["type"]
+        fit = run.train_head(
+            x,
+            lambda z, i, kind=kind, y=y: _ordinal_loss(kind, z, y[i]),
+            outputs=base.shape[1],
+            lrs=cfg["lrs"],
+            inits=cfg["inits"] if run.folds["select"] else ("residual",),
+            base=base,
+            calibrate=lambda z, i, kind=kind, y=y: _nll(kind, z, y[i]).mean(),
+        )
+        fits.append(fit)
+        reports[name], held, cut = _judge_question(q, fit, base, y, run.folds)
+        for i, pair in held.items():
+            paired.setdefault(which[i], []).append(pair)
+        tensors |= {f"{name}.{k}": v for k, v in fit["tensors"].items()}
+        heads[name] = {
+            **{k: fit[k] for k in ("lr", "init", "best_epoch", "temperature")},
+            **({"recommended_threshold": cut["threshold"]} if cut else {}),
+            **({"threshold": asked_cuts[name]} if name in asked_cuts else {}),
+        }
+    run.folds = dealt
+    means = [
+        [pol.mean(side) for side in zip(*pairs, strict=True)] for _, pairs in sorted(paired.items())
+    ]
+    before, after = zip(*means, strict=True) if means else ((), ())
+    return run.finish(
+        tensors,
+        facts={"fingerprint": _questions_fingerprint(questions)},
+        config={
+            "questions": questions,
+            "heads": heads,
+            "label_tokens": cfg["label_tokens"],
+            "head": {"kind": "residual_mlp", "hidden": cfg["hidden_dim"]},
+            "prompt_format": PROMPT_FORMAT,
+            "read_twice_max_tokens": cfg["read_twice_max_tokens"],
+            "max_seq_len": cfg["max_length"],
+            "calibrated": any(fit["calibrated"] for fit in fits),
+        },
+        report={
+            "questions": reports,
+            "paired_report_items": len(means),
+            "before_mean_nll": pol.mean(before, default=None),
+            "after_mean_nll": pol.mean(after, default=None),
+        },
+        steps=sum(fit["steps"] for fit in fits),
+        train_loss=pol.mean(fit["train_loss"] for fit in fits),
+        heldout=("nll", before, after),
+    )
+
+
+# Using a bundle
 
 
 @dataclass(frozen=True)
 class YesNoAnswer:
-    """Boolean (``noul``) decision answer."""
-
     value: bool
     probability: float
 
 
 @dataclass(frozen=True)
 class ChoiceAnswer:
-    """Categorical (``choice``) decision answer."""
-
     value: str
     confidence: float
     probabilities: dict[str, float]
@@ -57,48 +498,24 @@ class ChoiceAnswer:
 
 @dataclass(frozen=True)
 class ScoreAnswer:
-    """Ordinal (``score``) decision answer."""
-
     value: Any
-    expected: float | None
+    expected: float
     confidence: float
     probabilities: dict[str, float]
 
 
-Answer = Union[YesNoAnswer, ChoiceAnswer, ScoreAnswer]
+class Answers(dict):
+    """The answers by question name, also readable as attributes."""
 
-
-class Answers(Mapping[str, Answer]):
-    """Per-question answers indexed by attribute or key (``r.answers.category``)."""
-
-    def __init__(self, answers: Mapping[str, Answer]) -> None:
-        self._answers = dict(answers)
-
-    def __getattr__(self, name: str) -> Answer:
+    def __getattr__(self, name: str) -> Any:
         try:
-            return self._answers[name]
+            return self[name]
         except KeyError:
-            raise AttributeError(
-                f"no answer for {name!r} (asked: {', '.join(self._answers) or 'none'})"
-            ) from None
-
-    def __getitem__(self, name: str) -> Answer:
-        return self._answers[name]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._answers)
-
-    def __len__(self) -> int:
-        return len(self._answers)
-
-    def __repr__(self) -> str:
-        return f"Answers({self._answers!r})"
+            raise AttributeError(f"no answer for {name!r}") from None
 
 
 @dataclass(frozen=True)
 class DecisionResult:
-    """Result returned by :meth:`DecisionHandle.decide`."""
-
     data: Any
     values: dict[str, Any]
     answers: Answers
@@ -107,593 +524,111 @@ class DecisionResult:
     fallback_reason: str | None = None
 
     def __getattr__(self, name: str) -> Any:
-        values = self.__dict__.get("values", {})
-        if name in values:
-            return values[name]
-        raise AttributeError(name)
+        try:
+            return self.__dict__["values"][name]
+        except KeyError:
+            raise AttributeError(name) from None
 
     @property
     def value(self) -> Any:
         if len(self.values) != 1:
-            raise AttributeError(
-                (
-                    "value needs exactly one answer; this decision has "
-                    f"{', '.join(self.values) or 'none'}."
-                )
-            )
+            raise AttributeError(f"value needs 1 answer; got {len(self.values)}.")
         return next(iter(self.values.values()))
 
 
-@dataclass(frozen=True)
-class RouterSelection:
-    """Result returned by :meth:`RouterHandle.select`."""
-
-    model: str
-    confidence: float | None = None
-    probabilities: dict[str, float] = field(default_factory=dict)
-    policy: str = "utility"
-    fallback: bool = False
-    fallback_reason: str | None = None
-    bundle_manifest_sha256: str = ""
-
-
-# ---------------------------------------------------------------------------
-# Pure-NumPy / math head forward passes (zero torch, exact float64 reference)
-# ---------------------------------------------------------------------------
-
-
-def _entropy_confidence(probs: Sequence[float]) -> float:
-    k = len(probs)
-    if k <= 1:
-        return 1.0
-    entropy = -sum(p * math.log(p) for p in probs if p > 0.0)
-    return min(1.0, max(0.0, 1.0 - entropy / math.log(k)))
-
-
-def _forward_residual_head(
-    *,
-    kind: str,
-    options: Sequence[str],
-    tensors: Mapping[str, Any],
-    name: str,
-    temperature: float,
-    layer_norm_eps: float,
-    h: Any,
-    z: Sequence[float],
-    threshold: float = 0.5,
-    levels: Sequence[Any] | None = None,
-) -> Answer:
-    """Exact float64 ``ResidualHead`` inference matching training readout to < 1e-6."""
-    import numpy as np
-
-    z_arr = np.asarray(z, dtype=np.float64).reshape(-1)
-    k_out = 1 if kind == "noul" else len(options)
-    if kind == "noul":
-        if z_arr.shape[0] < 2:
-            raise ValueError(
-                f"Question {name!r} (noul) requires 2 base logits, got {z_arr.shape[0]}."
-            )
-        base = np.array([z_arr[0] - z_arr[1]], dtype=np.float64)
-    else:
-        if z_arr.shape[0] < k_out:
-            raise ValueError(
-                f"Question {name!r} ({kind}) requires {k_out} base logits, got {z_arr.shape[0]}."
-            )
-        base = z_arr[:k_out]
-
-    logits = forward_mlp_numpy(
-        tensors,
-        h,
-        layer_norm_eps=layer_norm_eps,
-        prefix=f"{name}.",
-        base=base,
-        label=f"Decision head {name!r}",
-    )
-    if kind == "noul":
-        scaled = float(logits[0]) / float(temperature)
-        prob = (
-            1.0 / (1.0 + math.exp(-scaled))
-            if scaled >= 0.0
-            else math.exp(scaled) / (1.0 + math.exp(scaled))
-        )
-        return YesNoAnswer(value=bool(prob >= float(threshold)), probability=float(prob))
-
-    scaled = logits / float(temperature)
-    exp_v = np.exp(scaled - float(scaled.max()))
-    probs_list = [float(v) for v in (exp_v / float(exp_v.sum()))]
-    conf = _entropy_confidence(probs_list)
-
-    if kind == "score":
-        lv_vals = (
-            list(levels) if levels is not None and len(levels) == len(options) else list(options)
-        )
-        best_idx = max(range(len(probs_list)), key=lambda i: (probs_list[i], -i))
-        numeric: list[float] | None = None
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in lv_vals):
-            numeric = [float(v) for v in lv_vals]
-        elif all(isinstance(v, str) and _NUMBER_RE.fullmatch(v.strip()) for v in lv_vals):
-            numeric = [float(v.strip()) for v in lv_vals]
-        expected = (
-            float(sum(val * pr for val, pr in zip(numeric, probs_list, strict=True)))
-            if numeric is not None
-            else float(sum(idx * pr for idx, pr in enumerate(probs_list)))
-        )
-        return ScoreAnswer(
-            value=lv_vals[best_idx],
-            expected=expected,
-            confidence=conf,
-            probabilities={str(lv): pr for lv, pr in zip(lv_vals, probs_list, strict=True)},
-        )
-    dist = {str(opt): pr for opt, pr in zip(options, probs_list, strict=True)}
-    return ChoiceAnswer(
-        value=str(max(options, key=lambda o: dist[str(o)])), confidence=conf, probabilities=dist
-    )
-
-
-def _forward_router_head(
-    *, tensors: Mapping[str, Any], layer_norm_eps: float, h: Any
-) -> list[float]:
-    """Exact float64 ``RouterMLPHead`` inference returning raw logits per candidate."""
-    logits = forward_mlp_numpy(tensors, h, layer_norm_eps=layer_norm_eps, label="Router head")
-    return [float(v) for v in logits.reshape(-1)]
-
-
-# ---------------------------------------------------------------------------
-# Decision Schema Parsing & Contract Checking
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _LocalQuestionSpec:
-    name: str
-    kind: Literal["noul", "choice", "score"]
-    options: tuple[str, ...]
-    levels: tuple[Any, ...] | None = None
-
-
-def _spec_from_values(name: str, vals: Sequence[Any]) -> _LocalQuestionSpec:
-    if all(isinstance(v, bool) for v in vals):
-        return _LocalQuestionSpec(name=name, kind="noul", options=("true", "false"))
-    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
-        return _LocalQuestionSpec(
-            name=name, kind="score", options=tuple(str(v) for v in vals), levels=tuple(vals)
-        )
-    return _LocalQuestionSpec(name=name, kind="choice", options=tuple(str(v) for v in vals))
-
-
-def _annotation_to_question(name: str, ann: Any) -> _LocalQuestionSpec:
-    if ann is bool:
-        return _LocalQuestionSpec(name=name, kind="noul", options=("true", "false"))
-    if get_origin(ann) is Literal:
-        args = get_args(ann)
-        if not args or len(args) < 2:
-            raise ContractMismatch(f"Field {name!r}: Literal must declare at least 2 values.")
-        return _spec_from_values(name, args)
-    if isinstance(ann, type) and not issubclass(ann, Sequence):
-        members = getattr(ann, "__members__", None)
-        if isinstance(members, Mapping) and members:
-            return _spec_from_values(name, [m.value for m in members.values()])
-    raise ContractMismatch(
-        f"Field {name!r} has unsupported annotation {ann!r}; expected bool, Literal[...], or Enum."
-    )
-
-
-def _questions_from_json_schema(schema: Mapping[str, Any]) -> dict[str, _LocalQuestionSpec]:
-    props = schema.get("properties")
-    if not isinstance(props, Mapping) or not props:
-        raise ContractMismatch("JSON Schema must define non-empty 'properties'.")
-    out: dict[str, _LocalQuestionSpec] = {}
-    for name, prop in props.items():
-        if not isinstance(prop, Mapping):
-            continue
-        ptype = prop.get("type")
-        enum_vals = prop.get("enum")
-        if ptype == "boolean":
-            out[str(name)] = _LocalQuestionSpec(
-                name=str(name), kind="noul", options=("true", "false")
-            )
-        elif (
-            isinstance(enum_vals, Sequence)
-            and not isinstance(enum_vals, (str, bytes))
-            and len(enum_vals) >= 2
-        ):
-            out[str(name)] = _spec_from_values(str(name), enum_vals)
-        elif ptype == "integer" and "minimum" in prop and "maximum" in prop:
-            lo = int(prop["minimum"])
-            hi = int(prop["maximum"])
-            if hi <= lo:
-                raise ContractMismatch(f"JSON Schema field {name!r}: maximum must exceed minimum.")
-            vals = tuple(range(lo, hi + 1))
-            out[str(name)] = _LocalQuestionSpec(
-                name=str(name), kind="score", options=tuple(str(v) for v in vals), levels=vals
-            )
-        else:
-            raise ContractMismatch(
-                f"JSON Schema field {name!r} cannot be mapped to a decision question."
-            )
-    return out
-
-
-def _extract_local_schema_questions(schema: Any) -> dict[str, _LocalQuestionSpec]:
-    """Extract question specs from a Pydantic model, dict schema, or question-spec mapping."""
+def questions_of_schema(schema: Any) -> dict[str, dict[str, Any]]:
+    """The questions a caller's schema asks: Actuator questions, a JSON Schema, a Pydantic model,
+    or a dataclass."""
     if schema is None:
         return {}
-    if isinstance(schema, Mapping):
-        if "properties" in schema and isinstance(schema["properties"], Mapping):
-            return _questions_from_json_schema(schema)
-        out: dict[str, _LocalQuestionSpec] = {}
-        for q_name, spec in schema.items():
-            if not isinstance(spec, Mapping):
-                raise ContractMismatch(
-                    f"Schema entry for {q_name!r} must be a mapping, got {type(spec).__name__}."
-                )
-            raw_type = str(spec.get("type") or "").strip().lower()
-            if raw_type in ("bool", "boolean", "yes_no", "noul"):
-                out[str(q_name)] = _LocalQuestionSpec(
-                    name=str(q_name), kind="noul", options=("true", "false")
-                )
-            elif raw_type == "choice":
-                opts = spec.get("options") or (
-                    list(spec["criteria"].keys())
-                    if isinstance(spec.get("criteria"), Mapping)
-                    else None
-                )
-                if (
-                    not isinstance(opts, Sequence)
-                    or isinstance(opts, (str, bytes))
-                    or len(opts) < 2
-                ):
-                    raise ContractMismatch(
-                        f"Schema choice question {q_name!r} must declare at least 2 options."
-                    )
-                out[str(q_name)] = _LocalQuestionSpec(
-                    name=str(q_name), kind="choice", options=tuple(str(o) for o in opts)
-                )
-            elif raw_type == "score":
-                lvs = spec.get("levels") or spec.get("options") or spec.get("criteria")
-                if not isinstance(lvs, Sequence) or isinstance(lvs, (str, bytes)) or len(lvs) < 2:
-                    raise ContractMismatch(
-                        f"Schema score question {q_name!r} must declare at least 2 levels."
-                    )
-                out[str(q_name)] = _LocalQuestionSpec(
-                    name=str(q_name),
-                    kind="score",
-                    options=tuple(str(v) for v in lvs),
-                    levels=tuple(lvs),
-                )
-            else:
-                raise ContractMismatch(
-                    f"Unsupported schema question type {raw_type!r} for {q_name!r}."
-                )
-        return out
-    model_fields = getattr(schema, "model_fields", None)
-    if isinstance(model_fields, Mapping) and model_fields:
-        return {
-            str(fn): _annotation_to_question(str(fn), getattr(fi, "annotation", None))
-            for fn, fi in model_fields.items()
-        }
-    if dataclasses.is_dataclass(schema):
-        return {f.name: _annotation_to_question(f.name, f.type) for f in dataclasses.fields(schema)}
-    raise TypeError(
-        (
-            "schema must be a Pydantic BaseModel class, dataclass, JSON Schema dict, or "
-            f"question-spec mapping; got {type(schema).__name__}."
-        )
-    )
+    if (
+        isinstance(schema, type)
+        or dataclasses.is_dataclass(schema)
+        or hasattr(schema, "model_dump")
+    ):
+        from pydantic import TypeAdapter
 
-
-def _level_key(val: Any) -> Any:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
-    if isinstance(val, str) and _NUMBER_RE.fullmatch(val.strip()):
-        return float(val.strip())
-    return str(val)
-
-
-def _check_decision_contract(
-    local_questions: Mapping[str, _LocalQuestionSpec],
-    trained_questions: Mapping[str, Mapping[str, Any]],
-) -> tuple[list[str], list[str]]:
-    errors = []
-    warnings = []
-    trained_names = list(trained_questions)
-    for name, local in local_questions.items():
-        trained = trained_questions.get(name)
-        if trained is None:
-            errors.append(
-                (
-                    f"{name}: not a question the bundle was trained on (trained: "
-                    f"{', '.join(trained_names)})"
-                )
-            )
-            continue
-        t_type = str(trained.get("type") or "")
-        t_opts = tuple(str(o) for o in (trained.get("options") or ()))
-        if t_type != local.kind:
-            errors.append(
-                f"{name}: bundle trained as {t_type!r}, caller schema expects {local.kind!r}"
-            )
-            continue
-        if local.kind == "choice":
-            extra = [o for o in local.options if o not in t_opts]
-            missing = [o for o in t_opts if o not in local.options]
-            errors.extend(f"{name}: option {o!r} was not trained in this bundle" for o in extra)
-            errors.extend(
-                f"{name}: bundle can output {o!r}, which caller schema forbids" for o in missing
-            )
-            if not extra and not missing and local.options != t_opts:
-                warnings.append(f"{name}: options appear in a different order than training")
-        elif local.kind == "score":
-            if len(local.options) != len(t_opts):
-                errors.append(
-                    (
-                        f"{name}: trained with {len(t_opts)} levels, caller schema has "
-                        f"{len(local.options)}"
-                    )
-                )
-            else:
-                t_lvs = trained.get("levels")
-                if (
-                    isinstance(t_lvs, Sequence)
-                    and not isinstance(t_lvs, (str, bytes))
-                    and local.levels is not None
-                ):
-                    if [_level_key(v) for v in t_lvs] != [_level_key(v) for v in local.levels]:
-                        errors.append(
-                            (
-                                f"{name}: trained score levels {list(t_lvs)} differ from "
-                                f"caller schema {list(local.levels)}"
-                            )
-                        )
-    warnings.extend(
-        f"{t}: trained in bundle, omitted by caller schema"
-        for t in trained_names
-        if t not in local_questions
-    )
-    return errors, warnings
-
-
-# ---------------------------------------------------------------------------
-# Multi-Provider Request Normalization for RouterHandle.select(...)
-# ---------------------------------------------------------------------------
-
-
-def _extract_text_parts(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, Mapping):
-        for key in ("text", "content"):
-            if isinstance(content.get(key), str):
-                return content[key]
-        return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
-    if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
-        chunks: list[str] = []
-        for part in content:
-            if isinstance(part, str):
-                chunks.append(part)
-            elif isinstance(part, Mapping):
-                for key in ("text", "content"):
-                    if isinstance(part.get(key), str):
-                        chunks.append(part[key])
-                        break
-        return "\n".join(c for c in chunks if c)
-    return str(content)
-
-
-def normalize_router_request(request: Any) -> list[dict[str, str]]:
-    """Normalize OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini, or raw input."""
-    if isinstance(request, str):
-        text = request.strip()
-        if not text:
-            raise ValueError("Router request text must be non-empty.")
-        return [{"role": "user", "content": text}]
-    if isinstance(request, Sequence) and not isinstance(request, (bytes, bytearray)):
-        msgs: list[dict[str, str]] = []
-        for item in request:
-            if not isinstance(item, Mapping) or "role" not in item:
-                raise ValueError("Message list entries must be mappings with a 'role' key.")
-            msgs.append(
-                {
-                    "role": normalize_role(item["role"]),
-                    "content": _extract_text_parts(item.get("content")),
-                }
-            )
-        if not msgs:
-            raise ValueError("Router request messages list must be non-empty.")
-        return msgs
-    if not isinstance(request, Mapping):
-        raise TypeError(
-            (
-                "Router request must be a mapping, message list, or string; got "
-                f"{type(request).__name__}."
-            )
-        )
-
-    messages: list[dict[str, str]] = []
-    if "contents" in request:
-        sys_inst = request.get("systemInstruction") or request.get("system_instruction")
-        if sys_inst is not None:
-            sys_txt = _extract_text_parts(
-                sys_inst.get("parts")
-                if isinstance(sys_inst, Mapping) and "parts" in sys_inst
-                else sys_inst
-            )
-            if sys_txt:
-                messages.append({"role": "system", "content": sys_txt})
-        raw = request.get("contents")
-        if isinstance(raw, str):
-            messages.append({"role": "user", "content": raw})
-        elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-            for turn in raw:
-                if isinstance(turn, str):
-                    messages.append({"role": "user", "content": turn})
-                elif isinstance(turn, Mapping):
-                    parts = turn.get("parts") if "parts" in turn else turn.get("content")
-                    messages.append(
-                        {
-                            "role": normalize_role(turn.get("role")),
-                            "content": _extract_text_parts(parts),
-                        }
-                    )
-        if not messages:
-            raise ValueError("Gemini router request has empty 'contents'.")
-        return messages
-
-    if "input" in request and "messages" not in request:
-        if isinstance(request.get("instructions"), str) and request["instructions"].strip():
-            messages.append({"role": "system", "content": request["instructions"].strip()})
-        raw = request.get("input")
-        if isinstance(raw, str) and raw.strip():
-            messages.append({"role": "user", "content": raw})
-        elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-            for item in raw:
-                if isinstance(item, str):
-                    messages.append({"role": "user", "content": item})
-                elif isinstance(item, Mapping):
-                    messages.append(
-                        {
-                            "role": normalize_role(item.get("role")),
-                            "content": _extract_text_parts(item.get("content")),
-                        }
-                    )
-        if not messages:
-            raise ValueError("OpenAI Responses router request has empty 'input'.")
-        return messages
-
-    if "messages" in request:
-        if request.get("system") is not None:
-            sys_txt = _extract_text_parts(request["system"])
-            if sys_txt:
-                messages.append({"role": "system", "content": sys_txt})
-        raw_msgs = request.get("messages")
-        if not isinstance(raw_msgs, Sequence) or isinstance(raw_msgs, (str, bytes)) or not raw_msgs:
-            raise ValueError("Router request 'messages' must be a non-empty list.")
-        for turn in raw_msgs:
-            if not isinstance(turn, Mapping) or "role" not in turn:
-                raise ValueError("Each message turn must be a mapping with 'role'.")
-            messages.append(
-                {
-                    "role": normalize_role(turn["role"]),
-                    "content": _extract_text_parts(turn.get("content")),
-                }
-            )
-        return messages
-
-    raise ValueError(
-        "Unrecognized router request payload; expected OpenAI Chat ('messages'), "
-        "OpenAI Responses ('input'), Anthropic ('messages' + optional 'system'), or Gemini ('contents')."
-    )
-
-
-# ---------------------------------------------------------------------------
-# DecisionHandle & RouterHandle
-# ---------------------------------------------------------------------------
-
-
-def _normalize_state_input(x: Any) -> Any:
-    if isinstance(x, (str, list)):
-        return x
-    if isinstance(x, Mapping):
-        return dict(x)
-    dump = getattr(x, "model_dump", None)
-    if callable(dump):
-        return dump(mode="json")
-    if dataclasses.is_dataclass(x) and not isinstance(x, type):
-        return dataclasses.asdict(x)
-    if isinstance(x, Sequence) and not isinstance(x, (bytes, bytearray)):
-        return list(x)
-    raise TypeError(
-        (
-            "decide() takes text, a JSON object (dict, dataclass, or Pydantic model), or "
-            f"chat messages list; got {type(x).__name__}."
-        )
-    )
-
-
-def _construct_schema_value(schema: Any, values: Mapping[str, Any]) -> Any:
-    if schema is None or isinstance(schema, Mapping):
-        return dict(values)
-    construct = getattr(schema, "model_construct", None)
-    if callable(construct):
-        return construct(**values)
-    if dataclasses.is_dataclass(schema) and isinstance(schema, type):
-        try:
-            return schema(**values)
-        except TypeError:
-            return dict(values)
-    return dict(values)
-
-
-def _dump_default(instance: Any) -> dict[str, Any]:
-    if isinstance(instance, Mapping):
-        return dict(instance)
-    dump = getattr(instance, "model_dump", None)
-    if callable(dump):
-        out = dump()
-        if isinstance(out, dict):
-            return out
-    if dataclasses.is_dataclass(instance) and not isinstance(instance, type):
-        return dataclasses.asdict(instance)
-    return dict(getattr(instance, "__dict__", {}))
-
-
-def _validate_decision_bundle_questions(
-    questions: Mapping[str, Any], heads: Mapping[str, Any]
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    val_q: dict[str, dict[str, Any]] = {}
-    val_h: dict[str, dict[str, Any]] = {}
-    for q_raw, q_spec in questions.items():
-        q_name = str(q_raw)
-        if not isinstance(q_spec, Mapping):
-            raise IntegrityError(f"Decision question {q_name!r} metadata must be a mapping.")
-        q_type = q_spec.get("type")
-        opts = q_spec.get("options")
-        if q_type not in ("noul", "choice", "score"):
-            raise ContractMismatch(
-                f"Decision question {q_name!r} has unsupported type {q_type!r}.",
-                errors=(f"{q_name}: invalid question type {q_type!r}",),
-            )
-        if (
-            not isinstance(opts, Sequence)
-            or isinstance(opts, (str, bytes))
-            or len(opts) < 2
-            or any(not isinstance(o, str) or not o for o in opts)
-            or len(set(opts)) != len(opts)
-        ):
-            raise ContractMismatch(
-                f"Decision question {q_name!r} has invalid 'options' metadata: {opts!r}.",
-                errors=(f"{q_name}: invalid options metadata",),
-            )
-        if q_type == "noul" and len(opts) != 2:
-            raise ContractMismatch(
-                f"Decision noul question {q_name!r} must have exactly 2 options, got {len(opts)}.",
-                errors=(f"{q_name}: noul question must have 2 options",),
-            )
-        if q_type == "score" and q_spec.get("levels") is not None:
-            lvs = q_spec["levels"]
+        schema = TypeAdapter(schema if isinstance(schema, type) else type(schema)).json_schema()
+    if not isinstance(schema, Mapping):
+        why = f"a decision schema is a mapping, a Pydantic model or a dataclass, not {schema!r}."
+        raise ContractMismatch(why, errors=(why,))
+    props = schema.get("properties")
+    if isinstance(props, Mapping):
+        shared = schema.get("$defs") or {}
+        resolved: dict[str, Any] = {}
+        for name, prop in props.items():
+            p = shared.get(str(prop.get("$ref")).rpartition("/")[2], prop)
+            values: Any = (True, False) if p.get("type") == "boolean" else p.get("enum") or ()
             if (
-                not isinstance(lvs, Sequence)
-                or isinstance(lvs, (str, bytes))
-                or len(lvs) != len(opts)
+                not values
+                and p.get("type") == "integer"
+                and None not in (p.get("minimum"), p.get("maximum"))
             ):
+                values = range(int(p["minimum"]), int(p["maximum"]) + 1)
+            q = _question_of_values(list(values), name) if values else None
+            if q is None:
                 raise ContractMismatch(
-                    f"Decision score question {q_name!r} 'levels' must match 'options' length.",
-                    errors=(f"{q_name}: invalid levels metadata",),
+                    f"JSON Schema field {name!r} cannot map to a decision question."
                 )
-        h_meta = heads.get(q_name)
-        if not isinstance(h_meta, Mapping):
-            raise IntegrityError(f"Decision bundle config missing head entry for {q_name!r}.")
-        validate_positive_finite(
-            h_meta.get("temperature"), f"heads[{q_name!r}].temperature", err_cls=IntegrityError
-        )
-        val_q[q_name], val_h[q_name] = dict(q_spec), dict(h_meta)
-    return val_q, val_h
+            resolved[name] = q
+        schema = resolved
+    try:
+        return {str(n): normalize_question(n, spec) for n, spec in schema.items()}
+    except (ActuatorRefusal, AttributeError) as exc:
+        raise ContractMismatch(str(exc), errors=(str(exc),)) from None
 
 
-class DecisionHandle:
-    """Verified local runtime handle for an Actuator ``decision`` specialist bundle."""
+def _compare_questions(
+    asked: Mapping[str, Mapping[str, Any]], trained: Mapping[str, Mapping[str, Any]]
+) -> tuple[list[str], list[str]]:
+    """``(errors, warnings)`` of a caller's questions against the trained ones."""
+    errs: list[str] = []
+    warns = [f"{t}: trained in bundle, omitted by caller schema" for t in trained if t not in asked]
+    for name, q in asked.items():
+        have = trained.get(name)
+        if have is None:
+            errs.append(f"{name}: not trained in bundle")
+            continue
+        want = q["options"]
+        got = have["options"]
+        if have["type"] != q["type"]:
+            errs.append(f"{name}: bundle is {have['type']!r}, schema expects {q['type']!r}")
+        elif q["type"] == "choice":
+            errs += [f"{name}: option {o!r} not in bundle" for o in want if o not in got]
+            errs += [f"{name}: bundle option {o!r} forbidden" for o in got if o not in want]
+            if sorted(want) == sorted(got) and want != got:
+                warns.append(f"{name}: options order differs")
+        elif q["type"] == "score":
+            ours = q.get("levels") or want
+            theirs = have.get("levels") or got
+            if list(map(_level, ours)) != list(map(_level, theirs)):
+                errs.append(f"{name}: score levels {theirs} != {ours}")
+    return errs, warns
+
+
+def _answer(q: Mapping[str, Any], levels: Any, logits: Any, threshold: float) -> Any:
+    """One head's calibrated logits as a typed answer."""
+    if q["type"] == "noul":
+        p = float(logits.sigmoid()[0])
+        return YesNoAnswer(p >= threshold, p)
+    probs = logits.softmax(-1).tolist()
+    entropy = -sum(p * math.log(p) for p in probs if p > 0)
+    confidence = min(1.0, max(0.0, 1.0 - entropy / math.log(len(probs))))
+    names = list(levels or q["options"]) if q["type"] == "score" else q["options"]
+    best = names[probs.index(max(probs))]
+    spread = {str(n): p for n, p in zip(names, probs, strict=True)}
+    if q["type"] == "choice":
+        return ChoiceAnswer(str(best), confidence, spread)
+    numbers = list(map(_level, names))
+    grid = range(len(names)) if any(isinstance(v, str) for v in numbers) else numbers
+    expected = sum(float(v) * p for v, p in zip(grid, probs, strict=True))
+    return ScoreAnswer(best, expected, confidence, spread)
+
+
+class DecisionHandle(pol.Bundle):
+    """A trained ``decision`` bundle: ask its questions about any input."""
+
+    kind = "decision"
 
     def __init__(
         self,
@@ -702,217 +637,108 @@ class DecisionHandle:
         schema: Any = None,
         thresholds: Mapping[str, float] | None = None,
         device: str = "auto",
-        feature_extractor: Callable[[Any, str, Mapping[str, Any]], tuple[Any, Sequence[float]]]
-        | None = None,
+        feature_extractor: Any = None,
     ) -> None:
-        self.bundle_dir = Path(bundle_dir)
-        config, weights_bytes, manifest_sha, manifest = load_verified_bundle_files(
-            self.bundle_dir,
-            expected_kind="decision",
-            config_filename="decision_config.json",
-            weights_filename="decision_head.safetensors",
-        )
-        assert manifest is not None
-        self.manifest = manifest
-        self.manifest_sha256 = manifest_sha
-        cfg_name = str(manifest["config_file"])
-        head_name = str(manifest["head_file"])
-        if config.get("format") != "decision_bundle":
-            raise ContractMismatch(
-                f"{cfg_name!r} is not a valid decision_bundle config.",
-                errors=("invalid decision_config.json format",),
-            )
-        if not isinstance(config.get("base_model"), str) or not config["base_model"].strip():
-            raise ContractMismatch(
-                f"Decision bundle config {cfg_name!r} is missing required 'base_model'.",
-                errors=("missing base_model in decision_config.json",),
-            )
-        questions = config.get("questions")
-        heads = config.get("heads")
-        head_meta = config.get("head")
-        if (
-            not isinstance(questions, Mapping)
-            or not questions
-            or not isinstance(heads, Mapping)
-            or not isinstance(head_meta, Mapping)
-        ):
-            raise IntegrityError(f"{cfg_name!r} is missing required questions/heads metadata.")
-        expected_fp = config.get("fingerprint")
-        if not isinstance(expected_fp, str) or not expected_fp.strip():
-            raise ContractMismatch(
-                f"Decision bundle config {cfg_name!r} is missing required 'fingerprint'.",
-                errors=("missing fingerprint in decision_config.json",),
-            )
-        actual_fp = decision_fingerprint(questions)
-        if actual_fp != expected_fp:
-            raise ContractMismatch(
-                f"Decision bundle fingerprint mismatch in {cfg_name!r}.",
-                errors=(f"expected fingerprint {expected_fp}, got {actual_fp}",),
-            )
-
-        self.layer_norm_eps = validate_positive_finite(
-            head_meta.get("layer_norm_eps", 1e-5), "head.layer_norm_eps", err_cls=IntegrityError
-        )
-        self.config = config
-        self.questions, self.heads = _validate_decision_bundle_questions(questions, heads)
+        super().__init__(bundle_dir, device=device)
+        self.questions: dict[str, dict[str, Any]] = self.config.get("questions") or {}
+        heads = self.config.get("heads") or {}
+        if not self.questions or self.questions.keys() - heads.keys():
+            raise IntegrityError("decision_config.json missing questions/heads metadata.")
+        errs = []
+        if _questions_fingerprint(self.questions) != self.config.get("fingerprint"):
+            errs.append("fingerprint mismatch")
+        for name, q in self.questions.items():
+            outputs = 1 if q["type"] == "noul" else len(q["options"])
+            weight = self.tensors.get(f"{name}.fc2.weight")
+            if weight is None or len(weight) != outputs:
+                errs.append(f"{name}: head does not have {outputs} output(s)")
         self.schema = schema
-        self.device = device
+        self._asked = questions_of_schema(schema)
+        errs += _compare_questions(self._asked, self.questions)[0]
+        self.require_contract(errs, "Decision")
+        self._cuts = dict(thresholds or {})
+        for name, cut in self._cuts.items():
+            noul = self.questions.get(name, {}).get("type") == "noul"
+            if not noul or not pol.is_number(cut) or not 0 <= cut <= 1:
+                raise ValueError(f"Invalid threshold for {name!r}: {cut!r}.")
         self._feature_extractor = feature_extractor
-        self._lazy_backbone: Any = None
-        self._lazy_tokenizer: Any = None
-        self._local_questions: dict[str, _LocalQuestionSpec] = {}
-        if schema is not None:
-            self._local_questions = _extract_local_schema_questions(schema)
-            errors, _ = _check_decision_contract(self._local_questions, self.questions)
-            if errors:
-                raise ContractMismatch(
-                    "Decision schema does not match trained bundle contract: " + "; ".join(errors),
-                    errors=errors,
-                )
-
-        self._thresholds: dict[str, float] = {}
-        for fn, th in (thresholds or {}).items():
-            q_spec = self.questions.get(str(fn))
-            if q_spec is None or q_spec.get("type") != "noul":
-                raise ValueError(
-                    f"thresholds[{fn!r}]: must name a boolean ('noul') question in the bundle."
-                )
-            if (
-                isinstance(th, bool)
-                or not isinstance(th, (int, float))
-                or not (0.0 <= float(th) <= 1.0)
-            ):
-                raise ValueError(
-                    f"thresholds[{fn!r}]: expected a probability in [0, 1], got {th!r}."
-                )
-            self._thresholds[str(fn)] = float(th)
-
-        self._tensors = load_safetensors_numpy(weights_bytes, name=head_name)
-        expected_hidden = positive_int(config.get("hidden_size"))
-        for q_name, q_spec in self.questions.items():
-            k_out = 1 if q_spec["type"] == "noul" else len(q_spec["options"])
-            validate_mlp_tensors(
-                self._tensors,
-                expected_out=k_out,
-                expected_hidden=expected_hidden,
-                prefix=f"{q_name}.",
-                has_alpha=True,
-                label=f"Decision head for question {q_name!r}",
-            )
+        self._heads: dict[str, Any] = {}
 
     def check(self, schema: Any = None) -> dict[str, Any]:
-        """Check ``schema`` (or this handle's configured schema) against the bundle contract."""
-        target = schema if schema is not None else self.schema
-        if target is None:
-            return {"ok": True, "errors": [], "warnings": [], "questions": list(self.questions)}
-        errors, warnings = _check_decision_contract(
-            _extract_local_schema_questions(target), self.questions
+        """Compare a caller schema (default: the one opened with) with the trained questions."""
+        target = self.schema if schema is None else schema
+        errs, warns = (
+            ([], [])
+            if target is None
+            else _compare_questions(questions_of_schema(target), self.questions)
         )
         return {
-            "ok": not errors,
-            "errors": errors,
-            "warnings": warnings,
+            "ok": not errs,
+            "errors": errs,
+            "warnings": warns,
             "questions": list(self.questions),
         }
 
-    def _resolve_asked(self, only: Sequence[str] | None) -> list[str]:
-        valid = list(self._local_questions) if self._local_questions else list(self.questions)
-        if only is None:
-            return valid
-        names = [only] if isinstance(only, str) else [str(n) for n in only]
-        if not names or len(set(names)) != len(names):
-            raise ValueError(
-                f"only= must name distinct non-empty questions from {valid}; got {names}."
-            )
-        unknown = [n for n in names if n not in valid]
-        if unknown:
-            raise ContractMismatch(
-                f"Unknown question(s) {unknown} requested in only=; available: {valid}.",
-                errors=[f"unknown question {n!r}" for n in unknown],
-            )
-        return names
+    def _ask(self, state: Any, name: str) -> Any:
+        import torch
 
-    def _extract_features(
-        self, state: Any, q_name: str, q_spec: Mapping[str, Any]
-    ) -> tuple[Any, Sequence[float]]:
+        q = self.questions[name]
+        head = self._heads.setdefault(name, pol.open_head(self.tensors, f"{name}."))
         if self._feature_extractor is not None:
-            return self._feature_extractor(state, q_name, q_spec)
-        from actuator.adapters.specialist.decision import (
-            extract_single_decision_features,
-            load_decision_backbone,
-        )
+            h_raw, base_raw = self._feature_extractor(state, name, q)
+            h = torch.as_tensor(h_raw, dtype=torch.float32)
+            base = torch.as_tensor(base_raw, dtype=torch.float32)
+        else:
+            model, tok = self.backbone()
+            ids = _decision_ids(tok, state, name, q, self.config, int(self.config["max_seq_len"]))
+            h, z = next(pol.read_states(model, [ids]))
+            base = _zero_shot(q, z, self.config["label_tokens"][name]["token_ids"]).cpu()
+        with torch.no_grad():
+            logits = pol.finite(head(h, base), f"The head for {name!r}").double()
+        logits = logits / self.config["heads"][name]["temperature"]
+        levels = self._asked.get(name, {}).get("levels") or q.get("levels")
+        cut = self._cuts.get(name, self.config["heads"][name].get("threshold", 0.5))
+        return _answer(q, levels, logits, cut)
 
-        if self._lazy_backbone is None or self._lazy_tokenizer is None:
-            self._lazy_backbone, self._lazy_tokenizer = load_decision_backbone(
-                str(self.config["base_model"]),
-                device=self.device,
-                expected_tokenizer_fingerprint=self.config.get("tokenizer_fingerprint"),
-                expected_hidden_size=self.config.get("hidden_size"),
-            )
-        return extract_single_decision_features(
-            self._lazy_backbone,
-            self._lazy_tokenizer,
-            state=state,
-            q_name=q_name,
-            q_spec=q_spec,
-            max_seq_len=int(self.config.get("max_seq_len", 4096)),
-            read_twice_max_tokens=int(self.config.get("read_twice_max_tokens", 3000)),
-        )
+    def _shape(self, values: dict[str, Any]) -> Any:
+        """The values as the caller's own Pydantic model or dataclass, when one was given."""
+        if hasattr(self.schema, "model_construct"):
+            return self.schema.model_construct(**values)
+        if isinstance(self.schema, type) and dataclasses.is_dataclass(self.schema):
+            fields = {f.name for f in dataclasses.fields(self.schema)}
+            return self.schema(**values) if fields == values.keys() else dict(values)
+        return dict(values)
 
     def decide(
         self, x: Any, *, only: Sequence[str] | None = None, default: Any = None
     ) -> DecisionResult:
-        """Answer trained questions about ``x``."""
-        state = _normalize_state_input(x)
-        asked = self._resolve_asked(only)
+        """Answer every question (or ``only`` some) about ``x``: text, chat turns, or an object.
+
+        ``default`` is returned, marked ``fallback``, if the model itself fails."""
+        if not (isinstance(x, (str, list, tuple, Mapping)) or hasattr(x, "__dict__")):
+            raise TypeError(f"Unsupported decide() input {type(x).__name__}.")
+        state = x if isinstance(x, (str, list, tuple)) else _as_mapping(x)
+        valid = list(self._asked or self.questions)
+        names = valid if only is None else [only] if isinstance(only, str) else list(only)
+        if not names or len(set(names)) != len(names):
+            raise ValueError(f"only= must name distinct non-empty questions; got {names}.")
+        unknown = [n for n in names if n not in valid]
+        if unknown:
+            self.require_contract([f"unknown question {n!r}" for n in unknown], "Decision")
+        sha = self.manifest_sha256
         try:
-            parsed: dict[str, Answer] = {}
-            for q_name in asked:
-                q_spec = self.questions[q_name]
-                h_meta = self.heads[q_name]
-                h_vec, z_vec = self._extract_features(state, q_name, q_spec)
-                local_q = self._local_questions.get(q_name)
-                levels = (
-                    local_q.levels
-                    if (local_q is not None and local_q.levels is not None)
-                    else q_spec.get("levels")
-                )
-                parsed[q_name] = _forward_residual_head(
-                    kind=str(q_spec["type"]),
-                    options=list(q_spec["options"]),
-                    tensors=self._tensors,
-                    name=q_name,
-                    temperature=float(h_meta["temperature"]),
-                    layer_norm_eps=self.layer_norm_eps,
-                    h=h_vec,
-                    z=z_vec,
-                    threshold=self._thresholds.get(q_name, 0.5),
-                    levels=levels,
-                )
-            values = {k: ans.value for k, ans in parsed.items()}
-            return DecisionResult(
-                data=_construct_schema_value(self.schema, values),
-                values=values,
-                answers=Answers(parsed),
-                bundle_manifest_sha256=self.manifest_sha256,
-            )
-        except (IntegrityError, ContractMismatch, ValueError, TypeError):
+            answers = Answers({name: self._ask(state, name) for name in names})
+            values = {name: a.value for name, a in answers.items()}
+            return DecisionResult(self._shape(values), values, answers, sha)
+        except (ActuatorRefusal, ValueError, TypeError):
             raise
         except Exception as exc:
             if default is None:
                 raise
-            log.warning(
-                "decision bundle %s failed (%s); returning explicit default", self.bundle_dir, exc
-            )
-            dumped = _dump_default(default)
-            return DecisionResult(
-                data=default,
-                values={n: dumped.get(n) for n in asked},
-                answers=Answers({}),
-                bundle_manifest_sha256=self.manifest_sha256,
-                fallback=True,
-                fallback_reason=str(exc),
-            )
+            log.warning("decision bundle %s failed (%s); returning default", self.bundle_dir, exc)
+            given = _as_mapping(default)
+            values = {n: given.get(n) for n in names}
+            return DecisionResult(default, values, Answers(), sha, True, str(exc))
 
     def decide_many(
         self, xs: Iterable[Any], *, only: Sequence[str] | None = None, default: Any = None
@@ -920,259 +746,5 @@ class DecisionHandle:
         return [self.decide(x, only=only, default=default) for x in xs]
 
 
-class RouterHandle:
-    """Verified local runtime handle for an Actuator ``router`` specialist bundle."""
-
-    def __init__(
-        self,
-        bundle_dir: str | Path,
-        *,
-        candidates: Sequence[str] | None = None,
-        fallback: str | None = None,
-        device: str = "auto",
-        feature_extractor: Callable[[list[dict[str, str]]], Any] | None = None,
-    ) -> None:
-        self.bundle_dir = Path(bundle_dir)
-        config, weights_bytes, manifest_sha, manifest = load_verified_bundle_files(
-            self.bundle_dir,
-            expected_kind="router",
-            config_filename="router_config.json",
-            weights_filename="router_head.safetensors",
-        )
-        assert manifest is not None
-        self.manifest = manifest
-        self.manifest_sha256 = manifest_sha
-        cfg_name = str(manifest["config_file"])
-        head_name = str(manifest["head_file"])
-        if config.get("format") != "router_bundle":
-            raise ContractMismatch(
-                f"{cfg_name!r} is not a valid router_bundle config.",
-                errors=("invalid router_config.json format",),
-            )
-        if not isinstance(config.get("base_model"), str) or not config["base_model"].strip():
-            raise ContractMismatch(
-                f"Router bundle config {cfg_name!r} is missing required 'base_model'.",
-                errors=("missing base_model in router_config.json",),
-            )
-        try:
-            self.policy = RouterPolicy.from_config(config)
-        except ValueError as exc:
-            raise ContractMismatch(
-                f"Invalid router_bundle config in {cfg_name!r}: {exc}", errors=(str(exc),)
-            ) from None
-
-        self.config = config
-        self.candidates = self.policy.candidates
-        self.fallback_model = self.policy.fallback_model
-        self.device = device
-        self._feature_extractor = feature_extractor
-        self._lazy_backbone: Any = None
-        self._lazy_tokenizer: Any = None
-
-        expected_fp = config.get("fingerprint")
-        if not isinstance(expected_fp, str) or not expected_fp.strip():
-            raise ContractMismatch(
-                f"Router bundle config {cfg_name!r} is missing required 'fingerprint'.",
-                errors=("missing fingerprint in router_config.json",),
-            )
-        actual_fp = router_fingerprint(self.candidates, self.fallback_model)
-        if actual_fp != expected_fp:
-            raise ContractMismatch(
-                f"Router bundle contract fingerprint mismatch in {cfg_name!r}.",
-                errors=(f"expected fingerprint {expected_fp}, got {actual_fp}",),
-            )
-        if config.get("pooling") != "last_token" or config.get("truncation_side") != "left":
-            raise ContractMismatch(
-                (
-                    "Router bundle has unsupported pooling/truncation_side contract: pooling="
-                    f"{config.get('pooling')!r}, truncation_side="
-                    f"{config.get('truncation_side')!r}."
-                ),
-                errors=("unsupported pooling or truncation_side",),
-            )
-        layer = config.get("layer")
-        if isinstance(layer, bool) or not isinstance(layer, int) or layer < 1:
-            raise ContractMismatch(
-                f"Router bundle config has invalid layer={layer!r}.",
-                errors=(f"invalid layer {layer!r}",),
-            )
-
-        contract_errors: list[str] = []
-        if candidates is not None and set(str(c) for c in candidates) != set(self.candidates):
-            contract_errors.append(
-                (
-                    f"candidates mismatch: caller={sorted(str(c) for c in candidates)}, "
-                    f"bundle={sorted(self.candidates)}"
-                )
-            )
-        if fallback is not None and str(fallback) != self.fallback_model:
-            contract_errors.append(
-                f"fallback mismatch: caller={fallback!r}, bundle={self.fallback_model!r}"
-            )
-        if contract_errors:
-            raise ContractMismatch(
-                "Router caller contract does not match trained bundle: "
-                + "; ".join(contract_errors),
-                errors=contract_errors,
-            )
-
-        head_meta = config.get("head")
-        if not isinstance(head_meta, Mapping):
-            raise IntegrityError(f"Router bundle config {cfg_name!r} is missing 'head' metadata.")
-        self.layer_norm_eps = validate_positive_finite(
-            head_meta.get("layer_norm_eps", 1e-5), "head.layer_norm_eps", err_cls=IntegrityError
-        )
-        self._tensors = load_safetensors_numpy(weights_bytes, name=head_name)
-        validate_mlp_tensors(
-            self._tensors,
-            expected_out=len(self.candidates),
-            expected_hidden=positive_int(config.get("hidden_size")),
-            label=f"Router head ({head_name!r})",
-            mismatch_out_as_contract=True,
-        )
-
-    def _extract_hidden(self, messages: list[dict[str, str]]) -> Any:
-        if self._feature_extractor is not None:
-            return self._feature_extractor(messages)
-        from actuator.adapters.specialist.router import (
-            extract_single_router_hidden,
-            load_router_backbone,
-        )
-
-        if self._lazy_backbone is None or self._lazy_tokenizer is None:
-            self._lazy_backbone, self._lazy_tokenizer = load_router_backbone(
-                str(self.config["base_model"]),
-                layer=int(self.config["layer"]),
-                device=self.device,
-                expected_chat_template_sha256=self.config.get("chat_template_sha256"),
-                expected_tokenizer_fingerprint=self.config.get("tokenizer_fingerprint"),
-                expected_hidden_size=self.config.get("hidden_size"),
-                chat_template_kwargs=self.config.get("chat_template_kwargs"),
-            )
-        return extract_single_router_hidden(
-            self._lazy_backbone,
-            self._lazy_tokenizer,
-            messages=messages,
-            max_seq_len=int(self.config.get("max_seq_len", 4096)),
-            chat_template_kwargs=self.config.get("chat_template_kwargs"),
-        )
-
-    def select(
-        self,
-        request: Any,
-        *,
-        strict: bool = False,
-        allowed: Sequence[str] | None = None,
-        fallback: str | None = None,
-    ) -> RouterSelection:
-        """Select a candidate model for an OpenAI, Anthropic, or Gemini request."""
-        allowed_list: list[str] | None = None
-        if allowed is not None:
-            allowed_list = [str(m) for m in allowed]
-            if not allowed_list or len(set(allowed_list)) != len(allowed_list):
-                raise ContractMismatch(
-                    f"allowed= must name distinct non-empty candidates; got {allowed_list}.",
-                    errors=("invalid allowed list",),
-                )
-            unknown = [m for m in allowed_list if m not in self.candidates]
-            if unknown:
-                raise ContractMismatch(
-                    (
-                        f"Unknown candidate(s) {unknown} in allowed=; bundle trained on "
-                        f"{list(self.candidates)}."
-                    ),
-                    errors=[f"unknown candidate {m!r}" for m in unknown],
-                )
-        eff_fallback = str(fallback) if fallback is not None else self.fallback_model
-        if allowed_list is not None and eff_fallback not in allowed_list:
-            eff_fallback = allowed_list[0]
-        try:
-            messages = normalize_router_request(request)
-            logits = _forward_router_head(
-                tensors=self._tensors,
-                layer_norm_eps=self.layer_norm_eps,
-                h=self._extract_hidden(messages),
-            )
-            out = self.policy.decide(logits, allowed=allowed_list)
-            return RouterSelection(
-                model=str(out["choice"]),
-                confidence=float(out["confidence"]),
-                probabilities=dict(out["probabilities"]),
-                policy=self.policy.policy,
-                bundle_manifest_sha256=self.manifest_sha256,
-            )
-        except (IntegrityError, ContractMismatch):
-            raise
-        except Exception as exc:
-            if strict:
-                raise
-            log.warning(
-                "router bundle %s failed (%s); failing open to %s",
-                self.bundle_dir,
-                exc,
-                eff_fallback,
-            )
-            return RouterSelection(
-                model=eff_fallback,
-                policy=self.policy.policy,
-                fallback=True,
-                fallback_reason=str(exc),
-                bundle_manifest_sha256=self.manifest_sha256,
-            )
-
-
-def open_decision(
-    bundle_dir: str | Path,
-    *,
-    schema: Any = None,
-    thresholds: Mapping[str, float] | None = None,
-    device: str = "auto",
-    feature_extractor: Callable[[Any, str, Mapping[str, Any]], tuple[Any, Sequence[float]]]
-    | None = None,
-) -> DecisionHandle:
-    """Open and verify a trained Actuator ``decision`` specialist bundle."""
-    return DecisionHandle(
-        bundle_dir,
-        schema=schema,
-        thresholds=thresholds,
-        device=device,
-        feature_extractor=feature_extractor,
-    )
-
-
-def open_router(
-    bundle_dir: str | Path,
-    *,
-    candidates: Sequence[str] | None = None,
-    fallback: str | None = None,
-    device: str = "auto",
-    feature_extractor: Callable[[list[dict[str, str]]], Any] | None = None,
-) -> RouterHandle:
-    """Open and verify a trained Actuator ``router`` specialist bundle."""
-    return RouterHandle(
-        bundle_dir,
-        candidates=candidates,
-        fallback=fallback,
-        device=device,
-        feature_extractor=feature_extractor,
-    )
-
-
-__all__ = [
-    "Answer",
-    "Answers",
-    "ChoiceAnswer",
-    "ContractMismatch",
-    "DecisionHandle",
-    "DecisionResult",
-    "IntegrityError",
-    "RouterHandle",
-    "RouterSelection",
-    "ScoreAnswer",
-    "YesNoAnswer",
-    "_forward_residual_head",
-    "_forward_router_head",
-    "normalize_router_request",
-    "open_decision",
-    "open_router",
-]
+open_decision = DecisionHandle
+__all__ = ["ContractMismatch", "IntegrityError", "open_decision", "open_router"]

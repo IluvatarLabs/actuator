@@ -1,157 +1,79 @@
-"""Canonical pure-stdlib reasoning-block parsing and stripping across model families."""
+"""Split a reasoning model's thinking trace from its final answer."""
 
 from __future__ import annotations
 
 import re
 
-__all__ = [
-    "THINK_CLOSE_MARKERS",
-    "THINK_OPEN_MARKERS",
-    "has_unclosed_thinking",
-    "prompt_opens_reasoning",
-    "split_thinking",
-    "strip_thinking",
-]
+_PAIRS = (
+    ("<think>", "</think>"),
+    ("<thought>", "</thought>"),
+    ("<|channel>thought", "<channel|>"),
+    ("<|content_thinking|>", "<|end_message|>"),
+    ("[THINK]", "[/THINK]"),
+    ("<|channel|>analysis<|message|>", "<|channel|>final<|message|>"),
+)
+THINK_OPEN_MARKERS: tuple[str, ...] = tuple(o for o, _ in _PAIRS)
+THINK_CLOSE_MARKERS: tuple[str, ...] = tuple(c for _, c in _PAIRS)
 
-THINK_OPEN_MARKERS: tuple[str, ...] = (
-    "<think>",
-    "<thought>",
-    "<|channel>thought",
-    "<|content_thinking|>",
-    "[THINK]",
-    "<|channel|>analysis<|message|>",
-)
-THINK_CLOSE_MARKERS: tuple[str, ...] = (
-    "</think>",
-    "</thought>",
-    "<channel|>",
-    "<|end_message|>",
-    "[/THINK]",
-    "<|channel|>final<|message|>",
-)
 
-_TAG_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
-    (
-        "<think>",
-        re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE),
-        re.compile(r"</think\s*>", re.IGNORECASE),
-    ),
-    (
-        "<thought>",
-        re.compile(r"<thought(?:\s[^>]*)?>", re.IGNORECASE),
-        re.compile(r"</thought\s*>", re.IGNORECASE),
-    ),
-    (
-        "<|channel>thought",
-        re.compile(r"<\|channel>thought", re.IGNORECASE),
-        re.compile(r"<channel\|>", re.IGNORECASE),
-    ),
-    (
-        "<|content_thinking|>",
-        re.compile(r"<\|content_thinking\|>", re.IGNORECASE),
-        re.compile(r"<\|end_message\|>", re.IGNORECASE),
-    ),
-    ("[THINK]", re.compile(r"\[THINK\]"), re.compile(r"\[/THINK\]")),
-    (
-        "<|channel|>analysis<|message|>",
-        re.compile(r"<\|channel\|>analysis<\|message\|>"),
-        re.compile(r"<\|channel\|>final<\|message\|>"),
-    ),
-)
-_OPEN_KEY_TO_CLOSE: dict[str, re.Pattern[str]] = {k: close_re for k, _, close_re in _TAG_PAIRS}
-_ORPHAN_CLOSE_RE = re.compile(
-    r"</think\s*>|</thought\s*>|<channel\|>|\[/THINK\]|<\|channel\|>final<\|message\|>",
-    re.IGNORECASE,
+def _pattern(marker: str) -> str:
+    if re.fullmatch(r"</?\w+>", marker):
+        inside = r"\s*" if marker.startswith("</") else r"(?:\s[^>]*)?"
+        return f"(?i:{marker[:-1]}{inside}>)"
+    return re.escape(marker)
+
+
+_OPENINGS = re.compile("|".join(f"({_pattern(m)})" for m in THINK_OPEN_MARKERS))
+_CLOSINGS = [re.compile(_pattern(m)) for m in THINK_CLOSE_MARKERS]
+_LONE_CLOSING = re.compile(
+    "|".join(_pattern(m) for m in THINK_CLOSE_MARKERS if m != "<|end_message|>")
 )
 
 
 def prompt_opens_reasoning(prompt_text: str | None) -> str | None:
-    """Return the canonical open marker if ``prompt_text`` ends inside a reasoning block."""
-    if not prompt_text:
-        return None
-    lowered = prompt_text.rstrip().lower()
-    for open_tag in THINK_OPEN_MARKERS:
-        if lowered.endswith(open_tag.lower()):
-            return open_tag
-    return None
-
-
-def _next_open_match(text: str, start: int) -> tuple[re.Match[str], re.Pattern[str]] | None:
-    best_match: re.Match[str] | None = None
-    best_close: re.Pattern[str] | None = None
-    for _key, open_re, close_re in _TAG_PAIRS:
-        match = open_re.search(text, start)
-        if match is not None and (best_match is None or match.start() < best_match.start()):
-            best_match = match
-            best_close = close_re
-    return None if (best_match is None or best_close is None) else (best_match, best_close)
+    end = (prompt_text or "").rstrip().lower()
+    return next((m for m in THINK_OPEN_MARKERS if end.endswith(m.lower())), None)
 
 
 def split_thinking(text: str | None, *, prompt_opened: str | None = None) -> tuple[str, str, bool]:
-    """Split ``text`` into ``(thinking, answer, has_unclosed_think)``."""
     raw = "" if text is None else str(text)
-    if not raw:
-        return "", "", bool(prompt_opened)
-
-    thinking_parts: list[str] = []
-    answer_parts: list[str] = []
-    cursor = 0
-    unclosed = False
-
-    if prompt_opened:
-        close_re = _OPEN_KEY_TO_CLOSE.get(prompt_opened, _TAG_PAIRS[0][2])
-        close_match = close_re.search(raw, cursor)
-        if close_match is None:
-            return raw.strip(), "", True
-        chunk = raw[cursor : close_match.start()].strip()
-        if chunk:
-            thinking_parts.append(chunk)
-        cursor = close_match.end()
-
-    while cursor < len(raw):
-        found = _next_open_match(raw, cursor)
-        open_pos = found[0].start() if found is not None else len(raw)
-
-        if not thinking_parts and not prompt_opened:
-            orphan = _ORPHAN_CLOSE_RE.search(raw, cursor, open_pos)
-            if orphan is not None:
-                chunk = raw[cursor : orphan.start()].strip()
-                if chunk:
-                    thinking_parts.append(chunk)
-                cursor = orphan.end()
+    thinking: list[str] = []
+    answer: list[str] = []
+    at = 0
+    closing = (
+        _CLOSINGS[
+            THINK_OPEN_MARKERS.index(prompt_opened) if prompt_opened in THINK_OPEN_MARKERS else 0
+        ]
+        if prompt_opened
+        else None
+    )
+    while True:
+        if closing is not None:
+            closed = closing.search(raw, at)
+            thinking.append(raw[at : closed.start() if closed else None].strip())
+            if closed is None:
+                break
+            at = closed.end()
+        opened = _OPENINGS.search(raw, at)
+        end = opened.start() if opened else len(raw)
+        closing = None
+        if not any(thinking) and not prompt_opened:
+            lone = _LONE_CLOSING.search(raw, at, end)
+            if lone is not None:
+                thinking.append(raw[at : lone.start()].strip())
+                at = lone.end()
                 continue
-
-        if found is None:
-            answer_parts.append(raw[cursor:])
+        answer.append(raw[at:end])
+        if opened is None:
             break
-
-        open_match, close_re = found
-        if open_match.start() > cursor:
-            answer_parts.append(raw[cursor : open_match.start()])
-
-        close_match = close_re.search(raw, open_match.end())
-        if close_match is None:
-            tail = raw[open_match.end() :].strip()
-            if tail:
-                thinking_parts.append(tail)
-            unclosed = True
-            break
-
-        chunk = raw[open_match.end() : close_match.start()].strip()
-        if chunk:
-            thinking_parts.append(chunk)
-        cursor = close_match.end()
-
-    return "\n\n".join(thinking_parts), "".join(answer_parts).strip(), unclosed
+        closing = _CLOSINGS[(opened.lastindex or 1) - 1]
+        at = opened.end()
+    return "\n\n".join(filter(None, thinking)), "".join(answer).strip(), closing is not None
 
 
 def strip_thinking(text: str | None, *, prompt_opened: str | None = None) -> str:
-    """Return the visible answer portion of ``text`` with reasoning blocks stripped."""
-    _, answer, _ = split_thinking(text, prompt_opened=prompt_opened)
-    return answer
+    return split_thinking(text, prompt_opened=prompt_opened)[1]
 
 
 def has_unclosed_thinking(text: str | None, *, prompt_opened: str | None = None) -> bool:
-    """Return True iff ``text`` contains an unclosed reasoning block."""
-    _, _, unclosed = split_thinking(text, prompt_opened=prompt_opened)
-    return unclosed
+    return split_thinking(text, prompt_opened=prompt_opened)[2]

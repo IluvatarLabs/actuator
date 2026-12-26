@@ -6,14 +6,13 @@
 // One draft drives it all: the source (`{type: "harness", taskSource, harness}`) and the train
 // options it sets (`HARNESS_VALUES`), which `trainRequest` sends as `actuator train` takes them.
 
-import type { Dispatch, SetStateAction } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import { useApp } from "../context";
 import { canInvoke, chooseFolder } from "../desktop";
-import { EXAMPLE_ONLY_VALUES, HARNESS_VALUES, swapAside } from "../draft";
+import { EXAMPLE_ONLY_VALUES, HARNESS_VALUES, swapAside, trainRequest } from "../draft";
 import { BIND, optionMap } from "../settings";
-import { dumpStepsYaml } from "../exportHelpers";
 import { stripPaths } from "../strings";
-import type { CatalogRecipe, CompatFinding, CompatReport, DoctorReport, HarnessPreset, PipelineDocument, PipelineStepDraft, ReadinessItem, SetupDraft } from "../types";
+import type { CatalogRecipe, CompatFinding, CompatReport, DoctorReport, HarnessPreset, ReadinessItem, SetupDraft } from "../types";
 import { installLabel } from "./AddonSheet";
 import { IconAlert, IconCheck, IconSliders } from "./Icons";
 
@@ -143,119 +142,6 @@ function recipeWords(c: CatalogRecipe): string {
   return `Train the model in the harness · ${harness}`;
 }
 
-/** Build a fallback multi-step `steps:` YAML when the user clicks "Customize blocks ->" before
- * the debounced preview recipe arrives from the server. */
-function synthesizeAgentPipelineYaml(draft: SetupDraft): string {
-  const src = draft.source?.type === "harness" ? draft.source : { type: "harness" as const, taskSource: "", harness: "pi" };
-  const rawTask = src.taskSource.trim();
-  const dataset =
-    /^(harbor|vf|env|openenv):/i.test(rawTask) || /^([A-Za-z]:)?[\\/.~]/.test(rawTask)
-      ? rawTask
-      : `harbor:${rawTask}`;
-  const harness = src.harness || "pi";
-  const mode = currentCooptMode(draft.values);
-  const optimizer = typeof draft.values[BIND.harnessOpt] === "string" && draft.values[BIND.harnessOpt] ? String(draft.values[BIND.harnessOpt]) : "gepa";
-  const reflection = typeof draft.values[BIND.reflectionModel] === "string" ? String(draft.values[BIND.reflectionModel]).trim() : "";
-  const guard = draft.values[BIND.guard] === true;
-  const model = typeof draft.values[BIND.model] === "string" && draft.values[BIND.model] ? String(draft.values[BIND.model]) : undefined;
-
-  const steps: PipelineStepDraft[] = [
-    {
-      id: "hygiene",
-      kind: "verifier_hygiene",
-      config: { dataset, sandbox: "docker", timeout_sec: 120 },
-    },
-    {
-      id: "qualify",
-      kind: "qualify",
-      inputs: { quarantine: { from_step: "hygiene", artifact: "quarantine_report" } },
-      config: { dataset, harness, k_attempts: 3, sandbox: "docker" },
-    },
-  ];
-
-  const evalInputs: Record<string, unknown> = { split: { from_step: "qualify", artifact: "qualified_split" } };
-  const bundleInputs: Record<string, unknown> = {};
-
-  if (mode === "harness_only") {
-    steps.push({
-      id: "refine_harness",
-      kind: "harness_refine",
-      inputs: { split: { from_step: "qualify", artifact: "qualified_split" } },
-      config: {
-        engine: optimizer,
-        harness,
-        weights_frozen: true,
-        ...(reflection ? { reflection_model: reflection } : {}),
-        guard,
-        sandbox: "docker",
-      },
-    });
-    evalInputs.harness_patch = { from_step: "refine_harness", artifact: "harness_patch" };
-    bundleInputs.harness_patch = { from_step: "refine_harness", artifact: "harness_patch" };
-  } else if (mode === "coopt_both") {
-    steps.push({
-      id: "coopt",
-      kind: "coopt",
-      inputs: { split: { from_step: "qualify", artifact: "qualified_split" } },
-      config: {
-        schedule: "alternating",
-        harness_engine: optimizer,
-        harness,
-        cycles: 2,
-        ...(reflection ? { reflection_model: reflection } : {}),
-        run_matched_budget_arm: true,
-        guard,
-        sandbox: "docker",
-      },
-      recipe: {
-        transform: { kind: "grpo", environment: dataset },
-        budget: { steps: 100 },
-        training: { engine: "actuator" },
-      },
-    });
-    evalInputs.adapter = { from_step: "coopt", artifact: "adapter" };
-    evalInputs.harness_patch = { from_step: "coopt", artifact: "harness_patch" };
-    bundleInputs.adapter = { from_step: "coopt", artifact: "adapter" };
-    bundleInputs.harness_patch = { from_step: "coopt", artifact: "harness_patch" };
-  } else {
-    steps.push({
-      id: "train_adapter",
-      kind: "harness_adapter",
-      inputs: { split: { from_step: "qualify", artifact: "qualified_split" } },
-      config: { harness, sandbox: "docker", guard },
-      recipe: {
-        transform: { kind: "grpo", environment: dataset },
-        budget: { steps: 100 },
-        training: { engine: "actuator" },
-      },
-    });
-    evalInputs.adapter = { from_step: "train_adapter", artifact: "adapter" };
-    bundleInputs.adapter = { from_step: "train_adapter", artifact: "adapter" };
-  }
-
-  steps.push({
-    id: "eval_harness",
-    kind: "eval_harness",
-    inputs: evalInputs,
-    config: { harness, k_attempts: 3, sandbox: "docker", ...(mode === "coopt_both" ? { report_attribution: true } : {}) },
-  });
-  bundleInputs.verdict = { from_step: "eval_harness", artifact: "verdict" };
-  steps.push({
-    id: "bundle",
-    kind: "bundle",
-    inputs: bundleInputs,
-    config: { format: mode === "harness_only" ? "harness_patch" : "bundle", include_verifiers_manifest: true },
-  });
-
-  const doc: PipelineDocument = {
-    ...(model ? { model } : {}),
-    harness,
-    acl_scope: "org",
-    steps,
-  };
-  return dumpStepsYaml(doc);
-}
-
 /** Agent Tasks: the source's own panel. */
 export function HarnessSourcePanel({
   draft,
@@ -266,7 +152,8 @@ export function HarnessSourcePanel({
   setDraft: Dispatch<SetStateAction<SetupDraft>>;
   previewRecipe?: string | null;
 }) {
-  const { options, everySetting, recipes, doctor, go } = useApp();
+  const { client, catalog, options, everySetting, recipes, doctor, go, say, fail } = useApp();
+  const [openingBuilder, setOpeningBuilder] = useState(false);
   const listed = optionMap(options);
   const names = new Set(listed.keys());
   const src = draft.source?.type === "harness" ? draft.source : { type: "harness" as const, taskSource: "", harness: "pi" };
@@ -303,15 +190,27 @@ export function HarnessSourcePanel({
     );
 
   const hasTaskSource = src.taskSource.trim().length > 0;
-  const openInBuilder = () => {
-    if (!hasTaskSource) return;
-    const yamlText = previewRecipe && previewRecipe.trim() ? previewRecipe : synthesizeAgentPipelineYaml(draft);
-    go({
-      to: "setup",
-      project: draft.project.trim() || null,
-      kind: "recipe",
-      sourceText: yamlText,
-    });
+  const openInBuilder = async () => {
+    if (!hasTaskSource || openingBuilder) return;
+    if (previewRecipe && previewRecipe.trim()) {
+      go({ to: "setup", project: draft.project.trim() || null, kind: "recipe", sourceText: previewRecipe });
+      return;
+    }
+    const req = trainRequest(draft, options, catalog);
+    if (!req.body) return;
+    setOpeningBuilder(true);
+    try {
+      const res = await client.trainPreview(req.body);
+      if (res.recipe && res.recipe.trim()) {
+        go({ to: "setup", project: draft.project.trim() || null, kind: "recipe", sourceText: res.recipe });
+      } else {
+        say("Could not synthesize pipeline blocks for these agent tasks.");
+      }
+    } catch (err) {
+      fail(err, { failed: "Can't open pipeline builder" });
+    } finally {
+      setOpeningBuilder(false);
+    }
   };
 
   return (
@@ -321,11 +220,11 @@ export function HarnessSourcePanel({
         <button
           type="button"
           className="btn btn-sm"
-          disabled={!hasTaskSource}
+          disabled={!hasTaskSource || openingBuilder}
           title={!hasTaskSource ? "Enter a task source above to customize its pipeline blocks" : "Open these steps in the Visual Pipeline Builder"}
-          onClick={openInBuilder}
+          onClick={() => void openInBuilder()}
         >
-          Customize blocks →
+          {openingBuilder ? "Opening…" : "Customize blocks →"}
         </button>
       </div>
       <p className="muted harness-intro">
@@ -662,12 +561,15 @@ export function ReadinessList({ items, onField, onRecheck }: { items: ReadinessI
 /** The add-ons the Agent Harness Suite installs in one go (`pyproject.toml`'s `harness` extra). */
 const SUITE_PARTS = new Set(["harbor", "safeagents", "optimize"]);
 
-/** Codes the compatibility check gives for hardware this computer lacks. */
-const HARDWARE_CODES = new Set(["cuda_harness_grpo_requires_cuda", "hardware_kernel_unsupported", "multi_gpu_distill_requires_cuda", "mlx_harness_unsupported", "async_vllm_requires_two_gpus", "multi_gpu_distill_requires_two_gpus"]);
+/** Whether a finding is about a graphics card this computer lacks (its first choice says so). */
+const lacks = (f: CompatFinding, what: "not_nvidia" | "one_card"): boolean =>
+  Array.isArray(f.facts?.choices) && f.facts.choices[0] === what;
+const lacksCard = (f: CompatFinding): boolean => lacks(f, "not_nvidia") || lacks(f, "one_card");
+const AGENT_NEEDS_NVIDIA = "not_nvidia_with_agent_training";
 
 /** Whether the check refused the run for hardware this computer does not have. */
 export function hardwareRefused(report: CompatReport | null | undefined): boolean {
-  return Boolean(report?.findings.some((f) => f.level === "incompatible" && HARDWARE_CODES.has(f.code)));
+  return Boolean(report?.findings.some((f) => f.state === "incompatible" && lacksCard(f)));
 }
 
 /** Whether the check refuses the run for a reason the readiness list does not already name with
@@ -675,16 +577,16 @@ export function hardwareRefused(report: CompatReport | null | undefined): boolea
 export function refusedBeyondReadiness(report: CompatReport | null | undefined, readiness: ReadinessItem[] | null | undefined): boolean {
   if (!report || report.ok) return false;
   const named = new Set((readiness ?? []).map((r) => r.code));
-  const issues = report.findings.filter((f) => f.level === "incompatible");
+  const issues = report.findings.filter((f) => f.state === "incompatible");
   return issues.length === 0 || issues.some((f) => !named.has(f.code));
 }
 
 /** A finding in the app's words: the ones the form can cause, said plainly; any other, the core's
  * sentence without its step names. */
 function findingWords(f: CompatFinding): { text: string; fix: string | null } {
-  if (f.code === "cuda_harness_grpo_requires_cuda")
+  if (f.code === AGENT_NEEDS_NVIDIA)
     return { text: "Training the model in an agent harness needs an NVIDIA graphics card, which this computer does not have.", fix: "Improve the harness instead (it runs here), or train on a computer with an NVIDIA graphics card." };
-  if (f.code === "async_vllm_requires_two_gpus" || f.code === "multi_gpu_distill_requires_two_gpus")
+  if (lacks(f, "one_card"))
     return { text: "This needs two graphics cards, and this computer has fewer.", fix: null };
   if (f.code === "reflection_model_required")
     return { text: "Improving the harness needs a reflection model, and none is named.", fix: "Name one under Reflection model: a Claude or OpenAI model with its API key set where Actuator starts, or a model served on this computer (Ollama or any OpenAI-compatible server), which needs no key." };
@@ -699,10 +601,10 @@ export function CompatibilityNotes({ report, skip, onImproveHarness }: { report:
   const hidden = skip ?? new Set<string>();
   // One line per finding as said: a recipe with two steps of a kind gives the same finding twice.
   const once = (fs: CompatFinding[]) => fs.filter((f, i) => fs.findIndex((g) => findingWords(g).text === findingWords(f).text) === i);
-  const issues = once(report.findings.filter((f) => f.level === "incompatible" && !hidden.has(f.code)));
-  const notes = once(report.findings.filter((f) => (f.level === "degraded" || f.level === "ordered") && !hidden.has(f.code)));
+  const issues = once(report.findings.filter((f) => f.state === "incompatible" && !hidden.has(f.code)));
+  const notes = once(report.findings.filter((f) => (f.state === "degraded" || f.state === "ordered") && !hidden.has(f.code)));
   if (issues.length > 0) {
-    const hardware = issues.every((f) => HARDWARE_CODES.has(f.code));
+    const hardware = issues.every(lacksCard);
     return (
       <div className="refusal compat-notes" role="alert">
         <strong>{hardware ? "Can't run on this computer" : "Can't start as set up"}</strong>
@@ -717,7 +619,7 @@ export function CompatibilityNotes({ report, skip, onImproveHarness }: { report:
             );
           })}
         </ul>
-        {onImproveHarness && issues.some((f) => f.code === "cuda_harness_grpo_requires_cuda") && (
+        {onImproveHarness && issues.some((f) => f.code === AGENT_NEEDS_NVIDIA) && (
           <div className="refusal-actions">
             <button type="button" className="btn btn-sm" onClick={onImproveHarness}>
               Improve the Harness Instead
@@ -730,7 +632,7 @@ export function CompatibilityNotes({ report, skip, onImproveHarness }: { report:
   if (notes.length > 0) {
     return (
       <div className="banner banner-warn compat-notes" role="status">
-        <strong>{notes.some((f) => f.level === "ordered") ? "Runs, with notes on the order" : "Runs, with notes"}</strong>
+        <strong>{notes.some((f) => f.state === "ordered") ? "Runs, with notes on the order" : "Runs, with notes"}</strong>
         <ul>
           {notes.map((f, i) => {
             const w = findingWords(f);

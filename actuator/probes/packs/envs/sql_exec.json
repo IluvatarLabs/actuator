@@ -1,0 +1,120 @@
+{
+  "schemas": {
+    "shop": "\nCREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT, city TEXT);\nCREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, category TEXT, price REAL);\nCREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, product_id INTEGER, qty INTEGER, order_month TEXT);\nINSERT INTO customers VALUES (1,'Ada','gold','Boston'),(2,'Bruno','silver','Austin'),(3,'Clara','gold','Boston'),(4,'Devon','bronze','Denver'),(5,'Esha','silver','Seattle');\nINSERT INTO products VALUES (10,'Keyboard','hardware',120.0),(11,'Mouse','hardware',45.0),(12,'Monitor','hardware',310.0),(13,'Notebook','office',12.0),(14,'Lamp','office',60.0);\nINSERT INTO orders VALUES (100,1,10,2,'Jan'),(101,1,12,1,'Jan'),(102,2,11,3,'Jan'),(103,3,13,5,'Feb'),(104,3,14,2,'Feb'),(105,4,11,1,'Feb'),(106,1,13,4,'Feb');\n",
+    "hr": "\nCREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT, budget REAL);\nCREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary REAL, hired_year INTEGER);\nINSERT INTO departments VALUES (1,'Engineering',900000),(2,'Design',350000),(3,'Sales',500000),(4,'Legal',250000);\nINSERT INTO employees VALUES (1,'Lin',1,165000,2021),(2,'Omar',1,142000,2022),(3,'Priya',1,180000,2020),(4,'Nora',2,118000,2021),(5,'Sam',2,124000,2023),(6,'Tessa',3,130000,2022),(7,'Vic',3,110000,2024);\n"
+  },
+  "tasks": [
+    [
+      "sql_01",
+      "Schema: customers(id, name, tier, city). Return the names of all 'gold' tier customers.",
+      "shop",
+      "SELECT name FROM customers WHERE tier = 'gold'",
+      false
+    ],
+    [
+      "sql_02",
+      "Schema: products(id, name, category, price). Return product name and price for all 'hardware' items sorted by price descending.",
+      "shop",
+      "SELECT name, price FROM products WHERE category = 'hardware' ORDER BY price DESC",
+      true
+    ],
+    [
+      "sql_03",
+      "Schema: products(id, name, category, price). Return each category and the number of products in it.",
+      "shop",
+      "SELECT category, COUNT(*) FROM products GROUP BY category",
+      false
+    ],
+    [
+      "sql_04",
+      "Schema: customers(id, name, tier, city), orders(id, customer_id, product_id, qty, order_month). Return each customer name who placed at least one order and their order count.",
+      "shop",
+      "SELECT c.name, COUNT(o.id) FROM customers c JOIN orders o ON c.id = o.customer_id GROUP BY c.id, c.name",
+      false
+    ],
+    [
+      "sql_05",
+      "Schema: customers(id, name, tier, city), orders(id, customer_id, product_id, qty, order_month). Return the names of customers who have never placed an order.",
+      "shop",
+      "SELECT c.name FROM customers c LEFT JOIN orders o ON c.id = o.customer_id WHERE o.id IS NULL",
+      false
+    ],
+    [
+      "sql_06",
+      "Schema: orders(id, customer_id, product_id, qty, order_month), products(id, name, category, price). Return the total revenue SUM(qty * price) across all orders.",
+      "shop",
+      "SELECT SUM(o.qty * p.price) FROM orders o JOIN products p ON o.product_id = p.id",
+      false
+    ],
+    [
+      "sql_07",
+      "Schema: customers(id, name, tier, city), orders(id, customer_id, product_id, qty, order_month), products(id, name, category, price). Return customer name and total spend sorted by total spend descending, top 2 only.",
+      "shop",
+      "SELECT c.name, SUM(o.qty * p.price) AS spend FROM customers c JOIN orders o ON c.id = o.customer_id JOIN products p ON o.product_id = p.id GROUP BY c.id, c.name ORDER BY spend DESC LIMIT 2",
+      true
+    ],
+    [
+      "sql_08",
+      "Schema: orders(id, customer_id, product_id, qty, order_month), products(id, name, category, price). Return each product category and total units sold (SUM(qty)) for categories with more than 5 units sold.",
+      "shop",
+      "SELECT p.category, SUM(o.qty) FROM orders o JOIN products p ON o.product_id = p.id GROUP BY p.category HAVING SUM(o.qty) > 5",
+      false
+    ],
+    [
+      "sql_09",
+      "Schema: customers(id, name, tier, city). Return distinct cities in alphabetical order.",
+      "shop",
+      "SELECT DISTINCT city FROM customers ORDER BY city ASC",
+      true
+    ],
+    [
+      "sql_10",
+      "Schema: orders(id, customer_id, product_id, qty, order_month). Return the count of orders placed in 'Feb'.",
+      "shop",
+      "SELECT COUNT(*) FROM orders WHERE order_month = 'Feb'",
+      false
+    ],
+    [
+      "sql_11",
+      "Schema: departments(id, name, budget), employees(id, name, dept_id, salary, hired_year). Return each department name and average employee salary (only departments with employees).",
+      "hr",
+      "SELECT d.name, AVG(e.salary) FROM departments d JOIN employees e ON d.id = e.dept_id GROUP BY d.id, d.name",
+      false
+    ],
+    [
+      "sql_12",
+      "Schema: departments(id, name, budget), employees(id, name, dept_id, salary, hired_year). Return names of departments that currently have zero employees.",
+      "hr",
+      "SELECT d.name FROM departments d LEFT JOIN employees e ON d.id = e.dept_id WHERE e.id IS NULL",
+      false
+    ],
+    [
+      "sql_13",
+      "Schema: employees(id, name, dept_id, salary, hired_year). Return the name and salary of the highest-paid employee.",
+      "hr",
+      "SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 1",
+      true
+    ],
+    [
+      "sql_14",
+      "Schema: employees(id, name, dept_id, salary, hired_year). Return names of employees whose salary is strictly above the overall company average salary.",
+      "hr",
+      "SELECT name FROM employees WHERE salary > (SELECT AVG(salary) FROM employees)",
+      false
+    ],
+    [
+      "sql_15",
+      "Schema: departments(id, name, budget), employees(id, name, dept_id, salary, hired_year). Return each department name and headcount (including 0 for empty departments) ordered by department name ascending.",
+      "hr",
+      "SELECT d.name, COUNT(e.id) FROM departments d LEFT JOIN employees e ON d.id = e.dept_id GROUP BY d.id, d.name ORDER BY d.name ASC",
+      true
+    ],
+    [
+      "sql_16",
+      "Schema: employees(id, name, dept_id, salary, hired_year). Return hired_year and total salary payroll for years with at least 2 hires.",
+      "hr",
+      "SELECT hired_year, SUM(salary) FROM employees GROUP BY hired_year HAVING COUNT(*) >= 2",
+      false
+    ]
+  ]
+}

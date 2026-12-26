@@ -27,12 +27,12 @@ steps:
       insert_position: system_start
       prefix_robust_prob: 0.5
       prefix_robust_max_tokens: 256
-      optimizer: muon
-      lr: 2.0e-2
+      optim: muon
+      learning_rate: 2.0e-2
       steps: 200
-      batch_size: 4
-      grad_accum_steps: 2
-      max_seq_len: 2048
+      per_device_train_batch_size: 4
+      gradient_accumulation_steps: 2
+      max_length: 2048
       enable_thinking: false
 
   - id: distill_format_expert
@@ -44,12 +44,12 @@ steps:
       insert_position: system_start
       prefix_robust_prob: 0.5
       prefix_robust_max_tokens: 256
-      optimizer: muon
-      lr: 2.0e-2
+      optim: muon
+      learning_rate: 2.0e-2
       steps: 200
-      batch_size: 4
-      grad_accum_steps: 2
-      max_seq_len: 2048
+      per_device_train_batch_size: 4
+      gradient_accumulation_steps: 2
+      max_length: 2048
       enable_thinking: false
 
   - id: compose_experts

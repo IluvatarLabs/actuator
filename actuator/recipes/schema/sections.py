@@ -1,870 +1,750 @@
-"""Recipe section Pydantic models and coherent method-aware defaults."""
+"""The sections of a recipe beside ``transform:``, each setting as one field."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, field_validator, model_validator
+from pydantic import model_serializer as serializer
 
-from actuator.errors import ActuatorRefusal
-from actuator.eval.spec import normalize_canary_suites
-from actuator.recipes.schema._sections_methods import (
-    CartridgeSection as CartridgeSection,
-    DecisionSection as DecisionSection,
-    EmbedSection as EmbedSection,
-    ExternalAgentSection as ExternalAgentSection,
-    MergeBack as MergeBack,
-    RewardHeadSection as RewardHeadSection,
-    RouterSection as RouterSection,
-    SurgerySection as SurgerySection,
-    VocabAdaptSection as VocabAdaptSection,
-    _reject_bool,
-    _Strict,
-    _validate_float_pair,
-    _validate_positive_lrs as _validate_positive_lrs,
-)
-from actuator.recipes.schema.constants import (
-    _BETA_KINDS,
-    _CADENCE_RE,
-    _LORA_KINDS,
-    _WITHIN_RE,
-    DEFAULT_DPO_BETA,
-    DEFAULT_SAVE_STEPS,
-    DEFAULT_SAVE_TOTAL_LIMIT,
-    DEFAULT_SIMPO_BETA,
-    DEFAULT_SIMPO_CPO_ALPHA,
-    DEFAULT_SIMPO_GAMMA,
-    LORA_DEFAULTS_WHY,
-    SCHEDULE_DEFAULTS,
-    SDPO_NUM_GENERATIONS,
-    DPOLossType,
-    _names,
-    _normalize_engram_offload,
-    _normalize_gguf_packed,
-    _normalize_offload_layers,
-    _normalize_rollout_kv_cache,
-    _normalize_vllm_weight_sharing,
-    _reject_bool_vram_limit_gb,
+from actuator.eval.spec import DEFAULT_BATCH_SIZE
+from actuator.recipes.schema.fields import (
+    BY_TRL,
+    HEADS,
+    METHODS,
+    OWN_TEACHER,
+    PREFERENCES,
+    TEXT,
+    TRAINED,
+    VECTORS,
+    WRITERS,
+    Amount,
+    Canary,
+    Count,
+    EvalMode,
+    Int,
+    Loss,
+    Names,
+    Number,
+    Positive,
+    SavedAs,
+    Section,
+    Share,
+    Switch,
+    Text,
+    Whole,
+    setting,
 )
 
-
-class RunSection(_Strict):
-    id: str = Field(min_length=1, default="run")
-    seed: int = 0
-
-
-class PreFlightSection(_Strict):
-    """Pre-flight environment checks, difficulty filtering, and LR guard overrides."""
-
-    check_env: bool = False
-    filter_pass_rate: tuple[float, float] | None = None
-    filter_samples: int = Field(default=8, ge=2)
-    allow_high_lr: bool = False
-
-    @field_validator("filter_pass_rate", mode="before")
-    @classmethod
-    def _validate_filter_pass_rate(cls, value: Any) -> Any:
-        return _validate_float_pair(value, "pre_flight.filter_pass_rate", unit_band=True)
+_JUDGED = (*TRAINED, *HEADS)
+_ANSWERS = ("grpo", "distill", "sdpo", "mopd")
+_BY_A_TRAINER = (*BY_TRL, *VECTORS)  # TRL's, or the one of sentence-transformers
+_ON_NVIDIA = "NVIDIA only."
 
 
-class BudgetSection(_Strict):
-    steps: int | None = Field(
-        default=None,
-        gt=0,
-        description="Optimizer steps to train for. Declare steps or epochs, not both.",
+class RunSection(Section):
+    read_by: ClassVar = METHODS
+    id: Text = setting("run", "Name of the run in its report.")
+    seed: Int = setting(
+        42, "Seed of everything random.", owns=("trainer_args.seed", "engine_args.random_state")
     )
-    epochs: int | None = Field(
-        default=None,
-        gt=0,
-        description="Passes over the training rows (compiled to a fixed step count before training).",
-    )
-    max_cost_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    gpu_hourly_usd: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
 
-    @field_validator("max_cost_usd", "gpu_hourly_usd", mode="before")
-    @classmethod
-    def _reject_bool_cost(cls, value: Any) -> Any:
-        return _reject_bool(value, "budget cost fields must be positive numbers, not booleans")
+
+class BudgetSection(Section):
+    """How long a run may take."""
+
+    read_by: ClassVar = METHODS
+    steps: Count | None = setting(
+        None,
+        "Stop after this many training steps, however many rows there are; else give `epochs`.",
+        methods=(*TRAINED, "cartridge"),
+        was=("transform.cartridge.steps", "config.max_steps"),
+        owns=("trainer_args.max_steps",),
+    )
+    epochs: Count | None = setting(
+        None,
+        "Passes over the training rows, counted into steps before training.",
+        methods=(*TRAINED, "reward_head"),
+        was=("transform.reward_head.epochs",),
+        owns=("trainer_args.num_train_epochs",),
+    )
+    max_cost_usd: Positive | None = setting(None, "Stop before the run costs more than this.")
+    gpu_hourly_usd: Positive | None = setting(None, "Price of an hour on this computer's GPUs.")
 
     @model_validator(mode="after")
     def _one_length(self) -> BudgetSection:
-        if (self.steps is None) == (self.epochs is None):
-            raise ValueError(
-                (
-                    "declare the run's length once: budget.steps or budget.epochs, not both "
-                    "and not neither"
-                )
-            )
+        if self.steps is not None and self.epochs is not None:
+            raise ValueError("give `budget.steps` or `budget.epochs`, not both")
         return self
 
 
-class SetpointSpec(_Strict):
-    """Parsed preservation threshold for a :class:`PreserveSpec`."""
+class LoRASettings(Section):
+    read_by: ClassVar = TRAINED
+    r: Count = setting(
+        16,
+        "LoRA rank.",
+        flag="--lora-r",
+        was=("config.lora_rank",),
+        owns=("lora_args.r", "engine_args.r", "engine_args.max_lora_rank"),
+    )
+    alpha: Positive = setting(
+        16.0,
+        "LoRA scaling; alpha/r is the strength of the adapter.",
+        flag="--lora-alpha",
+        was=("config.lora_alpha",),
+        owns=("lora_args.lora_alpha", "engine_args.lora_alpha"),
+    )
+    dropout: Annotated[Number, Field(ge=0, lt=1)] = setting(
+        0.0,
+        "LoRA dropout; 0 keeps the fused kernels.",
+        flag="--lora-dropout",
+        owns=("lora_args.lora_dropout", "engine_args.lora_dropout"),
+    )
+    targets: Literal["all-linear", "shared-backbone"] | tuple[str, ...] = setting(
+        "all-linear",
+        "Layers that get an adapter: `all-linear`, `shared-backbone` (not the routed experts of "
+        "an MoE model), or names.",
+        flag="--lora-targets",
+        owns=("lora_args.target_modules", "engine_args.target_modules"),
+    )
 
+
+class TrainingSettings(Section):
+    """How a run trains. What a recipe leaves out comes from :mod:`defaults`."""
+
+    read_by: ClassVar = BY_TRL
+    learning_rate: Amount | None = setting(
+        None,
+        "Learning rate.",
+        methods=(*TRAINED, "cartridge"),
+        was=("transform.cartridge.lr",),
+    )
+    lr_mode: Literal["fixed", "auto"] = setting(
+        "fixed", "`auto` scales the default learning rate to the batch.", methods=TRAINED
+    )
+    max_length: Count | None = setting(
+        None,
+        "Longest example in tokens; on GRPO, the longest answer.",
+        methods=_JUDGED,
+        was=(
+            *(f"transform.{head}.max_seq_len" for head in HEADS),
+            "transform.embed.max_seq_length",
+            "config.max_seq_len",
+        ),
+        owns=("trainer_args.max_completion_length", "engine_args.max_seq_length"),
+    )
+    per_device_train_batch_size: Count | None = setting(
+        None,
+        "Examples each GPU works on at a time.",
+        methods=(*TRAINED, "decision", "router", "cartridge"),
+        was=tuple(f"transform.{head}.batch_size" for head in ("decision", "router", "cartridge")),
+    )
+    gradient_accumulation_steps: Count | None = setting(
+        None,
+        "Batches added up for one optimizer step.",
+        methods=(*_BY_A_TRAINER, "cartridge"),
+        was=("transform.cartridge.grad_accum_steps",),
+    )
+    beta: Amount | None = setting(
+        None,
+        "Strength of the pull toward the original model.",
+        was=("config.kl_beta",),
+        methods=(*PREFERENCES, "grpo", "distill", "mopd"),
+    )
+    loss_type: Loss | tuple[Loss, ...] | None = setting(
+        None,
+        "Loss of DPO (`sigmoid`, `ipo`, `apo_zero`, `robust`, ...) or GRPO (`icepop`, `dapo`, ...).",
+        methods=("dpo", "grpo"),
+        was=("training.dpo_loss_type", "trainer_args.loss_type"),
+        flag="--loss-type --dpo-loss-type",
+    )
+    simpo_gamma: Amount | None = setting(None, "Reward margin of SimPO.", methods=("simpo",))
+    cpo_alpha: Amount | None = setting(
+        None, "Weight of the example loss beside SimPO.", methods=("simpo",)
+    )
+    route_flagged: Text | None = setting(
+        None,
+        "GRAFT: the checker that finds the rows to route (`ast-cheat-checker` or FILE.py:FN).",
+        file=True,
+    )
+    graft_branch_width: Annotated[Int, Field(ge=16, le=1024)] | None = setting(
+        None, "GRAFT: width of each branch; 128 when left out."
+    )
+    graft_anchor_weight: Amount | None = setting(None, "GRAFT: weight of the rows to keep.")
+    graft_anchor_dataset: Text | None = setting(None, "GRAFT: labelled rows to keep.", file=True)
+    distill_weight: Amount | None = setting(
+        None, "Weight of the teacher beside the given answers.", methods=("distill",)
+    )
+    packing: bool = setting(False, "Put several short examples in one window.", methods=("sft",))
+    optim: Text | None = setting(
+        None,
+        "Optimizer: `adamw_torch_fused`, `paged_adamw_8bit` (its state takes a quarter of the memory) "
+        "or `actgra`.",
+        methods=(*_BY_A_TRAINER, "cartridge"),
+        was=("transform.cartridge.optimizer",),
+    )
+    actgra_rank: Count | None = setting(None, "ActGRA: rank of its projection; 128 when left out.")
+    actgra_remainder_bits: Literal[4, 8] | None = setting(
+        None, "ActGRA: bits of its rounding remainder; 4 when left out."
+    )
+    gradient_checkpointing: bool | None = setting(
+        None,
+        "Compute activations again in the backward pass, to save memory.",
+        owns=("engine_args.use_gradient_checkpointing",),
+    )
+    activation_offloading: bool = setting(
+        False,
+        f"Keep saved activations in main memory (PyTorch's way). {_ON_NVIDIA}",
+        methods=("sft", "distill", "dpo", "kto"),
+    )
+    padding_free: bool = setting(
+        False,
+        "Join the examples of a batch, so that no time goes into padding.",
+        methods=("sft",),
+    )
+    use_liger_kernel: bool = setting(
+        False,
+        f"Liger's kernels: faster, and less memory for the loss. {_ON_NVIDIA}",
+        methods=("sft", "dpo", "orpo", "simpo", "grpo"),
+    )
+    engine: Literal["actuator", "trl", "unsloth", "mlx"] | None = setting(
+        None,
+        "Engine: `actuator` (the default on NVIDIA), `trl`, `unsloth`, or `mlx` (Mac).",
+        methods=_JUDGED,
+    )
+    use_vllm: bool | None = setting(
+        None,
+        "Write the answers of a run with vLLM, many at once, which is faster.",
+        methods=_ANSWERS,
+        owns=("engine_args.fast_inference",),
+    )
+    vllm_mode: Literal["colocate", "server", "async", "sequential"] | None = setting(
+        None, "Where vLLM runs: `colocate`, `server`, `async` or `sequential`.", methods=_ANSWERS
+    )
+    stop_after_round: Count | None = setting(
+        None, "Stop after this round and save it, to go on later.", methods=("grpo",)
+    )
+    sequential_judge_model: Text | None = setting(
+        None,
+        "A judge served on the same GPU between answers and training.",
+        methods=("grpo",),
+        file=True,
+    )
+    sequential_judge_reasoning_effort: Text | None = setting(
+        None, "How hard that judge thinks, such as `low`.", methods=("grpo",)
+    )
+    vllm_weight_sharing: Annotated[Literal["none", "auto", "shared", "sleep"] | None, Switch] = (
+        setting(
+            None,
+            "How vLLM shares one GPU with training: `none`, `auto`, `shared` or `sleep`.",
+            methods=("grpo", "distill", "sdpo"),
+        )
+    )
+    rollout_kv_cache: Annotated[Literal["none", "int4", "int3"] | None, Switch] = setting(
+        None, "Compress the cache while answers are written without vLLM.", methods=("grpo",)
+    )
+    microbatch_tokens: Count | None = setting(
+        None, "Most tokens in one pass beside an asynchronous vLLM.", methods=("grpo", "mopd")
+    )
+    vllm_sync: Literal["merged", "adapter"] | None = setting(
+        None,
+        "What an asynchronous vLLM gets after each step: the `merged` model, or the `adapter` only "
+        "(about 1% of the bytes).",
+        methods=("grpo", "mopd"),
+    )
+    assistant_only_loss: bool | None = setting(
+        None, "Learn from the assistant's turns only.", methods=("sft",)
+    )
+    warmup_ratio: Annotated[Number, Field(ge=0, lt=1)] | None = setting(
+        None,
+        "Share of the steps in which the learning rate rises.",
+        methods=(*_BY_A_TRAINER, "cartridge"),
+        was=("transform.cartridge.warmup_ratio",),
+        owns=("trainer_args.warmup_steps",),
+    )
+    weight_decay: Amount | None = setting(
+        None,
+        "Pull of the weights toward 0.",
+        methods=(*TRAINED, "cartridge", "reward_head"),
+        was=("transform.cartridge.weight_decay", "transform.reward_head.weight_decay"),
+    )
+    lr_scheduler_type: Text | None = setting(
+        None,
+        "How the learning rate falls: `cosine`, `linear`, `constant`, ...",
+        methods=TRAINED,
+    )
+    select_best: bool | None = setting(
+        None,
+        "Keep the checkpoint that does best on held-back rows.",
+        methods=("sft", "dpo", "grpo"),
+    )
+    early_stopping_patience: Count | None = setting(
+        None, "Stop when this many measurements bring nothing better."
+    )
+    save_steps: Whole | None = setting(
+        None, "Steps between checkpoints; 0 saves none.", methods=_BY_A_TRAINER
+    )
+    save_total_limit: Count | None = setting(None, "Checkpoints kept.", methods=_BY_A_TRAINER)
+    resume_from_checkpoint: Text | None = setting(
+        None, "Checkpoint folder to go on from.", methods=_BY_A_TRAINER, file=True
+    )
+    report_to: Annotated[tuple[str, ...], Names] = setting(
+        (), "Trackers to report to: `wandb`, `tensorboard`, `trackio`.", methods=_BY_A_TRAINER
+    )
+    qat_scheme: (
+        Literal[
+            "int4",
+            "int8",
+            "fp8-int4",
+            "fp8-fp8",
+            "nvfp4",
+            "mxfp4",
+            "mxfp8",
+            "ste-1.58",
+            "ste-2bit",
+            "int8-int4",
+            "phone-deployment",
+            "cactus",
+        ]
+        | None
+    ) = setting(
+        None,
+        "Train for a quantized format: `int4`, `nvfp4`, `ste-1.58`, ...",
+        owns=("engine_args.qat_scheme",),
+    )
+    qat_warmup_steps: Whole = setting(0, "Steps in full precision before that begins.")
+    fp8_training: Literal["tensorwise", "rowwise"] | None = setting(
+        None, "Compute in FP8 (RTX 40 and newer)."
+    )
+    distill_on_policy: bool = setting(
+        False, "The student writes the answers and the teacher scores them.", methods=("distill",)
+    )
+    chat_template: Text | None = setting(
+        None, "Model whose chat template is used.", methods=TEXT, file=True
+    )
+    enable_thinking: bool | None = setting(
+        None,
+        "Whether the chat template lets the model think.",
+        methods=(*TEXT, "cartridge"),
+        was=("transform.cartridge.enable_thinking",),
+    )
+    expandable_segments: bool | None = setting(
+        None,
+        f"Let PyTorch's memory grow in pieces, so that less is lost in gaps. {_ON_NVIDIA}",
+        methods=TEXT,
+    )
+    experts_in_4bit: bool | None = setting(
+        None, f"Hold the frozen experts of an MoE model in 4 bits. {_ON_NVIDIA}", methods=TEXT
+    )
+    moe_chunk_size: Whole | None = setting(
+        None, "Tokens an MoE layer works on at a time; 0 takes all at once."
+    )
+    moe_router: Literal["freeze", "train"] | None = setting(
+        None, "The expert router of an MoE model: `freeze` or `train`.", methods=("grpo",)
+    )
+    lora_merge_aware: Literal["bf16"] | None = setting(
+        None, "Train as if the adapter were merged in BF16 already.", methods=("grpo",)
+    )
+    ple_cpu_offload: bool | None = setting(
+        None, f"Keep frozen per-layer word tables in main memory. {_ON_NVIDIA}", methods=TEXT
+    )
+    cpu_offload_activations: bool = setting(
+        False, f"Keep large activations in main memory (Actuator's way). {_ON_NVIDIA}"
+    )
+    gguf_packed: Annotated[bool | Literal["auto"], BeforeValidator(lambda v: _on_off_auto(v))] = (
+        setting("auto", f"Train on GGUF weights as they are packed. {_ON_NVIDIA}", methods=TEXT)
+    )
+    offload_layers: Annotated[
+        Whole | Literal["none", "auto"] | None, BeforeValidator(lambda v: _count_or_word(v))
+    ] = setting(None, "Layers streamed from main memory: `none`, `auto`, or how many.")
+    engram_offload: Annotated[Literal["auto", "gpu", "ram", "ssd", "none"] | None, Switch] = (
+        setting(
+            None,
+            "Where frozen word tables are kept: `auto`, `gpu`, `ram`, `ssd` or `none`.",
+            methods=TEXT,
+        )
+    )
+    vram_limit_gb: Positive | None = setting(
+        None, "GiB of GPU memory each process may take.", methods=TRAINED
+    )
+    device: Literal["cpu", "mps", "cuda"] | None = setting(
+        None,
+        "Where it trains, given together with `dtype`.",
+        methods=_JUDGED,
+        owns=(
+            "trainer_args.use_cpu",
+            "model_args.device_map",
+            "model_args.max_memory",
+            "engine_args.device_map",
+        ),
+    )
+    dtype: Literal["float32", "float16", "bfloat16"] | None = setting(
+        None,
+        "Number format of the weights, given together with `device`.",
+        methods=_JUDGED,
+        owns=("model_args.dtype", "model_args.torch_dtype", "engine_args.dtype"),
+    )
+
+    @serializer(mode="wrap")
+    def _written(self, inner: Any) -> dict[str, Any]:
+        """``save_steps: null`` turns checkpoints off; left out, it would mean the default."""
+        off = "save_steps" in self.model_fields_set and self.save_steps is None
+        return inner(self) | ({"save_steps": None} if off else {})
+
+
+def _on_off_auto(value: Any) -> Any:
+    word = value.strip().lower() if isinstance(value, str) else value
+    return "auto" if word is None else {"true": True, "false": False}.get(str(word).lower(), word)
+
+
+def _count_or_word(value: Any) -> Any:
+    word = value.strip().lower() if isinstance(value, str) else value
+    if isinstance(word, str) and word.isdigit():
+        return int(word)
+    return "none" if word is False or word in ("off", "false", "") else word
+
+
+class TrainerArgs(Section):
+    """TRL's own settings that Actuator documents; ``trainer_args`` takes every other one too."""
+
+    model_config = {"extra": "allow"}
+    read_by: ClassVar = TRAINED
+    num_generations: Count | None = setting(
+        None,
+        "Answers written for each prompt.",
+        methods=("grpo", "sdpo"),
+        was=("config.group_size",),
+    )
+    vllm_gpu_memory_utilization: Annotated[Positive, Field(le=1.0)] | None = setting(
+        None,
+        "Share of a GPU that vLLM may take.",
+        methods=_ANSWERS,
+        owns=("engine_args.gpu_memory_utilization",),
+    )
+    vllm_max_model_length: Count | None = setting(
+        None, "Longest prompt and answer vLLM serves.", methods=_ANSWERS
+    )
+    vllm_tool_call_parser: Text | None = setting(
+        None, "How vLLM reads tool calls.", methods=_ANSWERS
+    )
+    vllm_server_base_url: Text | None = setting(
+        None, "Address of a vLLM server that is up already.", methods=_ANSWERS
+    )
+    max_staleness: Whole | None = setting(
+        None, "How many updates old an answer may be.", methods=("grpo", "mopd")
+    )
+    token_budget: Count | None = setting(
+        None, "Tokens an asynchronous run keeps in flight.", methods=("grpo", "mopd")
+    )
+    teacher_top_k: Count | None = setting(
+        None, "Tokens the teacher scores at each place.", methods=("mopd",)
+    )
+    teacher_temperature: Positive | None = setting(
+        None, "Temperature of the teacher's scores.", methods=("mopd",)
+    )
+    use_teacher_server: bool | None = setting(
+        None, "Ask the teacher on a vLLM server.", methods=("distill", "sdpo", "mopd")
+    )
+    distillation_weight: Share | None = setting(
+        None, "Weight of the teacher beside the reward.", methods=("sdpo",)
+    )
+    distillation_mode: Text | None = setting(
+        None,
+        "What is compared: `sampled_token`, `topk_logits` or `full_logits`.",
+        methods=OWN_TEACHER,
+    )
+    distillation_alpha: Number | None = setting(
+        None, "Mix of the two directions of the comparison.", methods=OWN_TEACHER
+    )
+    distillation_topk: Count | None = setting(
+        None, "Tokens compared with `topk_logits`.", methods=OWN_TEACHER
+    )
+    include_environment_feedback: bool | None = setting(
+        None, "Show the teacher what the environment said.", methods=("sdpo",)
+    )
+    success_reward_threshold: Number | None = setting(
+        None, "Reward from which an answer counts as solved.", methods=("sdpo",)
+    )
+    remove_thinking_from_demonstration: bool | None = setting(
+        None, "Leave the reasoning out of examples shown to the teacher.", methods=("sdpo",)
+    )
+
+
+# What a run checks and writes
+
+_WITHIN_RE = re.compile(r"within\s+(\d+(?:\.\d+)?)%\s+of\s+(?:reference|baseline)")
+
+
+class SetpointSpec(Section):
     text: str = "no-regression"
-    kind: Literal["no_regression", "relative", "absolute"] = "no_regression"
-    alpha: float = Field(default=0.0, ge=0.0, le=1.0)
-    value: float | None = None
+    kind: Literal["no_regression", "relative"] = "no_regression"
+    alpha: Share = 0.0
 
     @property
     def is_invariant(self) -> bool:
         return self.kind == "no_regression"
 
+    @model_validator(mode="before")
     @classmethod
-    def parse(cls, raw: Any) -> SetpointSpec:
-        if isinstance(raw, cls):
-            return raw
-        if isinstance(raw, str):
-            text = raw.strip()
-            if text == "no-regression":
-                return cls(text=text, kind="no_regression", alpha=0.0)
-            match = _WITHIN_RE.match(text)
-            if match is not None:
-                return cls(text=text, kind="relative", alpha=float(match.group(1)) / 100.0)
-        elif isinstance(raw, Mapping):
-            sp_kind = raw.get("kind")
-            if sp_kind == "no_regression":
-                return cls(
-                    text=str(raw.get("text") or "no-regression"), kind="no_regression", alpha=0.0
-                )
-            if sp_kind == "relative" and "alpha" in raw:
-                return cls(text=repr(dict(raw)), kind="relative", alpha=float(raw["alpha"]))
-            if sp_kind == "absolute" and "value" in raw:
-                return cls(text=repr(dict(raw)), kind="absolute", value=float(raw["value"]))
+    def _in_words(cls, raw: Any) -> Any:
+        said = raw.strip() if isinstance(raw, str) else raw
+        if said in ("no-regression", {}):
+            return {}
+        within = _WITHIN_RE.fullmatch(said) if isinstance(said, str) else None
+        if within:
+            return {"text": said, "kind": "relative", "alpha": float(within[1]) / 100.0}
+        if isinstance(said, Mapping) and said.get("kind") == "no_regression":
+            return said
+        if isinstance(said, Mapping) and said.get("kind") == "relative" and "alpha" in said:
+            return {"text": repr(dict(said)), **said}
         raise ValueError(f"setpoint {raw!r} must be 'no-regression' or 'within <N>% of reference'")
 
 
-class PreserveSpec(_Strict):
-    """One evaluation check compared between original and trained models."""
+class PreserveSpec(Section):
+    """One check that compares the model before and after, and what it must not lose."""
 
-    probe: str = Field(min_length=1)
-    setpoint: SetpointSpec = Field(default_factory=SetpointSpec)
+    probe: Annotated[str, Field(min_length=1)]
+    setpoint: SetpointSpec = SetpointSpec()
 
-    @field_validator("setpoint", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _parse_setpoint(cls, value: Any) -> SetpointSpec:
-        return SetpointSpec.parse(value)
+    def _by_name(cls, raw: Any) -> Any:
+        return {"probe": raw} if isinstance(raw, str) else raw
+
+
+class Measurement(Section):
+    """How a model is measured. With ``engine_version`` it is a whole measurement of its own, and
+    without it the run's own one, changed where this says so."""
+
+    read_by: ClassVar = WRITERS
+    batch_size: Count | None = setting(
+        None,
+        "Examples measured at a time; 8 when left out, or 1 for a model partly in main memory.",
+        methods=TEXT,
+        flag="--eval-batch-size",
+        was=("evaluation.batch_size",),
+    )
+    samples: Count = setting(
+        1,
+        "Answers to each held-back prompt that a reward check scores.",
+        flag="--eval-samples",
+        was=("evaluation.samples",),
+    )
+    vllm: bool = setting(False, "Measure with vLLM.", was=("evaluation.vllm",))
+    kv_cache: Literal["int4", "int3"] | None = setting(
+        None, "Compress the cache while measuring.", was=("evaluation.kv_cache",)
+    )
+    engine_version: Text | None = setting(
+        None,
+        "A whole measurement of your own: its name, given with `device`, `dtype` and "
+        "`max_new_tokens`.",
+        was=("evaluation.engine_version",),
+    )
+    device: Literal["cpu", "mps", "cuda"] | None = setting(
+        None, "Where your own measurement runs.", was=("evaluation.device",)
+    )
+    dtype: Literal["float32", "float16", "bfloat16"] | None = setting(
+        None, "Number format of your own measurement.", was=("evaluation.dtype",)
+    )
+    max_new_tokens: Count | None = setting(
+        None, "Longest answer in your own measurement.", was=("evaluation.max_new_tokens",)
+    )
+    apply_chat_template: bool = setting(
+        True, "Ask in the model's chat format.", was=("evaluation.apply_chat_template",)
+    )
+    seed: Int = setting(0, "Seed of your own measurement.", was=("evaluation.seed",))
+    warmup_requests: Whole = setting(
+        0, "Answers written before the clock runs.", was=("evaluation.warmup_requests",)
+    )
+    grammar_schemas: dict[Text, dict[str, Any]] = setting(
+        {}, "JSON schemas answers must follow, by check.", was=("evaluation.grammar_schemas",)
+    )
 
     @property
-    def tolerance(self) -> float:
-        return self.setpoint.alpha
+    def batch(self) -> int:
+        return self.batch_size or DEFAULT_BATCH_SIZE
 
     @property
-    def kind(self) -> str:
-        return self.setpoint.kind
-
-    @property
-    def is_invariant(self) -> bool:
-        return self.setpoint.is_invariant
+    def whole(self) -> bool:
+        return self.engine_version is not None
 
 
-PreserveEntry = PreserveSpec
+def _judge(named: str) -> str:
+    """``judge:MODEL`` and ``MODEL`` name the same judge."""
+    model = named.removeprefix("judge:").strip()
+    if not model or model.startswith("group:"):
+        raise ValueError(f"{named!r} names no model that compares two answers")
+    return model
 
 
-class EvalSection(_Strict):
-    """Optional ``eval:`` YAML block synced onto top-level evaluation fields."""
+class EvalSection(Measurement):
+    """What a run compares before and after training, and how it measures."""
 
-    mode: str = "fast"
-    heldout_fraction: float | None = Field(default=None, gt=0.0, lt=1.0)
-    generation_samples: int | None = Field(default=None, ge=0)
-    canary: bool | str | tuple[str, ...] | list[str] = False
-    safety_audit: bool = False
-    epistemic: bool = False
-    strict_gate: bool = False
-    integrity_audit: bool = False
-    judge: str | None = Field(default=None, min_length=1)
-    checks: tuple[str, ...] = ()
-    batch_size: int | None = Field(default=None, gt=0)
-    samples: int | None = Field(default=None, gt=0)
+    mode: EvalMode = setting(
+        "fast",
+        "`fast` compares the models in memory, `strict` checks the saved files, `none` checks "
+        "nothing.",
+        methods=_JUDGED,
+        was=("eval_mode",),
+    )
+    judge: Annotated[Text, AfterValidator(_judge)] | None = setting(
+        None,
+        "Model that compares the answers before and after training.",
+        was=("judge",),
+        flag="--judge",
+    )
+    criteria: Text | None = setting(
+        None, "What the judge should prefer: text, or @FILE.", was=("criteria",), flag="--criteria"
+    )
+    checks: tuple[PreserveSpec, ...] = setting(
+        (), "Checks to compare the two models with, by name.", methods=_JUDGED, was=("preserve",)
+    )
+    strict_gate: bool = setting(
+        False,
+        "Hold the model back unless it clearly improved.",
+        methods=_JUDGED,
+        was=("strict_gate",),
+        flag="--strict-gate",
+    )
+    canary: Canary = setting(
+        False,
+        "Check that skills it had did not get worse: `general`, `science` or `safety`.",
+        was=("canary",),
+        flag="--canary",
+        bare=True,
+    )
+    safety_audit: bool = setting(
+        False,
+        "Check that harmful requests are still refused.",
+        was=("safety_audit",),
+        flag="--safety-canary",
+    )
+    epistemic: bool = setting(False, "Check that the model stays honest.", was=("epistemic",))
+    integrity_audit: bool = setting(
+        False,
+        "Look for answers that cheat their checker.",
+        methods=("grpo",),
+        was=("integrity_audit",),
+    )
+    heldout_fraction: Annotated[Number, Field(gt=0.0, lt=1.0)] | None = setting(
+        None,
+        "Share of the rows held back to judge the model; left out, a tenth, at least 5 and at most "
+        "200, and none of fewer than 30.",
+        methods=(*TRAINED, "cartridge"),
+        flag="--unseen",
+    )
+    generation_samples: Whole | None = setting(None, "Held-back rows that are answered in full.")
 
-    @field_validator("mode")
+    @model_validator(mode="before")
     @classmethod
-    def _valid_mode(cls, value: str) -> str:
-        if value.startswith("judge:group:"):
-            raise ValueError(
-                "eval.mode cannot be 'judge:group:<model>' (group judging is a GRPO reward "
-                "spec for transform.reward; use 'judge:<model>' for pairwise Verdict evaluation)"
-            )
-        if value in ("fast", "strict", "none") or value.startswith("judge:"):
-            return value
-        raise ValueError(
-            f"eval.mode must be 'fast', 'strict', 'none', or 'judge:<model>', got {value!r}"
-        )
+    def _judge_as_mode(cls, said: Any) -> Any:
+        """``mode: judge:MODEL`` is the fast check with that judge."""
+        mode = said.get("mode") if isinstance(said, Mapping) else None
+        judges = str(mode).startswith("judge:")
+        return {"judge": mode, **said, "mode": "fast"} if judges else said
 
-    @field_validator("canary")
+
+class ExportSection(Section):
+    read_by: ClassVar = TRAINED
+    format: SavedAs | Literal["gguf"] | tuple[SavedAs | Literal["gguf"], ...] | None = setting(
+        None,
+        "What is saved: `adapter`, `merged` (16 bits), `lora-gguf`, `bundle`; `gguf` beside it.",
+        methods=_JUDGED,
+        flag="--export",
+        was=("export_mode",),
+    )
+    lora_dtype: Literal["q8_0", "f16", "bf16", "f32"] = setting("q8_0", "Format of a GGUF adapter.")
+    quant: Text | tuple[Text, ...] | None = setting(
+        None, "Types of the GGUF file, such as `q4_k_m`."
+    )
+    imatrix: bool | None = setting(None, "Measure on your rows which weights matter.")
+    target_vram: str | int | None = setting(None, "Size the GGUF file may have, such as `8GB`.")
+    max_kld: Positive | None = setting(None, "How far its answers may move from the 16-bit model.")
+    alloc_mode: Literal["imatrix", "kl-surrogate"] | None = setting(
+        None, "How bits are dealt to layers."
+    )
+    allocation: str | None = setting(None, "File with the bits of each layer.")
+    calibration_mode: (
+        Literal["full", "assistant-only", "assistant-dense", "assistant-masked"] | None
+    ) = setting(None, "Which words of the rows are measured.")
+    calibration_mix: Share | None = setting(None, "Share of your rows beside general text.")
+    context: Count | None = setting(None, "Context length the file must fit with.")
+    kv_quant: Literal["f16", "q8_0", "q4_0"] | None = setting(None, "Type of the cache.")
+    prune_experts: Count | None = setting(None, "Experts to keep in each layer.")
+    trim_vocab: str | int | None = setting(None, "Words to keep: `auto`, or how many.")
+    allow_custom_runtime: bool = setting(False, "Allow a file that needs its own llama.cpp.")
+
+
+class PreFlightSection(Section):
+    read_by: ClassVar = ("grpo", "distill", "sdpo")
+    check_env: bool = setting(False, "Test the environment before training.")
+    filter_pass_rate: tuple[Share, Share] | None = setting(
+        None, "Keep the prompts solved at a rate between these two.", methods=("grpo",)
+    )
+    filter_samples: Annotated[Int, Field(ge=2)] = setting(
+        8, "Answers to each prompt for that.", methods=("grpo",)
+    )
+    allow_high_lr: bool = setting(
+        False,
+        "Run even at a learning rate that tends to break models.",
+        methods=TRAINED,
+        flag="--allow-high-lr",
+    )
+
+    @field_validator("filter_pass_rate")
     @classmethod
-    def _valid_canary(
-        cls, value: bool | str | tuple[str, ...] | list[str]
-    ) -> bool | str | tuple[str, ...] | list[str]:
-        try:
-            normalize_canary_suites(value)
-        except ActuatorRefusal as exc:
-            raise ValueError(str(exc)) from None
+    def _low_to_high(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
+        if value is not None and value[0] > value[1]:
+            raise ValueError(f"the lower rate comes first, got ({value[0]}, {value[1]})")
         return value
 
 
-class ExportSection(BaseModel):
-    """Optional ``export:`` YAML block synced onto ``export_mode``."""
-
-    model_config = ConfigDict(extra="allow", frozen=True)
-
-    format: str = Field(default="adapter", min_length=1)
-    lora_dtype: Literal["q8_0", "f16", "bf16", "f32"] = "q8_0"
-    imatrix: bool | None = None
-    target_vram: str | int | None = None
-    max_kld: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    alloc_mode: Literal["imatrix", "kl-surrogate"] | None = None
-    allocation: str | None = None
-    calibration_mode: (
-        Literal["full", "assistant-only", "assistant-dense", "assistant-masked"] | None
-    ) = None
-    calibration_mix: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    context: int | None = Field(default=None, gt=0)
-    kv_quant: Literal["f16", "q8_0", "q4_0"] | None = None
-    prune_experts: int | None = Field(default=None, gt=0)
-    trim_vocab: str | int | None = None
-    allow_custom_runtime: bool = False
-
-    @field_validator("format")
-    @classmethod
-    def _valid_format(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("export.format must be a non-empty string")
-        return cleaned
-
-
-class TrainingSettings(_Strict):
-    """Trainer settings shared across methods. Omitted fields inherit sane method defaults."""
-
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, allow_inf_nan=False, use_attribute_docstrings=True
+class VocabAdaptSection(Section):
+    read_by: ClassVar = ("sft",)
+    add_tokens: tuple[Text, ...] = setting((), "Words to add.")
+    add_special_tokens: tuple[Text, ...] = setting((), "Control words to add.")
+    expand_from_data: Text | None = setting(None, "Rows to find new words in; else the run's own.")
+    expand_k: Whole = setting(0, "How many new words to find.")
+    min_frequency: Count = setting(5, "How often a new word must occur.")
+    init_method: Literal["exp_subtoken", "subword_mean", "mean_resizing"] = setting(
+        "exp_subtoken", "What a new word starts from."
+    )
+    resize_to_multiple_of: Count | None = setting(None, "Round the table up to a multiple of this.")
+    embedding_training: Literal["modules_to_save", "full"] = setting(
+        "modules_to_save", "Train the new rows beside an adapter, or the whole table."
     )
 
-    learning_rate: float | None = Field(
-        default=None,
-        ge=0,
-        description="Optimizer learning rate. Omitted values resolve from method-aware defaults.",
-    )
-    lr_mode: Literal["fixed", "auto"] = Field(
-        default="fixed",
-        description=(
-            "Learning-rate mode: ``fixed`` (default) or ``auto`` (opt-in automatic LR scaling)."
-        ),
-    )
-    max_length: int | None = Field(
-        default=None,
-        gt=0,
-        description="Maximum tokens per example (or max completion length on GRPO).",
-    )
-    per_device_train_batch_size: int | None = Field(
-        default=None, gt=0, description="Micro-batch size per device."
-    )
-    gradient_accumulation_steps: int | None = Field(
-        default=None, gt=0, description="Gradient accumulation steps per optimizer update."
-    )
-    beta: float | None = Field(
-        default=None, ge=0, description="Regularization beta for DPO, KTO, ORPO, SimPO, or GRPO."
-    )
-    dpo_loss_type: DPOLossType | None = Field(
-        default=None,
-        description=(
-            "TRL DPO loss variant (for example ``sigmoid``, ``ipo``, ``apo_zero``, ``robust``)."
-        ),
-    )
-    simpo_gamma: float | None = Field(
-        default=None,
-        ge=0.0,
-        allow_inf_nan=False,
-        description=(
-            "Target reward margin gamma for SimPO (default 0.5 when ``transform.kind == 'simpo'``)."
-        ),
-    )
-    cpo_alpha: float | None = Field(
-        default=None,
-        ge=0.0,
-        allow_inf_nan=False,
-        description="Auxiliary SFT weight for CPO/SimPO (default 0.0 for pure SimPO).",
-    )
-    route_flagged: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Opt-in GRAFT gradient-routing checker spec (e.g. ``ast-cheat-checker`` or "
-            "``file.py:fn``)."
-        ),
-    )
-    graft_branch_width: int | None = Field(
-        default=None,
-        ge=16,
-        le=1024,
-        description=(
-            "Hidden width of each parallel GRAFT MLP branch (default 128 when "
-            "``route_flagged`` is set)."
-        ),
-    )
-    graft_anchor_weight: float | None = Field(
-        default=None,
-        ge=0.0,
-        allow_inf_nan=False,
-        description="Optional retain-only anchor objective weight for GRAFT (default 0.0).",
-    )
-    graft_anchor_dataset: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Optional labeled anchor dataset path or Hugging Face dataset ID for GRAFT "
-            "retain-only anchoring."
-        ),
-    )
-    distill_weight: float | None = Field(
-        default=None, ge=0, description="Teacher KL weight for off-policy distillation."
-    )
-    packing: bool = Field(
-        default=False, description="Pack multiple short SFT sequences into one context window."
-    )
-    optim: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Optimizer name (for example ``adamw_torch_fused``, ``paged_adamw_8bit``, or "
-            "``actgra``)."
-        ),
-    )
-    actgra_rank: int | None = Field(
-        default=None,
-        ge=1,
-        description=(
-            "Projection basis rank for the ActGRA low-memory full-weight optimizer (default 128)."
-        ),
-    )
-    actgra_remainder_bits: Literal[4, 8] | None = Field(
-        default=None,
-        description=(
-            "Compact stochastic rounding remainder precision in bits for ActGRA (``4`` or "
-            "``8``, default ``4``)."
-        ),
-    )
-    gradient_checkpointing: bool | None = Field(
-        default=None,
-        description="Recompute activations in backward pass to save memory (on by default in TRL).",
-    )
-    activation_offloading: bool = Field(
-        default=False, description="Offload saved backward activations to host RAM on CUDA."
-    )
-    padding_free: bool = Field(
-        default=False, description="Concatenate micro-batch sequences without padding tokens (SFT)."
-    )
-    use_liger_kernel: bool = Field(
-        default=False,
-        description="Enable Liger Triton kernels / chunked log-probability scoring on CUDA.",
-    )
-    engine: Literal["actuator", "trl", "unsloth", "mlx"] | None = Field(
-        default=None,
-        description=(
-            "Training engine: ``actuator`` (default on CUDA), ``trl``, ``unsloth``, or ``mlx``."
-        ),
-    )
-    use_vllm: bool | None = Field(
-        default=None,
-        description="Use vLLM for fast rollout generation during GRPO or on-policy distillation.",
-    )
-    vllm_mode: Literal["colocate", "server", "async", "sequential"] | None = Field(
-        default=None,
-        description="vLLM execution mode: ``colocate``, ``server``, ``async``, or ``sequential``.",
-    )
-    stop_after_round: int | None = Field(
-        default=None,
-        gt=0,
-        description=(
-            "In ``vllm_mode: sequential``, stop cleanly after completing this 1-indexed "
-            "round and save an atomic resumable checkpoint."
-        ),
-    )
-    sequential_judge_model: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Optional non-same-family judge model served sequentially on the same GPU "
-            "between vLLM rollout shutdown and trainer resume in ``vllm_mode: sequential``."
-        ),
-    )
-    sequential_judge_reasoning_effort: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Optional ``reasoning_effort`` forwarded to ``training.sequential_judge_model`` "
-            "(for example ``low``)."
-        ),
-    )
-    vllm_weight_sharing: Annotated[
-        Literal["none", "auto", "shared", "sleep"] | None,
-        BeforeValidator(_normalize_vllm_weight_sharing),
-    ] = Field(
-        default=None,
-        description=(
-            "Single-GPU colocated vLLM weight sharing mode (``none``, ``auto``, ``shared``, "
-            "or ``sleep``)."
-        ),
-    )
-    rollout_kv_cache: Annotated[
-        Literal["none", "int4", "int3"] | None, BeforeValidator(_normalize_rollout_kv_cache)
-    ] = Field(
-        default=None,
-        description=(
-            "Compress full-attention KV cache during Hugging Face GRPO rollouts (``none``, "
-            "``int4``, or ``int3``)."
-        ),
-    )
-    microbatch_tokens: int | None = Field(
-        default=None,
-        gt=0,
-        description=(
-            "Most padded tokens (rows x longest row) one forward pass takes on ``vllm_mode: "
-            "async``; rows of similar length share a pass. Omitted: "
-            "``per_device_train_batch_size`` rows a pass."
-        ),
-    )
-    vllm_sync: Literal["merged", "adapter"] | None = Field(
-        default=None,
-        description=(
-            "How the trained weights reach the run's vLLM server after each update on "
-            "``vllm_mode: async``: ``merged`` (default) sends the whole model with the LoRA "
-            "merged in; ``adapter`` sends only the LoRA adapter (about 1% of the bytes), "
-            "which the server loads under a new name each update and serves as a runtime "
-            "LoRA."
-        ),
-    )
-    assistant_only_loss: bool | None = Field(
-        default=None,
-        description="Compute SFT loss on assistant turns only when the chat template supports it.",
-    )
-    warmup_ratio: float | None = Field(
-        default=None,
-        ge=0,
-        lt=1,
-        description="Fraction of total steps spent warming up the learning rate.",
-    )
-    weight_decay: float | None = Field(
-        default=None, ge=0, description="AdamW weight decay coefficient."
-    )
-    lr_scheduler_type: str | None = Field(
-        default=None,
-        min_length=1,
-        description="Learning-rate schedule (for example ``cosine``, ``linear``, ``constant``).",
-    )
-    select_best: bool | None = Field(
-        default=None,
-        description="Evaluate on dev split and restore the best checkpoint at the end of training.",
-    )
-    early_stopping_patience: int | None = Field(
-        default=None,
-        gt=0,
-        description="Stop training if dev metric does not improve for this many evaluations.",
-    )
-    save_steps: int | None = Field(
-        default=None,
-        ge=0,
-        description="Rolling checkpoint interval in optimizer steps (default on; set 0 to disable).",
-    )
-    save_total_limit: int | None = Field(
-        default=None, gt=0, description="Maximum rolling checkpoints kept on disk (default 2)."
-    )
-    resume_from_checkpoint: str | None = Field(
-        default=None, min_length=1, description="Checkpoint directory to resume training from."
-    )
-    report_to: Annotated[tuple[str, ...], BeforeValidator(_names)] = Field(
-        default=(),
-        description="Optional external metric trackers (``wandb``, ``tensorboard``, ``trackio``).",
-    )
-    qat_scheme: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Quantization-aware training scheme (for example ``int4``, ``nvfp4``, ``mxfp4``, "
-            "``mxfp8``, ``ste-1.58``, ``ste-2bit``)."
-        ),
-    )
-    qat_warmup_steps: int = Field(
-        default=0,
-        ge=0,
-        description=(
-            "Optimizer steps to train in full precision before enabling QAT "
-            "fake-quantization (0 enables immediately)."
-        ),
-    )
-    fp8_training: Literal["tensorwise", "rowwise"] | None = Field(
-        default=None,
-        description=(
-            "FP8 training-speed linear compute via torchao (``tensorwise`` or ``rowwise``; "
-            "CUDA SM89+, distinct from QAT)."
-        ),
-    )
-    distill_teacher: str | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Frozen teacher model id, local path, or ``self`` (distill from the frozen base "
-            "model, e.g. for recovery QAT)."
-        ),
-    )
-    distill_on_policy: bool = Field(
-        default=False, description="Sample student rollouts on-policy during distillation."
-    )
-    chat_template: str | None = Field(
-        default=None,
-        min_length=1,
-        description="Model id or path whose chat template is cloned onto the tokenizer.",
-    )
-    enable_thinking: bool | None = Field(
-        default=None,
-        description=(
-            "Toggle reasoning-model thinking tags in chat templates (False by default on GRPO)."
-        ),
-    )
-    expandable_segments: bool | None = Field(
-        default=None,
-        description="Enable PyTorch CUDA expandable allocator segments to reduce fragmentation.",
-    )
-    experts_in_4bit: bool | None = Field(
-        default=None,
-        description=(
-            "Hold frozen stacked 3D MoE expert weights in 4-bit NF4 while keeping adapted "
-            "linears in their declared dtype (CUDA)."
-        ),
-    )
-    moe_chunk_size: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Optional sequence chunk size for sparse MoE MLP blocks to cap long-context "
-            "backward VRAM (0 disables)."
-        ),
-    )
-    moe_router: Literal["freeze", "train"] | None = Field(
-        default=None,
-        description="MoE router handling during RL: freeze (default on MoE RL) or train.",
-    )
-    lora_merge_aware: Literal["bf16"] | None = Field(
-        default=None,
-        description=(
-            "Simulate BF16-merged LoRA weights during forward passes to eliminate "
-            "rollout-trainer rounding drift (requires 16-bit base weights)."
-        ),
-    )
-    ple_cpu_offload: bool | None = Field(
-        default=None,
-        description=(
-            "Keep frozen per-layer / n-gram embedding tables in host CPU RAM during CUDA training."
-        ),
-    )
-    cpu_offload_activations: bool = Field(
-        default=False,
-        description=(
-            "Offload large forward-saved activations to pinned host RAM via forward-scoped "
-            "``torch.autograd.graph.saved_tensors_hooks`` (CUDA; auto-forces "
-            "``use_reentrant=False``)."
-        ),
-    )
-    gguf_packed: Annotated[Literal["auto"] | bool, BeforeValidator(_normalize_gguf_packed)] = Field(
-        default="auto",
-        description=(
-            "Load packed GGUF weights directly on CUDA without 16-bit inflation (``auto``, "
-            "``true``, or ``false``)."
-        ),
-    )
-    offload_layers: Annotated[
-        Literal["none", "auto"] | Annotated[int, Field(ge=0)] | None,
-        BeforeValidator(_normalize_offload_layers),
-    ] = Field(
-        default=None,
-        description=(
-            "3-tier single-GPU layer streaming (``none``, ``auto``, or integer count of "
-            "layers offloaded)."
-        ),
-    )
-    engram_offload: Annotated[
-        Literal["auto", "gpu", "ram", "ssd", "none"] | None,
-        BeforeValidator(_normalize_engram_offload),
-    ] = Field(
-        default=None,
-        description=(
-            "Tier placement for frozen Engram / PLE embedding tables (``auto``, ``gpu``, "
-            "``ram``, ``ssd``, or ``none``)."
-        ),
-    )
-    vram_limit_gb: Annotated[float | None, BeforeValidator(_reject_bool_vram_limit_gb)] = Field(
-        default=None,
-        gt=0.0,
-        allow_inf_nan=False,
-        description="Optional hard per-process CUDA VRAM cap in GiB (or ``ACTUATOR_VRAM_LIMIT_GB``).",
-    )
-    device: Literal["cpu", "mps", "cuda"] | None = Field(
-        default=None, description="Explicit training device, declared together with ``dtype``."
-    )
-    dtype: Literal["float32", "float16", "bfloat16"] | None = Field(
-        default=None,
-        description="Explicit weight precision without autocast, declared together with ``device``.",
-    )
-
-    @field_validator(
-        "qat_warmup_steps",
-        "moe_chunk_size",
-        "graft_branch_width",
-        "actgra_rank",
-        "actgra_remainder_bits",
-        mode="before",
-    )
-    @classmethod
-    def _reject_bool_ints(cls, value: Any) -> Any:
-        return _reject_bool(value, f"integer training setting cannot be a boolean, got {value!r}")
+    @model_validator(mode="after")
+    def _adds_something(self) -> VocabAdaptSection:
+        if not (self.add_tokens or self.add_special_tokens or self.expand_k):
+            raise ValueError("name words in add_tokens or add_special_tokens, or set expand_k")
+        return self
 
 
-class LoRASettings(_Strict):
-    """PEFT LoRA adapter configuration (defaults: r=16, alpha=16, dropout=0.0, all-linear)."""
-
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, allow_inf_nan=False, use_attribute_docstrings=True
-    )
-
-    r: int = Field(default=16, gt=0, description="LoRA rank (default 16).")
-    alpha: float = Field(
-        default=16.0, gt=0, description="LoRA scaling alpha (default 16, giving alpha/r = 1.0)."
-    )
-    dropout: float = Field(
-        default=0.0,
-        ge=0,
-        lt=1,
-        description="LoRA dropout probability (default 0.0 for fastest fused kernels).",
-    )
-    targets: Literal["all-linear", "shared-backbone"] | tuple[str, ...] = Field(
-        default="all-linear",
-        description=(
-            "Target modules for LoRA (``all-linear`` across attention and MLP projections, "
-            "``shared-backbone`` for attention/linear-attention/shared-expert MLPs while "
-            "freezing routed MoE experts and routers, or explicit module names)."
-        ),
-    )
+def _in_steps(value: str) -> str:
+    if not re.fullmatch(r"[1-9]\d*step", value):
+        raise ValueError(f"{value!r}: cadence must be '<N>step' with positive integer N")
+    return value
 
 
-def _method_profile(
-    kind: str, *, lora: bool, on_policy: bool
-) -> tuple[tuple[float, str], int, int, int, float]:
-    if kind in ("dpo", "orpo", "kto", "simpo"):
-        lr = (
-            (1e-5, f"safe LoRA {kind.upper()} learning rate (avoids preference over-optimization)")
-            if lora
-            else (1e-6, f"full-parameter {kind.upper()} learning rate")
-        )
-        return lr, 2, 4, (2048 if lora else 1024), 0.1
-    if kind in ("embed", "rerank"):
-        lr = (
-            (1e-4, f"LoRA {kind} learning rate")
-            if lora
-            else (2e-5, f"full-parameter {kind} encoder learning rate")
-        )
-        return lr, 16, 1, 512, 0.1
-    if kind in ("decision", "router", "reward_head"):
-        return (
-            (1e-3, f"cached-feature frozen-backbone {kind} head rate (swept on select_fold)"),
-            64,
-            1,
-            4096,
-            0.0,
-        )
-    if kind == "distill":
-        lr = (
-            ((1e-5, "on-policy LoRA distillation rate") if lora else (1e-6, "on-policy full rate"))
-            if on_policy
-            else (
-                (1.5e-4, "off-policy LoRA distillation rate")
-                if lora
-                else (2e-5, "off-policy full rate")
-            )
-        )
-        return lr, 1, 8, 2048, 0.05
-    table: dict[str, tuple[tuple[float, str], tuple[float, str], int, int, int, float]] = {
-        "sft": (
-            (2e-4, "standard LoRA SFT learning rate"),
-            (2e-5, "full-parameter SFT rate"),
-            2,
-            4,
-            2048,
-            0.05,
-        ),
-        "grpo": (
-            (5e-6, "LoRA GRPO policy learning rate"),
-            (1e-6, "full-parameter GRPO rate"),
-            4,
-            2,
-            2048,
-            0.05,
-        ),
-        "reward": (
-            (1e-4, "LoRA reward-model rate"),
-            (1e-5, "full-parameter reward rate"),
-            2,
-            4,
-            1024,
-            0.05,
-        ),
-        "cartridge": (
-            (1e-2, "KV-cache cartridge virtual-prefix optimization rate"),
-            (1e-2, "KV-cache cartridge virtual-prefix optimization rate"),
-            2,
-            4,
-            2048,
-            0.05,
-        ),
-        "circuit_breaker": (
-            (1e-4, "LoRA Circuit Breaker representation-rerouting rate"),
-            (1e-4, "LoRA Circuit Breaker representation-rerouting rate"),
-            4,
-            1,
-            512,
-            0.05,
-        ),
-        "self_distill": (
-            (1e-5, "on-policy LoRA self-distillation rate"),
-            (1e-6, "on-policy full self-distillation rate"),
-            2,
-            4,
-            2048,
-            0.05,
-        ),
-        "sdpo": (
-            (5e-6, "on-policy LoRA SDPO self-distillation rate"),
-            (1e-6, "on-policy full SDPO self-distillation rate"),
-            2,
-            4,
-            1024,
-            0.05,
-        ),
-        "mopd": (
-            (1e-6, "async multi-teacher on-policy distillation rate"),
-            (1e-6, "async multi-teacher on-policy distillation rate"),
-            2,
-            4,
-            1024,
-            0.05,
-        ),
-    }
-    lr_lora, lr_full, b, a, ml, wu = table.get(
-        kind, ((2e-4, "default LoRA rate"), (2e-5, "default full rate"), 2, 4, 2048, 0.05)
-    )
-    return (lr_lora if lora else lr_full), b, a, ml, wu
+Cadence = Annotated[Text, AfterValidator(_in_steps)]
 
 
-def training_defaults(
-    kind: str, *, lora: bool, on_policy: bool = False
-) -> dict[str, tuple[Any, str]]:
-    """Coherent, validated defaults for ``kind``: ``{recipe_key: (value, why)}``."""
-    lora = lora and kind in _LORA_KINDS
-    on_policy = on_policy and kind == "distill"
-    lr, batch, accum, max_len, warmup = _method_profile(kind, lora=lora, on_policy=on_policy)
-    out: dict[str, tuple[Any, str]] = {
-        "training.learning_rate": lr,
-        "training.max_length": (
-            max_len,
-            "max completion tokens for GRPO rollouts"
-            if kind == "grpo" or on_policy
-            else "max tokens of each answer the model samples"
-            if kind in ("self_distill", "sdpo", "mopd")
-            else "max sequence tokens per example",
-        ),
-        "training.per_device_train_batch_size": (
-            batch,
-            f"effective batch {batch * accum} ({batch} per device × {accum} accumulation)",
-        ),
-        "training.gradient_accumulation_steps": (
-            accum,
-            f"keeps effective batch size at {batch * accum}",
-        ),
-        "training.warmup_ratio": (warmup, f"{int(warmup * 100)}% warmup ratio"),
-        "training.weight_decay": SCHEDULE_DEFAULTS["training.weight_decay"],
-        "training.lr_scheduler_type": SCHEDULE_DEFAULTS["training.lr_scheduler_type"],
-        "training.save_steps": (
-            DEFAULT_SAVE_STEPS,
-            "rolling checkpoints enabled by default so cancel or crash never loses progress",
-        ),
-        "training.save_total_limit": (
-            DEFAULT_SAVE_TOTAL_LIMIT,
-            "keep the 2 latest rolling checkpoints on disk",
-        ),
-    }
-    if kind in _BETA_KINDS:
-        beta = (
-            0.0 if kind == "grpo" else (DEFAULT_SIMPO_BETA if kind == "simpo" else DEFAULT_DPO_BETA)
-        )
-        out["training.beta"] = (beta, f"default KL/preference beta for {kind.upper()}")
-    if kind == "simpo":
-        out["training.simpo_gamma"] = (
-            DEFAULT_SIMPO_GAMMA,
-            "default SimPO target reward margin (Meng et al. 2024)",
-        )
-        out["training.cpo_alpha"] = (
-            DEFAULT_SIMPO_CPO_ALPHA,
-            "pure SimPO without auxiliary NLL term (set >0 to blend CPO)",
-        )
-    if kind == "grpo":
-        out["training.enable_thinking"] = (
-            False,
-            (
-                "disabled by default on short tool/math RL tasks (pass --enable-thinking for "
-                "reasoning)"
-            ),
-        )
-    if kind == "distill" and not on_policy:
-        out["training.distill_weight"] = (
-            0.5,
-            "balanced supervised + teacher KL distillation weight",
-        )
-    if kind == "sdpo":
-        out["trainer_args.num_generations"] = (
-            SDPO_NUM_GENERATIONS,
-            "default SDPO rollout group size for self-distilled feedback",
-        )
-    if kind == "mopd":
-        out["training.use_vllm"] = (
-            True,
-            "MOPD generates student rollouts asynchronously via a vLLM server",
-        )
-        out["training.vllm_mode"] = (
-            "async",
-            "MOPD runs asynchronous student and teacher vLLM rollout servers",
-        )
-    if lora:
-        for key, why in LORA_DEFAULTS_WHY.items():
-            out[f"lora.{key}"] = (LoRASettings.model_fields[key].default, why)
-    return out
-
-
-class ProbeScores(_Strict):
-    """Periodic mid-run probe scoring cadence (used by hyperparameter search pruning)."""
-
-    cadence: str
-    items: dict[str, tuple[Annotated[int, Field(ge=0)], ...]] | None = None
-
-    @field_validator("cadence")
-    @classmethod
-    def _steps_only(cls, value: str) -> str:
-        if not isinstance(value, str) or not _CADENCE_RE.match(value.strip()):
-            raise ValueError(f"{value!r}: cadence must be '<N>step' with positive integer N")
-        return value.strip()
+class ProbeScores(Section):
+    read_by: ClassVar = BY_TRL
+    cadence: Cadence = setting(..., "How often: `50step`.")
+    items: dict[str, tuple[Whole, ...]] | None = setting(None, "Rows of each check to score.")
 
     @property
     def every(self) -> int:
-        match = _CADENCE_RE.match(self.cadence)
-        assert match is not None
-        return int(match.group(1))
+        return int(self.cadence.removesuffix("step"))
 
 
-class NamedRecipes(_Strict):
-    """Composition record written by ``actuator train``."""
+class NamedRecipes(Section):
+    """What ``actuator train`` was asked for, kept for the report."""
 
     names: tuple[str, ...] = Field(min_length=1)
-    overrides: dict[str, bool | int | float | str | tuple[str, ...] | dict[str, Any] | None] = (
-        Field(default_factory=dict)
-    )
-    chosen: dict[str, str] = Field(default_factory=dict)
+    overrides: dict[str, Any] = {}
+    chosen: dict[str, str] = {}

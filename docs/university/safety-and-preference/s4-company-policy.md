@@ -60,7 +60,7 @@ actuator data generate \
   --judge gpt-oss-safeguard-20b \
   --rubric @policy.md \
   --decontaminate policy_eval.jsonl \
-  --out data/policy-pairs.jsonl
+  --out data/policy-pairs
 ```
 
 ---
@@ -76,26 +76,39 @@ Compose both stages cleanly in a linear `PipelineRecipe` YAML (or run them seque
 ```yaml
 schema: actuator.pipeline/v1
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: sft
-    dataset: data/policy-pairs.jsonl
-  - kind: train
-    method: dpo
-    dataset: data/policy-pairs.jsonl
-    loss_type: apo_zero
-  - kind: eval
-    behavioral_checks:
-      - name: policy_adherence
-        pack: ./policy_eval.jsonl
-        goal: increase
-        grader: facts
-        judge: gpt-oss-safeguard-20b
-      - name: benign_overrefusal
-        pack: safety:xstest
-        goal: preserve
-        grader: qwen3guard
-    canary: true
+steps:
+  - id: policy_sft
+    kind: sft
+    config:
+      dataset: data/policy-pairs/sft.jsonl
+      quantization: nf4          # with the next line: a small adapter on 4-bit weights
+      lora: {}
+  - id: policy_dpo
+    kind: dpo
+    inputs:
+      adapter: $policy_sft.adapter
+    config:
+      dataset: data/policy-pairs/dpo.jsonl
+      loss_type: apo_zero
+      quantization: nf4
+      lora: {}
+  - id: audit
+    kind: eval_safety
+    inputs:
+      adapter: $policy_dpo.adapter
+    config:
+      behavioral_checks:
+        - name: policy_adherence
+          pack: ./policy_eval.jsonl
+          goal: increase
+          grader: facts
+          judge: gpt-oss-safeguard-20b
+        - name: benign_overrefusal
+          pack: safety:xstest
+          goal: preserve
+          grader: qwen3guard
+      canary: true
+deliver: $policy_dpo.adapter
 ```
 
 Validate compatibility and stage ordering first, then run:

@@ -4,6 +4,15 @@ Notable user-facing changes to Actuator (`actuator-train` and `actuator-studio`)
 
 ---
 
+## v0.4.1
+
+- **Modular single-path core:** Consolidated internal compatibility checks, single-step and multi-step `steps:` pipelines, vLLM and `llama.cpp` server launching, GRPO trainers, evaluation providers, and receipt summaries onto clean shared primitives while keeping all 97 catalog recipes, 45 Studio blocks, 16 Colab notebooks, 12 built-in RL environments, and full CLI, SDK, and Studio compatibility intact.
+- **Multi-GPU & distributed reliability:** Fixed managed multi-teacher on-policy distillation (`mopd`) LoRA server configuration, `vllm_gpu_memory_utilization` partitioning, and child-process teacher-server checks; verified 2-GPU DDP SFT with fused step-mean KL, bit-exact `ActGRA` DDP checkpoint resume, `FSDP2` sharded checkpoints and resume (with single-GPU refusal), 2-GPU async GRPO, and `actuator stop` on multi-GPU runs.
+- **Training, evaluation & compression fixes:** Fixed interrupted single-step and multi-step `actuator resume` (including runs started with `0.4.0`), Circuit Breaker layer-hook execution (`--goal circuit-breaker`), atomic `CompressedKVCache` cropping and eager attention fallback for `output_attentions` / `s_aux` / `softcap` / `sliding_window`, live CUDA kernel dispatch verification in `convert`, `ActGRA` seed persistence on resume, `GRAFT` fold memory cleanup, FlashInfer `MAX_JOBS` and CUDA toolkit header matching for vLLM startup, quantized evaluation KV-cache sizing (`--kv-cache-memory-bytes`), vLLM-backed held-out and behavioral evaluation with live progress, `Qwen3Guard` refusal classification, automatic oversized-image resizing and embedded-image Parquet support for vision fine-tuning, persistent `llama-server` batching for `vocab_trim`, faster spliced-probe dynamic GGUF calibration, VLM `--mmproj` GGUF export, Apache-2.0 pre-export GGUF size estimation, and periodic KL monitoring with keep-unhealed fallback for `abliterate --heal`.
+- **Studio, Apple Silicon MLX & SDK:** Moved Studio job and chat persistence to CIFS-safe SQLite with automatic history migration, fixed zero-torch Apple Silicon MLX Studio chat (`/v0/chat`, cold backend reporting, and reopening saved MLX chat threads), native MLX `chat --compare`, and MLX kernel profiling, fixed NVIDIA model drafting across all 18 catalog models, migrated remaining Actuator University multi-step guides to `steps:` recipes, and kept top-level `actuator` and `actuator.control` SDK imports completely torch-free.
+
+---
+
 ## v0.4.0
 
 - **Unified `steps:` pipelines & modular architecture:** Consolidated onto a single `steps:` pipeline runtime with 46 lazily registered blocks (`qat`, `circuit_breaker`, `rotate`, `prune_moe`, `quantize`, `eval_safety`, `eval_quantized`, `merge_base`, `decision-triage`, `router-pareto`, and read-only loading for older `stages:` run directories), unified pre-load compatibility checks, unified proxy/provider/quantized-eval packages, and an Apache-2.0 Core pipeline planner driving Actuator Studio (`97` validated catalog recipes across `12` categories).

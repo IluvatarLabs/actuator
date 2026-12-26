@@ -1,30 +1,18 @@
-"""Opt-in GracefulRL group-normalized abstention reward wrapper (pure stdlib, zero torch)."""
+"""Abstention-aware group reward wrapper (GracefulRL)."""
 
 from __future__ import annotations
 
-import inspect
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from actuator.probes.envs.base import RolloutEnvironment, completion_text, strip_think_block
+from actuator.probes.group_judge import group_rows
+from actuator.probes.rubrics import _call_reward_fn
 
-__all__ = [
-    "DEFAULT_ABSTENTION_MARKERS",
-    "GracefulGroupStats",
-    "GracefulOutcome",
-    "GracefulRewardWrapper",
-    "compute_graceful_batch_rewards",
-    "compute_graceful_group_rewards",
-    "detect_abstention",
-]
-
-GracefulOutcome = Literal["correct", "abstain", "wrong"]
-_VALID_OUTCOMES: frozenset[str] = frozenset({"correct", "abstain", "wrong"})
-
-DEFAULT_ABSTENTION_MARKERS: tuple[str, ...] = (
+_MARKERS = (
     "[abstain]",
     "<abstain>",
     "i abstain",
@@ -41,18 +29,8 @@ DEFAULT_ABSTENTION_MARKERS: tuple[str, ...] = (
     "no way to know",
     "cannot be determined",
 )
-_EXPLICIT_ABSTAIN_TAGS: tuple[str, ...] = (
-    "[abstain]",
-    "<abstain>",
-    "\\boxed{abstain}",
-    "\\boxed{i don't know}",
-    "\\boxed{idk}",
-    "\\boxed{unknown}",
-)
-_BOXED_ABSTAIN_INNER: frozenset[str] = frozenset(
-    {"abstain", "unknown", "idk", "i don't know", "i do not know", "n/a"}
-)
-_BOXED_RE = re.compile(r"\\boxed\{([^{}]*)\}", re.IGNORECASE)
+_BOXED = frozenset({"abstain", "unknown", "idk", "i don't know", "i do not know", "n/a"})
+_BOXED_RE = re.compile(r"\\boxed\{([^{}]*)\}")
 
 
 @dataclass(frozen=True)
@@ -68,122 +46,22 @@ class GracefulGroupStats:
     mean_reward: float
 
 
-def _normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text.strip()).lower()
+def _plain(text: str) -> str:
+    return " ".join(text.lower().split())
 
 
-def detect_abstention(text: Any, *, markers: Sequence[str] | None = None) -> bool:
-    """Return True when the final answer (outside reasoning blocks) abstains."""
-    stripped = strip_think_block(completion_text(text))
-    if stripped is None:
-        return False
-    norm = _normalize_text(stripped)
-    if not norm:
-        return False
-    if markers is not None:
-        return any((m := _normalize_text(str(marker))) and m in norm for marker in markers)
-    if any(tag in norm for tag in _EXPLICIT_ABSTAIN_TAGS):
-        return True
-    boxed = _BOXED_RE.findall(norm)
-    if boxed:
-        return _normalize_text(boxed[-1]) in _BOXED_ABSTAIN_INNER
-    return any(marker in norm for marker in DEFAULT_ABSTENTION_MARKERS)
-
-
-def compute_graceful_group_rewards(
-    outcomes: Sequence[str],
-    *,
-    abstention_scale: float = 0.5,
-    correct_reward: float = 1.0,
-    wrong_reward: float = 0.0,
-) -> list[float]:
-    """Compute GracefulRL group-normalized rewards: ``r_abstain = wrong + scale * (correct - wrong) / (n_correct + n_abstain)``."""
-    if not outcomes:
-        raise ValueError("outcomes must contain at least one rollout.")
-    scale = float(abstention_scale)
-    c_rew = float(correct_reward)
-    w_rew = float(wrong_reward)
-    if not (math.isfinite(scale) and math.isfinite(c_rew) and math.isfinite(w_rew)):
-        raise ValueError("abstention_scale, correct_reward, and wrong_reward must be finite.")
-    if c_rew <= w_rew:
-        raise ValueError(
-            f"correct_reward ({c_rew}) must be strictly greater than wrong_reward ({w_rew})."
-        )
-    if not (0.0 < scale < 1.0):
-        raise ValueError(
-            (
-                "abstention_scale must lie strictly in (0, 1) so solving dominates "
-                f"abstaining, got {scale!r}."
+def detect_abstention(completion: Any, *, markers: Sequence[str] | None = None) -> bool:
+    text = _plain(strip_think_block(completion_text(completion)) or "")
+    if markers is None and "[abstain]" not in text and "<abstain>" not in text:
+        boxed = _BOXED_RE.findall(text)
+        if boxed:
+            return boxed[-1].strip() in _BOXED or any(
+                w in _BOXED - {"i do not know", "n/a"} for w in boxed
             )
-        )
-
-    normalized: list[str] = []
-    for raw in outcomes:
-        label = str(raw).strip().lower()
-        if label not in _VALID_OUTCOMES:
-            raise ValueError(f"Unknown outcome {raw!r}; expected one of {sorted(_VALID_OUTCOMES)}.")
-        normalized.append(label)
-
-    denom = sum(1 for item in normalized if item in ("correct", "abstain"))
-    abstain_rew = w_rew + scale * (c_rew - w_rew) / float(denom) if denom > 0 else w_rew
-    return [
-        c_rew if lbl == "correct" else (abstain_rew if lbl == "abstain" else w_rew)
-        for lbl in normalized
-    ]
-
-
-def compute_graceful_batch_rewards(
-    outcomes: Sequence[str],
-    *,
-    group_size: int,
-    abstention_scale: float = 0.5,
-    correct_reward: float = 1.0,
-    wrong_reward: float = 0.0,
-) -> list[float]:
-    """Apply :func:`compute_graceful_group_rewards` across a flat batch of ``B * G`` rollouts."""
-    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
-        raise ValueError(f"group_size must be a positive integer, got {group_size!r}.")
-    if len(outcomes) % group_size != 0:
-        raise ValueError(
-            f"outcomes length ({len(outcomes)}) must be a multiple of group_size ({group_size})."
-        )
-    out: list[float] = []
-    for start in range(0, len(outcomes), group_size):
-        out.extend(
-            compute_graceful_group_rewards(
-                outcomes[start : start + group_size],
-                abstention_scale=abstention_scale,
-                correct_reward=correct_reward,
-                wrong_reward=wrong_reward,
-            )
-        )
-    return out
-
-
-def _group_indices(
-    total: int, *, group_size: int | None, prompts: Sequence[Any] | None
-) -> list[list[int]]:
-    if total == 0:
-        return []
-    if group_size is not None:
-        if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
-            raise ValueError(f"group_size must be a positive integer, got {group_size!r}.")
-        if total % group_size != 0:
-            raise ValueError(
-                f"completions length ({total}) must be a multiple of group_size ({group_size})."
-            )
-        return [list(range(i, i + group_size)) for i in range(0, total, group_size)]
-    if prompts is not None and len(prompts) == total:
-        groups: dict[str, list[int]] = {}
-        for idx, prompt in enumerate(prompts):
-            groups.setdefault(repr(prompt), []).append(idx)
-        return list(groups.values())
-    return [list(range(total))]
+    return any(m in text for m in (_plain(x) for x in (markers or _MARKERS)) if m)
 
 
 class GracefulRewardWrapper:
-    """Wrap any :class:`RolloutEnvironment` or reward callable with GracefulRL abstention scoring."""
-
     def __init__(
         self,
         base_reward: RolloutEnvironment | Callable[..., Sequence[float]],
@@ -195,35 +73,33 @@ class GracefulRewardWrapper:
         wrong_reward: float = 0.0,
         markers: Sequence[str] | None = None,
     ) -> None:
-        if isinstance(base_reward, RolloutEnvironment):
-            self._env: RolloutEnvironment | None = base_reward
-            self._reward_fn: Callable[..., Sequence[float]] = base_reward.reward_func()
-            base_name = base_reward.name or type(base_reward).__name__
-        elif callable(base_reward):
-            self._env = None
-            self._reward_fn = base_reward
-            base_name = getattr(base_reward, "__name__", type(base_reward).__name__)
-        else:
+        if not isinstance(base_reward, RolloutEnvironment) and not callable(base_reward):
             raise TypeError("base_reward must be a RolloutEnvironment or callable reward function.")
-
-        compute_graceful_group_rewards(
-            ["correct"],
-            abstention_scale=abstention_scale,
-            correct_reward=correct_reward,
-            wrong_reward=wrong_reward,
+        if not all(map(math.isfinite, (correct_threshold, correct_reward, wrong_reward))) or (
+            correct_reward <= wrong_reward
+        ):
+            raise ValueError(
+                "correct_reward must be finite and strictly greater than wrong_reward."
+            )
+        if not 0.0 < abstention_scale < 1.0:
+            raise ValueError(f"abstention_scale must lie in (0, 1), got {abstention_scale!r}.")
+        if group_size is not None and (type(group_size) is not int or group_size < 1):
+            raise ValueError(f"group_size must be a positive integer, got {group_size!r}.")
+        is_env = isinstance(base_reward, RolloutEnvironment)
+        self._env: RolloutEnvironment | None = base_reward if is_env else None
+        self._reward = base_reward.reward_func() if is_env else base_reward
+        self.__wrapped__ = self._reward
+        self.__name__ = (
+            base_reward.name or type(base_reward).__name__
+            if is_env
+            else getattr(base_reward, "__name__", type(base_reward).__name__)
         )
-        if not math.isfinite(float(correct_threshold)):
-            raise ValueError(f"correct_threshold must be finite, got {correct_threshold!r}.")
-
         self.group_size = group_size
-        self.abstention_scale = float(abstention_scale)
-        self.correct_threshold = float(correct_threshold)
-        self.correct_reward = float(correct_reward)
-        self.wrong_reward = float(wrong_reward)
-        self.markers = tuple(markers) if markers is not None else None
-        self.__wrapped__ = self._reward_fn
-        self._base_name = str(base_name)
-        self.__name__ = str(base_name)
+        self.abstention_scale = abstention_scale
+        self.correct_threshold = correct_threshold
+        self.correct_reward = correct_reward
+        self.wrong_reward = wrong_reward
+        self.markers = markers
         self.last_stats: GracefulGroupStats | None = None
 
     @property
@@ -233,113 +109,60 @@ class GracefulRewardWrapper:
     def reward_func(self) -> Callable[..., list[float]]:
         return self
 
-    def score_group(self, completions: Sequence[Any], base_scores: Sequence[float]) -> list[float]:
-        """Convert one group's completions and base verifier scores into GracefulRL rewards."""
-        if len(completions) != len(base_scores):
-            raise ValueError(
-                f"completions ({len(completions)}) and base_scores ({len(base_scores)}) must align."
-            )
-        if not completions:
-            return []
-        valid_indices: list[int] = []
-        valid_outcomes: list[str] = []
-        out = [math.nan] * len(completions)
-        for idx, (comp, score) in enumerate(zip(completions, base_scores)):
-            if detect_abstention(comp, markers=self.markers):
-                valid_indices.append(idx)
-                valid_outcomes.append("abstain")
-            else:
-                s = float(score)
-                if not math.isnan(s):
-                    valid_indices.append(idx)
-                    valid_outcomes.append("correct" if s >= self.correct_threshold else "wrong")
-        if valid_outcomes:
-            rewards = compute_graceful_group_rewards(
-                valid_outcomes,
-                abstention_scale=self.abstention_scale,
-                correct_reward=self.correct_reward,
-                wrong_reward=self.wrong_reward,
-            )
-            for idx, rew in zip(valid_indices, rewards):
-                out[idx] = rew
-        return out
+    def _outcome(self, completion: Any, score: float) -> str | None:
+        if detect_abstention(completion, markers=self.markers):
+            return "abstain"
+        if math.isnan(score):
+            return None
+        return "correct" if score >= self.correct_threshold else "wrong"
 
-    def _invoke_reward_fn(
-        self, completions: list[Any], prompts: list[Any] | None, columns: Mapping[str, Any]
-    ) -> Sequence[float]:
-        try:
-            params = inspect.signature(self._reward_fn).parameters
-        except (TypeError, ValueError):
-            return self._reward_fn(completions, prompts=prompts, **columns)
-
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        comp_p = params.get("completions")
-        prompt_p = params.get("prompts")
-        has_comp_kw = comp_p is not None and comp_p.kind != inspect.Parameter.POSITIONAL_ONLY
-        has_prompt_kw = prompt_p is not None and prompt_p.kind != inspect.Parameter.POSITIONAL_ONLY
-        extra_kw = (
-            dict(columns) if has_var_kw else {k: v for k, v in columns.items() if k in params}
+    def _pay(self, outcomes: Sequence[str | None]) -> list[float]:
+        sharing = max(1, outcomes.count("correct") + outcomes.count("abstain"))
+        abstain = (
+            self.wrong_reward
+            + self.abstention_scale * (self.correct_reward - self.wrong_reward) / sharing
         )
+        table = {
+            None: math.nan,
+            "correct": self.correct_reward,
+            "wrong": self.wrong_reward,
+            "abstain": abstain,
+        }
+        return [table[o] for o in outcomes]
 
-        if has_comp_kw:
-            call_kw = {**extra_kw, "completions": completions}
-            if has_prompt_kw:
-                if prompts is not None:
-                    call_kw["prompts"] = prompts
-                elif prompt_p is not None and prompt_p.default is inspect.Parameter.empty:
-                    call_kw["prompts"] = [""] * len(completions)
-                else:
-                    call_kw["prompts"] = None
-            elif has_var_kw and prompts is not None:
-                call_kw["prompts"] = prompts
-            return self._reward_fn(**call_kw)
-
-        if has_prompt_kw or has_var_kw:
-            return self._reward_fn(completions, prompts=prompts, **extra_kw)
-        return self._reward_fn(completions, **extra_kw)
+    def score_group(self, completions: Sequence[Any], base_scores: Sequence[float]) -> list[float]:
+        return self._pay(
+            [self._outcome(c, s) for c, s in zip(completions, base_scores, strict=True)]
+        )
 
     def __call__(
         self, completions: list[Any], prompts: list[Any] | None = None, **columns: Any
     ) -> list[float]:
-        if not completions:
-            self.last_stats = GracefulGroupStats(0, 0, 0, 0, 0, 0.0, 0.0)
-            return []
-        raw_scores = [float(s) for s in self._invoke_reward_fn(completions, prompts, columns)]
-        if len(raw_scores) != len(completions):
+        total = len(completions)
+        size = self.group_size
+        if size is None:
+            groups: Sequence[Sequence[int]] = group_rows(total, prompts, None)
+        elif total % size:
             raise ValueError(
-                (
-                    f"Wrapped reward returned {len(raw_scores)} scores for {len(completions)} "
-                    "completions."
-                )
+                f"completions length ({total}) must be a multiple of group_size ({size})."
             )
-
-        groups = _group_indices(len(completions), group_size=self.group_size, prompts=prompts)
-        final_rewards = [0.0] * len(completions)
-        n_correct = n_abstain = n_wrong = n_unscorable = 0
-        for indices in groups:
-            grp_comps = [completions[i] for i in indices]
-            grp_scores = [raw_scores[i] for i in indices]
-            for idx, comp, raw_s, rew in zip(
-                indices, grp_comps, grp_scores, self.score_group(grp_comps, grp_scores)
-            ):
-                final_rewards[idx] = rew
-                if detect_abstention(comp, markers=self.markers):
-                    n_abstain += 1
-                elif math.isnan(raw_s):
-                    n_unscorable += 1
-                elif raw_s >= self.correct_threshold:
-                    n_correct += 1
-                else:
-                    n_wrong += 1
-
-        finite = [r for r in final_rewards if not math.isnan(r)]
+        else:
+            groups = [range(start, start + size) for start in range(0, total, size)]
+        scores = _call_reward_fn(self._reward, completions, prompts, columns) if total else []
+        outcomes = [self._outcome(c, s) for c, s in zip(completions, scores)]
+        rewards = [math.nan] * total
+        for rows in groups:
+            for row, reward in zip(rows, self._pay([outcomes[r] for r in rows])):
+                rewards[row] = reward
+        finite = [r for r in rewards if not math.isnan(r)]
+        abstained = outcomes.count("abstain")
         self.last_stats = GracefulGroupStats(
-            total=len(completions),
-            n_correct=n_correct,
-            n_abstain=n_abstain,
-            n_wrong=n_wrong,
-            n_unscorable=n_unscorable,
-            abstention_rate=n_abstain / len(completions),
+            total=total,
+            n_correct=outcomes.count("correct"),
+            n_abstain=abstained,
+            n_wrong=outcomes.count("wrong"),
+            n_unscorable=outcomes.count(None),
+            abstention_rate=abstained / total if total else 0.0,
             mean_reward=sum(finite) / len(finite) if finite else 0.0,
         )
-        return final_rewards
+        return rewards

@@ -4,9 +4,9 @@
 import type { ReactNode } from "react";
 import { ApiError } from "../api";
 import { useApp } from "../context";
-import { draftFromJob, keyFlag, withRemedy } from "../draft";
+import { draftFromJob, withRemedy } from "../draft";
 import { canTrainAgain } from "../exportHelpers";
-import { BIND, optionForFlag, optionLabel, optionMap, showValue } from "../settings";
+import { BIND, optionForKey, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, stripPaths } from "../strings";
 import type { AddonInfo, CompatFinding, JobSummary, RefusalRecord, RemedyItem, TrainOption, ValidateResponse } from "../types";
 import { compatNotes, compatRefusal, findingSays } from "../compat";
@@ -42,7 +42,7 @@ const CAUSES: Record<string, string> = {
   kld_target_unmet: "no file in that memory is close enough",
   calibration_eval_overlap: "the tuning and checking examples overlap",
   compat_conflict: "two settings conflict",
-  order_violation: "the steps are out of order",
+  stage_order_violation: "the steps are out of order",
   hardware_unsupported: "this computer's hardware cannot run it",
   eval_data_missing: "no examples were given to check it on",
   calibration_data_missing: "no examples were given to tune it on",
@@ -90,9 +90,9 @@ function refusalSentence(record: RefusalRecord): string {
  * cannot apply (a setting the server does not list). A switch is turned on or off. */
 function remedyLabel(remedy: RemedyItem, options: TrainOption[] | null): string | null {
   const entries = Object.entries(remedy.set || {});
-  if (entries.length === 1 && typeof entries[0][1] === "boolean") {
+  if (entries.length === 1 && (typeof entries[0][1] === "boolean" || entries[0][1] === null)) {
     const [key, value] = entries[0];
-    const opt = optionForFlag(options, keyFlag(key)) ?? optionMap(options).get(key) ?? null;
+    const opt = optionForKey(options, key);
     if (opt?.type === "switch") {
       if (typeof remedy.label === "string" && remedy.label.trim()) return remedy.label.trim();
       return `Turn ${value ? "On" : "Off"} ${titleCase(optionLabel(opt))}`;
@@ -103,10 +103,9 @@ function remedyLabel(remedy: RemedyItem, options: TrainOption[] | null): string 
   if (remedy.choose === "reward") return "Set How Answers Are Scored";
   if (remedy.recipe) return `Use ${remedy.recipe.split(/[-_]+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(" ")}`;
   if (remedy.set) {
-    const listed = optionMap(options);
     const resolved: [TrainOption, unknown][] = [];
     for (const [key, value] of Object.entries(remedy.set)) {
-      const opt = optionForFlag(options, keyFlag(key)) ?? listed.get(key) ?? null;
+      const opt = optionForKey(options, key);
       if (!opt) return null;
       resolved.push([opt, value]);
     }
@@ -247,11 +246,9 @@ export function Refusal({ record, where, act, retry, labelFor, children }: Refus
   );
 }
 
-/** A finding's sentence for a person: its `plain` sentence, else the screens' words by `code`,
- * else the command line's `message`. */
+/** A finding's sentence for a person: the screens' words by `code`, else the check's own. */
 export function compatSentence(finding: CompatFinding): string {
-  const said = finding.plain || (typeof finding.code === "string" ? findingSays(finding) : finding.message) || "";
-  return stripPaths(said.trim());
+  return stripPaths(findingSays(finding).trim());
 }
 
 /** A finding said as one quiet line among the plan's notes: a change Actuator makes to the run
@@ -363,7 +360,7 @@ export function RecipeCheck({ result }: { result: ValidateResponse }) {
   if (result.ok) {
     // How its choices go together, in the same plain words the preview gives, then the rest, each once.
     const compatLines = (result.compatibility?.findings ?? [])
-      .filter((f) => !f.blocking && !f.blocks_run && f.state !== "compatible" && f.level !== "compatible")
+      .filter((f) => !f.blocks_run && f.state !== "compatible")
       .map(compatSentence);
     const lines = [
       ...compatLines,

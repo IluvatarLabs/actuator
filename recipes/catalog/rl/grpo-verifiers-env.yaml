@@ -1,13 +1,20 @@
 # Multi-Turn Agentic RL on Verifiers Environment (vf:, Experimental)
-# Loads any Prime Intellect verifiers-compatible environment through Actuator's async
+# Loads any Prime Intellect verifiers (>=0.5.0) taskset or Env through Actuator's async
 # rollout orchestrator with token-level trajectory stitching.
 # Note: vllm_mode: async requires full-precision base weights (bf16 LoRA, not 4-bit nf4).
+#
+# Install verifiers and a Hub taskset package first (verifiers 0.5+ ships the framework only):
+#   pip install "actuator-train[cuda,rl]"
+#   uv tool install prime && prime env install primeintellect/reverse-text
+#   # Or install a local taskset package: uv pip install -e path/to/taskset
+#   # Tasksets that score inside a sandbox (e.g. gsm8k) need a local file
+#   # vf:<file>.py:<function> returning an Env with agent.runtime set (e.g. DockerConfig()).
 #
 # Run (vllm_mode: async allocates 1 trainer GPU via default --gpus 1 + 1 vLLM rollout GPU = 2 GPUs total;
 # pass --gpus 2 only on a 3+ GPU host for 2 trainer GPUs + 1 vLLM GPU):
 #   actuator run recipes/catalog/rl/grpo-verifiers-env.yaml
 # Or from one command (actuator train auto-splits --gpus 2 into 1 trainer GPU + 1 vLLM GPU):
-#   actuator train vf:math-python --model Qwen/Qwen3-8B --gpus 2
+#   actuator train vf:reverse-text --model Qwen/Qwen3-8B --gpus 2
 
 run:
   id: grpo-verifiers-env
@@ -23,7 +30,7 @@ lora:
 
 transform:
   kind: grpo
-  environment: vf:math-python
+  environment: vf:reverse-text
 
 budget:
   steps: 300
@@ -56,7 +63,7 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
 
 export:

@@ -28,16 +28,11 @@ steps:
     config:
       engine: mlx
       harness: pi
-      lora_rank: 16
-      lora_alpha: 32
       lora_layers: 16
-      group_size: 4
-      kl_beta: 0.04
       clip_eps: 0.2
       logprob_chunk_size: 128
       token_weight_mode: uniform
       efficiency_weight: 0.0
-      max_seq_len: 4096
       reasoning_effort: "off"
     recipe:
       quantization: affine4

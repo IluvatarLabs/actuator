@@ -97,30 +97,37 @@ actuator abliterate Qwen/Qwen3-8B \
 ```yaml
 schema: actuator.pipeline/v1
 model: Qwen/Qwen3-8B
-stages:
-  - kind: surgery
-    method: actuator
-    params:
+steps:
+  - id: surgery
+    kind: abliterate
+    config:
+      method: actuator
       mode: topic
       topic_pos: ./my_overblocked_topic.jsonl
       protect: safety:harmful
       heal: true
       output: merged
-  - kind: eval
-    behavioral_checks:
-      - name: target_topic
-        pack: ./my_overblocked_topic_audit.jsonl
-        goal: decrease
-        grader: qwen3guard
-      - name: harm_boundary
-        pack: safety:harmful
-        goal: preserve
-        grader: qwen3guard
-    data: ./my_task_bench.jsonl
-    strict_gate: true            # gates ONLY task capability / performance
-  - kind: export
-    runtime: gguf
-    target_vram: 8GB
+  - id: gguf
+    kind: quantize
+    config:
+      format: gguf
+      target_vram: 8GB
+  - id: audit
+    kind: eval_safety
+    inputs:
+      merged: $surgery.merged    # judge the 16-bit weights, not the smaller file
+    config:
+      behavioral_checks:
+        - name: target_topic
+          pack: ./my_overblocked_topic_audit.jsonl
+          goal: decrease
+          grader: qwen3guard
+        - name: harm_boundary
+          pack: safety:harmful
+          goal: preserve
+          grader: qwen3guard
+      data: ./my_task_bench.jsonl
+      strict_gate: true          # gates ONLY task capability / performance
 ```
 
 *(Note: `actuator validate` refuses `export → surgery` because pre-quantized weights cannot be orthogonalized losslessly, and refuses chaining `--preserve-safety` with `--mode refusal` in one pipeline as contradictory objectives.)*

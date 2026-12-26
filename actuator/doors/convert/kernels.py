@@ -78,6 +78,20 @@ def _kernel_code(fn: Any) -> Any:
     return None
 
 
+def _import_fla() -> str | None:
+    if importlib.util.find_spec("fla") is None:
+        return None
+    try:
+        rule = importlib.import_module("fla.ops.gated_delta_rule")
+    except Exception as why:
+        return f"{type(why).__name__}: {why}"[:300]
+    if not hasattr(rule, "recurrent_gated_delta_rule") and hasattr(
+        rule, "fused_recurrent_gated_delta_rule"
+    ):
+        rule.recurrent_gated_delta_rule = rule.fused_recurrent_gated_delta_rule
+    return ""
+
+
 def _import_convolution() -> str | None:
     if importlib.util.find_spec("causal_conv1d") is None:
         return None
@@ -94,11 +108,11 @@ def _called(device: torch.device, dtype: torch.dtype) -> dict[str, bool]:
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
     module = importlib.import_module(MODULE)
-    codes = {
-        code: key
-        for key in _NAMES
-        if (code := _kernel_code(getattr(module, _NAMES[key], None))) is not None
-    }
+    codes: dict[Any, str] = {}
+    for key, name in _NAMES.items():
+        code = _kernel_code(getattr(module, name, None))
+        if code is not None:
+            codes[code] = key
     config = Qwen3_5TextConfig(
         vocab_size=256,
         hidden_size=256,
@@ -156,10 +170,10 @@ def _called(device: torch.device, dtype: torch.dtype) -> dict[str, bool]:
     return {key: key in entered for key in codes.values()}
 
 
-def sentence(report: dict[str, Any]) -> str:
+def sentence(bound: dict[str, Any]) -> str:
     """Summarize the bound kernels in plain words for the run banner."""
-    held = report.get("kernels") or {}
-    called = report.get("called") or {}
+    held = bound.get("kernels") or {}
+    called = bound.get("called") or {}
 
     def one(key: str, what: str) -> str:
         found = held.get(key, "torch")
@@ -171,12 +185,12 @@ def sentence(report: dict[str, Any]) -> str:
             )
             return f"{what}: {found.split('.')[0]} ({found}){seen}"
         if key in ("conv", "conv_update"):
-            if report.get("causal_conv1d_error"):
+            if bound.get("causal_conv1d_error"):
                 return (
                     f"{what}: transformers' own PyTorch rule, as causal-conv1d is installed but "
-                    f"did not load ({report['causal_conv1d_error']})"
+                    f"did not load ({bound['causal_conv1d_error']})"
                 )
-            if report.get("causal_conv1d_installed"):
+            if bound.get("causal_conv1d_installed"):
                 return (
                     f"{what}: transformers' own PyTorch rule, though causal-conv1d is installed "
                     "(this Python loaded the model's code before it could bind the convolution)"
@@ -185,6 +199,11 @@ def sentence(report: dict[str, Any]) -> str:
                 f"{what}: transformers' own PyTorch rule, as causal-conv1d is not installed "
                 f"({CONVOLUTION_COST}; installing it for this PyTorch, pip install causal-conv1d, "
                 "which builds it, does that here)"
+            )
+        if bound.get("fla_error"):
+            return (
+                f"{what}: transformers' own PyTorch rule, as flash-linear-attention is installed "
+                f"but did not load ({bound['fla_error']})"
             )
         return f"{what}: transformers' own PyTorch rule (several times slower than fla's)"
 
@@ -199,13 +218,11 @@ def sentence(report: dict[str, Any]) -> str:
 def bind(device: str | torch.device, *, dtype: torch.dtype | None = None) -> dict[str, Any]:
     """Bind fast linear-attention/conv kernels before Qwen3.5 import and verify dispatch on CUDA."""
     already = MODULE in sys.modules
+    fla_problem = _import_fla()
     conv_problem = _import_convolution()
-    from actuator.adapters.loading import _original_kernels
-
-    _original_kernels()
     held = report()
-    fla_installed = importlib.util.find_spec("fla") is not None
-    conv_installed = importlib.util.find_spec("causal_conv1d") is not None
+    fla_installed = fla_problem is not None
+    conv_installed = conv_problem is not None
     dev_str = str(device)
     dev_type = dev_str.split(":", 1)[0] if isinstance(device, str) else device.type
     out: dict[str, Any] = {
@@ -215,6 +232,8 @@ def bind(device: str | torch.device, *, dtype: torch.dtype | None = None) -> dic
         "kernels": held,
         "called": None,
     }
+    if fla_problem:
+        out["fla_error"] = fla_problem
     if conv_problem:
         out["causal_conv1d_error"] = conv_problem
     if dev_type != "cuda" or not (fla_installed or conv_installed):
@@ -225,34 +244,38 @@ def bind(device: str | torch.device, *, dtype: torch.dtype | None = None) -> dic
     if dev.type != "cuda":
         return out
     out["device"] = str(dev)
+    unbound_fla = [
+        k
+        for k in ("chunk", "recurrent")
+        if fla_installed and not fla_problem and held[k] == "torch"
+    ]
+    if unbound_fla:
+        raise ActuatorDefect(
+            "flash-linear-attention is installed and imports, but transformers' Qwen3.5 module "
+            f"holds its own PyTorch rule for {' and '.join(unbound_fla)}"
+            + (" (the module was imported before fla.ops was)" if already else "")
+            + "; a conversion on it would run several times slower. Nothing was trained."
+        )
+    unbound_conv = [
+        k
+        for k in ("conv", "conv_update")
+        if conv_installed and not conv_problem and held[k] == "torch"
+    ]
+    if unbound_conv:
+        raise ActuatorDefect(
+            "causal-conv1d is installed and imports, but transformers' Qwen3.5 module holds its "
+            f"own PyTorch rule for {' and '.join(unbound_conv)}"
+            + (" (the module was imported before it)" if already else "")
+            + "; a conversion on it would train without the faster convolution. Nothing was "
+            "trained."
+        )
+    if not any(v != "torch" for v in held.values()):
+        return out
     probe_dtype = (
         dtype
         if dtype is not None
         else (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
     )
-    unbound = [k for k in ("chunk", "recurrent") if fla_installed and held[k] == "torch"]
-    if unbound:
-        raise ActuatorDefect(
-            "flash-linear-attention is installed but transformers' Qwen3.5 module holds its own "
-            f"PyTorch rule for {' and '.join(unbound)}"
-            + (" (the module was imported before fla.ops was)" if already else "")
-            + "; a conversion on it would run several times slower. Nothing was trained."
-        )
-    unbound = [
-        k
-        for k in ("conv", "conv_update")
-        if conv_installed and not conv_problem and held[k] == "torch"
-    ]
-    if unbound:
-        raise ActuatorDefect(
-            "causal-conv1d is installed and imports, but transformers' Qwen3.5 module holds its "
-            f"own PyTorch rule for {' and '.join(unbound)}"
-            + (" (the module was imported before it)" if already else "")
-            + (
-                "; a conversion on it would train without the faster convolution. Nothing "
-                "was trained."
-            )
-        )
     try:
         called = _called(dev, probe_dtype)
     except Exception as why:

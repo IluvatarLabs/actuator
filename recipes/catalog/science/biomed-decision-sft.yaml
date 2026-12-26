@@ -24,8 +24,8 @@ steps:
       quantization: nf4
       epochs: 1
       engine: actuator
-      export_mode: adapter
-      eval_mode: fast
+      export: {format: adapter}
+      eval: {mode: fast}
     recipe:
       lora:
         r: 16
@@ -55,7 +55,7 @@ steps:
         save_total_limit: 2
       control:
         safety:
-          nan_guard: true
+          interlock: true
           zclip: true
 
   - id: eval_epistemic

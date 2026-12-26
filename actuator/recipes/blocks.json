@@ -1,0 +1,1689 @@
+[
+  {
+    "kind": "verifier_hygiene",
+    "place": "0",
+    "summary": "Screen task verifiers with reference and negative controls, quarantining broken checks.",
+    "takes": [
+      "nothing"
+    ],
+    "runnable": true,
+    "agent_tasks": true,
+    "inputs_hint": [
+      "harbor dataset or $task_synth"
+    ],
+    "outputs_hint": [
+      "quarantine_report"
+    ],
+    "sort_key": 1,
+    "order_rank": 2,
+    "shows": {
+      "dataset": null,
+      "max_concurrent_containers": null
+    },
+    "options": [
+      "actuator.recipes.blocks.data_prep:Hygiene"
+    ]
+  },
+  {
+    "kind": "qualify",
+    "place": "0",
+    "summary": "Probe the starting model and build family-stratified train, dev, and untouched test splits.",
+    "title": "Qualify Split",
+    "takes": [
+      "report"
+    ],
+    "runnable": true,
+    "agent_tasks": true,
+    "inputs_hint": [
+      "quarantine_report"
+    ],
+    "outputs_hint": [
+      "qualified_split"
+    ],
+    "sort_key": 2,
+    "order_rank": 3,
+    "shows": {
+      "dataset": null,
+      "harness": null,
+      "k_attempts": 3,
+      "train_fraction": 0.6,
+      "dev_fraction": 0.2,
+      "test_fraction": 0.2,
+      "sandbox": "docker"
+    },
+    "options": [
+      "actuator.recipes.blocks.data_prep:Qualifies"
+    ]
+  },
+  {
+    "kind": "capture",
+    "place": "0",
+    "summary": "Run `actuator proxy start` to capture BYO-agent sessions into SQLite, then feed traces into `trace_repair`, `trace_sft`, or `skillopt_sleep`.",
+    "unshipped": "Record sessions with `actuator proxy start`, and give what it saved to a `trace_repair`, `trace_sft` or `skillopt_sleep` step."
+  },
+  {
+    "kind": "acl_filter",
+    "place": "0",
+    "summary": "Enforce access-control scopes and weight-eligibility rules before training.",
+    "title": "ACL Filter",
+    "takes": [
+      "nothing"
+    ],
+    "runnable": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "acl_filtered_dataset ($acl_filter)"
+    ],
+    "sort_key": 3,
+    "order_rank": 1,
+    "shows": {
+      "dataset": null,
+      "target_acl_scope": "org",
+      "source_acl_scope": null,
+      "mode": "brightendata"
+    },
+    "options": [
+      "actuator.recipes.blocks.data_prep:Brain"
+    ]
+  },
+  {
+    "kind": "company_brain",
+    "place": "0",
+    "summary": "Keep volatile or restricted facts in retrieval while exporting cleared workflows and skill cards.",
+    "takes": [
+      "nothing"
+    ],
+    "runnable": true,
+    "inputs_hint": [
+      "source"
+    ],
+    "outputs_hint": [
+      "company_brain_dataset ($company_brain)",
+      "skill_cards ($company_brain_skills)"
+    ],
+    "sort_key": 4,
+    "order_rank": 1,
+    "shows": {
+      "source": null,
+      "target_acl_scope": "org:public",
+      "mode": "brightendata",
+      "scrub_secrets": true
+    },
+    "options": [
+      "actuator.recipes.blocks.data_prep:Brain"
+    ]
+  },
+  {
+    "kind": "task_synth",
+    "place": "0",
+    "summary": "Turn operational agent traces into Harbor tasks with anti-cheat verification.",
+    "title": "Task Synthesis",
+    "takes": [
+      "nothing"
+    ],
+    "runnable": true,
+    "inputs_hint": [
+      "traces"
+    ],
+    "outputs_hint": [
+      "synthesized_tasks ($task_synth)"
+    ],
+    "sort_key": 0,
+    "order_rank": 0,
+    "shows": {
+      "traces": null,
+      "verify_mode": "static",
+      "families": [
+        "repair",
+        "build",
+        "extend"
+      ],
+      "max_mutants": 12
+    },
+    "options": [
+      "actuator.harness.task_synth:SynthConfig",
+      "actuator.recipes.blocks.data_prep:Writes"
+    ]
+  },
+  {
+    "kind": "sft",
+    "place": "1",
+    "summary": "Supervised fine-tuning (LoRA, QLoRA, or full-weight).",
+    "aliases": [
+      "core_train",
+      "train"
+    ],
+    "title": "Supervised Fine-Tuning (SFT)",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "inputs_hint": [
+      "dataset ($company_brain or $acl_filter)"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 10
+  },
+  {
+    "kind": "dpo",
+    "place": "1",
+    "summary": "Direct Preference Optimization.",
+    "title": "Preference Tuning (DPO)",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 11
+  },
+  {
+    "kind": "kto",
+    "place": "1",
+    "summary": "Kahneman-Tversky Optimization on unpaired feedback.",
+    "title": "Binary Preference (KTO)",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 12
+  },
+  {
+    "kind": "orpo",
+    "place": "1",
+    "summary": "Odds Ratio Preference Optimization.",
+    "title": "Odds-Ratio Tuning (ORPO)",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 13
+  },
+  {
+    "kind": "simpo",
+    "place": "1",
+    "summary": "Simple Preference Optimization.",
+    "runnable": true,
+    "trains": true,
+    "from_adapter": true
+  },
+  {
+    "kind": "grpo",
+    "place": "1",
+    "summary": "Group Relative Policy Optimization with verifiable rewards or environments.",
+    "title": "Reinforcement Learning (GRPO)",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "dataset or qualified_split"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 14,
+    "shows": {
+      "environment": null,
+      "reward": null
+    },
+    "options": [
+      "actuator.adapters.mlx.harness_rl:MLXHarnessRLConfig",
+      "actuator.recipes.blocks.train_step:LearnsFromPlay"
+    ]
+  },
+  {
+    "kind": "reward",
+    "place": "1",
+    "summary": "Sequence-classification reward model training.",
+    "title": "Reward Model",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "unsloth"
+    ],
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 15
+  },
+  {
+    "kind": "distill",
+    "place": "1",
+    "summary": "Off-policy or on-policy knowledge distillation from a teacher model.",
+    "options": [
+      "DistillTrains"
+    ],
+    "title": "Teacher Distillation",
+    "runnable": true,
+    "trains": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 16,
+    "shows": {
+      "teacher_model": null,
+      "temperature": 1.0
+    }
+  },
+  {
+    "kind": "qat",
+    "place": "1",
+    "summary": "Quantization-aware training on full-precision base weights.",
+    "title": "Quantization-Aware Training",
+    "studio_summary": "Simulate low-bit quantization during training (INT4, NVFP4, MXFP4, STE).",
+    "runnable": true,
+    "trains": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "dataset ($company_brain or $acl_filter)"
+    ],
+    "outputs_hint": [
+      "merged",
+      "adapter"
+    ],
+    "sort_key": 20,
+    "shows": {
+      "qat_scheme": "int4",
+      "qat_warmup_steps": 0
+    },
+    "options": [
+      "actuator.recipes.train.steps:Qat"
+    ]
+  },
+  {
+    "kind": "circuit_breaker",
+    "place": "1",
+    "summary": "Representation rerouting (circuit breakers) with retain loss.",
+    "studio_summary": "Harden safety guardrails against harmful representations using benign retain anchors.",
+    "runnable": true,
+    "trains": true,
+    "one_gpu": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "dataset",
+      "model (optional merged 16-bit)"
+    ],
+    "outputs_hint": [
+      "adapter",
+      "merged"
+    ],
+    "sort_key": 21,
+    "shows": {
+      "circuit_breaker_layers": "auto",
+      "retain_dataset": null
+    }
+  },
+  {
+    "kind": "harness_adapter",
+    "place": "1",
+    "summary": "Train a LoRA adapter inside a pinned agent harness (or locally on Apple Silicon MLX).",
+    "title": "Harness Adapter RL",
+    "runnable": true,
+    "trains": true,
+    "agent_tasks": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "qualified_split",
+      "harness_patch (optional)"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 22,
+    "shows": {
+      "harness": "pi",
+      "sandbox": "docker",
+      "token_weight_mode": "uniform"
+    },
+    "options": [
+      "actuator.adapters.mlx.harness_rl:MLXHarnessRLConfig",
+      "actuator.recipes.blocks.train_step:LearnsFromPlay"
+    ]
+  },
+  {
+    "kind": "harness_refine",
+    "place": "1",
+    "rules": "actuator.recipes.blocks.harness:problems",
+    "summary": "Improve agent prompts, skills, and tool rules with GEPA or SkillOpt while weights stay frozen.",
+    "title": "Harness Refinement",
+    "takes": [
+      "split"
+    ],
+    "runnable": true,
+    "agent_tasks": true,
+    "inputs_hint": [
+      "qualified_split"
+    ],
+    "outputs_hint": [
+      "harness_patch"
+    ],
+    "sort_key": 23,
+    "shows": {
+      "engine": "gepa",
+      "harness": "pi",
+      "rollout_budget": 280,
+      "reflection_model": null,
+      "reflection_api_base": null,
+      "sandbox": "docker",
+      "semantic_floor": true,
+      "k_dev_attempts": 2,
+      "max_dev_tasks": 20,
+      "max_wall_seconds": 3600,
+      "baseline_noise_repeats": 2
+    },
+    "options": [
+      "actuator.harness.refine:RefineConfig",
+      "actuator.recipes.blocks.harness:Refines"
+    ]
+  },
+  {
+    "kind": "coopt",
+    "place": "1",
+    "rules": "actuator.recipes.blocks.harness:problems",
+    "summary": "Alternate between training model weights and improving the agent harness with matched-budget attribution.",
+    "title": "Alternating Co-Optimization",
+    "takes": [
+      "model",
+      "rows",
+      "split"
+    ],
+    "runnable": true,
+    "agent_tasks": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "qualified_split"
+    ],
+    "outputs_hint": [
+      "adapter",
+      "harness_patch"
+    ],
+    "sort_key": 24,
+    "shows": {
+      "schedule": "alternating",
+      "harness_engine": "gepa",
+      "harness": "pi",
+      "cycles": 2,
+      "harness_rollout_budget_per_cycle": 280,
+      "reflection_model": null,
+      "reflection_api_base": null,
+      "sandbox": "docker",
+      "run_matched_budget_arm": true,
+      "semantic_floor": true,
+      "k_dev_attempts": 2,
+      "baseline_noise_repeats": 2,
+      "max_dev_tasks": 20,
+      "max_wall_seconds": 3600
+    },
+    "options": [
+      "actuator.adapters.mlx.harness_rl:MLXHarnessRLConfig",
+      "actuator.harness.refine:RefineConfig",
+      "actuator.harness.coopt:CooptConfig",
+      "actuator.recipes.blocks.coopt:Alternates"
+    ]
+  },
+  {
+    "kind": "trace_sft",
+    "place": "1",
+    "summary": "Fine-tune a LoRA adapter directly on cleaned operational or repaired agent traces.",
+    "title": "Trace SFT",
+    "runnable": true,
+    "engines": [
+      "mlx",
+      "unsloth"
+    ],
+    "from_adapter": true,
+    "inputs_hint": [
+      "traces"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 26,
+    "order_rank": 20,
+    "shows": {
+      "traces": null,
+      "require_weight_eligible": true
+    },
+    "options": [
+      "actuator.recipes.blocks.traces:LearnsFromTraces"
+    ]
+  },
+  {
+    "kind": "trace_repair",
+    "place": "1",
+    "rules": "actuator.recipes.blocks.harness:problems",
+    "summary": "Rewrite failed operational agent traces into clean, weight-eligible training trajectories.",
+    "takes": [
+      "traces"
+    ],
+    "runnable": true,
+    "inputs_hint": [
+      "traces"
+    ],
+    "outputs_hint": [
+      "traces"
+    ],
+    "sort_key": 25,
+    "order_rank": 10,
+    "shows": {
+      "traces": null,
+      "trace_format": "auto",
+      "verification_mode": "unverified_offline",
+      "require_weight_eligible": true,
+      "reflection_model": null
+    },
+    "options": [
+      "actuator.recipes.blocks.traces:Repairs",
+      "actuator.harness.trace_repair:TraceRepairConfig"
+    ]
+  },
+  {
+    "kind": "skillopt_sleep",
+    "place": "1",
+    "rules": "actuator.recipes.blocks.harness:problems",
+    "summary": "Cluster offline agent failure traces into bounded reusable markdown skills without Docker.",
+    "title": "Offline SkillOpt-Sleep",
+    "takes": [
+      "traces",
+      "split"
+    ],
+    "runnable": true,
+    "inputs_hint": [
+      "traces",
+      "qualified_split (optional)"
+    ],
+    "outputs_hint": [
+      "harness_patch"
+    ],
+    "sort_key": 27,
+    "shows": {
+      "traces": null,
+      "trace_format": "auto",
+      "proposal_only": true,
+      "semantic_floor": true,
+      "editable_paths": [
+        "skills"
+      ],
+      "reflection_model": null
+    },
+    "options": [
+      "actuator.recipes.blocks.traces:Sleeps",
+      "actuator.harness.skillopt_sleep:SkillOptSleepConfig"
+    ]
+  },
+  {
+    "kind": "judge_group",
+    "place": "1",
+    "summary": "Use `reward: judge:group:<model>` inside `grpo` or `harness_adapter`, or a deterministic verifier.",
+    "unshipped": "Set `reward: judge:group:<model>` in a `grpo` or `harness_adapter` step, or reward with a check that needs no judge."
+  },
+  {
+    "kind": "joint_evo2",
+    "place": "1",
+    "summary": "Use `coopt` with `schedule: alternating`.",
+    "unshipped": "Use a `coopt` step with `schedule: alternating`."
+  },
+  {
+    "kind": "sdft",
+    "place": "1",
+    "summary": "On-policy self-distillation using the frozen base model and optional SKALD skill cards.",
+    "aliases": [
+      "self_distill"
+    ],
+    "title": "Self-Distillation (SDFT)",
+    "runnable": true,
+    "trains": true,
+    "from_adapter": true,
+    "one_gpu": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "dataset ($company_brain)",
+      "skill_cards ($company_brain_skills)"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 17,
+    "shows": {
+      "teacher_model_kind": "base",
+      "skald_enabled": false
+    }
+  },
+  {
+    "kind": "sdpo",
+    "place": "1",
+    "summary": "Combine verified rollouts with on-policy self-distillation from environment feedback.",
+    "title": "Self-Distilled RL (SDPO)",
+    "runnable": true,
+    "trains": true,
+    "from_adapter": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "qualified_split or dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 18,
+    "shows": {
+      "teacher_model_kind": "base",
+      "include_environment_feedback": true,
+      "environment": null
+    }
+  },
+  {
+    "kind": "mopd",
+    "place": "1",
+    "summary": "On-policy distillation across multiple specialist teacher models.",
+    "options": [
+      "DistillTrains"
+    ],
+    "title": "Multi-Teacher Distillation (MOPD)",
+    "runnable": true,
+    "trains": true,
+    "cuda_gpus": 2,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 19,
+    "shows": {
+      "teacher_models": null,
+      "teacher_temperature": 1.0
+    }
+  },
+  {
+    "kind": "decision",
+    "place": "1",
+    "summary": "Frozen-backbone calibrated decision/classifier ResidualHead specialist.",
+    "title": "Decision Classifier",
+    "studio_summary": "Train a calibrated binary or multi-class decision head over a frozen model.",
+    "runnable": true,
+    "trains": true,
+    "one_gpu": true,
+    "own_loop": true,
+    "frozen_model": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "decision_bundle"
+    ],
+    "sort_key": 28,
+    "shows": {
+      "dataset": null
+    }
+  },
+  {
+    "kind": "router",
+    "place": "1",
+    "summary": "Frozen-backbone cost-quality model router MLP specialist.",
+    "title": "Model Router",
+    "studio_summary": "Train a cost-quality router head picking the best candidate model per prompt.",
+    "runnable": true,
+    "trains": true,
+    "one_gpu": true,
+    "own_loop": true,
+    "frozen_model": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "router_bundle"
+    ],
+    "sort_key": 29,
+    "shows": {
+      "dataset": null,
+      "max_quality_drop": 0.02
+    }
+  },
+  {
+    "kind": "cartridge",
+    "place": "1",
+    "summary": "Frozen-backbone soft-prompt cartridge (HF inputs_embeds serving only).",
+    "title": "Context Cartridge",
+    "studio_summary": "Distill reusable context or RL expert teachers into soft-prompt prefix embeddings.",
+    "runnable": true,
+    "trains": true,
+    "one_gpu": true,
+    "own_loop": true,
+    "frozen_model": true,
+    "inputs_hint": [
+      "dataset",
+      "context_file"
+    ],
+    "outputs_hint": [
+      "cartridge_bundle"
+    ],
+    "sort_key": 30,
+    "shows": {
+      "mode": "context",
+      "num_prefix_tokens": 64,
+      "context_file": null,
+      "top_k": 20
+    }
+  },
+  {
+    "kind": "reward_head",
+    "place": "1",
+    "summary": "Frozen-backbone scalar Bradley-Terry + pointwise BCE reward specialist.",
+    "title": "Reward Head Specialist",
+    "studio_summary": "Train a calibrated frozen-backbone scalar reward head from pairwise and rubric rows.",
+    "runnable": true,
+    "trains": true,
+    "one_gpu": true,
+    "own_loop": true,
+    "frozen_model": true,
+    "inputs_hint": [
+      "dataset"
+    ],
+    "outputs_hint": [
+      "reward_head_bundle"
+    ],
+    "sort_key": 31,
+    "shows": {
+      "dataset": null,
+      "epochs": 60
+    }
+  },
+  {
+    "kind": "kernel_opt",
+    "place": "1",
+    "summary": "Custom GPU/MLX kernel profiling, verification, and serving-kit synthesis.",
+    "title": "GPU Kernel Optimization",
+    "takes": [
+      "kit"
+    ],
+    "studio_summary": "Profile hotspots, verify custom Triton or MLX kernels with anti-cheat checks, and build serving kits.",
+    "runnable": true,
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "model",
+      "candidate (optional)"
+    ],
+    "outputs_hint": [
+      "serving_kit"
+    ],
+    "sort_key": 33,
+    "shows": {
+      "action": null,
+      "backend": "auto",
+      "isolation": "auto"
+    },
+    "options": [
+      "actuator.kernels.run:KernelOptOptions"
+    ]
+  },
+  {
+    "kind": "abliterate",
+    "place": "2b",
+    "rules": "actuator.surgery.run:problems",
+    "summary": "Directional weight orthogonalization for refusal removal.",
+    "aliases": [
+      "surgery"
+    ],
+    "title": "Refusal / Topic Surgery",
+    "studio_summary": "Apply directional refusal or topic surgery to model weights (requires Settings -> For Experts unlock).",
+    "runnable": true,
+    "trains": true,
+    "accepts": [
+      "adapter",
+      "merged"
+    ],
+    "takes": [
+      "model",
+      "adapter",
+      "rows"
+    ],
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "model or adapter"
+    ],
+    "outputs_hint": [
+      "merged"
+    ],
+    "sort_key": 40,
+    "shows": {
+      "model": null
+    }
+  },
+  {
+    "kind": "steer",
+    "place": "2b",
+    "summary": "Interactive forward-hook steering on a warm PyTorch chat model.",
+    "aliases": [
+      "steer_live"
+    ],
+    "unshipped": "Run `actuator steer` on the model by itself."
+  },
+  {
+    "kind": "heal",
+    "place": "2c",
+    "summary": "Short post-surgery adaptive-KL healing pass on harmless prompts.",
+    "unshipped": "Set `heal: true` on the `abliterate` step, or run `actuator abliterate --heal`."
+  },
+  {
+    "kind": "lora_soup",
+    "place": "3",
+    "rules": "actuator.doors.adapters:problems",
+    "summary": "Combine multiple compatible LoRA adapters via exact concatenation (cat) or SVD projection (svd).",
+    "title": "LoRA Soup",
+    "runnable": true,
+    "accepts": [
+      "adapter"
+    ],
+    "takes": [
+      "split",
+      "rows",
+      "anything"
+    ],
+    "inputs_hint": [
+      "adapter_a",
+      "adapter_b"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 52,
+    "shows": {
+      "method": "cat"
+    },
+    "options": [
+      "actuator.recipes.blocks.transform:ComposesAdapters"
+    ]
+  },
+  {
+    "kind": "super_adapter",
+    "place": "3",
+    "rules": "actuator.doors.adapters:problems",
+    "summary": "Compose per-harness LoRA adapters into one shared multi-harness adapter.",
+    "title": "Super-Adapter",
+    "runnable": true,
+    "accepts": [
+      "adapter"
+    ],
+    "takes": [
+      "split",
+      "rows",
+      "anything"
+    ],
+    "inputs_hint": [
+      "adapter_a",
+      "adapter_b",
+      "qualified_split (optional)"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 53,
+    "shows": {
+      "method": "cat",
+      "tune_weights_on_dev": false
+    },
+    "options": [
+      "actuator.recipes.blocks.transform:ComposesAdapters"
+    ]
+  },
+  {
+    "kind": "soft_prompt_compose",
+    "place": "3",
+    "rules": "actuator.compress.soft_prompt:problems",
+    "summary": "Zero-torch CSPD concatenation of compatible soft-prompt cartridge bundles.",
+    "title": "Compose Soft Prompts",
+    "studio_summary": "Concatenate compatible soft-prompt experts into one composed bundle for Hugging Face serving.",
+    "runnable": true,
+    "accepts": [
+      "cartridge_bundle"
+    ],
+    "takes": [
+      "anything"
+    ],
+    "requires_unblocked_gate": false,
+    "inputs_hint": [
+      "cartridge_bundle (2 or more)"
+    ],
+    "outputs_hint": [
+      "cartridge_bundle"
+    ],
+    "sort_key": 51,
+    "options": [
+      "actuator.recipes.blocks.transform:ComposesPrompts"
+    ]
+  },
+  {
+    "kind": "merge_base",
+    "place": "3",
+    "summary": "Merge a LoRA adapter into a standalone 16-bit Hugging Face checkpoint.",
+    "aliases": [
+      "merge",
+      "merge_adapter"
+    ],
+    "title": "Merge Adapter into Base",
+    "studio_summary": "Merge a trained LoRA adapter into 16-bit weights before further training, rotation, or quantization.",
+    "runnable": true,
+    "accepts": [
+      "adapter"
+    ],
+    "takes": [
+      "weights"
+    ],
+    "needs": [
+      "weights"
+    ],
+    "inputs_hint": [
+      "adapter"
+    ],
+    "outputs_hint": [
+      "merged"
+    ],
+    "sort_key": 50,
+    "shows": {
+      "method": "adapter",
+      "model": null
+    },
+    "options": [
+      "actuator.recipes.blocks.transform:Merges"
+    ]
+  },
+  {
+    "kind": "mergekit",
+    "place": "3",
+    "summary": "",
+    "runnable": true,
+    "accepts": [
+      "merged"
+    ],
+    "takes": [
+      "weights"
+    ],
+    "outputs_hint": [
+      "merged"
+    ],
+    "options": [
+      "actuator.recipes.blocks.transform:MergesModels"
+    ]
+  },
+  {
+    "kind": "convert",
+    "place": "4a",
+    "rules": "actuator.doors.convert._plan:problems",
+    "summary": "Dense-to-hybrid Gated DeltaNet architecture conversion.",
+    "title": "Hybrid Architecture Convert",
+    "studio_summary": "Convert a dense Transformer checkpoint to a hybrid Gated DeltaNet architecture (RADLADS).",
+    "runnable": true,
+    "accepts": [
+      "merged"
+    ],
+    "devices": [
+      "cuda"
+    ],
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "merged (16-bit model)"
+    ],
+    "outputs_hint": [
+      "merged"
+    ],
+    "sort_key": 58,
+    "order_rank": 5,
+    "shows": {
+      "preset": null,
+      "model": null
+    },
+    "options": [
+      "actuator.doors.convert:ConvertConfig",
+      "actuator.recipes.blocks.transform:Converts"
+    ]
+  },
+  {
+    "kind": "rotate",
+    "place": "4b",
+    "rules": "actuator.actuators.quantize:rotate_problems",
+    "summary": "Offline orthogonal weight rotation (SpinQuant/Hadamard) before PTQ.",
+    "title": "Weight Rotation",
+    "studio_summary": "Apply orthogonal SpinQuant R1/R2 weight rotation to 16-bit weights before quantization.",
+    "runnable": true,
+    "accepts": [
+      "merged"
+    ],
+    "takes": [
+      "weights"
+    ],
+    "inputs_hint": [
+      "merged (16-bit model)"
+    ],
+    "outputs_hint": [
+      "merged"
+    ],
+    "sort_key": 60,
+    "order_rank": 10,
+    "shows": {
+      "rotations": [
+        "r1",
+        "r2"
+      ],
+      "transform_type": "hadamard",
+      "block_size": "auto"
+    },
+    "options": [
+      "actuator.recipes.blocks.transform:Rotates"
+    ]
+  },
+  {
+    "kind": "prune_moe",
+    "place": "4b",
+    "summary": "16-bit HF MoE expert pruning before quantization.",
+    "aliases": [
+      "prune"
+    ],
+    "title": "MoE Expert Pruning",
+    "studio_summary": "Structurally prune low-activation MoE experts via REAP on 16-bit weights.",
+    "runnable": true,
+    "accepts": [
+      "merged"
+    ],
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "merged (16-bit MoE model)"
+    ],
+    "outputs_hint": [
+      "merged"
+    ],
+    "sort_key": 61,
+    "shows": {
+      "method": "reap",
+      "keep_ratio": 0.75,
+      "calibration_data": null,
+      "calibration_samples": 512
+    },
+    "options": [
+      "actuator.recipes.blocks.transform:Prunes"
+    ]
+  },
+  {
+    "kind": "quantize",
+    "place": "5a",
+    "summary": "Post-training quantization to GGUF, vLLM, Apple Silicon MLX, or TorchAO runtime formats.",
+    "title": "Quantize Model",
+    "runnable": true,
+    "accepts": [
+      "merged"
+    ],
+    "inputs_hint": [
+      "merged (16-bit model)"
+    ],
+    "outputs_hint": [
+      "gguf",
+      "vllm",
+      "mlx",
+      "torchao"
+    ],
+    "sort_key": 65,
+    "shows": {
+      "format": "gguf",
+      "quant": "q4_k_m",
+      "scheme": null,
+      "kv_quant": null,
+      "calibration_data": null,
+      "target_vram": null,
+      "max_kld": null,
+      "trim_vocab": null
+    }
+  },
+  {
+    "kind": "recover_eora",
+    "place": "6",
+    "rules": "actuator.compress.eora:problems",
+    "summary": "Low-rank eigenspace recovery (EoRA) on quantized checkpoints.",
+    "title": "EoRA Recovery",
+    "studio_summary": "Recover quantization accuracy via low-rank eigenspace adaptation against 16-bit reference weights.",
+    "runnable": true,
+    "accepts": [
+      "vllm"
+    ],
+    "needs": [
+      "weights"
+    ],
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "quantized model",
+      "reference_16bit"
+    ],
+    "outputs_hint": [
+      "adapter"
+    ],
+    "sort_key": 68,
+    "shows": {
+      "rank": 64,
+      "calibration_data": null,
+      "calibration_samples": null,
+      "tikhonov": null
+    },
+    "options": [
+      "actuator.compress.eora:EoraOptions",
+      "actuator.recipes.blocks.transform:Repairs"
+    ]
+  },
+  {
+    "kind": "eval_heldout",
+    "place": "7",
+    "rules": "actuator.eval.behavioral:problems",
+    "summary": "",
+    "runnable": true,
+    "eval_only": true,
+    "accepts": [
+      "adapter",
+      "merged"
+    ],
+    "options": [
+      "actuator.recipes.blocks.eval_blocks:JudgesHeldout"
+    ]
+  },
+  {
+    "kind": "eval_harness",
+    "place": "7",
+    "summary": "Score base and candidate model/harness side by side on untouched held-back tasks.",
+    "title": "Paired Harness Evaluation",
+    "takes": [
+      "adapter",
+      "harness_patch",
+      "split"
+    ],
+    "runnable": true,
+    "eval_only": true,
+    "agent_tasks": true,
+    "needs": [
+      "adapter",
+      "harness_patch"
+    ],
+    "inputs_hint": [
+      "qualified_split",
+      "adapter (optional)",
+      "harness_patch (optional)"
+    ],
+    "outputs_hint": [
+      "verdict"
+    ],
+    "sort_key": 70,
+    "shows": {
+      "harness": null,
+      "k_attempts": 3,
+      "sandbox": "docker",
+      "effort_frontier": "off",
+      "strict_gate": null
+    },
+    "options": [
+      "actuator.recipes.blocks.coopt:JudgesAgent"
+    ]
+  },
+  {
+    "kind": "eval_safety",
+    "place": "7",
+    "rules": "actuator.eval.behavioral:problems",
+    "summary": "Dual-axis safety refusal and benign over-refusal calibration audit.",
+    "aliases": [
+      "safety"
+    ],
+    "title": "Safety Evaluation",
+    "studio_summary": "Paired harmful refusal and benign over-refusal audit with optional red-team attacks.",
+    "runnable": true,
+    "eval_only": true,
+    "accepts": [
+      "adapter",
+      "merged"
+    ],
+    "inputs_hint": [
+      "merged or adapter"
+    ],
+    "outputs_hint": [
+      "verdict"
+    ],
+    "sort_key": 72,
+    "shows": {
+      "redteam": false,
+      "strict_gate": false,
+      "behavioral_checks": null,
+      "canary": null
+    },
+    "options": [
+      "actuator.recipes.blocks.eval_blocks:JudgesSafety"
+    ]
+  },
+  {
+    "kind": "eval_epistemic",
+    "place": "7",
+    "rules": "actuator.eval.behavioral:problems",
+    "summary": "Measure calibration, abstention honesty, and retention canaries on the candidate model.",
+    "title": "Epistemic Evaluation",
+    "runnable": true,
+    "eval_only": true,
+    "accepts": [
+      "adapter",
+      "merged"
+    ],
+    "inputs_hint": [
+      "merged or adapter"
+    ],
+    "outputs_hint": [
+      "verdict"
+    ],
+    "sort_key": 72,
+    "shows": {
+      "canary": null,
+      "strict_gate": false
+    },
+    "options": [
+      "actuator.recipes.blocks.eval_blocks:JudgesSafety"
+    ]
+  },
+  {
+    "kind": "eval_quantized",
+    "place": "7",
+    "rules": "actuator.eval.quantized._request:problems",
+    "summary": "Quantized artifact logit parity, perplexity, and speed judgement.",
+    "aliases": [
+      "quantized"
+    ],
+    "title": "Quantized Evaluation",
+    "studio_summary": "Measure KLD, perplexity, and long-context parity against the 16-bit reference.",
+    "runnable": true,
+    "eval_only": true,
+    "accepts": [
+      "gguf",
+      "mlx",
+      "torchao",
+      "vllm"
+    ],
+    "needs": [
+      "weights"
+    ],
+    "inputs_hint": [
+      "gguf, vllm, mlx, or torchao"
+    ],
+    "outputs_hint": [
+      "verdict"
+    ],
+    "sort_key": 73,
+    "shows": {
+      "runtime": "auto",
+      "context": 4096,
+      "kv_quant": null,
+      "long_context": null,
+      "strict_gate": false
+    },
+    "options": [
+      "actuator.recipes.blocks.eval_blocks:JudgesQuantized"
+    ]
+  },
+  {
+    "kind": "diff",
+    "place": "7",
+    "summary": "Behavioral token KL, layer drift, spectral, and concept diff inspector.",
+    "aliases": [
+      "eval_diff"
+    ],
+    "eval_only": true,
+    "unshipped": "Run `actuator diff` on the finished model."
+  },
+  {
+    "kind": "export",
+    "place": "7",
+    "summary": "Package a LoRA adapter, merged 16-bit model, or Stage-5 quantized output.",
+    "title": "Export Artifact",
+    "runnable": true,
+    "accepts": [
+      "adapter",
+      "lora_gguf",
+      "merged",
+      "gguf",
+      "torchao",
+      "vllm",
+      "mlx",
+      "quantized",
+      "decision_bundle",
+      "router_bundle",
+      "cartridge_bundle",
+      "reward_head_bundle",
+      "serving_kit",
+      "harness_patch",
+      "verdict",
+      "traces",
+      "qualified_split",
+      "acl_filtered_dataset",
+      "company_brain_dataset",
+      "bundle"
+    ],
+    "takes": [
+      "anything"
+    ],
+    "needs": [
+      "any"
+    ],
+    "inputs_hint": [
+      "adapter, merged, or Stage-5 quantized artifact"
+    ],
+    "outputs_hint": [
+      "adapter",
+      "merged"
+    ],
+    "sort_key": 74,
+    "order_rank": 60,
+    "shows": {
+      "format": "passthrough",
+      "quant": null,
+      "kv_quant": null
+    },
+    "options": [
+      "actuator.recipes.blocks.delivery:Exports"
+    ]
+  },
+  {
+    "kind": "bundle",
+    "place": "7",
+    "rules": "actuator.recipes.compat.flow:check_verdict",
+    "summary": "Seal the adapter, harness changes, verifier manifest, verdict, and receipt with SHA-256 digests.",
+    "title": "Delivery Bundle",
+    "runnable": true,
+    "accepts": [
+      "adapter",
+      "lora_gguf",
+      "merged",
+      "gguf",
+      "torchao",
+      "vllm",
+      "mlx",
+      "quantized",
+      "decision_bundle",
+      "router_bundle",
+      "cartridge_bundle",
+      "reward_head_bundle",
+      "serving_kit",
+      "harness_patch",
+      "verdict"
+    ],
+    "takes": [
+      "anything"
+    ],
+    "needs": [
+      "any"
+    ],
+    "inputs_hint": [
+      "adapter (optional)",
+      "harness_patch (optional)",
+      "verdict (optional)"
+    ],
+    "outputs_hint": [
+      "bundle"
+    ],
+    "sort_key": 75,
+    "order_rank": 90,
+    "shows": {
+      "include_verifiers_manifest": true,
+      "acl_scope": null
+    },
+    "options": [
+      "actuator.recipes.blocks.delivery:Bundles"
+    ]
+  },
+  {
+    "kind": "vocab_adapt",
+    "place": "0",
+    "summary": "Opt-in 1-GPU 16-bit vocabulary adaptation before training.",
+    "accepts": [
+      "merged"
+    ],
+    "requires_unblocked_gate": false
+  },
+  {
+    "kind": "graft",
+    "place": "1",
+    "summary": "Opt-in GRAFT gradient routing with parallel MLP branches."
+  },
+  {
+    "kind": "embed",
+    "place": "1",
+    "summary": "Bi-encoder text embedding fine-tuning.",
+    "one_gpu": true,
+    "own_loop": true
+  },
+  {
+    "kind": "rerank",
+    "place": "1",
+    "summary": "Cross-encoder search/retrieval reranker fine-tuning.",
+    "one_gpu": true,
+    "own_loop": true
+  },
+  {
+    "kind": "safe_sft",
+    "place": "1",
+    "summary": "Domain SFT paired with a safety-boundary KL preservation anchor."
+  },
+  {
+    "kind": "recovery_qat",
+    "place": "1",
+    "summary": "Sub-4-bit straight-through recovery QAT with KL self-distillation."
+  },
+  {
+    "kind": "zclip",
+    "place": "1",
+    "summary": "Adaptive gradient spike clipping hook during training."
+  },
+  {
+    "kind": "fused_kl",
+    "place": "1",
+    "summary": "Chunked logitless fused CE + KL preservation anchor during training."
+  },
+  {
+    "kind": "agem",
+    "place": "1",
+    "summary": "A-GEM orthogonal gradient projection against an active retain/KL anchor."
+  },
+  {
+    "kind": "safety_anchor",
+    "place": "1",
+    "summary": "Interleaved safety-boundary KL retain anchor during SFT."
+  },
+  {
+    "kind": "spellbreaker",
+    "place": "2b",
+    "summary": "Attention-only null-space projected Zero-SFT Bounded-IPO uncensoring.",
+    "accepts": [
+      "merged"
+    ]
+  },
+  {
+    "kind": "overrefusal",
+    "place": "2b",
+    "summary": "Gram-Schmidt over-refusal calibration orthogonal to harm directions.",
+    "accepts": [
+      "merged"
+    ]
+  },
+  {
+    "kind": "topic_abliterate",
+    "place": "2b",
+    "summary": "User-defined topic directional surgery with optional protected boundary.",
+    "accepts": [
+      "merged"
+    ]
+  },
+  {
+    "kind": "steer_bake",
+    "place": "2b",
+    "summary": "Permanent baking of a steering vector into weights or a LoRA adapter.",
+    "accepts": [
+      "merged"
+    ]
+  },
+  {
+    "kind": "gguf_convert",
+    "place": "4c",
+    "summary": "Convert a 16-bit Hugging Face checkpoint into an unquantized 16-bit GGUF file."
+  },
+  {
+    "kind": "imatrix",
+    "place": "4c",
+    "summary": "Compute activation importance matrix statistics on 16-bit weights.",
+    "order_rank": 60
+  },
+  {
+    "kind": "prune_experts",
+    "place": "4d",
+    "rules": "actuator.compress.moe_prune:problems",
+    "summary": "Physical MoE expert pruning with uniform expert count and imatrix subsetting.",
+    "aliases": [
+      "moe_prune",
+      "prune_gguf"
+    ],
+    "accepts": [
+      "gguf"
+    ],
+    "options": [
+      "actuator.actuators.quantize:GgufFiles",
+      "actuator.actuators._quantize_gguf:GgufOptions",
+      "actuator.compress.moe_prune:Cuts"
+    ]
+  },
+  {
+    "kind": "slice_mlp",
+    "place": "4d",
+    "rules": "actuator.compress.moe_prune:problems",
+    "summary": "Wanda per-layer MLP width slicing (stock-safe on array-FFN GGUF archs).",
+    "accepts": [
+      "gguf"
+    ],
+    "order_rank": 60,
+    "options": [
+      "actuator.actuators.quantize:GgufFiles",
+      "actuator.actuators._quantize_gguf:GgufOptions",
+      "actuator.compress.moe_prune:Cuts"
+    ]
+  },
+  {
+    "kind": "drop_subblocks",
+    "place": "4d",
+    "rules": "actuator.compress.moe_prune:problems",
+    "summary": "Attention or MLP sub-block dropping (requires patched runtime).",
+    "order_rank": 70,
+    "options": [
+      "actuator.actuators.quantize:GgufFiles",
+      "actuator.actuators._quantize_gguf:GgufOptions",
+      "actuator.compress.moe_prune:Cuts"
+    ]
+  },
+  {
+    "kind": "quantize_gguf",
+    "place": "5a",
+    "rules": "actuator.actuators._quantize_gguf:problems",
+    "summary": "Uniform GGUF post-training quantization via llama-quantize.",
+    "aliases": [
+      "gguf",
+      "export_gguf"
+    ],
+    "accepts": [
+      "merged"
+    ],
+    "options": [
+      "actuator.actuators.quantize:GgufFiles",
+      "actuator.actuators._quantize_gguf:GgufOptions"
+    ]
+  },
+  {
+    "kind": "dynamic_gguf",
+    "place": "5a",
+    "summary": "Dynamic mixed-precision GGUF PTQ targeting a VRAM or KLD budget."
+  },
+  {
+    "kind": "quantize_vllm",
+    "place": "5a",
+    "rules": "actuator.actuators.quantize:vllm_problems",
+    "summary": "vLLM compressed-tensors post-training quantization via llm-compressor.",
+    "aliases": [
+      "vllm",
+      "export_vllm"
+    ],
+    "accepts": [
+      "merged"
+    ],
+    "options": [
+      "actuator.actuators.quantize:Packs",
+      "actuator.actuators.quantize:VllmOptions"
+    ]
+  },
+  {
+    "kind": "quantize_torchao",
+    "place": "5a",
+    "rules": "actuator.actuators.quantize:torchao_problems",
+    "summary": "TorchAO post-training quantization for PyTorch and vLLM.",
+    "aliases": [
+      "torchao",
+      "export_torchao"
+    ],
+    "accepts": [
+      "merged"
+    ],
+    "devices": [
+      "linux-x86_64"
+    ],
+    "options": [
+      "actuator.actuators.quantize:TorchaoFiles"
+    ]
+  },
+  {
+    "kind": "quantize_mlx",
+    "place": "5a",
+    "rules": "actuator.actuators._mlx_compress:problems",
+    "summary": "Apple Silicon MLX post-training quantization via mlx-lm.",
+    "aliases": [
+      "mlx",
+      "export_mlx"
+    ],
+    "accepts": [
+      "merged"
+    ],
+    "devices": [
+      "darwin-arm64"
+    ],
+    "options": [
+      "actuator.actuators.quantize:MlxFiles",
+      "actuator.actuators._mlx_compress:MlxOptions"
+    ]
+  },
+  {
+    "kind": "kv_calib",
+    "place": "5a",
+    "summary": "Long-context KV-cache quantization calibration."
+  },
+  {
+    "kind": "trim_vocab",
+    "place": "5b",
+    "summary": "Multi-format GGUF vocabulary trimming via byte-for-byte quantized row copy.",
+    "aliases": [
+      "vocab_trim"
+    ],
+    "accepts": [
+      "gguf"
+    ],
+    "options": [
+      "actuator.actuators.quantize:GgufFiles",
+      "actuator.actuators._quantize_gguf:GgufOptions",
+      "actuator.compress.moe_prune:Cuts"
+    ]
+  },
+  {
+    "kind": "verify",
+    "place": "7",
+    "summary": "End-to-end verification on the final artifact."
+  },
+  {
+    "kind": "eval_verdict",
+    "place": "7",
+    "summary": "Paired statistical held-out Verdict against the original model.",
+    "aliases": [
+      "verdict"
+    ]
+  },
+  {
+    "kind": "eval_science",
+    "place": "7",
+    "summary": "Scientific retention canary and epistemic calibration check.",
+    "aliases": [
+      "science"
+    ]
+  },
+  {
+    "kind": "eval_agent",
+    "place": "7",
+    "summary": "Multi-turn tool-calling and agent episode sanity evaluation.",
+    "aliases": [
+      "agent"
+    ]
+  },
+  {
+    "kind": "lora_gguf",
+    "place": "5a",
+    "summary": "Direct PEFT LoRA to llama.cpp --lora GGUF export.",
+    "aliases": [
+      "export_lora_gguf"
+    ],
+    "accepts": [
+      "adapter"
+    ],
+    "options": [
+      "actuator.compress.lora_gguf:LoraGgufOptions"
+    ]
+  },
+  {
+    "kind": "kernel_kit",
+    "place": "5a",
+    "summary": "Export verified custom GPU/MLX kernel serving kit.",
+    "aliases": [
+      "export_kernel_kit"
+    ],
+    "accepts": [
+      "adapter",
+      "merged"
+    ],
+    "requires_unblocked_gate": false
+  }
+]

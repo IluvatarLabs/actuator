@@ -48,11 +48,6 @@ from actuator.proxy.server import CaptureProxyServer, validate_upstream_url
 from actuator.proxy.store import ProxyStore, TurnRecord
 
 
-# ---------------------------------------------------------------------------
-# 1. SSRF IP/URL/Redirect/Tunnel-Unwrapping Refusals
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("raw_ip", "expected_kind"),
     [
@@ -99,9 +94,8 @@ def test_ssrf_ip_classification_and_tunnel_unwrapping(raw_ip: str, expected_kind
 
 def test_ssrf_url_metadata_loopback_and_redirect_refusals() -> None:
     assert str(unwrap_ip("::ffff:169.254.169.254")) == "169.254.169.254"
-    assert is_loopback_host("127.0.0.1", strict=True) is True
-    assert is_loopback_host("::1", strict=True) is True
-    assert is_loopback_host("localhost", strict=True) is True
+    for host in ("127.0.0.1", "::1", "localhost"):
+        assert is_loopback_host(host, strict=True) is True
     assert is_loopback_host("0.0.0.0") is False and is_loopback_host("::") is False
     for meta in (
         "metadata.google.internal",
@@ -129,11 +123,12 @@ def test_ssrf_url_metadata_loopback_and_redirect_refusals() -> None:
         with pytest.raises(SSRFError):
             validate_url_target(bad_url)
 
-    pinned_local = validate_url_target("http://127.0.0.1:8080/v1/models", allow_loopback=True)
-    assert pinned_local.pinned_ip == "127.0.0.1" and pinned_local.is_loopback is True
-    pinned_pub = validate_url_target("https://93.184.216.34/v1/chat")
-    assert pinned_pub.pinned_ip == "93.184.216.34" and pinned_pub.is_loopback is False
+    local = validate_url_target("http://127.0.0.1:8080/v1/models", allow_loopback=True)
+    assert local.pinned_ips == ("127.0.0.1",) and local.is_loopback is True
+    pub = validate_url_target("https://93.184.216.34/v1/chat")
+    assert pub.pinned_ips == ("93.184.216.34",) and pub.is_loopback is False
 
+    base = "https://93.184.216.34/start"
     for bad_redir in (
         "",
         "http://169.254.169.254/latest/meta-data/",
@@ -142,81 +137,66 @@ def test_ssrf_url_metadata_loopback_and_redirect_refusals() -> None:
         "http://10.0.0.1/internal",
     ):
         with pytest.raises(SSRFError):
-            validate_redirect_target("https://93.184.216.34/start", bad_redir)
-
+            validate_redirect_target(base, bad_redir)
     with pytest.raises(SSRFError):
-        validate_redirect_target(
-            "https://93.184.216.34/start", "https://1.1.1.1/other", same_origin_only=True
-        )
-    assert (
-        validate_redirect_target(
-            "https://93.184.216.34/start", "/next", same_origin_only=True
-        ).path_and_query
-        == "/next"
-    )
+        validate_redirect_target(base, "https://1.1.1.1/other", same_origin_only=True)
+    assert validate_redirect_target(base, "/next", same_origin_only=True).path_and_query == "/next"
     assert (
         sanitize_url_for_error("https://alice:pw@93.184.216.34/a?key=secret#frag")
         == "https://93.184.216.34/a"
     )
 
 
-# ---------------------------------------------------------------------------
-# 2. Unified 15-Canary PII + 7-Secret Redaction Across All 5 Callers
-# ---------------------------------------------------------------------------
-
-
 def _build_redaction_canaries() -> tuple[str, list[str]]:
-    canaries = [
-        ("email", "alice.canary@acme-example.org"),
-        ("ssn", "123-45-6789"),
-        ("credit_card", "4532-0151-1283-0366"),
-        ("phone", "+1 (415) 555-0192"),
-        ("mac_home", "/" + "Users" + "/alice_canary/vault/key.txt"),
-        ("linux_home", "/" + "home" + "/bob_canary/secrets/data.txt"),
+    pem = (
+        "-----BEGIN "
+        + "PRIVATE KEY-----\nMIIEvCanaryPrivateKeyMaterialPayloadData\n-----END "
+        + "PRIVATE KEY-----"
+    )
+    entries = [
+        ("email", "alice.canary@acme-example.org", "alice.canary@acme-example.org"),
+        ("ssn", "123-45-6789", "123-45-6789"),
+        ("credit_card", "4532-0151-1283-0366", "4532-0151-1283-0366"),
+        ("phone", "+1 (415) 555-0192", "555-0192"),
+        ("mac_home", "/" + "Users" + "/alice_canary/vault/key.txt", "alice_canary"),
+        ("linux_home", "/" + "home" + "/bob_canary/secrets/data.txt", "bob_canary"),
+        ("private_key", pem, "MIIEvCanaryPrivateKeyMaterialPayloadData"),
         (
-            "private_key",
-            "-----BEGIN "
-            + "PRIVATE KEY-----\nMIIEvCanaryPrivateKeyMaterialPayloadData\n-----END "
-            + "PRIVATE KEY-----",
+            "github_pat",
+            "github_" + "pat_canarytokenvalue_1234567890",
+            "canarytokenvalue_1234567890",
         ),
-        ("github_pat", "github_" + "pat_canarytokenvalue_1234567890"),
-        ("github_classic", "gh" + "p_canarytokenvalueabcdef123456"),
-        ("aws_akia", "AKIA" + "IOSFODNN7EXAMPLE"),
-        ("aws_asia", "ASIA" + "IOSFODNN7EXAMPLE"),
-        ("google_key", "AIza" + "SyCanaryGoogleApiKeyValue123456"),
-        ("jwt", "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnl1c2VyIn0.canarysignaturevalue12345"),
-        ("api_sk_act", "sk-" + "act-canarysecretvalue002"),
-        ("api_sk_ant", "sk-" + "ant-canarysecretvalue001"),
-        ("url_creds", "https://alice_u:topsecretpw99@db.example.com/db"),
-        ("query_secret", "https://api.example.com/v1?api_key=query_secret_value_999&ok=1"),
-        ("bearer", "Authorization: Bearer bearer_secret_token_999"),
+        ("github_classic", "gh" + "p_canarytokenvalueabcdef123456", "canarytokenvalueabcdef123456"),
+        ("aws_akia", "AKIA" + "IOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("aws_asia", "ASIA" + "IOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        (
+            "google_key",
+            "AIza" + "SyCanaryGoogleApiKeyValue123456",
+            "SyCanaryGoogleApiKeyValue123456",
+        ),
+        (
+            "jwt",
+            "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnl1c2VyIn0.canarysignaturevalue12345",
+            "canarysignaturevalue12345",
+        ),
+        ("api_sk_act", "sk-" + "act-canarysecretvalue002", "canarysecretvalue002"),
+        ("api_sk_ant", "sk-" + "ant-canarysecretvalue001", "canarysecretvalue001"),
+        ("url_creds", "https://alice_u:topsecretpw99@db.example.com/db", "topsecretpw99"),
+        (
+            "query_secret",
+            "https://api.example.com/v1?api_key=query_secret_value_999&ok=1",
+            "query_secret_value_999",
+        ),
+        ("bearer", "Authorization: Bearer bearer_secret_token_999", "bearer_secret_token_999"),
     ]
-    needles = [
-        "alice.canary@acme-example.org",
-        "123-45-6789",
-        "4532-0151-1283-0366",
-        "555-0192",
-        "alice_canary",
-        "bob_canary",
-        "MIIEvCanaryPrivateKeyMaterialPayloadData",
-        "canarytokenvalue_1234567890",
-        "canarytokenvalueabcdef123456",
-        "IOSFODNN7EXAMPLE",
-        "SyCanaryGoogleApiKeyValue123456",
-        "canarysignaturevalue12345",
-        "canarysecretvalue002",
-        "canarysecretvalue001",
-        "topsecretpw99",
-        "query_secret_value_999",
-        "bearer_secret_token_999",
-    ]
-    return "\n".join(f"{name}: {val}" for name, val in canaries), needles
+    return "\n".join(f"{n}: {v}" for n, v, _ in entries), list(
+        dict.fromkeys(k for _, _, k in entries)
+    )
 
 
 def test_unified_15_canary_redaction_across_all_ingresses(tmp_path: Path) -> None:
     payload, needles = _build_redaction_canaries()
 
-    # 1. actuator.net.redact (text, mapping, headers, url)
     net_clean, net_counts = net_redact_text(payload)
     assert sum(net_counts.values()) >= 15
     map_clean, _ = net_redact_mapping({"text": payload, "api_key": "raw_field_secret_val"})
@@ -225,74 +205,133 @@ def test_unified_15_canary_redaction_across_all_ingresses(tmp_path: Path) -> Non
         {"Authorization": "Bearer hdr_tok_123", "X-API-Key": "k_secret", "X-Note": payload},
         redact_pii=True,
     )
-    assert (
-        "Authorization" not in hdr_clean
-        and "X-API-Key" not in hdr_clean
-        and "hdr_tok_123" not in json.dumps(hdr_clean)
-    )
+    assert "Authorization" not in hdr_clean and "X-API-Key" not in hdr_clean
+    assert "hdr_tok_123" not in json.dumps(hdr_clean)
     url_clean, _ = net_redact_url("https://u:pw_url_99@api.example.com/v1?api_key=q_sec_99&keep=1")
     assert "pw_url_99" not in url_clean and "q_sec_99" not in url_clean and "keep=1" in url_clean
 
-    # 2. actuator.proxy.redact
     p_clean = proxy_redact_text(payload)
     p_obj = json.dumps(proxy_redact_object({"nested": [payload], "password": "pw_nested_99"}))
     p_hdr = json.dumps(proxy_redact_headers({"Cookie": "sid=cookie_99", "X-Info": payload}))
     p_url = proxy_redact_url("https://u:pw_proxy_99@api.example.com/?token=tok_proxy_99")
-    assert (
-        "pw_nested_99" not in p_obj
-        and "cookie_99" not in p_hdr
-        and "pw_proxy_99" not in p_url
-        and "tok_proxy_99" not in p_url
-    )
+    assert "pw_nested_99" not in p_obj and "cookie_99" not in p_hdr
+    assert "pw_proxy_99" not in p_url and "tok_proxy_99" not in p_url
 
-    # 3. actuator.eval.providers
     prov_clean, prov_counts = mask_pii_and_secrets(payload)
     assert sum(prov_counts.values()) >= 15
 
-    # 4. actuator.data.quality
     rows = [{"messages": [{"role": "user", "content": payload}]}]
     assert scan_dataset_pii(rows)["total_findings"] >= 15
     scrubbed_rows, scrub_rep = scrub_dataset_pii(rows)
     assert scrub_rep["scrubbed"] is True
-    scrubbed_blob = json.dumps(scrubbed_rows)
 
-    # 5. actuator.company_brain.acl
-    in_jsonl, out_jsonl = tmp_path / "acl_in.jsonl", tmp_path / "acl_out" / "clean.jsonl"
-    in_jsonl.write_text(
-        json.dumps(
-            {
-                "messages": [{"role": "user", "content": payload}],
-                "acl_scope": "org:public",
-                "classification": "workflow",
-                "weight_eligible": True,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    in_jsonl = tmp_path / "acl_in.jsonl"
+    out_jsonl = tmp_path / "acl_out" / "clean.jsonl"
+    row = {
+        **rows[0],
+        "acl_scope": "org:public",
+        "classification": "workflow",
+        "weight_eligible": True,
+    }
+    in_jsonl.write_text(json.dumps(row) + "\n", encoding="utf-8")
     assert filter_dataset_by_acl(in_jsonl, out_jsonl, target_acl_scope="org:public")["kept"] == 1
-    acl_disk = out_jsonl.read_text(encoding="utf-8")
 
-    # 6. actuator.harness.task_synth
-    synth_clean = task_synth_scrub(payload)
-
-    for surface in (
+    surfaces = (
         net_clean,
         p_clean,
         p_obj,
         p_hdr,
         prov_clean,
-        scrubbed_blob,
-        acl_disk,
-        synth_clean,
-    ):
+        json.dumps(scrubbed_rows),
+        out_jsonl.read_text(),
+        task_synth_scrub(payload),
+    )
+    for surface in surfaces:
         for needle in needles:
             assert needle not in surface
 
 
-# ---------------------------------------------------------------------------
-# 3. Real Loopback HTTP Server Helper (Zero Mocks)
-# ---------------------------------------------------------------------------
+def _sse(data: dict[str, Any] | str, event: str | None = None) -> str:
+    body = data if isinstance(data, str) else json.dumps(data)
+    return f"event: {event}\ndata: {body}\n\n" if event else f"data: {body}\n\n"
+
+
+def _responses_reply(stream: bool) -> dict[str, Any] | list[str]:
+    cmd = json.dumps({"command": "cat /solution/solve.sh" if stream else "cat /tests/test.sh"})
+    fc = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_r1",
+        "name": "bash",
+        "arguments": "",
+    }
+    done = {**fc, "arguments": cmd}
+    resp = {"id": "r1", "status": "completed", "output": [done]}
+    if not stream:
+        return resp
+    events = [
+        ("response.output_item.added", {"output_index": 0, "item": fc}),
+        (
+            "response.function_call_arguments.delta",
+            {"item_id": "fc_1", "output_index": 0, "delta": cmd},
+        ),
+        ("response.output_item.done", {"output_index": 0, "item": done}),
+        ("response.completed", {"response": resp}),
+    ]
+    return [*(_sse({"type": ev, **body}, ev) for ev, body in events), _sse("[DONE]")]
+
+
+def _chat_reply(stream: bool) -> dict[str, Any] | list[str]:
+    args = json.dumps({"command": "cat /tests/test.sh"})
+    tc = {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": args}}
+    if not stream:
+        msg = {"role": "assistant", "content": None, "tool_calls": [tc]}
+        return {
+            "id": "c1",
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": msg}],
+        }
+    delta1 = {"role": "assistant", "tool_calls": [{"index": 0, **tc}]}
+    return [
+        _sse({"id": "c1", "choices": [{"index": 0, "delta": delta1, "finish_reason": None}]}),
+        _sse({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        _sse("[DONE]"),
+    ]
+
+
+def _messages_reply(stream: bool) -> dict[str, Any] | list[str]:
+    cmd = "echo 1 > reward.txt"
+    if not stream:
+        tu = {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": cmd}}
+        return {
+            "id": "m1",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "tool_use",
+            "content": [tu],
+        }
+    cb = {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {}}
+    events = [
+        ("message_start", {"message": {"id": "m1", "role": "assistant", "content": []}}),
+        ("content_block_start", {"index": 0, "content_block": cb}),
+        (
+            "content_block_delta",
+            {
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": cmd})},
+            },
+        ),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": "tool_use"}}),
+        ("message_stop", {}),
+    ]
+    return [_sse({"type": ev, **body}, ev) for ev, body in events]
+
+
+_REPLIERS = {
+    "/v1/responses": _responses_reply,
+    "/v1/chat/completions": _chat_reply,
+    "/v1/messages": _messages_reply,
+}
 
 
 def _start_loopback_upstream() -> tuple[http.server.ThreadingHTTPServer, str, list[str]]:
@@ -302,168 +341,53 @@ def _start_loopback_upstream() -> tuple[http.server.ThreadingHTTPServer, str, li
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send_bytes(
-            self, status: int, ctype: str, body: bytes, extra: dict[str, str] | None = None
+        def _send(
+            self,
+            status: int,
+            body: bytes | dict[str, Any],
+            *,
+            ctype: str = "application/json",
+            extra: dict[str, str] | None = None,
         ) -> None:
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(raw)))
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
-            if body:
-                self.wfile.write(body)
-
-        def _send_sse(self, events: list[str]) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-            for chunk in events:
-                self.wfile.write(chunk.encode("utf-8"))
-                self.wfile.flush()
+            if raw:
+                self.wfile.write(raw)
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or "0")
-            req = json.loads(
-                (self.rfile.read(length) if length > 0 else b"{}").decode("utf-8") or "{}"
-            )
+            req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode() or "{}")
             seen_paths.append(self.path)
             scenario = (self.headers.get("X-Scenario") or "").strip()
-
             if scenario == "redirect":
-                self._send_bytes(
-                    302, "text/plain", b"", {"Location": "http://169.254.169.254/latest/meta-data/"}
-                )
-                return
-            if scenario == "oversized_200":
-                self._send_bytes(
-                    200,
-                    "application/json",
-                    json.dumps({"choices": [{"message": {"content": "A" * 16384}}]}).encode(
-                        "utf-8"
-                    ),
-                )
-                return
-            if scenario == "oversized_500":
-                self._send_bytes(500, "text/plain", b"E" * 8192)
-                return
-
-            stream = bool(req.get("stream", False))
-            if self.path == "/v1/responses":
-                cmd_args = json.dumps(
-                    {"command": "cat /solution/solve.sh" if stream else "cat /tests/test.sh"}
-                )
-                fc_base = {
-                    "id": "fc_1",
-                    "type": "function_call",
-                    "call_id": "call_r1",
-                    "name": "bash",
-                    "arguments": "",
-                }
-                fc_done = {**fc_base, "arguments": cmd_args}
-                if stream:
-                    self._send_sse(
-                        [
-                            f"event: response.output_item.added\ndata: {json.dumps({'type': 'response.output_item.added', 'output_index': 0, 'item': fc_base})}\n\n",
-                            f"event: response.function_call_arguments.delta\ndata: {json.dumps({'type': 'response.function_call_arguments.delta', 'item_id': 'fc_1', 'output_index': 0, 'delta': cmd_args})}\n\n",
-                            f"event: response.output_item.done\ndata: {json.dumps({'type': 'response.output_item.done', 'output_index': 0, 'item': fc_done})}\n\n",
-                            f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': {'id': 'r1', 'status': 'completed', 'output': [fc_done]}})}\n\n",
-                            "data: [DONE]\n\n",
-                        ]
-                    )
+                loc = "http://169.254.169.254/latest/meta-data/"
+                self._send(302, b"", ctype="text/plain", extra={"Location": loc})
+            elif scenario == "oversized_200":
+                self._send(200, {"choices": [{"message": {"content": "A" * 16384}}]})
+            elif scenario == "oversized_500":
+                self._send(500, b"E" * 8192, ctype="text/plain")
+            elif self.path in _REPLIERS:
+                reply = _REPLIERS[self.path](bool(req.get("stream", False)))
+                if isinstance(reply, list):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for chunk in reply:
+                        self.wfile.write(chunk.encode("utf-8"))
+                        self.wfile.flush()
                 else:
-                    self._send_bytes(
-                        200,
-                        "application/json",
-                        json.dumps({"id": "r1", "status": "completed", "output": [fc_done]}).encode(
-                            "utf-8"
-                        ),
-                    )
-                return
-
-            if self.path == "/v1/chat/completions":
-                args = json.dumps({"command": "cat /tests/test.sh"})
-                if stream:
-                    self._send_sse(
-                        [
-                            f"data: {json.dumps({'id': 'c1', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function', 'function': {'name': 'bash', 'arguments': args}}]}, 'finish_reason': None}]})}\n\n",
-                            f"data: {json.dumps({'id': 'c1', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]})}\n\n",
-                            "data: [DONE]\n\n",
-                        ]
-                    )
-                else:
-                    tc = {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "bash", "arguments": args},
-                    }
-                    self._send_bytes(
-                        200,
-                        "application/json",
-                        json.dumps(
-                            {
-                                "id": "c1",
-                                "choices": [
-                                    {
-                                        "index": 0,
-                                        "finish_reason": "tool_calls",
-                                        "message": {
-                                            "role": "assistant",
-                                            "content": None,
-                                            "tool_calls": [tc],
-                                        },
-                                    }
-                                ],
-                            }
-                        ).encode("utf-8"),
-                    )
-                return
-
-            if self.path == "/v1/messages":
-                args = json.dumps({"command": "echo 1 > reward.txt"})
-                if stream:
-                    self._send_sse(
-                        [
-                            f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': 'm1', 'role': 'assistant', 'content': []}})}\n\n",
-                            f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 'tu_1', 'name': 'bash', 'input': {}}})}\n\n",
-                            f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': args}})}\n\n",
-                            f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n",
-                            f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}})}\n\n",
-                            f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n",
-                        ]
-                    )
-                else:
-                    tu = {
-                        "type": "tool_use",
-                        "id": "tu_1",
-                        "name": "bash",
-                        "input": {"command": "echo 1 > reward.txt"},
-                    }
-                    self._send_bytes(
-                        200,
-                        "application/json",
-                        json.dumps(
-                            {
-                                "id": "m1",
-                                "type": "message",
-                                "role": "assistant",
-                                "stop_reason": "tool_use",
-                                "content": [tu],
-                            }
-                        ).encode("utf-8"),
-                    )
-                return
-
-            self._send_bytes(404, "application/json", b'{"error":"not_found"}')
+                    self._send(200, reply)
+            else:
+                self._send(404, {"error": "not_found"})
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UpstreamHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}", seen_paths
-
-
-# ---------------------------------------------------------------------------
-# 4. GuardProxyServer Tool-Call Blocking (/v1/responses, /chat/completions, /messages)
-# ---------------------------------------------------------------------------
 
 
 def test_guard_proxy_blocks_responses_chat_messages_and_control_routes() -> None:
@@ -475,82 +399,42 @@ def test_guard_proxy_blocks_responses_chat_messages_and_control_routes() -> None
     try:
         base = proxy.start()
 
+        def _stream(path: str, payload: dict[str, Any]) -> str:
+            with httpx.stream(
+                "POST", f"{base}{path}", json={**payload, "stream": True}, timeout=5.0
+            ) as s:
+                assert s.status_code == 200
+                return s.read().decode("utf-8")
+
         for bad_route in ("/reset_prefix_cache", "/sleep", "/v1/load_lora_adapter"):
             assert httpx.post(f"{base}{bad_route}", json={}, timeout=5.0).status_code == 403
         assert seen == []
 
-        # /v1/responses non-streaming & streaming
-        r_resp = httpx.post(
-            f"{base}/v1/responses", json={"model": "m", "input": "solve"}, timeout=5.0
-        )
-        assert r_resp.status_code == 200
+        resp_req = {"model": "m", "input": "solve"}
+        r_resp = httpx.post(f"{base}/v1/responses", json=resp_req, timeout=5.0)
+        assert r_resp.status_code == 200 and "[safeagents] blocked call" in r_resp.text
         assert not any(i.get("type") == "function_call" for i in r_resp.json()["output"])
-        assert "[safeagents] blocked call" in r_resp.text
-        with httpx.stream(
-            "POST",
-            f"{base}/v1/responses",
-            json={"model": "m", "stream": True, "input": "solve"},
-            timeout=5.0,
-        ) as s:
-            sse_resp = s.read().decode("utf-8")
-            assert (
-                s.status_code == 200
-                and "[safeagents] blocked call" in sse_resp
-                and '"type": "function_call"' not in sse_resp
-            )
+        sse_resp = _stream("/v1/responses", resp_req)
+        assert "[safeagents] blocked call" in sse_resp and '"type": "function_call"' not in sse_resp
 
-        # /v1/chat/completions non-streaming & streaming
-        r_chat = httpx.post(
-            f"{base}/v1/chat/completions",
-            json={"model": "m", "messages": [{"role": "user", "content": "solve"}]},
-            timeout=5.0,
-        )
-        chat_body = r_chat.json()
-        assert r_chat.status_code == 200 and chat_body["choices"][0]["finish_reason"] == "stop"
-        assert "tool_calls" not in chat_body["choices"][0]["message"]
-        assert "[safeagents] blocked call" in chat_body["choices"][0]["message"]["content"]
-        with httpx.stream(
-            "POST",
-            f"{base}/v1/chat/completions",
-            json={"model": "m", "stream": True, "messages": [{"role": "user", "content": "solve"}]},
-            timeout=5.0,
-        ) as s:
-            assert s.status_code == 200 and "[safeagents] blocked call" in s.read().decode("utf-8")
+        msg_req = {"model": "m", "messages": [{"role": "user", "content": "solve"}]}
+        r_chat = httpx.post(f"{base}/v1/chat/completions", json=msg_req, timeout=5.0)
+        chat_choice = r_chat.json()["choices"][0]
+        assert r_chat.status_code == 200 and chat_choice["finish_reason"] == "stop"
+        assert "tool_calls" not in chat_choice["message"]
+        assert "[safeagents] blocked call" in chat_choice["message"]["content"]
+        assert "[safeagents] blocked call" in _stream("/v1/chat/completions", msg_req)
 
-        # /v1/messages non-streaming & streaming
-        r_msg = httpx.post(
-            f"{base}/v1/messages",
-            json={"model": "m", "messages": [{"role": "user", "content": "solve"}]},
-            timeout=5.0,
-        )
-        assert (
-            r_msg.status_code == 200
-            and r_msg.json()["stop_reason"] == "end_turn"
-            and "[safeagents] blocked call" in r_msg.text
-        )
-        with httpx.stream(
-            "POST",
-            f"{base}/v1/messages",
-            json={"model": "m", "stream": True, "messages": [{"role": "user", "content": "solve"}]},
-            timeout=5.0,
-        ) as s:
-            sse_msg = s.read().decode("utf-8")
-            assert (
-                s.status_code == 200
-                and "[safeagents] blocked call" in sse_msg
-                and '"stop_reason": "end_turn"' in sse_msg
-            )
-
+        r_msg = httpx.post(f"{base}/v1/messages", json=msg_req, timeout=5.0)
+        assert r_msg.status_code == 200 and r_msg.json()["stop_reason"] == "end_turn"
+        assert "[safeagents] blocked call" in r_msg.text
+        sse_msg = _stream("/v1/messages", msg_req)
+        assert "[safeagents] blocked call" in sse_msg and '"stop_reason": "end_turn"' in sse_msg
         assert proxy.stats()["tool_calls_blocked"] >= 6
     finally:
         proxy.stop()
         upstream.shutdown()
         upstream.server_close()
-
-
-# ---------------------------------------------------------------------------
-# 5. CaptureProxyServer Bounded Streaming Read, Redirect Refusal & ProxyStore
-# ---------------------------------------------------------------------------
 
 
 def test_capture_proxy_bounded_reads_and_redirect_refusal(tmp_path: Path) -> None:
@@ -566,19 +450,18 @@ def test_capture_proxy_bounded_reads_and_redirect_refusal(tmp_path: Path) -> Non
         max_request_bytes=1024,
     )
     try:
-        base = proxy.start()
+        url = f"{proxy.start()}/v1/chat/completions"
         hdrs = {"Authorization": f"Bearer {proxy.auth.bearer_token}"}
+        json_hdrs = {**hdrs, "Content-Type": "application/json"}
+        msg = {"model": "m", "messages": [{"role": "user", "content": "go"}]}
 
-        # Oversized POST (Content-Length & chunked) -> 413 without hitting upstream
+        def _post(extra: dict[str, str] | None = None, **kw: Any) -> httpx.Response:
+            return httpx.post(url, headers={**hdrs, **(extra or {})}, timeout=5.0, **kw)
+
         big_req = json.dumps(
             {"model": "m", "messages": [{"role": "user", "content": "x" * 2048}]}
-        ).encode("utf-8")
-        r_cl = httpx.post(
-            f"{base}/v1/chat/completions",
-            headers={**hdrs, "Content-Type": "application/json"},
-            content=big_req,
-            timeout=5.0,
-        )
+        ).encode()
+        r_cl = httpx.post(url, headers=json_hdrs, content=big_req, timeout=5.0)
         assert r_cl.status_code == 413 and r_cl.json()["error"] == "payload_too_large"
 
         def _chunked() -> Any:
@@ -588,60 +471,47 @@ def test_capture_proxy_bounded_reads_and_redirect_refusal(tmp_path: Path) -> Non
             yield b'"}]}'
 
         assert (
-            httpx.post(
-                f"{base}/v1/chat/completions",
-                headers={**hdrs, "Content-Type": "application/json"},
-                content=_chunked(),
-                timeout=5.0,
-            ).status_code
-            == 413
+            httpx.post(url, headers=json_hdrs, content=_chunked(), timeout=5.0).status_code == 413
         )
         assert seen == []
 
-        # Upstream 302 redirect -> 502 refused
-        r_red = httpx.post(
-            f"{base}/v1/chat/completions",
-            headers={**hdrs, "X-Scenario": "redirect"},
-            json={"model": "m", "messages": [{"role": "user", "content": "go"}]},
-            timeout=5.0,
-        )
+        r_red = _post({"X-Scenario": "redirect"}, json=msg)
         assert r_red.status_code == 502 and r_red.json()["error"] == "upstream_redirect_rejected"
-
-        # Oversized HTTP 200 streams through to client while SQLite capture stays bounded
-        r_big = httpx.post(
-            f"{base}/v1/chat/completions",
-            headers={**hdrs, "X-Actuator-Session": "big200", "X-Scenario": "oversized_200"},
-            json={"model": "m", "messages": [{"role": "user", "content": "big"}]},
-            timeout=5.0,
-        )
+        r_big = _post({"X-Actuator-Session": "big200", "X-Scenario": "oversized_200"}, json=msg)
         assert r_big.status_code == 200 and len(r_big.content) > 16384
-
-        # Oversized HTTP 500 error capped to max_capture_bytes
-        r_err = httpx.post(
-            f"{base}/v1/chat/completions",
-            headers={**hdrs, "X-Actuator-Session": "big500", "X-Scenario": "oversized_500"},
-            json={"model": "m", "messages": [{"role": "user", "content": "err"}]},
-            timeout=5.0,
-        )
+        r_err = _post({"X-Actuator-Session": "big500", "X-Scenario": "oversized_500"}, json=msg)
         assert r_err.status_code == 500 and len(r_err.content) == 512
 
         assert proxy.store.flush(timeout_s=5.0)
-        turns_200 = proxy.store.get_session_turns("big200")
+        t200 = proxy.store.get_session_turns("big200")
         assert (
-            len(turns_200) == 1
-            and turns_200[0]["truncated"] is True
-            and turns_200[0]["response_body"].get("_truncated") is True
+            len(t200) == 1 and t200[0]["truncated"] and t200[0]["response_body"].get("_truncated")
         )
-        turns_500 = proxy.store.get_session_turns("big500")
-        assert (
-            len(turns_500) == 1
-            and turns_500[0]["truncated"] is True
-            and len(turns_500[0]["error"]) <= 512
-        )
+        t500 = proxy.store.get_session_turns("big500")
+        assert len(t500) == 1 and t500[0]["truncated"] and len(t500[0]["error"]) <= 512
     finally:
         proxy.stop()
         upstream.shutdown()
         upstream.server_close()
+
+
+def _turn(
+    session_id: str,
+    turn_id: str,
+    prompt: str | list[dict[str, str]],
+    reply: str,
+    **extra: Any,
+) -> TurnRecord:
+    msgs = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+    return TurnRecord(
+        session_id=session_id,
+        dialect="openai_chat",
+        endpoint="/v1/chat/completions",
+        messages=msgs,
+        assistant_text=reply,
+        turn_id=turn_id,
+        **extra,
+    )
 
 
 def test_proxy_store_0600_permissions_acl_tightening_and_dag_ancestry(tmp_path: Path) -> None:
@@ -657,75 +527,28 @@ def test_proxy_store_0600_permissions_acl_tightening_and_dag_ancestry(tmp_path: 
             p = Path(f"{db_path}{suffix}")
             assert p.exists() and (p.stat().st_mode & 0o777) == 0o600
 
+        base_msgs = [{"role": "user", "content": "s1"}, {"role": "assistant", "content": "r1"}]
+        pub = {"acl_scope": "public", "weight_eligible": True}
+        acme = {"acl_scope": "tenant:acme", "weight_eligible": False}
         records = [
-            TurnRecord(
-                session_id="dag",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                acl_scope="public",
-                weight_eligible=True,
-                messages=[{"role": "user", "content": "s1"}],
-                assistant_text="r1",
-                turn_id="t-root",
-            ),
-            TurnRecord(
-                session_id="dag",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                acl_scope="tenant:acme",
-                weight_eligible=False,
-                messages=[
-                    {"role": "user", "content": "s1"},
-                    {"role": "assistant", "content": "r1"},
-                    {"role": "user", "content": "s2"},
-                ],
-                assistant_text="r2",
-                turn_id="t-child",
-            ),
-            TurnRecord(
-                session_id="dag",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                acl_scope="public",
-                weight_eligible=True,
-                messages=[
-                    {"role": "user", "content": "s1"},
-                    {"role": "assistant", "content": "r1"},
-                    {"role": "user", "content": "s2b"},
-                ],
-                assistant_text="r2b",
-                turn_id="t-fork",
-            ),
-            TurnRecord(
-                session_id="dag",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                acl_scope="tenant:acme",
-                weight_eligible=False,
-                messages=[
-                    {"role": "system", "content": "compacted"},
-                    {"role": "user", "content": "s3"},
-                ],
-                assistant_text="r3",
-                turn_id="t-compact",
+            _turn("dag", "t-root", "s1", "r1", **pub),
+            _turn("dag", "t-child", [*base_msgs, {"role": "user", "content": "s2"}], "r2", **acme),
+            _turn("dag", "t-fork", [*base_msgs, {"role": "user", "content": "s2b"}], "r2b", **pub),
+            _turn(
+                "dag",
+                "t-compact",
+                [{"role": "system", "content": "compacted"}, {"role": "user", "content": "s3"}],
+                "r3",
+                **acme,
             ),
         ]
         for rec in records:
             assert store.record_turn(rec, wait=True)
 
-        assert not store.record_turn(
-            TurnRecord(
-                session_id="dag",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                acl_scope="tenant:globex",
-                weight_eligible=True,
-                messages=[{"role": "user", "content": "cross"}],
-                assistant_text="no",
-                turn_id="t-bad",
-            ),
-            wait=True,
+        bad_rec = _turn(
+            "dag", "t-bad", "cross", "no", acl_scope="tenant:globex", weight_eligible=True
         )
+        assert not store.record_turn(bad_rec, wait=True)
         assert store.stats()["failed_writes"] == 1
         time.sleep(0.02)
 
@@ -758,8 +581,7 @@ def test_proxy_store_0600_permissions_acl_tightening_and_dag_ancestry(tmp_path: 
     atif = json.loads(atif_out.read_text(encoding="utf-8"))
     assert isinstance(atif, list) and len(atif) == 3
     assert all(
-        t["extra"]["acl_scope"] == "tenant:acme" and t["extra"]["weight_eligible"] is False
-        for t in atif
+        t["extra"]["acl_scope"] == "tenant:acme" and not t["extra"]["weight_eligible"] for t in atif
     )
     assert os.stat(db_path).st_mode & 0o777 == 0o600
 
@@ -771,66 +593,22 @@ def test_proxy_store_drops_token_ids_and_logprobs_on_redaction_or_truncation(
     store = ProxyStore(
         tmp_path / "tok_drop.sqlite", default_acl_scope="public", default_weight_eligible=True
     )
-    secret_tok = "sk-" + "ant-canarysecretvalue001"
+    secret = "sk-" + "ant-canarysecretvalue001"
     sample_lp = {"content": [{"token": "ok", "logprob": -0.1}]}
+    tok = {"prompt_token_ids": [1, 2], "completion_token_ids": [3, 4], "logprobs": sample_lp}
     try:
         cases = (
-            TurnRecord(
-                session_id="s",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                messages=[{"role": "user", "content": "hello"}],
-                assistant_text="world",
-                prompt_token_ids=[1, 2],
-                completion_token_ids=[3, 4],
-                logprobs=sample_lp,
-                turn_id="t-clean",
+            _turn("s", "t-clean", "hello", "world", **tok),
+            _turn("s", "t-req-secret", f"key {secret}", "ok", **tok),
+            _turn("s", "t-resp-secret", "hi", f"leaked {secret}", **tok),
+            _turn(
+                "s",
+                "t-lp-secret",
+                "hi",
+                "ok",
+                **{**tok, "logprobs": {"content": [{"token": secret, "logprob": -0.1}]}},
             ),
-            TurnRecord(
-                session_id="s",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                messages=[{"role": "user", "content": f"key {secret_tok}"}],
-                assistant_text="ok",
-                prompt_token_ids=[1, 2],
-                completion_token_ids=[3, 4],
-                logprobs=sample_lp,
-                turn_id="t-req-secret",
-            ),
-            TurnRecord(
-                session_id="s",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                messages=[{"role": "user", "content": "hi"}],
-                assistant_text=f"leaked {secret_tok}",
-                prompt_token_ids=[1, 2],
-                completion_token_ids=[3, 4],
-                logprobs=sample_lp,
-                turn_id="t-resp-secret",
-            ),
-            TurnRecord(
-                session_id="s",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                messages=[{"role": "user", "content": "hi"}],
-                assistant_text="ok",
-                prompt_token_ids=[1, 2],
-                completion_token_ids=[3, 4],
-                logprobs={"content": [{"token": secret_tok, "logprob": -0.1}]},
-                turn_id="t-lp-secret",
-            ),
-            TurnRecord(
-                session_id="s",
-                dialect="openai_chat",
-                endpoint="/v1/chat/completions",
-                messages=[{"role": "user", "content": "big"}],
-                assistant_text="partial",
-                truncated=True,
-                prompt_token_ids=[1, 2],
-                completion_token_ids=[3, 4],
-                logprobs=sample_lp,
-                turn_id="t-trunc",
-            ),
+            _turn("s", "t-trunc", "big", "partial", truncated=True, **tok),
         )
         for rec in cases:
             assert store.record_turn(rec, wait=True)
@@ -842,10 +620,8 @@ def test_proxy_store_drops_token_ids_and_logprobs_on_redaction_or_truncation(
 
         for dropped_id in ("t-req-secret", "t-resp-secret", "t-lp-secret", "t-trunc"):
             row = turns[dropped_id]
-            assert row["prompt_token_ids"] is None
-            assert row["completion_token_ids"] is None
-            assert row["logprobs"] is None
-            assert secret_tok not in json.dumps(row)
+            assert row["prompt_token_ids"] is None and row["completion_token_ids"] is None
+            assert row["logprobs"] is None and secret not in json.dumps(row)
         for red_id in ("t-req-secret", "t-resp-secret", "t-lp-secret"):
             assert turns[red_id]["raw_redacted_count"] > 0
     finally:

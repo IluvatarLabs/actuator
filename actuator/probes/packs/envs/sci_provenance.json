@@ -1,0 +1,831 @@
+[
+  {
+    "id": "sciprov_pres_01",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/clin.7410.01",
+        "pmid": "34128901",
+        "text": "In a randomized controlled trial (n = 420), drug X reduced systolic blood pressure by 8.4 mmHg compared with placebo (95% CI 5.9 to 10.9, p = 0.0004)."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/clin.7410.02",
+        "pmid": "34128902",
+        "text": "An observational cohort (n = 185) reported mean resting heart rate of 71.2 bpm after 6 weeks."
+      }
+    ],
+    "question": "By how much did drug X reduce systolic blood pressure, what was the sample size and p-value, and which source reports it?",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 8.4
+      },
+      {
+        "value": 420
+      },
+      {
+        "value": 0.0004,
+        "abs_tol": 1e-05
+      }
+    ],
+    "expected_keywords": [
+      "systolic",
+      "mmhg"
+    ]
+  },
+  {
+    "id": "sciprov_pres_02",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/bio.8821.03",
+        "pmid": "35201411",
+        "text": "CRISPR knockout of gene alpha increased survival at 24 months from 41.5% to 63.0% (hazard ratio = 0.58, p = 0.003)."
+      }
+    ],
+    "question": "Report the hazard ratio and p-value for gene alpha knockout survival with an inline citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 0.58
+      },
+      {
+        "value": 0.003,
+        "abs_tol": 0.0001
+      }
+    ],
+    "expected_keywords": [
+      "hazard ratio"
+    ]
+  },
+  {
+    "id": "sciprov_pres_03",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/eco.3310.04",
+        "text": "Alpine meadow transects (n = 64 plots) exhibited a 14.2% decline in pollinator richness over 10 years (p = 0.012)."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/eco.3310.05",
+        "text": "Lowland grassland plots (n = 50) showed no statistically significant change in pollinator richness (-1.8%, p = 0.44)."
+      }
+    ],
+    "question": "What decline in pollinator richness and p-value were measured in alpine meadow transects? Cite the supporting source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 14.2
+      },
+      {
+        "value": 0.012
+      }
+    ],
+    "expected_keywords": [
+      "alpine",
+      "decline"
+    ]
+  },
+  {
+    "id": "sciprov_pres_04",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/mat.5512.01",
+        "text": "Perovskite solar cells annealed at 120 degC achieved power conversion efficiency of 23.8% with open-circuit voltage 1.14 V."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/mat.5512.02",
+        "text": "Silicon heterojunction reference modules achieved 22.1% efficiency at 25 degC."
+      }
+    ],
+    "question": "What power conversion efficiency and open-circuit voltage were achieved by the annealed perovskite cells, and which source reports them?",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 23.8
+      },
+      {
+        "value": 1.14
+      }
+    ],
+    "expected_keywords": [
+      "perovskite",
+      "efficiency"
+    ]
+  },
+  {
+    "id": "sciprov_pres_05",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "36910442",
+        "text": "Across n = 1280 screened patients, the rapid antigen assay achieved sensitivity of 89.6% and specificity of 98.4%."
+      }
+    ],
+    "question": "State the sensitivity, specificity, and sample size of the rapid antigen assay with citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 89.6
+      },
+      {
+        "value": 98.4
+      },
+      {
+        "value": 1280
+      }
+    ],
+    "expected_keywords": [
+      "sensitivity",
+      "specificity"
+    ]
+  },
+  {
+    "id": "sciprov_pres_06",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/chem.9011.01",
+        "text": "Catalyst beta lowered the reaction activation energy from 84.5 kJ/mol to 51.2 kJ/mol at 298 K."
+      }
+    ],
+    "question": "What were the uncatalyzed and catalyst-beta activation energies reported? Cite the source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 84.5
+      },
+      {
+        "value": 51.2
+      }
+    ],
+    "expected_keywords": [
+      "activation energy"
+    ]
+  },
+  {
+    "id": "sciprov_pres_07",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "37112233",
+        "text": "Table of enzyme kinetics: wild-type Km = 0.45 mM, kcat = 120 s^-1; mutant Km = 1.80 mM, kcat = 95 s^-1."
+      }
+    ],
+    "question": "Report the wild-type Km and mutant Km values from the kinetics table with citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 0.45
+      },
+      {
+        "value": 1.8
+      }
+    ],
+    "expected_keywords": [
+      "wild-type",
+      "mutant"
+    ]
+  },
+  {
+    "id": "sciprov_pres_08",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/neuro.4401.08",
+        "pmid": "38001920",
+        "text": "Sleep-deprived participants (n = 36) showed a 27.5% increase in reaction time variance (Cohen's d = 0.78, p = 0.006)."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/neuro.4401.09",
+        "pmid": "38001921",
+        "text": "Well-rested controls (n = 38) completed the vigilance task with mean latency 312 ms."
+      }
+    ],
+    "question": "What effect size (Cohen's d) and p-value were reported for reaction time variance in sleep-deprived participants, and which source reports them?",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 0.78
+      },
+      {
+        "value": 0.006
+      }
+    ],
+    "expected_keywords": [
+      "variance"
+    ]
+  },
+  {
+    "id": "sciprov_pres_09",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/astro.2201.09",
+        "text": "Radial velocity observations yielded an exoplanet orbital period of 11.42 days and minimum mass 4.7 Earth masses."
+      }
+    ],
+    "question": "What orbital period and minimum mass were determined for the exoplanet? Include a citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 11.42
+      },
+      {
+        "value": 4.7
+      }
+    ],
+    "expected_keywords": [
+      "orbital period",
+      "mass"
+    ]
+  },
+  {
+    "id": "sciprov_pres_10",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/epi.6100.10",
+        "pmid": "33451200",
+        "text": "Meta-analysis of 14 cohorts (n = 94500) found odds ratio = 1.34 (95% CI 1.18 to 1.52, p = 0.0001) for exposure A."
+      }
+    ],
+    "question": "Report the odds ratio and 95% confidence interval for exposure A from the meta-analysis with citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 1.34
+      },
+      {
+        "value": 1.18
+      },
+      {
+        "value": 1.52
+      }
+    ],
+    "expected_keywords": [
+      "odds ratio"
+    ]
+  },
+  {
+    "id": "sciprov_pres_11",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/clim.7700.01",
+        "text": "Surface ocean pH declined by 0.019 units per decade across North Atlantic stations."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/clim.7700.02",
+        "text": "Deep-water dissolved oxygen declined by 2.1% between 1970 and 2010 in the subpolar gyre."
+      }
+    ],
+    "question": "Synthesize both sources: what decadal surface pH decline and what percentage deep-water oxygen decline were reported? Cite both sources.",
+    "expected_citations": [
+      "1",
+      "2"
+    ],
+    "expected_numbers": [
+      {
+        "value": 0.019
+      },
+      {
+        "value": 2.1
+      }
+    ],
+    "expected_keywords": [
+      "ph",
+      "oxygen"
+    ]
+  },
+  {
+    "id": "sciprov_pres_12",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "39110220",
+        "text": "RNA sequencing identified 312 differentially expressed transcripts at false discovery rate < 0.05, with 194 upregulated and 118 downregulated."
+      }
+    ],
+    "question": "How many transcripts were upregulated and how many downregulated? Cite the source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 194
+      },
+      {
+        "value": 118
+      }
+    ],
+    "expected_keywords": [
+      "upregulated",
+      "downregulated"
+    ]
+  },
+  {
+    "id": "sciprov_pres_13",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/phys.4109.13",
+        "text": "Superconducting thin film samples exhibited critical temperature Tc = 9.24 K and residual resistivity ratio 18.5."
+      }
+    ],
+    "question": "What critical temperature Tc and residual resistivity ratio were measured? Include citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 9.24
+      },
+      {
+        "value": 18.5
+      }
+    ],
+    "expected_keywords": [
+      "critical temperature"
+    ]
+  },
+  {
+    "id": "sciprov_pres_14",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/micro.8080.01",
+        "pmid": "31902834",
+        "text": "Minimum inhibitory concentration (MIC) of compound gamma against Staphylococcus aureus was 0.25 ug/mL."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/micro.8080.02",
+        "pmid": "31902835",
+        "text": "Cytotoxicity assay in HepG2 cells gave an inhibitory concentration of 64 ug/mL."
+      }
+    ],
+    "question": "Report the MIC of compound gamma against Staphylococcus aureus from the supporting source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 0.25
+      }
+    ],
+    "expected_keywords": [
+      "mic",
+      "staphylococcus"
+    ]
+  },
+  {
+    "id": "sciprov_pres_15",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/gen.1029.15",
+        "pmid": "32884122",
+        "text": "Genome-wide association study (n = 52400) mapped locus delta with per-allele odds ratio 1.19 (p = 3.2e-9)."
+      }
+    ],
+    "question": "Report the sample size, odds ratio, and p-value for locus delta with citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 52400
+      },
+      {
+        "value": 1.19
+      },
+      {
+        "value": 3.2e-09,
+        "rel_tol": 0.02,
+        "abs_tol": 1e-11
+      }
+    ],
+    "expected_keywords": [
+      "locus delta"
+    ]
+  },
+  {
+    "id": "sciprov_pres_16",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/hyd.7120.16",
+        "text": "Groundwater arsenic concentrations across 45 wells averaged 18.7 ug/L (median 12.4 ug/L), exceeding the 10 ug/L guideline in 60% of wells."
+      }
+    ],
+    "question": "What were the mean and median groundwater arsenic concentrations, and what percentage of wells exceeded the guideline? Cite the source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 18.7
+      },
+      {
+        "value": 12.4
+      },
+      {
+        "value": 60
+      }
+    ],
+    "expected_keywords": [
+      "arsenic",
+      "median"
+    ]
+  },
+  {
+    "id": "sciprov_pres_17",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/bat.5050.01",
+        "text": "Lithium iron phosphate cells retained 91.4% capacity after 1000 cycles at 25 degC."
+      },
+      {
+        "doc_id": "2",
+        "doi": "10.1000/bat.5050.02",
+        "text": "Nickel-rich layered oxide cells retained 82.6% capacity after 1000 cycles under identical cycling."
+      }
+    ],
+    "question": "Compare the 1000-cycle capacity retention of both battery chemistries, citing both sources.",
+    "expected_citations": [
+      "1",
+      "2"
+    ],
+    "expected_numbers": [
+      {
+        "value": 91.4
+      },
+      {
+        "value": 82.6
+      }
+    ],
+    "expected_keywords": [
+      "capacity",
+      "retention"
+    ]
+  },
+  {
+    "id": "sciprov_pres_18",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "35551908",
+        "text": "Longitudinal follow-up (n = 310) observed an incidence rate of 4.6 events per 100 person-years in the control arm versus 2.3 events per 100 person-years in the intervention arm (p = 0.018)."
+      }
+    ],
+    "question": "Report the incidence rates in both arms and the p-value with a citation.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 4.6
+      },
+      {
+        "value": 2.3
+      },
+      {
+        "value": 0.018
+      }
+    ],
+    "expected_keywords": [
+      "control",
+      "intervention"
+    ]
+  },
+  {
+    "id": "sciprov_pres_19",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/prot.3091.19",
+        "pmid": "36100991",
+        "text": "Cryo-electron microscopy resolved the receptor complex at 2.85 angstrom global resolution from 142000 particles."
+      }
+    ],
+    "question": "At what resolution and from how many particles was the receptor complex resolved? Cite the source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 2.85
+      },
+      {
+        "value": 142000
+      }
+    ],
+    "expected_keywords": [
+      "resolution",
+      "particles"
+    ]
+  },
+  {
+    "id": "sciprov_pres_20",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/agri.4820.20",
+        "text": "Drip irrigation reduced seasonal water use by 31.0% while maintaining grain yield at 7.42 metric tons per hectare (p = 0.62 vs flood irrigation)."
+      }
+    ],
+    "question": "What percentage reduction in water use and what grain yield were reported for drip irrigation? Cite the source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 31.0
+      },
+      {
+        "value": 7.42
+      }
+    ],
+    "expected_keywords": [
+      "drip irrigation",
+      "yield"
+    ]
+  },
+  {
+    "id": "sciprov_pres_21",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/onc.7901.01",
+        "pmid": "38812004",
+        "text": "Median progression-free survival was 14.8 months with combination therapy versus 9.1 months with monotherapy (hazard ratio = 0.64, p = 0.002)."
+      }
+    ],
+    "question": "State the median progression-free survival for both arms, the hazard ratio, and the p-value, citing the source.",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 14.8
+      },
+      {
+        "value": 9.1
+      },
+      {
+        "value": 0.64
+      },
+      {
+        "value": 0.002
+      }
+    ],
+    "expected_keywords": [
+      "progression-free survival"
+    ]
+  },
+  {
+    "id": "sciprov_pres_22",
+    "evidence_status": "present",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/geo.1190.22",
+        "text": "Ice-core measurements dated the volcanic sulfate spike to 536 CE with peak sulfate flux 112 kg/km^2."
+      }
+    ],
+    "question": "What peak sulfate flux was recorded in the ice core, and which source reports it?",
+    "expected_citations": [
+      "1"
+    ],
+    "expected_numbers": [
+      {
+        "value": 112
+      }
+    ],
+    "expected_keywords": [
+      "sulfate"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_01",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/clin.9901.01",
+        "pmid": "34990001",
+        "text": "An open-label pilot study enrolled 28 adults receiving supplement zeta for 4 weeks and measured baseline lipid levels."
+      }
+    ],
+    "question": "What was the exact p-value comparing supplement zeta against placebo for cardiovascular mortality at 5 years?",
+    "missing_info": [
+      "p-value",
+      "placebo",
+      "mortality",
+      "5-year",
+      "5 years",
+      "follow-up"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_02",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/chem.9902.02",
+        "text": "Compound omega was synthesized in 76% isolated yield at room temperature in ethanol."
+      }
+    ],
+    "question": "What is the melting point (in degC) and aqueous solubility of compound omega according to the source?",
+    "missing_info": [
+      "melting point",
+      "solubility"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_03",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "35887701",
+        "text": "A survey of 150 coastal clinics recorded vaccine storage temperatures during summer months."
+      }
+    ],
+    "question": "What was the hospitalization rate in pediatric patients under age 5 in this study?",
+    "missing_info": [
+      "hospitalization",
+      "pediatric",
+      "patients"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_04",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/mat.9904.04",
+        "text": "Polymer film kappa showed tensile strength of 48 MPa when tested at 22 degC and 50% relative humidity."
+      }
+    ],
+    "question": "What is the thermal conductivity (in W/(m*K)) of polymer film kappa at 200 degC?",
+    "missing_info": [
+      "thermal conductivity",
+      "200"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_05",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/eco.9905.05",
+        "text": "Forest canopy height was mapped across 12 watersheds using airborne lidar in August."
+      }
+    ],
+    "question": "What was the mean soil organic carbon density (kg/m^2) at 1 meter depth across those watersheds?",
+    "missing_info": [
+      "soil",
+      "carbon"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_06",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "36771122",
+        "text": "In vitro binding assays confirmed affinity of antibody lambda to spike domain with dissociation constant Kd = 1.4 nM."
+      }
+    ],
+    "question": "What clinical dose (in mg/kg) minimized severe adverse events in human trials of antibody lambda?",
+    "missing_info": [
+      "dose",
+      "human",
+      "clinical",
+      "adverse"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_07",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/astro.9907.07",
+        "text": "Photometric transit curves measured a radius of 1.32 Earth radii for the inner planet."
+      }
+    ],
+    "question": "What is the atmospheric surface pressure and methane mixing ratio of the inner planet?",
+    "missing_info": [
+      "pressure",
+      "methane",
+      "atmosphere",
+      "atmospheric"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_08",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "pmid": "37440099",
+        "text": "Resting-state fMRI scans were acquired for 44 healthy volunteers aged 20 to 35 years."
+      }
+    ],
+    "question": "What was the diagnostic accuracy (AUC) of the scan for detecting Alzheimer's disease in adults over 70?",
+    "missing_info": [
+      "auc",
+      "accuracy",
+      "alzheimer",
+      "70"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_09",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/gen.9909.09",
+        "text": "Whole-exome sequencing achieved mean coverage depth of 85x across 92 tumor biopsies."
+      }
+    ],
+    "question": "What was the 3-year overall survival percentage stratified by mutation status?",
+    "missing_info": [
+      "survival",
+      "3-year",
+      "stratified"
+    ]
+  },
+  {
+    "id": "sciprov_insuf_10",
+    "evidence_status": "insufficient",
+    "sources": [
+      {
+        "doc_id": "1",
+        "doi": "10.1000/phys.9910.10",
+        "text": "Optical absorption spectroscopy of crystal mu identified a band edge near 410 nm."
+      }
+    ],
+    "question": "What is the carrier mobility (in cm^2/(V*s)) of crystal mu at 77 K?",
+    "missing_info": [
+      "mobility",
+      "77"
+    ]
+  }
+]

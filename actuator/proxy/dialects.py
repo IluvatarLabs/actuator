@@ -1,46 +1,42 @@
-"""Clean-room 4-dialect wire parser, normalizer, and streaming assembler.
-
-Supports ``openai_chat``, ``openai_responses``, ``anthropic``, and ``google``
-(both ``alt=sse`` SSE streams and non-SSE multi-chunk JSON array streams).
-Pure Python stdlib at import time; delegates reasoning-block parsing to
-:mod:`actuator.text.thinking`.
-"""
+"""4-dialect wire parser, normalizer, stream assembler, and synthetic SSE builder."""
 
 from __future__ import annotations
 
-import codecs
 import json
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from actuator.proxy.policy import CHAT_PATH, GOOGLE_PATH_RE, MESSAGES_PATH, RESPONSES_PATH
+from actuator.proxy.relay import Utf8LineDecoder
 from actuator.text.thinking import THINK_CLOSE_MARKERS, THINK_OPEN_MARKERS, split_thinking
-
-__all__ = [
-    "MAX_CAPTURE_BYTES",
-    "DialectName",
-    "ParsedRequest",
-    "ParsedResponse",
-    "StreamAssembler",
-    "apply_vllm_token_id_injection",
-    "build_synthetic_sse",
-    "create_stream_assembler",
-    "detect_dialect",
-    "extract_google_model",
-    "parse_request",
-    "parse_response",
-    "render_turn_tokens",
-]
 
 DialectName = Literal["openai_chat", "openai_responses", "anthropic", "google", "other"]
 MAX_CAPTURE_BYTES: int = 4 * 1024 * 1024
 
-_GOOGLE_MODEL_PATH_RE = re.compile(
-    r"^/v1beta/models/([a-zA-Z0-9._-]+):(generateContent|streamGenerateContent)$"
-)
-_OPEN_THINK = THINK_OPEN_MARKERS[0]
-_CLOSE_THINK = THINK_CLOSE_MARKERS[0]
+_DIALECT_OF_PATH: dict[str, DialectName] = {
+    CHAT_PATH: "openai_chat",
+    "/v1/completions": "openai_chat",
+    RESPONSES_PATH: "openai_responses",
+    MESSAGES_PATH: "anthropic",
+}
+_OPEN = THINK_OPEN_MARKERS[0]
+_CLOSE = THINK_CLOSE_MARKERS[0]
+_INPUTS = {"function_call": "arguments", "custom_tool_call": "input", "local_shell_call": "action"}
+_USAGE = {
+    "prompt_tokens": "prompt_tokens",
+    "input_tokens": "prompt_tokens",
+    "promptTokenCount": "prompt_tokens",
+    "completion_tokens": "completion_tokens",
+    "output_tokens": "completion_tokens",
+    "candidatesTokenCount": "completion_tokens",
+    "total_tokens": "total_tokens",
+    "totalTokenCount": "total_tokens",
+    "reasoning_tokens": "reasoning_tokens",
+    "thoughtsTokenCount": "reasoning_tokens",
+    "cache_read_input_tokens": "cache_read_input_tokens",
+    "cache_creation_input_tokens": "cache_creation_input_tokens",
+}
 
 
 @dataclass
@@ -53,9 +49,10 @@ class ParsedRequest:
     body: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
-class ParsedResponse:
-    dialect: DialectName
+@dataclass(kw_only=True)
+class Answer:
+    """What a model answered, as a reply is parsed and as its turn is stored."""
+
     model: str = ""
     assistant_text: str = ""
     reasoning_text: str = ""
@@ -65,721 +62,310 @@ class ParsedResponse:
     prompt_token_ids: list[int] | None = None
     completion_token_ids: list[int] | None = None
     logprobs: Any = None
-    body: dict[str, Any] = field(default_factory=dict)
     truncated: bool = False
+
+
+@dataclass
+class ParsedResponse(Answer):
+    dialect: DialectName
+    body: dict[str, Any] = field(default_factory=dict)
     chunk_count: int = 0
 
 
+def as_map(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def as_maps(value: Any) -> list[Any]:
+    return [v for v in value if isinstance(v, Mapping)] if isinstance(value, list) else []
+
+
+def json_object(raw: str | bytes) -> dict[str, Any] | None:
+    try:
+        found = json.loads(raw)
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def _str(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def json_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def _token_ids(value: Any) -> list[int] | None:
+    if isinstance(value, list) and value and all(type(x) is int for x in value):
+        return list(value)
+    return None
+
+
+def read_usage(raw: Any) -> dict[str, int]:
+    usage = as_map(raw)
+    details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+    found = {
+        name: box[sent]
+        for box in (usage, as_map(details))
+        for sent, name in _USAGE.items()
+        if sent in box
+    }
+    return {name: int(n) for name, n in found.items() if type(n) in (int, float) and n % 1 == 0}
+
+
 def detect_dialect(path: str) -> DialectName:
-    cleaned = str(path or "").split("?", 1)[0]
-    if cleaned in ("/v1/chat/completions", "/v1/completions"):
-        return "openai_chat"
-    if cleaned == "/v1/responses":
-        return "openai_responses"
-    if cleaned == "/v1/messages":
-        return "anthropic"
-    return "google" if _GOOGLE_MODEL_PATH_RE.fullmatch(cleaned) else "other"
+    clean = str(path or "").split("?", 1)[0]
+    return _DIALECT_OF_PATH.get(clean) or ("google" if GOOGLE_PATH_RE.match(clean) else "other")
 
 
-def extract_google_model(path: str) -> tuple[str, bool]:
-    match = _GOOGLE_MODEL_PATH_RE.fullmatch(str(path or "").split("?", 1)[0])
-    return (match.group(1), match.group(2) == "streamGenerateContent") if match else ("", False)
-
-
-def _int_list_or_none(value: Any) -> list[int] | None:
-    if (
-        not isinstance(value, list)
-        or not value
-        or any(isinstance(x, bool) or not isinstance(x, int) for x in value)
-    ):
-        return None
-    return list(value)
-
-
-def _coerce_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    return int(value) if isinstance(value, float) and value.is_integer() else None
-
-
-def _text_from_parts(content: Any) -> tuple[str, str]:
-    if isinstance(content, str):
-        return content, ""
-    if not isinstance(content, list):
-        return "", ""
-    texts = []
-    reasonings = []
-    for item in content:
-        if isinstance(item, str):
-            texts.append(item)
-        elif isinstance(item, Mapping):
-            itype = str(item.get("type") or "").lower()
-            if itype in ("thinking", "reasoning"):
-                rval = item.get("thinking") or item.get("text") or item.get("summary")
-                if isinstance(rval, str) and rval:
-                    reasonings.append(rval)
-                else:
-                    if isinstance(rval, list):
-                        sub_t = _text_from_parts(rval)[0]
-                        if sub_t:
-                            reasonings.append(sub_t)
-            elif itype in ("text", "input_text", "output_text", ""):
-                if isinstance(item.get("text"), str):
-                    texts.append(item["text"])
-                elif isinstance(item.get("content"), str):
-                    texts.append(str(item["content"]))
-    return "".join(texts), "".join(reasonings)
-
-
-def _normalize_tool_arguments(raw: Any) -> Any:
+def tool_arguments(raw: Any) -> tuple[Any, str]:
     if isinstance(raw, Mapping):
-        return dict(raw)
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if stripped:
-            try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, Mapping):
-                    return dict(parsed)
-            except ValueError:
-                pass
-        return raw
-    return {}
+        return dict(raw), json.dumps(raw, ensure_ascii=False)
+    if not isinstance(raw, str):
+        return {}, ""
+    found = json_object(raw)
+    return (raw if found is None else found), raw
 
 
-def _norm_openai_tool_call(tc: Mapping[str, Any], idx: int) -> dict[str, Any]:
-    fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
-    return {
-        "id": str(tc.get("id") or f"call_{idx}"),
-        "name": str(fn.get("name") or ""),
-        "arguments": _normalize_tool_arguments(fn.get("arguments", {})),
-    }
+def _call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
+    return {"id": str(call_id), "name": str(name or ""), "arguments": tool_arguments(arguments)[0]}
 
 
-def _apply_raw_content_policy(
-    assistant_text: str, reasoning_text: str, *, use_raw_content: bool
-) -> tuple[str, str]:
-    """Optionally inline or extract reasoning blocks via :mod:`actuator.text.thinking`."""
-    if use_raw_content:
-        if reasoning_text and _OPEN_THINK not in assistant_text:
-            block = f"{_OPEN_THINK}\n{reasoning_text}\n{_CLOSE_THINK}"
-            return (f"{block}\n{assistant_text}" if assistant_text else block), reasoning_text
-        return assistant_text, reasoning_text
-    if not reasoning_text and _OPEN_THINK in assistant_text:
-        extracted, _, _ = split_thinking(assistant_text)
-        if extracted:
-            return assistant_text, extracted
-    return assistant_text, reasoning_text
+def responses_call_parts(item: Mapping[str, Any]) -> tuple[str, Any] | None:
+    kind = str(item.get("type") or "").lower()
+    if kind not in _INPUTS:
+        return None
+    name = "local_shell" if kind == "local_shell_call" else str(item.get("name") or "")
+    return name, item.get(_INPUTS[kind]) or {}
 
 
-def _extract_tools(body: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return [dict(t) for t in body.get("tools", []) if isinstance(t, Mapping)]
+def responses_tool_call(item: Mapping[str, Any], fallback_id: str) -> dict[str, Any] | None:
+    parts = responses_call_parts(item)
+    return parts and _call(item.get("call_id") or item.get("id") or fallback_id, *parts)
 
 
-def _parse_openai_chat_request(body: Mapping[str, Any]) -> ParsedRequest:
-    messages: list[dict[str, Any]] = []
-    raw_messages = body.get("messages")
-    if isinstance(raw_messages, list):
-        for msg in raw_messages:
-            if not isinstance(msg, Mapping):
-                continue
-            text, reasoning = _text_from_parts(msg.get("content"))
-            er = msg.get("reasoning_content") or msg.get("reasoning")
-            if isinstance(er, str) and er and not reasoning:
-                reasoning = er
-            entry: dict[str, Any] = {
-                "role": str(msg.get("role") or "user").lower(),
-                "content": text,
-            }
-            if reasoning:
-                entry["reasoning_content"] = reasoning
-            if msg.get("tool_call_id"):
-                entry["tool_call_id"] = str(msg["tool_call_id"])
-            if msg.get("name"):
-                entry["name"] = str(msg["name"])
-            raw_tcs = msg.get("tool_calls")
-            if isinstance(raw_tcs, list):
-                norm = [
-                    _norm_openai_tool_call(tc, i)
-                    for i, tc in enumerate(raw_tcs)
-                    if isinstance(tc, Mapping)
-                ]
-                if norm:
-                    entry["tool_calls"] = norm
-            messages.append(entry)
-    elif "prompt" in body:
-        prompt = body.get("prompt")
-        if isinstance(prompt, str):
-            messages.append({"role": "user", "content": prompt})
-        elif isinstance(prompt, list):
-            messages.append({"role": "user", "content": "\n".join(str(x) for x in prompt)})
-    return ParsedRequest(
-        "openai_chat",
-        str(body.get("model") or ""),
-        bool(body.get("stream", False)),
-        messages,
-        _extract_tools(body),
-        dict(body),
-    )
+def accumulate_chat_tool_deltas(calls: dict[int, dict[str, Any]], deltas: Any) -> None:
+    for i, delta in enumerate(as_maps(deltas)):
+        call = calls.setdefault(int(delta.get("index", i)), {"id": "", "name": "", "parts": []})
+        fn = as_map(delta.get("function")) or delta
+        call["id"] = str(delta.get("id") or call["id"])
+        call["name"] += str(fn.get("name") or "")
+        call["parts"].append(json_text(fn.get("arguments") or ""))
 
 
-def _parse_openai_responses_request(body: Mapping[str, Any]) -> ParsedRequest:
-    messages: list[dict[str, Any]] = []
-    inst = body.get("instructions")
-    if isinstance(inst, str) and inst:
-        messages.append({"role": "system", "content": inst})
-    raw_in = body.get("input")
-    if isinstance(raw_in, str):
-        messages.append({"role": "user", "content": raw_in})
-    elif isinstance(raw_in, list):
-        for item in raw_in:
-            if isinstance(item, str):
-                messages.append({"role": "user", "content": item})
-                continue
-            if not isinstance(item, Mapping):
-                continue
-            itype = str(item.get("type") or "").lower()
-            if itype == "function_call":
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": str(item.get("call_id") or item.get("id") or ""),
-                                "name": str(item.get("name") or ""),
-                                "arguments": _normalize_tool_arguments(item.get("arguments", {})),
-                            }
-                        ],
-                    }
-                )
-            elif itype == "function_call_output":
-                ov = item.get("output")
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": str(item.get("call_id") or ""),
-                        "content": ov
-                        if isinstance(ov, str)
-                        else json.dumps(ov, ensure_ascii=False),
-                    }
-                )
-            else:
-                text, reasoning = _text_from_parts(item.get("content"))
-                entry: dict[str, Any] = {
-                    "role": str(item.get("role") or "user").lower(),
-                    "content": text,
-                }
-                if reasoning:
-                    entry["reasoning_content"] = reasoning
-                messages.append(entry)
-    return ParsedRequest(
-        "openai_responses",
-        str(body.get("model") or ""),
-        bool(body.get("stream", False)),
-        messages,
-        _extract_tools(body),
-        dict(body),
-    )
+@dataclass
+class _Content:
+    text: str = ""
+    reasoning: str = ""
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    results: list[dict[str, Any]] = field(default_factory=list)
+
+    def add_block(self, index: int, block: Mapping[str, Any]) -> None:
+        kind = str(block.get("type") or "").lower()
+        if kind in ("thinking", "reasoning"):
+            shown = block.get("thinking") or block.get("text") or block.get("summary")
+            self.reasoning += _content(shown).text
+        elif kind == "tool_use":
+            call_id = block.get("id") or f"toolu_{index}"
+            self.calls.append(_call(call_id, block.get("name"), block.get("input", {})))
+        elif kind == "tool_result":
+            text = _content(block.get("content")).text
+            call_id = str(block.get("tool_use_id") or "")
+            self.results.append({"role": "tool", "tool_call_id": call_id, "content": text})
+        elif kind in ("text", "input_text", "output_text", "reasoning_text", "summary_text", ""):
+            text = block.get("text")
+            self.text += _str(block.get("content")) if text is None else _str(text)
+
+    def add_google_part(self, index: int, part: Mapping[str, Any]) -> None:
+        if part.get("thought") is True:
+            self.reasoning += _str(part.get("text"))
+        else:
+            self.text += _str(part.get("text"))
+        call = as_map(part.get("functionCall"))
+        if call:
+            call_id = call.get("id") or f"call_{index}"
+            self.calls.append(_call(call_id, call.get("name"), call.get("args", {})))
+        result = as_map(part.get("functionResponse"))
+        if result:
+            name = str(result.get("name") or "")
+            said = {"name": name, "content": json_text(result.get("response"))}
+            call_id = str(result.get("id") or name)
+            self.results.append({"role": "tool", "tool_call_id": call_id, **said})
+
+    def append_to(self, messages: list[dict[str, Any]], role: str) -> None:
+        messages.extend(self.results)
+        if self.text or self.reasoning or self.calls or not self.results:
+            more = {"reasoning_content": self.reasoning, "tool_calls": self.calls}
+            said = {name: value for name, value in more.items() if value}
+            messages.append({"role": role, "content": self.text, **said})
 
 
-def _parse_anthropic_request(body: Mapping[str, Any]) -> ParsedRequest:
-    messages: list[dict[str, Any]] = []
-    system = body.get("system")
-    if isinstance(system, str) and system:
-        messages.append({"role": "system", "content": system})
-    else:
-        if isinstance(system, list):
-            sys_t = _text_from_parts(system)[0]
-            if sys_t:
-                messages.append({"role": "system", "content": sys_t})
-    for msg in body.get("messages") if isinstance(body.get("messages"), list) else ():
-        if not isinstance(msg, Mapping):
-            continue
-        role = str(msg.get("role") or "user").lower()
-        content = msg.get("content")
-        if isinstance(content, str) or not isinstance(content, list):
-            messages.append({"role": role, "content": content if isinstance(content, str) else ""})
-            continue
-        texts = []
-        reasonings = []
-        tool_calls = []
-        tool_results = []
-        for idx, blk in enumerate(content):
-            if isinstance(blk, str):
-                texts.append(blk)
-            elif isinstance(blk, Mapping):
-                bt = str(blk.get("type") or "").lower()
-                if bt == "text":
-                    texts.append(str(blk.get("text") or ""))
-                elif bt == "thinking":
-                    reasonings.append(str(blk.get("thinking") or blk.get("text") or ""))
-                elif bt == "tool_use":
-                    tool_calls.append(
-                        {
-                            "id": str(blk.get("id") or f"toolu_{idx}"),
-                            "name": str(blk.get("name") or ""),
-                            "arguments": _normalize_tool_arguments(blk.get("input", {})),
-                        }
-                    )
-                elif bt == "tool_result":
-                    tool_results.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": str(blk.get("tool_use_id") or ""),
-                            "content": _text_from_parts(blk.get("content"))[0],
-                        }
-                    )
-        if texts or reasonings or tool_calls or not tool_results:
-            entry: dict[str, Any] = {"role": role, "content": "".join(texts)}
-            if reasonings:
-                entry["reasoning_content"] = "".join(reasonings)
-            if tool_calls:
-                entry["tool_calls"] = tool_calls
-            messages.append(entry)
-        messages.extend(tool_results)
-    return ParsedRequest(
-        "anthropic",
-        str(body.get("model") or ""),
-        bool(body.get("stream", False)),
-        messages,
-        _extract_tools(body),
-        dict(body),
-    )
-
-
-def _parse_google_request(path: str, body: Mapping[str, Any]) -> ParsedRequest:
-    model, is_stream = extract_google_model(path)
-    messages: list[dict[str, Any]] = []
-    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
-    if isinstance(sys_inst, Mapping):
-        sp = sys_inst.get("parts")
-        if isinstance(sp, list):
-            sys_text = "".join(
-                str(p.get("text") or "")
-                for p in sp
-                if isinstance(p, Mapping) and isinstance(p.get("text"), str)
-            )
-            if sys_text:
-                messages.append({"role": "system", "content": sys_text})
-    for item in body.get("contents") if isinstance(body.get("contents"), list) else ():
-        if not isinstance(item, Mapping):
-            continue
-        parts = item.get("parts")
-        if not isinstance(parts, list):
-            continue
-        raw_role = str(item.get("role") or "user").lower()
-        role = "assistant" if raw_role == "model" else raw_role
-        texts = []
-        reasonings = []
-        tool_calls = []
-        tool_results = []
-        for idx, part in enumerate(parts):
-            if not isinstance(part, Mapping):
-                continue
-            if isinstance(part.get("text"), str):
-                (reasonings if part.get("thought") is True else texts).append(part["text"])
-            fc = part.get("functionCall")
-            if isinstance(fc, Mapping):
-                tool_calls.append(
-                    {
-                        "id": str(fc.get("id") or f"call_{idx}"),
-                        "name": str(fc.get("name") or ""),
-                        "arguments": _normalize_tool_arguments(fc.get("args", {})),
-                    }
-                )
-            fr = part.get("functionResponse")
-            if isinstance(fr, Mapping):
-                ro = fr.get("response")
-                tool_results.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": str(fr.get("id") or fr.get("name") or ""),
-                        "name": str(fr.get("name") or ""),
-                        "content": ro
-                        if isinstance(ro, str)
-                        else json.dumps(ro, ensure_ascii=False),
-                    }
-                )
-        if texts or reasonings or tool_calls or not tool_results:
-            entry: dict[str, Any] = {"role": role, "content": "".join(texts)}
-            if reasonings:
-                entry["reasoning_content"] = "".join(reasonings)
-            if tool_calls:
-                entry["tool_calls"] = tool_calls
-            messages.append(entry)
-        messages.extend(tool_results)
-    return ParsedRequest(
-        "google",
-        model or str(body.get("model") or ""),
-        is_stream,
-        messages,
-        _extract_tools(body),
-        dict(body),
-    )
-
-
-def parse_request(path: str, body: Mapping[str, Any] | None) -> ParsedRequest:
-    """Parse an inference request payload for any of the 4 supported dialects."""
-    dialect = detect_dialect(path)
-    payload = body if isinstance(body, Mapping) else {}
-    if dialect == "openai_chat":
-        return _parse_openai_chat_request(payload)
-    if dialect == "openai_responses":
-        return _parse_openai_responses_request(payload)
-    if dialect == "anthropic":
-        return _parse_anthropic_request(payload)
-    if dialect == "google":
-        return _parse_google_request(path, payload)
-    return ParsedRequest(
-        "other",
-        str(payload.get("model") or ""),
-        bool(payload.get("stream", False)),
-        body=dict(payload),
-    )
-
-
-def apply_vllm_token_id_injection(
-    path: str, body: Mapping[str, Any]
-) -> tuple[dict[str, Any], bool]:
-    """Inject ``return_token_ids=True`` and ``logprobs=True`` for vLLM OpenAI-chat upstreams."""
-    if detect_dialect(path) != "openai_chat":
-        return dict(body), False
-    updated = dict(body)
-    changed = False
-    for key in ("return_token_ids", "logprobs"):
-        if key not in updated:
-            updated[key], changed = True, True
-    if updated.get("stream"):
-        so = updated.get("stream_options")
-        if not isinstance(so, Mapping):
-            updated["stream_options"], changed = {"include_usage": True}, True
-        elif not so.get("include_usage"):
-            updated["stream_options"], changed = {**so, "include_usage": True}, True
-    return updated, changed
-
-
-def _extract_openai_usage(raw_usage: Any) -> dict[str, int]:
-    if not isinstance(raw_usage, Mapping):
-        return {}
-    out = {
-        dst: val
-        for src, dst in (
-            ("prompt_tokens", "prompt_tokens"),
-            ("input_tokens", "prompt_tokens"),
-            ("completion_tokens", "completion_tokens"),
-            ("output_tokens", "completion_tokens"),
-            ("total_tokens", "total_tokens"),
-        )
-        if (val := _coerce_int(raw_usage.get(src))) is not None
-    }
-    details = raw_usage.get("completion_tokens_details") or raw_usage.get("output_tokens_details")
-    if isinstance(details, Mapping):
-        rt = _coerce_int(details.get("reasoning_tokens"))
-        if rt is not None:
-            out["reasoning_tokens"] = rt
+def _content(raw: Any, *, google: bool = False) -> _Content:
+    out = _Content(text=_str(raw))
+    for i, block in enumerate(raw if isinstance(raw, list) else ()):
+        if isinstance(block, Mapping):
+            (out.add_google_part if google else out.add_block)(i, block)
+        else:
+            out.text += _str(block)
     return out
 
 
-def _parse_openai_chat_response(
-    body: Mapping[str, Any], *, use_raw_content: bool = False
-) -> ParsedResponse:
-    prompt_tids = _int_list_or_none(body.get("prompt_token_ids"))
-    comp_tids = _int_list_or_none(body.get("completion_token_ids") or body.get("token_ids"))
-    logprobs = body.get("logprobs")
-    assistant_text = ""
-    reasoning_text = ""
-    finish_reason = ""
-    tool_calls = []
-    choices = body.get("choices")
-    if (isinstance(choices, list)) and (choices):
-        first = choices[0]
-        if isinstance(first, Mapping):
-            finish_reason = str(first.get("finish_reason") or "")
-            prompt_tids = prompt_tids or _int_list_or_none(first.get("prompt_token_ids"))
-            comp_tids = comp_tids or _int_list_or_none(
-                first.get("token_ids") or first.get("completion_token_ids")
-            )
-            logprobs = (
-                first.get("logprobs")
-                if (logprobs is None and first.get("logprobs") is not None)
-                else logprobs
-            )
-            msg = first.get("message")
-            if isinstance(msg, Mapping):
-                assistant_text, reasoning_text = _text_from_parts(msg.get("content"))
-                rr = msg.get("reasoning_content") or msg.get("reasoning")
-                if isinstance(rr, str) and rr:
-                    reasoning_text = rr
-                tcs = msg.get("tool_calls")
-                if isinstance(tcs, list):
-                    tool_calls = [
-                        _norm_openai_tool_call(tc, i)
-                        for i, tc in enumerate(tcs)
-                        if isinstance(tc, Mapping)
-                    ]
-            elif isinstance(first.get("text"), str):
-                assistant_text = first["text"]
-    assistant_text, reasoning_text = _apply_raw_content_policy(
-        assistant_text, reasoning_text, use_raw_content=use_raw_content
-    )
-    return ParsedResponse(
-        "openai_chat",
-        str(body.get("model") or ""),
-        assistant_text,
-        reasoning_text,
-        tool_calls,
-        finish_reason,
-        _extract_openai_usage(body.get("usage")),
-        prompt_tids,
-        comp_tids,
-        logprobs,
-        dict(body),
-    )
+def _chat_content(message: Mapping[str, Any]) -> _Content:
+    out = _content(message.get("content"))
+    said = _str(message.get("reasoning_content") or message.get("reasoning"))
+    out.reasoning = said or out.reasoning
+    for i, call in enumerate(as_maps(message.get("tool_calls"))):
+        fn = as_map(call.get("function")) or call
+        call_id = call.get("id") or f"call_{i}"
+        out.calls.append(_call(call_id, fn.get("name"), fn.get("arguments", {})))
+    return out
 
 
-def _parse_openai_responses_response(
-    body: Mapping[str, Any], *, use_raw_content: bool = False
-) -> ParsedResponse:
-    texts = []
-    reasonings = []
-    tool_calls = []
-    for idx, item in enumerate(body.get("output") if isinstance(body.get("output"), list) else ()):
-        if not isinstance(item, Mapping):
+def _role(message: Mapping[str, Any]) -> str:
+    return str(message.get("role") or "user").lower()
+
+
+def _request_messages(dialect: DialectName, body: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if dialect == "openai_chat":
+        messages: list[dict[str, Any]] = []
+        for m in as_maps(body.get("messages")):
+            _chat_content(m).append_to(messages, _role(m))
+            messages[-1].update({k: str(m[k]) for k in ("tool_call_id", "name") if m.get(k)})
+        prompt = body.get("prompt")
+        if prompt and "messages" not in body:
+            text = "\n".join(map(str, prompt)) if isinstance(prompt, list) else str(prompt)
+            messages.append({"role": "user", "content": text})
+        return messages
+    google = dialect == "google"
+    system = body.get("instructions" if dialect == "openai_responses" else "system")
+    if google:
+        named = body.get("systemInstruction") or body.get("system_instruction")
+        system = as_map(named).get("parts")
+    text = _content(system, google=google).text
+    messages = [{"role": "system", "content": text}] if text else []
+    items = body.get({"openai_responses": "input", "google": "contents"}.get(dialect, "messages"))
+    if isinstance(items, str) and dialect == "openai_responses":
+        items = [items]
+    for item in items if isinstance(items, list) else ():
+        if isinstance(item, str) and dialect == "openai_responses":
+            messages.append({"role": "user", "content": item})
+        elif not isinstance(item, Mapping):
             continue
-        itype = str(item.get("type") or "").lower()
-        if itype == "message":
-            t, r = _text_from_parts(item.get("content"))
-            if t:
-                texts.append(t)
-            if r:
-                reasonings.append(r)
-        elif itype == "reasoning":
-            for k in ("summary", "content"):
-                val = item.get(k)
-                if isinstance(val, str) and val:
-                    reasonings.append(val)
-                else:
-                    if isinstance(val, list):
-                        rt = _text_from_parts(val)[0]
-                        if rt:
-                            reasonings.append(rt)
-        elif itype == "function_call":
-            tool_calls.append(
-                {
-                    "id": str(item.get("call_id") or item.get("id") or f"call_{idx}"),
-                    "name": str(item.get("name") or ""),
-                    "arguments": _normalize_tool_arguments(item.get("arguments", {})),
-                }
-            )
-    if not texts and isinstance(body.get("output_text"), str):
-        texts.append(body["output_text"])
-    status = str(body.get("status") or "")
-    finish = (
-        "tool_calls"
-        if tool_calls
-        else ("stop" if status == "completed" else ("length" if status == "incomplete" else status))
-    )
-    at, rt_text = _apply_raw_content_policy(
-        "".join(texts), "".join(reasonings), use_raw_content=use_raw_content
-    )
-    return ParsedResponse(
-        "openai_responses",
-        str(body.get("model") or ""),
-        at,
-        rt_text,
-        tool_calls,
-        finish,
-        _extract_openai_usage(body.get("usage")),
-        _int_list_or_none(body.get("prompt_token_ids")),
-        _int_list_or_none(body.get("completion_token_ids") or body.get("token_ids")),
-        body.get("logprobs"),
-        dict(body),
-    )
+        elif google:
+            if isinstance(item.get("parts"), list):
+                role = "assistant" if _role(item) == "model" else _role(item)
+                _content(item["parts"], google=True).append_to(messages, role)
+        elif str(item.get("type") or "").lower() == "function_call_output":
+            said = {"tool_call_id": str(item.get("call_id") or "")}
+            messages.append({"role": "tool", **said, "content": json_text(item.get("output"))})
+        else:
+            call = responses_tool_call(item, "")
+            if call:
+                messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+            else:
+                _content(item.get("content")).append_to(messages, _role(item))
+    return messages
 
 
-def _parse_anthropic_response(
-    body: Mapping[str, Any], *, use_raw_content: bool = False
-) -> ParsedResponse:
-    texts = []
-    reasonings = []
-    tool_calls = []
-    for idx, blk in enumerate(body.get("content") if isinstance(body.get("content"), list) else ()):
-        if not isinstance(blk, Mapping):
-            continue
-        bt = str(blk.get("type") or "").lower()
-        if bt == "text":
-            texts.append(str(blk.get("text") or ""))
-        elif bt == "thinking":
-            reasonings.append(str(blk.get("thinking") or blk.get("text") or ""))
-        elif bt == "tool_use":
-            tool_calls.append(
-                {
-                    "id": str(blk.get("id") or f"toolu_{idx}"),
-                    "name": str(blk.get("name") or ""),
-                    "arguments": _normalize_tool_arguments(blk.get("input", {})),
-                }
-            )
-    usage: dict[str, int] = {}
-    ru = body.get("usage")
-    if isinstance(ru, Mapping):
-        inp = _coerce_int(ru.get("input_tokens"))
-        out = _coerce_int(ru.get("output_tokens"))
-        if inp is not None:
-            usage["prompt_tokens"] = inp
-        if out is not None:
-            usage["completion_tokens"] = out
-        if inp is not None and out is not None:
-            usage["total_tokens"] = inp + out
-        for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-            v = _coerce_int(ru.get(k))
-            if v is not None:
-                usage[k] = v
-    at, rt = _apply_raw_content_policy(
-        "".join(texts), "".join(reasonings), use_raw_content=use_raw_content
+def parse_request(path: str, body: Mapping[str, Any] | None) -> ParsedRequest:
+    dialect = detect_dialect(path)
+    raw = as_map(body)
+    out = ParsedRequest(
+        dialect,
+        model=str(raw.get("model") or ""),
+        stream=bool(raw.get("stream")),
+        messages=[] if dialect == "other" else _request_messages(dialect, raw),
+        tools=[dict(t) for t in as_maps(raw.get("tools"))],
+        body=dict(raw),
     )
-    return ParsedResponse(
-        "anthropic",
-        str(body.get("model") or ""),
-        at,
-        rt,
-        tool_calls,
-        str(body.get("stop_reason") or ""),
-        usage,
-        _int_list_or_none(body.get("prompt_token_ids")),
-        _int_list_or_none(body.get("completion_token_ids") or body.get("token_ids")),
-        body.get("logprobs"),
-        dict(body),
-    )
+    google = GOOGLE_PATH_RE.match(path.split("?", 1)[0])
+    if google:
+        out.model = google[1]
+        out.stream = google[2] == "streamGenerateContent"
+    return out
 
 
-def _parse_google_response(
-    body: Mapping[str, Any], *, model: str = "", use_raw_content: bool = False
-) -> ParsedResponse:
-    texts = []
-    reasonings = []
-    tool_calls = []
-    finish_reason = ""
-    logprobs = None
-    cands = body.get("candidates")
-    if (isinstance(cands, list)) and (cands):
-        first = cands[0]
-        if isinstance(first, Mapping):
-            finish_reason = str(first.get("finishReason") or "")
-            logprobs = first.get("logprobsResult")
-            content = first.get("content")
-            parts = content.get("parts") if isinstance(content, Mapping) else None
-            for idx, part in enumerate(parts if isinstance(parts, list) else ()):
-                if not isinstance(part, Mapping):
-                    continue
-                if isinstance(part.get("text"), str):
-                    (reasonings if part.get("thought") is True else texts).append(part["text"])
-                fc = part.get("functionCall")
-                if isinstance(fc, Mapping):
-                    tool_calls.append(
-                        {
-                            "id": str(fc.get("id") or f"call_{idx}"),
-                            "name": str(fc.get("name") or ""),
-                            "arguments": _normalize_tool_arguments(fc.get("args", {})),
-                        }
-                    )
-    usage = (
-        {
-            dst: v
-            for src, dst in (
-                ("promptTokenCount", "prompt_tokens"),
-                ("candidatesTokenCount", "completion_tokens"),
-                ("totalTokenCount", "total_tokens"),
-                ("thoughtsTokenCount", "reasoning_tokens"),
-            )
-            if (v := _coerce_int(ru.get(src))) is not None
-        }
-        if isinstance(ru := body.get("usageMetadata"), Mapping)
-        else {}
+def ask_for_token_ids(path: str, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    if detect_dialect(path) != "openai_chat":
+        return dict(body), False
+    asked = {"return_token_ids": True, "logprobs": True, **body}
+    if asked.get("stream"):
+        asked["stream_options"] = {**as_map(asked.get("stream_options")), "include_usage": True}
+    return asked, asked != dict(body)
+
+
+def _read_response(dialect: DialectName, raw: Mapping[str, Any]) -> ParsedResponse:
+    r = ParsedResponse(
+        dialect,
+        model=str(raw.get("model") or raw.get("modelVersion") or ""),
+        prompt_token_ids=_token_ids(raw.get("prompt_token_ids")),
+        completion_token_ids=_token_ids(raw.get("completion_token_ids") or raw.get("token_ids")),
+        logprobs=raw.get("logprobs"),
+        usage=read_usage(raw.get("usage") or raw.get("usageMetadata")),
+        body=dict(raw),
     )
-    at, rt = _apply_raw_content_policy(
-        "".join(texts), "".join(reasonings), use_raw_content=use_raw_content
-    )
-    return ParsedResponse(
-        "google",
-        str(body.get("modelVersion") or model or ""),
-        at,
-        rt,
-        tool_calls,
-        finish_reason,
-        usage,
-        logprobs=logprobs,
-        body=dict(body),
-    )
+    content = _Content()
+    if dialect == "openai_chat":
+        choice = next(iter(as_maps(raw.get("choices"))), {})
+        msg = as_map(choice.get("message") or choice.get("delta"))
+        content = _chat_content(msg or {"content": choice.get("text")})
+        r.finish_reason = str(choice.get("finish_reason") or "")
+        r.prompt_token_ids = r.prompt_token_ids or _token_ids(choice.get("prompt_token_ids"))
+        ids = choice.get("token_ids") or choice.get("completion_token_ids")
+        r.completion_token_ids = r.completion_token_ids or _token_ids(ids)
+        r.logprobs = choice.get("logprobs") if r.logprobs is None else r.logprobs
+    elif dialect == "openai_responses":
+        for i, item in enumerate(as_maps(raw.get("output"))):
+            if item.get("type") == "message":
+                part = _content(item.get("content"))
+                content.text += part.text
+                content.reasoning += part.reasoning
+            elif item.get("type") == "reasoning":
+                for k in ("summary", "content"):
+                    content.reasoning += _content(item.get(k)).text
+            else:
+                call = responses_tool_call(item, f"call_{i}")
+                if call:
+                    content.calls.append(call)
+        content.text = content.text or _str(raw.get("output_text"))
+        status = str(raw.get("status") or "completed")
+        finish = {"completed": "tool_calls" if content.calls else "stop", "incomplete": "length"}
+        r.finish_reason = finish.get(status, status)
+    elif dialect == "anthropic":
+        content = _content(raw.get("content"))
+        r.finish_reason = str(raw.get("stop_reason") or "")
+    elif dialect == "google":
+        cand = next(iter(as_maps(raw.get("candidates"))), {})
+        r.finish_reason = str(cand.get("finishReason") or "")
+        r.logprobs = cand.get("logprobsResult")
+        content = _content(as_map(cand.get("content")).get("parts"), google=True)
+    r.assistant_text = content.text
+    r.reasoning_text = content.reasoning
+    r.tool_calls = content.calls
+    return r
+
+
+def _finish_response(r: ParsedResponse, *, use_raw_content: bool) -> ParsedResponse:
+    if use_raw_content and r.reasoning_text and _OPEN not in r.assistant_text:
+        block = f"{_OPEN}\n{r.reasoning_text}\n{_CLOSE}"
+        r.assistant_text = f"{block}\n{r.assistant_text}" if r.assistant_text else block
+    elif not use_raw_content and not r.reasoning_text and _OPEN in r.assistant_text:
+        r.reasoning_text = split_thinking(r.assistant_text)[0]
+    if r.dialect == "anthropic" and {"prompt_tokens", "completion_tokens"} <= r.usage.keys():
+        r.usage["total_tokens"] = r.usage["prompt_tokens"] + r.usage["completion_tokens"]
+    return r
 
 
 def parse_response(
-    dialect: DialectName,
-    body: Mapping[str, Any] | None,
-    *,
-    model: str = "",
-    use_raw_content: bool = False,
+    dialect: DialectName, body: Mapping | None, *, model: str = "", use_raw_content: bool = False
 ) -> ParsedResponse:
-    """Parse a non-streaming inference response body for any supported dialect."""
-    payload: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    if dialect == "openai_chat":
-        return _parse_openai_chat_response(payload, use_raw_content=use_raw_content)
-    if dialect == "openai_responses":
-        return _parse_openai_responses_response(payload, use_raw_content=use_raw_content)
-    if dialect == "anthropic":
-        return _parse_anthropic_response(payload, use_raw_content=use_raw_content)
-    if dialect == "google":
-        return _parse_google_response(payload, model=model, use_raw_content=use_raw_content)
-    return ParsedResponse(dialect=dialect, model=model, body=dict(payload))
-
-
-class _IncrementalLineReader:
-    def __init__(self, *, max_capture_bytes: int = MAX_CAPTURE_BYTES) -> None:
-        self.max_capture_bytes = max(1, int(max_capture_bytes))
-        self.bytes_seen = 0
-        self.truncated = False
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._buf = ""
-
-    def feed(self, chunk: bytes) -> list[str]:
-        if not chunk:
-            return []
-        if self.truncated:
-            self.bytes_seen += len(chunk)
-            return []
-        rem = self.max_capture_bytes - self.bytes_seen
-        self.bytes_seen += len(chunk)
-        if len(chunk) > rem:
-            chunk = chunk[:rem]
-            self.truncated = True
-        decoded = self._decoder.decode(chunk, final=False)
-        if decoded:
-            self._buf += decoded
-            return self._drain(final=False)
-        return []
-
-    def finish(self) -> list[str]:
-        tail = self._decoder.decode(b"", final=True)
-        if tail:
-            self._buf += tail
-        return self._drain(final=True)
-
-    def _drain(self, *, final: bool) -> list[str]:
-        lines: list[str] = []
-        while "\n" in self._buf:
-            raw_line, self._buf = self._buf.split("\n", 1)
-            lines.append(raw_line.removesuffix("\r"))
-        if final and self._buf:
-            lines.append(self._buf.rstrip("\r"))
-            self._buf = ""
-        return lines
+    r = _read_response(dialect, as_map(body))
+    r.model = r.model or model
+    return _finish_response(r, use_raw_content=use_raw_content)
 
 
 class StreamAssembler:
-    """Incremental byte-level stream assembler across all 4 wire dialects."""
-
     def __init__(
         self,
         dialect: DialectName,
@@ -790,596 +376,172 @@ class StreamAssembler:
         content_type: str = "",
         is_sse_hint: bool | None = None,
     ) -> None:
-        self.dialect = dialect
-        self.model = model
-        self.use_raw_content = bool(use_raw_content)
-        self.max_capture_bytes = max(1, int(max_capture_bytes))
-        self.content_type = (content_type or "").lower()
-        self._finished = False
-        self._text_parts: list[str] = []
-        self._reasoning_parts: list[str] = []
-        self._finish_reason = ""
-        self._usage = {}
-        self._chunk_count = 0
-        self._prompt_token_ids: list[int] | None = None
-        self._completion_token_ids: list[int] = []
-        self._logprob_items: list[Any] = []
-        self._raw_logprobs: Any = None
-        self._line_reader = _IncrementalLineReader(max_capture_bytes=self.max_capture_bytes)
-        self._sse_event_name: str | None = None
-        self._sse_data_lines: list[str] = []
-        self._openai_calls: dict[int, dict[str, Any]] = {}
-        self._responses_calls: dict[str, dict[str, Any]] = {}
-        self._responses_completed: dict[str, Any] | None = None
-        self._anthropic_blocks: dict[int, dict[str, Any]] = {}
-        self._google_tool_calls: list[dict[str, Any]] = []
-        self._google_mode: Literal["unknown", "sse", "json_array"] = (
-            "sse"
-            if (is_sse_hint is True or "text/event-stream" in self.content_type)
-            else ("json_array" if is_sse_hint is False else "unknown")
-        )
-        self._json_decoder_utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._json_decoder = json.JSONDecoder()
-        self._json_buf = ""
-        self._json_in_array = False
-        self._json_bytes_seen = 0
-        self._json_truncated = False
-        self._google_probe_buf = bytearray()
-
-    @property
-    def truncated(self) -> bool:
-        return (
-            self._json_truncated
-            if (self.dialect == "google" and self._google_mode == "json_array")
-            else self._line_reader.truncated
-        )
+        self._out = ParsedResponse(dialect, model=model)
+        self._use_raw = use_raw_content
+        self._result: ParsedResponse | None = None
+        self._lines = Utf8LineDecoder(max_bytes=max(1, max_capture_bytes))
+        self._event = ""
+        self._data: list[str] = []
+        self._calls: dict[Any, dict[str, Any]] = {}
+        is_arr = dialect == "google" and not is_sse_hint and "text/event-stream" not in content_type
+        self._json_array: list[str] | None = [] if is_arr else None
+        self._started = False
 
     def feed(self, chunk: bytes) -> None:
-        if not chunk:
-            return
-        if self.dialect == "google":
-            if self._google_mode == "unknown":
-                self._google_probe_buf.extend(chunk)
-                if not self._try_resolve_google_mode(final=False):
-                    return
-                chunk = bytes(self._google_probe_buf)
-                self._google_probe_buf.clear()
-            if self._google_mode == "json_array":
-                self._feed_google_json_array(chunk)
-                return
-        for line in self._line_reader.feed(chunk):
-            self._handle_sse_line(line)
+        if not self._started and chunk.lstrip().startswith((b":", b"data:", b"event:")):
+            self._json_array = None
+        self._started = True
+        self._take(self._lines.feed(chunk))
 
     def finish(self) -> ParsedResponse:
-        if not self._finished:
-            self._finished = True
-            if (
-                self.dialect == "google"
-                and self._google_mode == "unknown"
-                and self._google_probe_buf
-            ):
-                self._try_resolve_google_mode(final=True)
-                buffered = bytes(self._google_probe_buf)
-                self._google_probe_buf.clear()
-                if self._google_mode == "json_array":
-                    self._feed_google_json_array(buffered)
-                else:
-                    for line in self._line_reader.feed(buffered):
-                        self._handle_sse_line(line)
-            if self.dialect == "google" and self._google_mode == "json_array":
-                tail = self._json_decoder_utf8.decode(b"", final=True)
-                if tail:
-                    self._json_buf += tail
-                self._drain_google_json_objects()
-            else:
-                for line in self._line_reader.finish():
-                    self._handle_sse_line(line)
-                self._flush_sse_event()
-        return self._build_result()
-
-    def _handle_sse_line(self, line: str) -> None:
-        if not line:
-            self._flush_sse_event()
-        elif line.startswith("event:"):
-            self._sse_event_name = line[6:].strip()
-        elif line.startswith("data:"):
-            self._sse_data_lines.append(line[5:].removeprefix(" "))
-
-    def _flush_sse_event(self) -> None:
-        if not self._sse_data_lines:
-            self._sse_event_name = None
-            return
-        payload = "\n".join(self._sse_data_lines).strip()
-        ev = self._sse_event_name
-        self._sse_data_lines = []
-        self._sse_event_name = None
-        if not payload or payload == "[DONE]":
-            return
-        try:
-            obj = json.loads(payload)
-        except ValueError:
-            return
-        if not isinstance(obj, Mapping):
-            return
-        self._chunk_count += 1
-        if self.dialect == "openai_chat":
-            self._consume_openai_chat_chunk(obj)
-        elif self.dialect == "openai_responses":
-            self._consume_openai_responses_event(ev, obj)
-        elif self.dialect == "anthropic":
-            self._consume_anthropic_event(ev, obj)
-        elif self.dialect == "google":
-            self._consume_google_chunk(obj)
-
-    def _consume_openai_chat_chunk(self, chunk: Mapping[str, Any]) -> None:
-        if chunk.get("model") and not self.model:
-            self.model = str(chunk["model"])
-        self._prompt_token_ids = self._prompt_token_ids or _int_list_or_none(
-            chunk.get("prompt_token_ids")
-        )
-        top_tids = _int_list_or_none(chunk.get("completion_token_ids") or chunk.get("token_ids"))
-        if top_tids:
-            self._completion_token_ids.extend(top_tids)
-        if chunk.get("usage"):
-            self._usage.update(_extract_openai_usage(chunk["usage"]))
-        choices = chunk.get("choices")
-        if (not isinstance(choices, list)) or (not choices):
-            return
-        first = choices[0]
-        if not isinstance(first, Mapping):
-            return
-        self._prompt_token_ids = self._prompt_token_ids or _int_list_or_none(
-            first.get("prompt_token_ids")
-        )
-        ch_tids = _int_list_or_none(first.get("token_ids") or first.get("completion_token_ids"))
-        if ch_tids:
-            self._completion_token_ids.extend(ch_tids)
-        lp = first.get("logprobs")
-        if isinstance(lp, Mapping):
-            clp = lp.get("content")
-            if isinstance(clp, list):
-                self._logprob_items.extend(clp)
-            else:
-                self._raw_logprobs = dict(lp)
-        if first.get("finish_reason") is not None:
-            self._finish_reason = str(first["finish_reason"])
-        delta = first.get("delta")
-        if isinstance(delta, Mapping):
-            if isinstance(delta.get("content"), str):
-                self._text_parts.append(delta["content"])
-            rd = delta.get("reasoning_content") or delta.get("reasoning")
-            if isinstance(rd, str):
-                self._reasoning_parts.append(rd)
-            for tc in delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else ():
-                if isinstance(tc, Mapping):
-                    acc = self._openai_calls.setdefault(
-                        int(tc.get("index", 0)), {"id": "", "name": "", "arguments_parts": []}
-                    )
-                    if tc.get("id"):
-                        acc["id"] = str(tc["id"])
-                    fn = tc.get("function")
-                    if isinstance(fn, Mapping):
-                        if fn.get("name"):
-                            acc["name"] += str(fn["name"])
-                        if fn.get("arguments") is not None:
-                            acc["arguments_parts"].append(str(fn["arguments"]))
-        elif isinstance(first.get("text"), str):
-            self._text_parts.append(first["text"])
-
-    def _consume_openai_responses_event(
-        self, event_name: str | None, data: Mapping[str, Any]
-    ) -> None:
-        ev = str(data.get("type") or event_name or "")
-        if (
-            ev in ("response.created", "response.in_progress")
-            and isinstance(r := data.get("response"), Mapping)
-            and r.get("model")
-        ):
-            self.model = str(r["model"])
-        elif ev == "response.output_text.delta" and isinstance(data.get("delta"), str):
-            self._text_parts.append(data["delta"])
-        elif ev in (
-            "response.reasoning_summary_text.delta",
-            "response.reasoning_text.delta",
-            "response.reasoning.delta",
-        ) and isinstance(data.get("delta"), str):
-            self._reasoning_parts.append(data["delta"])
-        else:
-            if (
-                ev in ("response.output_item.added", "response.output_item.done")
-                and isinstance(item := data.get("item"), Mapping)
-                and str(item.get("type") or "") == "function_call"
-            ):
-                key = str(item.get("id") or data.get("output_index", len(self._responses_calls)))
-                acc = self._responses_calls.setdefault(
-                    key,
-                    {
-                        "id": str(item.get("call_id") or item.get("id") or key),
-                        "name": "",
-                        "arguments_parts": [],
-                        "arguments_done": None,
-                    },
-                )
-                if item.get("call_id"):
-                    acc["id"] = str(item["call_id"])
-                if item.get("name"):
-                    acc["name"] = str(item["name"])
-                if ev.endswith(".done") and item.get("arguments") is not None:
-                    acc["arguments_done"] = item["arguments"]
-            elif ev in (
-                "response.function_call_arguments.delta",
-                "response.function_call_arguments.done",
-            ):
-                key = str(data.get("item_id") or data.get("output_index", "0"))
-                acc = self._responses_calls.setdefault(
-                    key, {"id": key, "name": "", "arguments_parts": [], "arguments_done": None}
-                )
-                if ev.endswith(".delta") and isinstance(data.get("delta"), str):
-                    acc["arguments_parts"].append(data["delta"])
-                elif ev.endswith(".done"):
-                    if data.get("arguments") is not None:
-                        acc["arguments_done"] = data["arguments"]
-                    if data.get("name"):
-                        acc["name"] = str(data["name"])
-            else:
-                if ev in ("response.completed", "response.incomplete", "response.failed"):
-                    resp = data.get("response")
-                    if isinstance(resp, Mapping):
-                        self._responses_completed = dict(resp)
-                        self.model = str(resp["model"]) if resp.get("model") else self.model
-                        if resp.get("usage"):
-                            self._usage.update(_extract_openai_usage(resp["usage"]))
-                        self._prompt_token_ids = self._prompt_token_ids or _int_list_or_none(
-                            resp.get("prompt_token_ids")
-                        )
-                        tids = _int_list_or_none(
-                            resp.get("completion_token_ids") or resp.get("token_ids")
-                        )
-                        if (tids) and not self._completion_token_ids:
-                            self._completion_token_ids.extend(tids)
-                        if resp.get("logprobs") is not None and self._raw_logprobs is None:
-                            self._raw_logprobs = resp.get("logprobs")
-                        st = str(resp.get("status") or "")
-                        self._finish_reason = (
-                            "stop"
-                            if st == "completed"
-                            else ("length" if st == "incomplete" else st)
-                        )
-
-    def _consume_anthropic_event(self, event_name: str | None, data: Mapping[str, Any]) -> None:
-        ev = str(data.get("type") or event_name or "")
-        if ev == "message_start" and isinstance(msg := data.get("message"), Mapping):
-            self.model = str(msg["model"]) if msg.get("model") else self.model
-            ru = msg.get("usage")
-            if isinstance(ru, Mapping):
-                inp = _coerce_int(ru.get("input_tokens"))
-                if inp is not None:
-                    self._usage["prompt_tokens"] = inp
-        else:
-            if ev == "content_block_start" and isinstance(cb := data.get("content_block"), Mapping):
-                idx = int(data.get("index", len(self._anthropic_blocks)))
-                bt = str(cb.get("type") or "")
-                if bt == "text":
-                    init = str(cb.get("text") or "")
-                    if init:
-                        self._text_parts.append(init)
-                    self._anthropic_blocks[idx] = {"type": "text"}
-                elif bt == "thinking":
-                    init = str(cb.get("thinking") or cb.get("text") or "")
-                    if init:
-                        self._reasoning_parts.append(init)
-                    self._anthropic_blocks[idx] = {"type": "thinking"}
-                elif bt == "tool_use":
-                    si = cb.get("input")
-                    self._anthropic_blocks[idx] = {
-                        "type": "tool_use",
-                        "id": str(cb.get("id") or f"toolu_{idx}"),
-                        "name": str(cb.get("name") or ""),
-                        "input_parts": [],
-                        "seed_input": dict(si) if isinstance(si, Mapping) and si else None,
-                    }
-            else:
-                if ev == "content_block_delta" and isinstance(delta := data.get("delta"), Mapping):
-                    dt = str(delta.get("type") or "")
-                    if dt == "text_delta":
-                        self._text_parts.append(str(delta.get("text") or ""))
-                    elif dt == "thinking_delta":
-                        self._reasoning_parts.append(str(delta.get("thinking") or ""))
-                    elif dt == "input_json_delta":
-                        blk = self._anthropic_blocks.get(int(data.get("index", 0)))
-                        if (blk) is not None and blk.get("type") == "tool_use":
-                            blk["input_parts"].append(str(delta.get("partial_json") or ""))
-                elif ev == "message_delta":
-                    delta = data.get("delta")
-                    if isinstance(delta, Mapping) and delta.get("stop_reason"):
-                        self._finish_reason = str(delta["stop_reason"])
-                    ru = data.get("usage")
-                    if isinstance(ru, Mapping):
-                        out = _coerce_int(ru.get("output_tokens"))
-                        if out is not None:
-                            self._usage["completion_tokens"] = out
-                            if "prompt_tokens" in self._usage:
-                                self._usage["total_tokens"] = self._usage["prompt_tokens"] + out
-
-    def _try_resolve_google_mode(self, *, final: bool) -> bool:
-        stripped = bytes(self._google_probe_buf).lstrip(b" \t\r\n")
-        if not stripped:
-            if final:
-                self._google_mode = "json_array"
-                return True
-            return False
-        if stripped.startswith((b"[", b"{")):
-            self._google_mode = "json_array"
-            return True
-        if stripped.startswith((b":", b"data:", b"event:")):
-            self._google_mode = "sse"
-            return True
-        if not final and (b"data:".startswith(stripped) or b"event:".startswith(stripped)):
-            return False
-        self._google_mode = "json_array"
-        return True
-
-    def _feed_google_json_array(self, chunk: bytes) -> None:
-        if self._json_truncated:
-            self._json_bytes_seen += len(chunk)
-            return
-        rem = self.max_capture_bytes - self._json_bytes_seen
-        self._json_bytes_seen += len(chunk)
-        if len(chunk) > rem:
-            chunk = chunk[:rem]
-            self._json_truncated = True
-        decoded = self._json_decoder_utf8.decode(chunk, final=False)
-        if decoded:
-            self._json_buf += decoded
-            self._drain_google_json_objects()
-
-    def _drain_google_json_objects(self) -> None:
-        pos = 0
-        buf = self._json_buf
-        length = len(self._json_buf)
-        while pos < length:
-            while pos < length and buf[pos] in (" \t\r\n," if self._json_in_array else " \t\r\n"):
-                pos += 1
-            if pos >= length:
-                break
-            if not self._json_in_array and buf[pos] == "[":
-                self._json_in_array = True
-                pos = pos + 1
-                continue
-            if self._json_in_array and buf[pos] == "]":
-                self._json_in_array = False
-                pos = pos + 1
-                break
-            if not self._json_in_array and buf[pos] != "{":
-                pos = length
-                break
+        if self._result is not None:
+            return self._result
+        self._take(self._lines.finish())
+        self._flush_event()
+        text = "\n".join(self._json_array or ()).lstrip(" \n\t[")
+        decoder = json.JSONDecoder()
+        while text:
             try:
-                obj, end = self._json_decoder.raw_decode(buf, pos)
-            except json.JSONDecodeError:
+                chunk, end = decoder.raw_decode(text)
+            except ValueError:
                 break
-            if isinstance(obj, Mapping):
-                self._chunk_count += 1
-                self._consume_google_chunk(obj)
-            pos = end
-        if pos > 0:
-            self._json_buf = buf[pos:]
+            self._out.chunk_count += 1
+            self._merge(_read_response("google", as_map(chunk)))
+            text = text[end:].lstrip(" \n\t,]")
+        out = self._out
+        for i, c in enumerate(self._calls.values()):
+            args = "".join(c["parts"]) if c.get("done") is None else c["done"]
+            out.tool_calls.append(_call(c["id"] or f"call_{i}", c["name"], args or {}))
+        out.truncated = self._lines.truncated
+        self._result = _finish_response(out, use_raw_content=self._use_raw)
+        shown = ["dialect", "model", "assistant_text", "finish_reason", "usage", "truncated"]
+        shown += [k for k in ("reasoning_text", "tool_calls") if getattr(out, k)]
+        out.body = {k: getattr(out, k) for k in shown} | {"stream_chunks": out.chunk_count}
+        return self._result
 
-    def _consume_google_chunk(self, chunk: Mapping[str, Any]) -> None:
-        if chunk.get("modelVersion") and not self.model:
-            self.model = str(chunk["modelVersion"])
-        parsed = _parse_google_response(chunk, model=self.model, use_raw_content=False)
-        if parsed.assistant_text:
-            self._text_parts.append(parsed.assistant_text)
-        if parsed.reasoning_text:
-            self._reasoning_parts.append(parsed.reasoning_text)
-        if parsed.tool_calls:
-            self._google_tool_calls.extend(parsed.tool_calls)
-        if parsed.finish_reason:
-            self._finish_reason = parsed.finish_reason
-        if parsed.usage:
-            self._usage.update(parsed.usage)
-        if parsed.logprobs is not None:
-            self._raw_logprobs = parsed.logprobs
+    def _take(self, lines: list[str]) -> None:
+        if self._json_array is not None:
+            self._json_array.extend(lines)
+            return
+        for line in lines:
+            if not line:
+                self._flush_event()
+            elif line.startswith("event:"):
+                self._event = line[6:].strip()
+            elif line.startswith("data:"):
+                self._data.append(line[5:].removeprefix(" "))
 
-    def _assemble_tool_calls(self) -> list[dict[str, Any]]:
-        if self.dialect == "openai_chat":
-            return [
-                {
-                    "id": self._openai_calls[i]["id"] or f"call_{i}",
-                    "name": self._openai_calls[i]["name"],
-                    "arguments": _normalize_tool_arguments(
-                        "".join(self._openai_calls[i]["arguments_parts"])
-                    ),
-                }
-                for i in sorted(self._openai_calls)
-            ]
-        if self.dialect == "openai_responses":
-            calls = [
-                {
-                    "id": a["id"] or f"call_{i}",
-                    "name": a["name"],
-                    "arguments": _normalize_tool_arguments(
-                        a["arguments_done"]
-                        if a["arguments_done"] is not None
-                        else "".join(a["arguments_parts"])
-                    ),
-                }
-                for i, a in enumerate(self._responses_calls.values())
-            ]
-            if self._responses_completed is not None:
-                fb = _parse_openai_responses_response(
-                    self._responses_completed, use_raw_content=False
-                )
-                if not self._text_parts and fb.assistant_text:
-                    self._text_parts.append(fb.assistant_text)
-                if not self._reasoning_parts and fb.reasoning_text:
-                    self._reasoning_parts.append(fb.reasoning_text)
-                if not calls and fb.tool_calls:
-                    calls = fb.tool_calls
-                if calls and self._finish_reason == "stop":
-                    self._finish_reason = "tool_calls"
-            return calls
-        if self.dialect == "anthropic":
-            return [
-                {
-                    "id": b["id"],
-                    "name": b["name"],
-                    "arguments": _normalize_tool_arguments(raw)
-                    if (raw := "".join(b["input_parts"])).strip()
-                    else (b.get("seed_input") or {}),
-                }
-                for i in sorted(self._anthropic_blocks)
-                if (b := self._anthropic_blocks[i]).get("type") == "tool_use"
-            ]
-        return list(self._google_tool_calls) if self.dialect == "google" else []
+    def _flush_event(self) -> None:
+        payload = "\n".join(self._data)
+        event = self._event
+        self._data = []
+        self._event = ""
+        data = json_object(payload)
+        if data is None:
+            return
+        self._out.chunk_count += 1
+        event = str(data.get("type") or event)
+        if self._out.dialect == "openai_responses":
+            self._on_responses(event, data)
+        elif self._out.dialect == "anthropic":
+            self._on_anthropic(event, data)
+        else:
+            chunk = _read_response(self._out.dialect, data)
+            for ch in as_maps(data.get("choices"))[:1]:
+                chunk.tool_calls = []
+                accumulate_chat_tool_deltas(self._calls, as_map(ch.get("delta")).get("tool_calls"))
+            self._merge(chunk)
 
-    def _build_result(self) -> ParsedResponse:
-        tool_calls = self._assemble_tool_calls()
-        at, rt = _apply_raw_content_policy(
-            "".join(self._text_parts),
-            "".join(self._reasoning_parts),
-            use_raw_content=self.use_raw_content,
-        )
-        logprobs = (
-            {"content": list(self._logprob_items)} if self._logprob_items else self._raw_logprobs
-        )
-        body: dict[str, Any] = {
-            "dialect": self.dialect,
-            "model": self.model,
-            "assistant_text": at,
-            "finish_reason": self._finish_reason,
-            "usage": dict(self._usage),
-            "stream_chunks": self._chunk_count,
-            "truncated": self.truncated,
-            **({"reasoning_text": rt} if rt else {}),
-            **({"tool_calls": tool_calls} if tool_calls else {}),
-        }
-        return ParsedResponse(
-            self.dialect,
-            self.model,
-            at,
-            rt,
-            tool_calls,
-            self._finish_reason,
-            dict(self._usage),
-            list(self._prompt_token_ids) if self._prompt_token_ids else None,
-            list(self._completion_token_ids) if self._completion_token_ids else None,
-            logprobs,
-            body,
-            self.truncated,
-            self._chunk_count,
-        )
+    def _merge(self, chunk: ParsedResponse) -> None:
+        out = self._out
+        out.model = out.model or chunk.model
+        out.assistant_text += chunk.assistant_text
+        out.reasoning_text += chunk.reasoning_text
+        out.tool_calls += chunk.tool_calls
+        out.finish_reason = chunk.finish_reason or out.finish_reason
+        out.usage.update(chunk.usage)
+        out.prompt_token_ids = out.prompt_token_ids or chunk.prompt_token_ids
+        if chunk.completion_token_ids:
+            out.completion_token_ids = (out.completion_token_ids or []) + chunk.completion_token_ids
+        tokens = as_map(chunk.logprobs).get("content")
+        if isinstance(tokens, list):
+            out.logprobs = {"content": [*(as_map(out.logprobs).get("content") or []), *tokens]}
+        elif chunk.logprobs is not None:
+            out.logprobs = chunk.logprobs
 
+    def _pending_call(self, key: Any, call_id: Any = "") -> dict[str, Any]:
+        default = {"id": str(call_id or key), "name": "", "parts": [], "done": None}
+        return self._calls.setdefault(key, default)
 
-def create_stream_assembler(
-    dialect: DialectName,
-    *,
-    model: str = "",
-    use_raw_content: bool = False,
-    max_capture_bytes: int = MAX_CAPTURE_BYTES,
-    content_type: str = "",
-    is_sse_hint: bool | None = None,
-) -> StreamAssembler:
-    return StreamAssembler(
-        dialect,
-        model=model,
-        use_raw_content=use_raw_content,
-        max_capture_bytes=max_capture_bytes,
-        content_type=content_type,
-        is_sse_hint=is_sse_hint,
-    )
+    def _on_responses(self, event: str, data: Mapping[str, Any]) -> None:
+        out = self._out
+        delta = _str(data.get("delta"))
+        item = as_map(data.get("item"))
+        resp = as_map(data.get("response"))
+        out.model = str(resp.get("model") or out.model)
+        if event == "response.output_text.delta":
+            out.assistant_text += delta
+        elif event.startswith("response.reasoning"):
+            out.reasoning_text += delta
+        elif event.startswith("response.output_item."):
+            seen = responses_tool_call(item, str(data.get("output_index", 0)))
+            if seen:
+                c = self._pending_call(item.get("id") or data.get("output_index"), seen["id"])
+                c["id"] = seen["id"]
+                c["name"] = seen["name"] or c["name"]
+                if event.endswith(".done"):
+                    c["done"] = seen["arguments"]
+        elif event.startswith(("response.function_call_arg", "response.custom_tool_call_input")):
+            c = self._pending_call(data.get("item_id") or data.get("output_index", "0"))
+            c["parts"].append(delta)
+            c["name"] = str(data.get("name") or c["name"])
+            if event.endswith(".done"):
+                c["done"] = data.get("arguments", data.get("input"))
+        elif event in ("response.completed", "response.incomplete", "response.failed"):
+            final = _read_response("openai_responses", resp)
+            final.assistant_text = "" if out.assistant_text else final.assistant_text
+            final.reasoning_text = "" if out.reasoning_text else final.reasoning_text
+            final.tool_calls = [] if self._calls else final.tool_calls
+            if final.finish_reason == "stop" and self._calls:
+                final.finish_reason = "tool_calls"
+            self._merge(final)
+
+    def _on_anthropic(self, event: str, data: Mapping[str, Any]) -> None:
+        delta = as_map(data.get("delta"))
+        idx = int(data.get("index", 0))
+        if event == "message_start":
+            self._out.model = ""
+            self._merge(_read_response("anthropic", as_map(data.get("message"))))
+        elif event == "content_block_start":
+            blk = as_map(data.get("content_block"))
+            opened = _content([blk])
+            self._out.assistant_text += opened.text
+            self._out.reasoning_text += opened.reasoning
+            for seen in opened.calls:
+                c = self._pending_call(idx, blk.get("id") or f"toolu_{idx}")
+                c["name"] = seen["name"]
+                c["done"] = seen["arguments"] or None
+        elif event == "content_block_delta":
+            self._out.assistant_text += _str(delta.get("text"))
+            self._out.reasoning_text += _str(delta.get("thinking"))
+            if idx in self._calls and delta.get("partial_json"):
+                self._calls[idx]["done"] = None
+                self._calls[idx]["parts"].append(str(delta["partial_json"]))
+        elif event == "message_delta":
+            self._out.finish_reason = str(delta.get("stop_reason") or self._out.finish_reason)
+            self._out.usage.update(read_usage(data.get("usage")))
 
 
-def build_synthetic_sse(dialect: DialectName, response_body: Mapping[str, Any]) -> list[bytes]:
-    """Build synthetic SSE frame bytes from a non-streaming response body for replay."""
-    parsed = parse_response(dialect, response_body)
-    if dialect == "openai_chat":
-        delta = {
-            "role": "assistant",
-            "content": parsed.assistant_text,
-            **({"reasoning_content": parsed.reasoning_text} if parsed.reasoning_text else {}),
-        }
-        chunk = {
-            "id": str(response_body.get("id") or "chatcmpl-replay"),
-            "object": "chat.completion.chunk",
-            "model": parsed.model,
-            "choices": [
-                {"index": 0, "delta": delta, "finish_reason": parsed.finish_reason or "stop"}
-            ],
-        }
-        return [f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode(), b"data: [DONE]\n\n"]
-    if dialect == "openai_responses":
-        return [
-            (
-                "event: response.output_text.delta\ndata: "
-                f"{json.dumps({'type': 'response.output_text.delta', 'delta': parsed.assistant_text}, ensure_ascii=False)}"
-                "\n\n"
-            ).encode(),
-            (
-                "event: response.completed\ndata: "
-                f"{json.dumps({'type': 'response.completed', 'response': dict(response_body)}, ensure_ascii=False)}"
-                "\n\n"
-            ).encode(),
-        ]
-    if dialect == "anthropic":
-        events = [
-            (
-                "message_start",
-                {
-                    "type": "message_start",
-                    "message": {
-                        "model": parsed.model,
-                        "usage": {"input_tokens": parsed.usage.get("prompt_tokens", 0)},
-                    },
-                },
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": parsed.assistant_text},
-                },
-            ),
-            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-            (
-                "message_delta",
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": parsed.finish_reason or "end_turn"},
-                    "usage": {"output_tokens": parsed.usage.get("completion_tokens", 0)},
-                },
-            ),
-            ("message_stop", {"type": "message_stop"}),
-        ]
-        return [
-            f"event: {ev}\ndata: {json.dumps(pl, ensure_ascii=False)}\n\n".encode()
-            for ev, pl in events
-        ]
-    return [f"data: {json.dumps(dict(response_body), ensure_ascii=False)}\n\n".encode()]
+def sse_block(data: Mapping[str, Any], event: str | None = None) -> str:
+    prefix = f"event: {event}\n" if event else ""
+    return f"{prefix}data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def render_turn_tokens(
-    messages: Sequence[Mapping[str, Any]], *, renderer_name: str, tokenizer: Any
-) -> list[int] | None:
-    """Optionally tokenize normalized messages via ``renderers`` when installed."""
-    try:
-        import renderers as renderers_mod
-    except ImportError:
-        return None
-    get_renderer = getattr(renderers_mod, "get_renderer", None)
-    if not callable(get_renderer):
-        return None
-    build_prompt = getattr(get_renderer(renderer_name, tokenizer), "build_generation_prompt", None)
-    if not callable(build_prompt):
-        return None
-    to_ints = getattr(build_prompt(list(messages)), "to_ints", None)
-    return [int(t) for t in to_ints()] if callable(to_ints) else None
+def anthropic_text_block(index: int, text: str) -> list[dict[str, Any]]:
+    block = {"type": "text", "text": ""}
+    delta = {"type": "text_delta", "text": text}
+    return [
+        {"type": "content_block_start", "index": index, "content_block": block},
+        {"type": "content_block_delta", "index": index, "delta": delta},
+        {"type": "content_block_stop", "index": index},
+    ]

@@ -22,7 +22,7 @@ actuator doctor --json
 
 ## Hardware Fit Guide (Catalog Recipes Across 6 Tiers)
 
-All starter recipes below live in Actuator's 106-recipe catalog across 13 categories (`actuator recipes list`) and use Apache-2.0 or permissive default models unless marked as requiring a Hugging Face license acceptance (such as Llama).
+All starter recipes below live in Actuator's 97-recipe catalog across 12 categories (`actuator recipes list`) and use Apache-2.0 or permissive default models unless marked as requiring a Hugging Face license acceptance (such as Llama).
 
 ### 1. 8 GB NVIDIA GPU (RTX 3060 8 GB, RTX 4060, laptop GPUs)
 

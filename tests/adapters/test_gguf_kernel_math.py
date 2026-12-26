@@ -19,12 +19,10 @@ from actuator.adapters.trl.fastpath.gguf_formats import (
     get_ggml_format,
     get_iq_lut,
     packed_byte_shape,
-    quantize_blocks_torch,
 )
 from actuator.adapters.trl.fastpath.gguf_kernels import (
     clear_scratch_cache,
     gguf_grouped_mm,
-    recompute_weight_cache,
 )
 from actuator.adapters.trl.fastpath.gguf_packed import (
     ActuatorGGUFExpertParam,
@@ -46,9 +44,19 @@ from actuator.compress._gguf_contracts import (
 )
 
 
-# ---------------------------------------------------------------------------
-# 1. Exact GGML Format Table & Bit-Exact Dequantization Math
-# ---------------------------------------------------------------------------
+def _q8_0(x: torch.Tensor) -> torch.Tensor:
+    blocks = x.reshape(-1, 32)
+    step = blocks.abs().amax(-1, keepdim=True) / 127
+    scaled = torch.where(step == 0, 0.0, blocks / torch.where(step == 0, 1.0, step))
+    body = scaled.round().clamp(-127, 127).to(torch.int8).view(torch.uint8)
+    return torch.cat([step.half().view(torch.uint8), body], -1).reshape(*x.shape[:-1], -1)
+
+
+def _any_q4_0(*shape: int) -> torch.Tensor:
+    blocks = (*shape[:-1], shape[-1] // 32)
+    step = (torch.rand(*blocks, 1) / 8).half().view(torch.uint8)
+    body = torch.randint(0, 256, (*blocks, 16), dtype=torch.uint8)
+    return torch.cat([step, body], -1).flatten(-2)
 
 
 def test_ggml_format_table_coverage() -> None:
@@ -106,7 +114,7 @@ def test_dequant_q4_0_and_q8_0_roundtrip_and_exact_bits() -> None:
     # Q8_0 pack + dequant roundtrip
     torch.manual_seed(0)
     x = torch.randn(4, 64)
-    packed = quantize_blocks_torch(x, "q8_0")
+    packed = _q8_0(x)
     assert tuple(packed.shape) == packed_byte_shape((4, 64), "q8_0")
     rec = dequantize_tensor_torch(packed, "q8_0", (4, 64))
     assert (rec - x).abs().max().item() < 0.05
@@ -213,15 +221,10 @@ def test_dequant_k_quants_and_i_quants_exact_math() -> None:
         assert out.shape == (2, spec.block_size) and torch.isfinite(out).all()
 
 
-# ---------------------------------------------------------------------------
-# 2. ActuatorGGUFLinear Autograd, Row-Slice & 1D/3D Weight Scales
-# ---------------------------------------------------------------------------
-
-
 def test_actuator_gguf_linear_autograd_slice_and_row_scales() -> None:
     torch.manual_seed(42)
     w_ref = torch.randn(48, 64, dtype=torch.float32) * 0.2
-    packed = quantize_blocks_torch(w_ref, "q8_0")
+    packed = _q8_0(w_ref)
     w_dec = dequantize_tensor_torch(packed, "q8_0", (48, 64), dtype=torch.float32)
     bias = torch.randn(48, dtype=torch.float32) * 0.1
 
@@ -230,11 +233,9 @@ def test_actuator_gguf_linear_autograd_slice_and_row_scales() -> None:
     assert lin.weight.dtype == torch.uint8 and not lin.weight.requires_grad
 
     x = torch.randn(3, 5, 64, dtype=torch.float32, requires_grad=True)
-    with recompute_weight_cache():
-        y_cached = lin(x)
-        assert y_cached.shape == (3, 5, 48)
-    grad_out = torch.randn_like(y_cached)
     y = lin(x)
+    assert y.shape == (3, 5, 48)
+    grad_out = torch.randn_like(y)
     y.backward(grad_out)
 
     x_ref = x.detach().clone().requires_grad_(True)
@@ -261,7 +262,7 @@ def test_actuator_gguf_linear_autograd_slice_and_row_scales() -> None:
             assert abs(num_grad.item() - xs.grad[i, j].item()) < 2e-3
 
     # Square (64, 64) 1D & 3D per-row weight_scale slicing catches row-vs-col broadcasting bugs
-    sq_packed = quantize_blocks_torch(torch.randn(64, 64) * 0.2, "q8_0")
+    sq_packed = _q8_0(torch.randn(64, 64) * 0.2)
     sq_base = dequantize_tensor_torch(sq_packed, "q8_0", (64, 64), dtype=torch.float32)
     scale_1d = torch.linspace(0.5, 2.0, 64, dtype=torch.float32)
     w_scaled_ref = sq_base * scale_1d.unsqueeze(1)
@@ -296,11 +297,6 @@ def test_actuator_gguf_linear_autograd_slice_and_row_scales() -> None:
     clear_scratch_cache()
 
 
-# ---------------------------------------------------------------------------
-# 3. UE8M0 OCP Scale Semantics & Grouped MoE Autograd
-# ---------------------------------------------------------------------------
-
-
 def test_ue8m0_ocp_scales_fp32_lora_and_grouped_mm() -> None:
     # OCP UE8M0: e==0 -> 2^-127 (never 0.0), e==255 -> NaN
     raw_zero = torch.tensor([[0] + [0x38] * 32], dtype=torch.uint8)
@@ -314,7 +310,7 @@ def test_ue8m0_ocp_scales_fp32_lora_and_grouped_mm() -> None:
     if importlib.util.find_spec("peft") is not None:
         from peft import LoraConfig
 
-        packed_q = quantize_blocks_torch(torch.randn(32, 64) * 0.2, "q4_0")
+        packed_q = _any_q4_0(32, 64)
         lin_fp16 = ActuatorGGUFLinear(64, 32, "q4_0", packed_q, compute_dtype=torch.float16)
         lora_fp16 = ActuatorGGUFLoraLayer(
             lin_fp16, "default", config=LoraConfig(r=4, lora_alpha=8), r=4, lora_alpha=8
@@ -325,7 +321,7 @@ def test_ue8m0_ocp_scales_fp32_lora_and_grouped_mm() -> None:
     # Active-expert-only gguf_grouped_mm with Q4_0
     torch.manual_seed(7)
     num_e, out_d, in_d = 6, 32, 64
-    packed_e = quantize_blocks_torch(torch.randn(num_e, out_d, in_d) * 0.2, "q4_0")
+    packed_e = _any_q4_0(num_e, out_d, in_d)
     param = ActuatorGGUFExpertParam(
         packed_e, ggml_type="q4_0", logical_shape=(num_e, out_d, in_d), compute_dtype=torch.float32
     )
@@ -355,7 +351,7 @@ def test_ue8m0_ocp_scales_fp32_lora_and_grouped_mm() -> None:
 
     # Transposed grouped experts with per-expert packed_scales
     scales = torch.tensor([0.5, 1.5, 2.0, 0.25], dtype=torch.float32)
-    packed_t = quantize_blocks_torch(torch.randn(4, out_d, in_d) * 0.2, "q8_0")
+    packed_t = _q8_0(torch.randn(4, out_d, in_d) * 0.2)
     p_trans = ActuatorGGUFExpertParam(
         packed_t,
         ggml_type="q8_0",
@@ -390,15 +386,10 @@ def test_ue8m0_ocp_scales_fp32_lora_and_grouped_mm() -> None:
     torch.testing.assert_close(xt.grad, xt_ref.grad, rtol=1e-5, atol=1e-5)
 
 
-# ---------------------------------------------------------------------------
-# 4. Chunked Causal-LM Cross-Entropy Parity & Edge Cases
-# ---------------------------------------------------------------------------
-
-
 def test_packed_chunked_ce_parity_and_edge_cases() -> None:
     torch.manual_seed(11)
     vocab, hidden = 128, 64
-    packed = quantize_blocks_torch(torch.randn(vocab, hidden) * 0.2, "q8_0")
+    packed = _q8_0(torch.randn(vocab, hidden) * 0.2)
     scale_1d = torch.linspace(0.5, 2.0, vocab, dtype=torch.float32)
     head = ActuatorGGUFOutputHead(
         hidden, vocab, "q8_0", packed, compute_dtype=torch.float32, weight_scale=scale_1d

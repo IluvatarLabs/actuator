@@ -1,15 +1,4 @@
-"""Model-agnostic GGUF <-> Hugging Face config synthesizer and tensor name mapper.
-
-Covers:
-``llama``, ``mistral``, ``qwen2``, ``qwen3``, ``qwen2moe``, ``qwen3moe``, ``qwen35``,
-``qwen35moe``, ``gemma2``, ``gemma3``, ``gemma4``, ``gpt-oss``, ``lfm2``, ``lfm2moe``,
-``qwen4exp`` (including fused ``attn_qkv_gate``, ``ssm_beta_alpha``,
-``hc_attn_down_inject``, ``hc_ffn_down_inject``, and ``per_layer_token_embd.weight``),
-and ``deepseek41`` (MLA, DSA indexer, mHC, 384-expert MoE, and engram tables).
-
-Uses :mod:`actuator.compress._gguf_io` (pure stdlib) and
-:mod:`actuator.compress._gguf_contracts` (shared cross-lane contracts).
-"""
+"""What a GGUF file says about its model: a Hugging Face config, tokenizer and module names."""
 
 from __future__ import annotations
 
@@ -20,627 +9,454 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from actuator.compress._gguf_contracts import FUSED_GGUF_SPLITS, FusedSliceSpec
-from actuator.compress._gguf_io import GGUFHeader, GGUFTensorInfo, read_gguf_header
+from actuator.compress._gguf_contracts import FusedSliceSpec
+from actuator.compress._gguf_io import GGUFTensorInfo, read_gguf_header
+from actuator.errors import ActuatorRefusal
+from actuator.recipes.gguf_header import (
+    resolve_gguf_shards_strict,
+    resolve_local_or_cached_gguf_shards,
+)
+from actuator.recipes.schema import hub_source
 
-__all__ = [
-    "ARCH_TO_HF_MODEL_TYPE",
-    "GGUFShardTensor",
-    "HFTargetMapping",
-    "MergedGGUFIndex",
-    "build_fused_slice_specs",
-    "gguf_arch_from_kv",
-    "is_frozen_table_tensor",
-    "map_gguf_tensor_to_hf",
-    "merge_gguf_headers",
-    "resolve_hf_submodule_for_gguf",
-    "synthesize_hf_config",
-    "tensor_layer_index",
-]
-
-ARCH_TO_HF_MODEL_TYPE: dict[str, str] = {
-    "llama": "llama",
-    "mistral": "mistral",
+# general.architecture -> transformers' model type, where the two differ
+_MODEL_TYPES = {
     "mistral3": "mistral",
-    "qwen2": "qwen2",
-    "qwen3": "qwen3",
     "qwen2moe": "qwen2_moe",
     "qwen3moe": "qwen3_moe",
-    "qwen35": "qwen3_5",
-    "qwen35moe": "qwen3_5_moe",
-    "qwen4exp": "qwen4_exp_text",
-    "gemma2": "gemma2",
     "gemma3": "gemma3_text",
     "gemma4": "gemma4_text",
     "gpt-oss": "gpt_oss",
     "gptoss": "gpt_oss",
-    "lfm2": "lfm2",
     "lfm2moe": "lfm2_moe",
-    "deepseek41": "deepseek_v41",
+    "granitemoe": "granitemoe",
+    "granitehybrid": "granitemoehybrid",
 }
-
-_BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
+# Classic interleaved-RoPE families whose attn_q / attn_k rows llama.cpp permutes.
+INTERLEAVED_ROPE_ARCHS = frozenset(
+    {
+        "llama",
+        "mistral",
+        "mistral3",
+        "granite",
+        "granitemoe",
+        "granitehybrid",
+        "smollm",
+        "smollm3",
+    }
+)
 
 
 @dataclass(frozen=True)
 class GGUFShardTensor:
-    """One tensor's exact location across a single- or multi-shard GGUF checkpoint."""
-
     info: GGUFTensorInfo
     shard_path: Path
     abs_offset: int
     alignment: int
 
-
-@dataclass(frozen=True)
-class MergedGGUFIndex:
-    """Merged KV metadata and tensor directory across all shards of a GGUF model."""
-
-    shard_paths: tuple[Path, ...]
-    headers: tuple[GGUFHeader, ...]
-    kv: dict[str, Any]
-    tensors: dict[str, GGUFShardTensor]
-    architecture: str
-
     @property
-    def total_nbytes(self) -> int:
-        return sum(t.info.nbytes for t in self.tensors.values())
+    def shape(self) -> tuple[int, ...]:
+        return tuple(int(d) for d in reversed(self.info.dims))
 
 
 @dataclass(frozen=True)
-class HFTargetMapping:
-    """Resolved mapping from one GGUF tensor to one or more HF parameter/module paths."""
+class GGUFIndex:
+    """The metadata and tensors of a GGUF file in one or more parts."""
 
-    gguf_name: str
-    hf_targets: tuple[str, ...]
-    is_fused: bool = False
-    is_expert_stack: bool = False
-    is_frozen_table: bool = False
-    layer_index: int | None = None
-    concat_sources: tuple[str, ...] = ()
+    architecture: str
+    kv: Mapping[str, Any]  # arrays of strings as their lengths
+    tensors: Mapping[str, GGUFShardTensor]
 
-
-def merge_gguf_headers(paths: Sequence[str | Path]) -> MergedGGUFIndex:
-    """Read and merge headers across one or more GGUF shards without reading payloads."""
-    shard_paths = tuple(Path(p) for p in paths)
-    if not shard_paths:
-        raise FileNotFoundError("No GGUF shard files provided.")
-    headers: list[GGUFHeader] = []
-    kv: dict[str, Any] = {}
-    tensors: dict[str, GGUFShardTensor] = {}
-
-    for sp in shard_paths:
-        hdr = read_gguf_header(sp)
-        headers.append(hdr)
-        for entry in hdr.kv_entries:
-            if entry.key not in kv:
-                kv[entry.key] = entry.decode()
-        for info in hdr.tensors:
-            tensors[info.name] = GGUFShardTensor(
-                info=info,
-                shard_path=sp,
-                abs_offset=hdr.tensor_abs_offset(info),
-                alignment=hdr.alignment,
-            )
-
-    arch = gguf_arch_from_kv(kv)
-    return MergedGGUFIndex(
-        shard_paths=shard_paths,
-        headers=tuple(headers),
-        kv=kv,
-        tensors=tensors,
-        architecture=arch,
-    )
-
-
-def gguf_arch_from_kv(kv: Mapping[str, Any]) -> str:
-    """Extract canonical lowercase GGUF ``general.architecture`` string."""
-    raw = str(kv.get("general.architecture", "llama")).strip().lower()
-    return raw or "llama"
-
-
-def tensor_layer_index(gguf_name: str) -> int | None:
-    """Return decoder layer index ``i`` for ``blk.{i}.*`` tensors, else ``None``."""
-    m = _BLK_RE.match(gguf_name)
-    return int(m.group(1)) if m is not None else None
-
-
-def is_frozen_table_tensor(gguf_name: str, arch: str = "") -> bool:
-    """Return True for large frozen lookup tables (Engram / Per-Layer Embeddings)."""
-    lower = gguf_name.lower()
-    if lower in (
-        "per_layer_token_embd.weight",
-        "per_layer_token_embd.scale",
-        "per_layer_model_proj.weight",
-    ):
-        return True
-    return "engram.embed" in lower or "per_layer_token_embd" in lower
-
-
-def _arch_kv(kv: Mapping[str, Any], arch: str, suffix: str, default: Any = None) -> Any:
-    """Lookup ``{arch}.{suffix}`` in GGUF KV map with fallback aliases."""
-    key = f"{arch}.{suffix}"
-    if key in kv:
-        return kv[key]
-    # Common alias fallback (e.g. gpt-oss vs gptoss)
-    alt = arch.replace("-", "")
-    if alt != arch and f"{alt}.{suffix}" in kv:
-        return kv[f"{alt}.{suffix}"]
-    return default
-
-
-def _infer_vocab_size(kv: Mapping[str, Any], arch: str, tensors: Mapping[str, Any] | None) -> int:
-    v = _arch_kv(kv, arch, "vocab_size")
-    if v is not None:
-        return int(v)
-    toks = kv.get("tokenizer.ggml.tokens")
-    if isinstance(toks, (list, tuple)) and len(toks) > 0:
-        return len(toks)
-    if tensors:
-        emb = tensors.get("token_embd.weight")
-        if emb is not None:
-            dims = emb.info.dims if isinstance(emb, GGUFShardTensor) else emb.dims
-            if len(dims) >= 2:
-                return int(dims[1])
-    return 32000
-
-
-def _infer_from_tensor_dim(
-    tensors: Mapping[str, Any] | None,
-    name: str,
-    dim_idx: int,
-    default: int | None = None,
-) -> int | None:
-    if not tensors or name not in tensors:
+    def fact(self, key: str, default: Any = None) -> Any:
+        for arch in (self.architecture, self.architecture.replace("-", "")):
+            if f"{arch}.{key}" in self.kv:
+                return self.kv[f"{arch}.{key}"]
         return default
-    t = tensors[name]
-    dims = t.info.dims if isinstance(t, GGUFShardTensor) else t.dims
-    if dim_idx < len(dims):
-        return int(dims[dim_idx])
-    return default
+
+    def facts(self, wanted: Sequence[tuple[str, str]]) -> dict[str, Any]:
+        """``{config name: value}`` for the metadata keys the file has."""
+        found = {name: self.fact(key) for name, key in wanted}
+        return {name: value for name, value in found.items() if value is not None}
+
+    def size(self, name: str, dim: int) -> int | None:
+        """A dimension of one tensor, counted as GGUF does, from the fastest moving."""
+        dims = self.tensors[name].info.dims if name in self.tensors else ()
+        return int(dims[dim]) if dim < len(dims) else None
 
 
-def synthesize_hf_config(
-    kv: Mapping[str, Any],
-    tensors: Mapping[str, Any] | None = None,
-) -> Any:
-    """Synthesize a Hugging Face ``PretrainedConfig`` directly from GGUF KV headers."""
-    from transformers import AutoConfig, PretrainedConfig
-
-    from actuator.adapters.trl.models.deepseek_v41 import (
-        DeepseekV41Config,
-        register_deepseek_v41,
-    )
-
-    register_deepseek_v41()
-
-    arch = gguf_arch_from_kv(kv)
-    hf_type = ARCH_TO_HF_MODEL_TYPE.get(arch, arch)
-    vocab_size = _infer_vocab_size(kv, arch, tensors)
-    hidden_size = int(_arch_kv(kv, arch, "embedding_length", 4096))
-    num_layers = int(_arch_kv(kv, arch, "block_count", 32))
-    num_heads = int(_arch_kv(kv, arch, "attention.head_count", 32))
-    num_kv_heads_raw = _arch_kv(kv, arch, "attention.head_count_kv", num_heads)
-    if isinstance(num_kv_heads_raw, (list, tuple)):
-        num_kv_heads = int(num_kv_heads_raw[0]) if num_kv_heads_raw else num_heads
-    else:
-        num_kv_heads = int(num_kv_heads_raw)
-
-    ff_raw = _arch_kv(kv, arch, "feed_forward_length")
-    if isinstance(ff_raw, (list, tuple)):
-        intermediate_size = int(ff_raw[0]) if ff_raw else hidden_size * 4
-    elif ff_raw is not None:
-        intermediate_size = int(ff_raw)
-    else:
-        intermediate_size = int(_arch_kv(kv, arch, "expert_feed_forward_length", hidden_size * 4))
-
-    max_pos = int(_arch_kv(kv, arch, "context_length", 4096))
-    rms_eps = float(_arch_kv(kv, arch, "attention.layer_norm_rms_epsilon", 1e-6))
-    rope_theta = float(_arch_kv(kv, arch, "rope.freq_base", 10000.0))
-    head_dim = _arch_kv(kv, arch, "attention.key_length")
-    if head_dim is not None:
-        head_dim = int(head_dim)
-    else:
-        head_dim = hidden_size // max(1, num_heads)
-
-    tie_word_embeddings = bool(tensors is not None and "output.weight" not in tensors)
-    bos_id = kv.get("tokenizer.ggml.bos_token_id")
-    eos_id = kv.get("tokenizer.ggml.eos_token_id")
-    pad_id = kv.get("tokenizer.ggml.pad_token_id")
-
-    # ---- DeepSeek-V4.1 ----
-    if arch == "deepseek41":
-        q_lora = _arch_kv(kv, arch, "attention.q_lora_rank")
-        if q_lora is None:
-            q_lora = _infer_from_tensor_dim(tensors, "blk.0.attn_q_a.weight", 1, 1280)
-        o_lora = _arch_kv(kv, arch, "attention.output_lora_rank")
-        if o_lora is None:
-            o_lora = _arch_kv(kv, arch, "attention.o_lora_rank")
-        o_groups_raw = _arch_kv(kv, arch, "attention.output_group_count")
-        if o_groups_raw is None:
-            o_groups_raw = _arch_kv(kv, arch, "attention.o_groups")
-        o_groups = int(o_groups_raw) if o_groups_raw is not None else 8
-        if o_lora is None:
-            out_a_dim1 = _infer_from_tensor_dim(tensors, "blk.0.attn_output_a.weight", 1)
-            out_a_dim2 = _infer_from_tensor_dim(tensors, "blk.0.attn_output_a.weight", 2)
-            if out_a_dim1 is not None and out_a_dim2 is not None:
-                o_lora = out_a_dim1
-                o_groups = out_a_dim2
-            elif out_a_dim1 is not None and o_groups > 0 and out_a_dim1 % o_groups == 0:
-                o_lora = out_a_dim1 // o_groups
-            else:
-                o_lora = 1024
-        rope_dim = int(_arch_kv(kv, arch, "rope.dimension_count", 64))
-        moe_inter = int(_arch_kv(kv, arch, "expert_feed_forward_length", intermediate_size))
-        n_experts = int(_arch_kv(kv, arch, "expert_count", 384))
-        n_used = int(_arch_kv(kv, arch, "expert_used_count", 6))
-        n_shared = int(_arch_kv(kv, arch, "expert_shared_count", 1))
-        hc_mult = int(_arch_kv(kv, arch, "hyper_connection.count", 4))
-        if tensors and "blk.0.hc_attn_fn.weight" in tensors:
-            hc_dim = _infer_from_tensor_dim(tensors, "blk.0.hc_attn_fn.weight", 0)
-            if hc_dim and hidden_size > 0 and hc_dim % hidden_size == 0:
-                hc_mult = hc_dim // hidden_size
-        hc_sinkhorn = int(_arch_kv(kv, arch, "hyper_connection.sinkhorn_iterations", 20))
-        hc_eps = float(_arch_kv(kv, arch, "hyper_connection.epsilon", 1e-6))
-        swiglu_clamp = _arch_kv(kv, arch, "swiglu_clamp_exp")
-        if swiglu_clamp is None:
-            swiglu_clamp = _arch_kv(kv, arch, "swiglu_clamp", 10.0)
-        comp_ratios = _arch_kv(kv, arch, "attention.compress_ratios")
-        kv_src = _arch_kv(kv, arch, "attention.kv_source_layers", [])
-        idx_src = _arch_kv(kv, arch, "attention.indexer.source_layers", [])
-        engram_layers = _arch_kv(kv, arch, "ple.layers", [])
-        engram_head_dim = int(_arch_kv(kv, arch, "embedding_length_per_layer_input", 256))
-        engram_ngram = int(_arch_kv(kv, arch, "ple.ngram_size", 4))
-        engram_heads = int(_arch_kv(kv, arch, "ple.heads_per_ngram", 8))
-        rope_scaling = None
-        if _arch_kv(kv, arch, "rope.scaling.type") is not None:
-            rope_scaling = {
-                "rope_type": str(_arch_kv(kv, arch, "rope.scaling.type")),
-                "factor": float(_arch_kv(kv, arch, "rope.scaling.factor", 1.0)),
-                "original_max_position_embeddings": int(
-                    _arch_kv(kv, arch, "rope.scaling.original_context_length", 0)
-                ),
-                "beta_fast": float(_arch_kv(kv, arch, "rope.scaling.yarn_beta_fast", 32.0)),
-                "beta_slow": float(_arch_kv(kv, arch, "rope.scaling.yarn_beta_slow", 1.0)),
-            }
-        swiglu_clamp_val = (
-            float(swiglu_clamp[0])
-            if isinstance(swiglu_clamp, (list, tuple)) and swiglu_clamp
-            else float(swiglu_clamp if swiglu_clamp is not None else 10.0)
-        )
-        return DeepseekV41Config(
-            vocab_size=vocab_size,
-            hidden_size=hidden_size,
-            moe_intermediate_size=moe_inter,
-            num_hidden_layers=num_layers,
-            num_attention_heads=num_heads,
-            num_key_value_heads=num_kv_heads,
-            head_dim=head_dim,
-            qk_rope_head_dim=rope_dim,
-            q_lora_rank=int(q_lora or 1280),
-            o_lora_rank=int(o_lora),
-            o_groups=int(o_groups),
-            swiglu_limit=swiglu_clamp_val,
-            rms_norm_eps=rms_eps,
-            tie_word_embeddings=tie_word_embeddings,
-            max_position_embeddings=max_pos,
-            rope_theta=rope_theta,
-            rope_scaling=rope_scaling,
-            n_routed_experts=n_experts,
-            n_shared_experts=n_shared,
-            num_experts_per_tok=n_used,
-            routed_scaling_factor=float(_arch_kv(kv, arch, "expert_weights_scale", 1.5)),
-            sliding_window=int(_arch_kv(kv, arch, "attention.sliding_window", 128)),
-            compress_ratios=(
-                [int(x) for x in list(comp_ratios)[:num_layers]]
-                if comp_ratios is not None
-                else [0] * num_layers
-            ),
-            compress_rope_theta=float(
-                _arch_kv(kv, arch, "attention.compress_rope_freq_base", 160000.0)
-            ),
-            kv_source_layer_ids=[int(x) for x in kv_src],
-            index_source_layer_ids=[int(x) for x in idx_src],
-            index_n_heads=int(_arch_kv(kv, arch, "attention.indexer.head_count", 32)),
-            index_head_dim=int(_arch_kv(kv, arch, "attention.indexer.key_length", 128)),
-            index_topk=int(_arch_kv(kv, arch, "attention.indexer.top_k", 512)),
-            candidate_source_layer_id=int(
-                _arch_kv(kv, arch, "attention.indexer.candidate_source_layer", -1)
-            ),
-            candidate_topk_blocks=int(
-                _arch_kv(kv, arch, "attention.indexer.candidate_top_k_blocks", 0)
-            ),
-            candidate_block_size=int(
-                _arch_kv(kv, arch, "attention.indexer.candidate_block_size", 8)
-            ),
-            hc_mult=hc_mult,
-            hc_sinkhorn_iters=hc_sinkhorn,
-            hc_eps=hc_eps,
-            engram_layer_ids=[int(x) for x in engram_layers],
-            engram_max_ngram_size=engram_ngram,
-            engram_n_heads=engram_heads,
-            engram_head_dim=engram_head_dim,
-            engram_pad_token_id=int(_arch_kv(kv, arch, "engram.pad_token_id", 2)),
-            engram_layer_multipliers=_arch_kv(kv, arch, "ple.layer_multipliers"),
-            engram_head_offsets=_arch_kv(kv, arch, "ple.head_offsets"),
-            engram_head_vocab_sizes=_arch_kv(kv, arch, "ple.head_vocab_sizes"),
-            engram_token_map=_arch_kv(kv, arch, "engram.token_map"),
-            bos_token_id=int(bos_id) if bos_id is not None else 0,
-            eos_token_id=int(eos_id) if eos_id is not None else 1,
-            pad_token_id=int(pad_id) if pad_id is not None else 2,
-        )
-
-    # ---- Qwen4-Exp (Qwen4ExpTextConfig -> Qwen4ExpForCausalLM) ----
-    if arch == "qwen4exp":
-        nextn = int(_arch_kv(kv, arch, "nextn_predict_layers", 0) or 0)
-        q4_layers = max(1, num_layers - nextn)
-        q4_eos = _arch_kv(kv, arch, "ple.eos_token_id")
-        if q4_eos is None:
-            q4_eos = eos_id if eos_id is not None else 248044
-        rope_dim = _arch_kv(kv, arch, "rope.dimension_count")
-        partial_rotary = (
-            float(rope_dim) / float(head_dim) if rope_dim is not None and head_dim > 0 else 0.25
-        )
-        lin_k_heads = int(_arch_kv(kv, arch, "ssm.group_count", 16))
-        lin_v_heads = int(_arch_kv(kv, arch, "ssm.time_step_rank", 32))
-        ssm_inner = int(_arch_kv(kv, arch, "ssm.inner_size", 4096))
-
-        q4_kwargs: dict[str, Any] = {
-            "vocab_size": vocab_size,
-            "hidden_size": hidden_size,
-            "num_hidden_layers": q4_layers,
-            "num_attention_heads": num_heads,
-            "num_key_value_heads": num_kv_heads,
-            "head_dim": head_dim,
-            "max_position_embeddings": max_pos,
-            "rms_norm_eps": rms_eps,
-            "tie_word_embeddings": tie_word_embeddings,
-            "eos_token_id": int(q4_eos),
-            "rope_parameters": {
-                "partial_rotary_factor": partial_rotary,
-                "rope_theta": float(rope_theta),
-                "rope_type": "default",
-            },
-            "output_gate_type": "sigmoid",
-            "hc_count": int(_arch_kv(kv, arch, "hyper_connection.count", 4)),
-            "hc_lowrank": int(_arch_kv(kv, arch, "hyper_connection.low_rank", 256)),
-            "linear_conv_kernel_dim": int(_arch_kv(kv, arch, "ssm.conv_kernel", 4)),
-            "linear_key_head_dim": int(_arch_kv(kv, arch, "ssm.state_size", 128)),
-            "linear_num_key_heads": lin_k_heads,
-            "linear_num_value_heads": lin_v_heads,
-            "linear_value_head_dim": ssm_inner // max(1, lin_v_heads),
-        }
-        if bos_id is not None:
-            q4_kwargs["bos_token_id"] = int(bos_id)
-        if pad_id is not None:
-            q4_kwargs["pad_token_id"] = int(pad_id)
-
-        n_experts_q4 = _arch_kv(kv, arch, "expert_count")
-        if n_experts_q4 is not None:
-            q4_kwargs["num_experts"] = int(n_experts_q4)
-        n_used_q4 = _arch_kv(kv, arch, "expert_used_count")
-        if n_used_q4 is not None:
-            q4_kwargs["num_experts_per_tok"] = int(n_used_q4)
-        exp_ff_q4 = _arch_kv(kv, arch, "expert_feed_forward_length")
-        if exp_ff_q4 is not None:
-            q4_kwargs["moe_intermediate_size"] = int(exp_ff_q4)
-        sh_ff_q4 = _arch_kv(kv, arch, "expert_shared_feed_forward_length")
-        if sh_ff_q4 is not None:
-            q4_kwargs["shared_expert_intermediate_size"] = int(sh_ff_q4)
-
-        recurrent = _arch_kv(kv, arch, "attention.recurrent_layers")
-        if recurrent is not None:
-            q4_kwargs["layer_types"] = [
-                "linear_attention" if r else "full_attention" for r in list(recurrent)[:q4_layers]
-            ]
-        else:
-            q4_kwargs["full_attention_interval"] = int(
-                _arch_kv(kv, arch, "full_attention_interval", 4)
-            )
-
-        idx_heads = _arch_kv(kv, arch, "attention.indexer.head_count")
-        if idx_heads is not None:
-            comp_ratios_q4 = _arch_kv(kv, arch, "attention.compress_ratios")
-            idx_comp = (
-                max(
-                    (int(r) for r in list(comp_ratios_q4)[:q4_layers] if int(r) > 0),
-                    default=4,
-                )
-                if comp_ratios_q4 is not None
-                else 4
-            )
-            q4_kwargs["indexer_n_heads"] = int(idx_heads)
-            q4_kwargs["indexer_kv_heads"] = 1
-            q4_kwargs["indexer_head_dim"] = int(
-                _arch_kv(kv, arch, "attention.indexer.key_length", 128)
-            )
-            q4_kwargs["indexer_budget"] = int(_arch_kv(kv, arch, "attention.indexer.top_k", 2048))
-            q4_kwargs["indexer_compress_ratio"] = int(idx_comp)
-
-        ple_layers = _arch_kv(kv, arch, "ple.layers")
-        head_vocab_sizes = _arch_kv(kv, arch, "ple.head_vocab_sizes")
-        if ple_layers is not None:
-            # Qwen4ExpTextConfig expects 1-indexed PLE layer IDs (GGUF [1] -> HF [2]).
-            q4_kwargs["ple_layer_ids"] = [int(i) + 1 for i in ple_layers]
-            q4_kwargs["ple_embed_dim"] = int(_arch_kv(kv, arch, "embedding_length", hidden_size))
-            q4_kwargs["ple_conv_kernel_size"] = int(_arch_kv(kv, arch, "ple.conv_kernel", 4))
-            q4_kwargs["ngram_size"] = int(_arch_kv(kv, arch, "ple.ngram_size", 3))
-            q4_kwargs["heads_per_ngram"] = int(_arch_kv(kv, arch, "ple.heads_per_ngram", 8))
-            if head_vocab_sizes:
-                hv0 = int(head_vocab_sizes[0])
-                q4_kwargs["ngram_vocab_size_base"] = (
-                    (hv0 // 1_000_000) * 1_000_000 if hv0 >= 1_000_000 else hv0
-                )
-                total_hv = sum(int(x) for x in head_vocab_sizes)
-                emb_rows = _infer_from_tensor_dim(tensors, "per_layer_token_embd.weight", 1)
-                div = 512
-                if emb_rows is not None and total_hv > 0:
-                    for cand_div in (512, 128, 256, 64):
-                        if math.ceil(total_hv / cand_div) * cand_div == emb_rows:
-                            div = cand_div
-                            break
-                q4_kwargs["make_ngram_vocab_size_divisible_by"] = div
-
-        try:
-            cfg = AutoConfig.for_model(hf_type, **q4_kwargs)
-        except Exception:  # noqa: BLE001 - older transformers without qwen4_exp_text
-            cfg = PretrainedConfig(**q4_kwargs)
-            cfg.model_type = hf_type
-        cfg.gguf_architecture = arch
-        ple_mults = _arch_kv(kv, arch, "ple.layer_multipliers")
-        ple_offs = _arch_kv(kv, arch, "ple.head_offsets")
-        if ple_mults is not None:
-            cfg._gguf_ple_layer_multipliers = [int(x) for x in ple_mults]
-        if head_vocab_sizes is not None:
-            cfg._gguf_ple_head_vocab_sizes = [int(x) for x in head_vocab_sizes]
-        if ple_offs is not None:
-            cfg._gguf_ple_head_offsets = [int(x) for x in ple_offs]
-        return cfg
-
-    # ---- Generic HF architectures (llama, qwen2/3/35/4exp, gemma2/3/4, gpt-oss, lfm2, mistral) ----
-    kwargs: dict[str, Any] = {
-        "vocab_size": vocab_size,
-        "hidden_size": hidden_size,
-        "intermediate_size": intermediate_size,
-        "num_hidden_layers": num_layers,
-        "num_attention_heads": num_heads,
-        "num_key_value_heads": num_kv_heads,
-        "head_dim": head_dim,
-        "max_position_embeddings": max_pos,
-        "rms_norm_eps": rms_eps,
-        "rope_theta": rope_theta,
-        "tie_word_embeddings": tie_word_embeddings,
-    }
-    if bos_id is not None:
-        kwargs["bos_token_id"] = int(bos_id)
-    if eos_id is not None:
-        kwargs["eos_token_id"] = int(eos_id)
-    if pad_id is not None:
-        kwargs["pad_token_id"] = int(pad_id)
-
-    # Optional MoE / sliding-window / softcap / SSM / PLE traits
-    n_experts = _arch_kv(kv, arch, "expert_count")
-    if n_experts is not None:
-        kwargs["num_experts"] = int(n_experts)
-        kwargs["num_local_experts"] = int(n_experts)
-    n_used = _arch_kv(kv, arch, "expert_used_count")
-    if n_used is not None:
-        kwargs["num_experts_per_tok"] = int(n_used)
-    exp_ff = _arch_kv(kv, arch, "expert_feed_forward_length")
-    if exp_ff is not None:
-        kwargs["moe_intermediate_size"] = int(exp_ff)
-    sh_ff = _arch_kv(kv, arch, "expert_shared_feed_forward_length")
-    if sh_ff is not None:
-        kwargs["shared_expert_intermediate_size"] = int(sh_ff)
-    sw = _arch_kv(kv, arch, "attention.sliding_window")
-    if sw is not None:
-        kwargs["sliding_window"] = int(sw)
-    softcap = _arch_kv(kv, arch, "final_logit_softcapping")
-    if softcap is not None:
-        kwargs["final_logit_softcapping"] = float(softcap)
-    attn_softcap = _arch_kv(kv, arch, "attn_logit_softcapping")
-    if attn_softcap is not None:
-        kwargs["attn_logit_softcapping"] = float(attn_softcap)
-
-    # Architecture-specific HF config construction (with graceful fallback to generic PretrainedConfig)
+def _transformers_gguf(*names: str) -> tuple[Any, ...]:
     try:
-        cfg = AutoConfig.for_model(hf_type, **kwargs)
-    except Exception:  # noqa: BLE001 - newer arch not yet in installed transformers
-        cfg = PretrainedConfig(**kwargs)
-        cfg.model_type = hf_type
-    # Attach GGUF architecture provenance for downstream compat/loader checks
-    cfg.gguf_architecture = arch
+        from transformers.integrations import gguf
+
+        return tuple(getattr(gguf, name) for name in names)
+    except (ImportError, ModuleNotFoundError, AttributeError) as exc:
+        raise ActuatorRefusal(
+            "Packed GGUF loading requires transformers>=5.18 "
+            "(transformers.integrations.gguf is unavailable in this environment).",
+            code="incompatible_block",
+        ) from exc
+
+
+def read_index(shards: Sequence[Path]) -> GGUFIndex:
+    (read_gguf_metadata,) = _transformers_gguf("read_gguf_metadata")
+
+    kv, _ = read_gguf_metadata(str(shards[0]))
+    tensors = {}
+    for path in shards:
+        header = read_gguf_header(path)
+        for info in header.tensors:
+            offset = header.tensor_abs_offset(info)
+            tensors[info.name] = GGUFShardTensor(info, path, offset, header.alignment)
+    return GGUFIndex(str(kv["general.architecture"]).strip().lower(), kv, tensors)
+
+
+# --- Config ---
+
+_MOE = (
+    ("num_experts_per_tok", "expert_used_count"),
+    ("moe_intermediate_size", "expert_feed_forward_length"),
+    ("shared_expert_intermediate_size", "expert_shared_feed_forward_length"),
+)
+_GRANITE_FIELDS = (
+    ("embedding_multiplier", "embedding_scale"),
+    ("residual_multiplier", "residual_scale"),
+    ("attention_multiplier", "attention.scale"),
+    ("logits_scaling", "logit_scale"),
+)
+_ROPE_SCALING_FIELDS = (
+    ("beta_fast", "rope.scaling.yarn_beta_fast"),
+    ("beta_slow", "rope.scaling.yarn_beta_slow"),
+    ("low_freq_factor", "rope.scaling.low_freq_factor"),
+    ("high_freq_factor", "rope.scaling.high_freq_factor"),
+)
+_GENERIC = (
+    *_MOE,
+    ("num_experts", "expert_count"),
+    ("num_local_experts", "expert_count"),
+    ("sliding_window", "attention.sliding_window"),
+    ("final_logit_softcapping", "final_logit_softcapping"),
+    ("attn_logit_softcapping", "attn_logit_softcapping"),
+)
+_DEEPSEEK41 = (
+    ("moe_intermediate_size", "expert_feed_forward_length"),
+    ("qk_rope_head_dim", "rope.dimension_count"),
+    ("n_routed_experts", "expert_count"),
+    ("n_shared_experts", "expert_shared_count"),
+    ("num_experts_per_tok", "expert_used_count"),
+    ("routed_scaling_factor", "expert_weights_scale"),
+    ("sliding_window", "attention.sliding_window"),
+    ("compress_rope_theta", "attention.compress_rope_freq_base"),
+    ("kv_source_layer_ids", "attention.kv_source_layers"),
+    ("index_source_layer_ids", "attention.indexer.source_layers"),
+    ("index_n_heads", "attention.indexer.head_count"),
+    ("index_head_dim", "attention.indexer.key_length"),
+    ("index_topk", "attention.indexer.top_k"),
+    ("candidate_source_layer_id", "attention.indexer.candidate_source_layer"),
+    ("candidate_topk_blocks", "attention.indexer.candidate_top_k_blocks"),
+    ("candidate_block_size", "attention.indexer.candidate_block_size"),
+    ("hc_sinkhorn_iters", "hyper_connection.sinkhorn_iterations"),
+    ("hc_eps", "hyper_connection.epsilon"),
+    ("engram_layer_ids", "ple.layers"),
+    ("engram_max_ngram_size", "ple.ngram_size"),
+    ("engram_n_heads", "ple.heads_per_ngram"),
+    ("engram_head_dim", "embedding_length_per_layer_input"),
+    ("engram_pad_token_id", "engram.pad_token_id"),
+    ("engram_layer_multipliers", "ple.layer_multipliers"),
+    ("engram_head_offsets", "ple.head_offsets"),
+    ("engram_head_vocab_sizes", "ple.head_vocab_sizes"),
+    ("engram_token_map", "engram.token_map"),
+)
+_QWEN4EXP = (
+    *_MOE,
+    ("num_experts", "expert_count"),
+    ("hc_count", "hyper_connection.count"),
+    ("hc_lowrank", "hyper_connection.low_rank"),
+    ("linear_conv_kernel_dim", "ssm.conv_kernel"),
+    ("linear_key_head_dim", "ssm.state_size"),
+    ("linear_num_key_heads", "ssm.group_count"),
+    ("linear_num_value_heads", "ssm.time_step_rank"),
+)
+_QWEN4EXP_PLE = (
+    ("ple_embed_dim", "embedding_length"),
+    ("ple_conv_kernel_size", "ple.conv_kernel"),
+    ("ngram_size", "ple.ngram_size"),
+    ("heads_per_ngram", "ple.heads_per_ngram"),
+)
+# The n-gram hash constants a file states -> the buffers that hold them.
+PLE_BUFFERS = (
+    ("ple.head_vocab_sizes", "ngram_heads_vocab_sizes"),
+    ("ple.head_offsets", "ngram_heads_offsets"),
+    ("ple.layer_multipliers", "layer_multipliers"),
+)
+
+
+def _first(value: Any) -> Any:
+    return value[0] if isinstance(value, (list, tuple)) else value
+
+
+def _common(index: GGUFIndex) -> dict[str, Any]:
+    heads = index.fact("attention.head_count", 32)
+    hidden = index.fact("embedding_length", 4096)
+    feed_forward = _first(index.fact("feed_forward_length"))
+    if feed_forward is None:
+        feed_forward = index.fact("expert_feed_forward_length", hidden * 4)
+    vocab = index.fact("vocab_size") or index.kv.get("tokenizer.ggml.tokens")
+    config = {
+        "vocab_size": vocab or index.size("token_embd.weight", 1) or 32000,
+        "hidden_size": hidden,
+        "intermediate_size": feed_forward,
+        "num_hidden_layers": index.fact("block_count", 32),
+        "num_attention_heads": heads,
+        "num_key_value_heads": _first(index.fact("attention.head_count_kv", heads)),
+        "head_dim": index.fact("attention.key_length", hidden // heads),
+        "max_position_embeddings": index.fact("context_length", 4096),
+        "rms_norm_eps": index.fact("attention.layer_norm_rms_epsilon", 1e-6),
+        "rope_theta": index.fact("rope.freq_base", 10000.0),
+        "tie_word_embeddings": "output.weight" not in index.tensors,
+    }
+    for name, key in (("bos", "bos"), ("eos", "eos"), ("pad", "padding")):
+        token = index.kv.get(f"tokenizer.ggml.{key}_token_id")
+        if token is not None:
+            config[f"{name}_token_id"] = token
+    return config
+
+
+def _rope_scaling(index: GGUFIndex) -> dict[str, Any] | None:
+    kind = index.fact("rope.scaling.type")
+    if kind is None:
+        return None
+    scaling: dict[str, Any] = {
+        "rope_type": str(kind),
+        "factor": float(index.fact("rope.scaling.factor", 1.0)),
+        **{k: float(v) for k, v in index.facts(_ROPE_SCALING_FIELDS).items()},
+    }
+    orig = index.fact("rope.scaling.original_context_length")
+    if orig is not None:
+        scaling["original_max_position_embeddings"] = int(orig)
+    return scaling
+
+
+def _deepseek41(index: GGUFIndex, config: dict[str, Any]) -> dict[str, Any]:
+    config.update(index.facts(_DEEPSEEK41))
+    ranks = {
+        "q_lora_rank": index.fact("attention.q_lora_rank")
+        or index.size("blk.0.attn_q_a.weight", 1),
+        "o_lora_rank": index.fact("attention.output_lora_rank")
+        or index.fact("attention.o_lora_rank"),
+        "o_groups": index.fact("attention.output_group_count") or index.fact("attention.o_groups"),
+    }
+    rank = index.size("blk.0.attn_output_a.weight", 1)
+    groups = index.size("blk.0.attn_output_a.weight", 2)
+    if not ranks["o_lora_rank"] and rank is not None:
+        ranks["o_groups"] = groups or ranks["o_groups"] or 8
+        ranks["o_lora_rank"] = rank if groups else rank // ranks["o_groups"]
+    config.update({name: value for name, value in ranks.items() if value})
+    streams = index.size("blk.0.hc_attn_fn.weight", 0)
+    streams = streams // config["hidden_size"] if streams else index.fact("hyper_connection.count")
+    if streams:
+        config["hc_mult"] = streams
+    clamp = _first(index.fact("swiglu_clamp_exp") or index.fact("swiglu_clamp"))
+    if clamp:
+        config["swiglu_limit"] = clamp
+    ratios = index.fact("attention.compress_ratios")
+    if ratios is not None:
+        config["compress_ratios"] = ratios[: config["num_hidden_layers"]]
+    kind = index.fact("rope.scaling.type")
+    if kind is not None:
+        config["rope_scaling"] = {
+            "rope_type": kind,
+            "factor": index.fact("rope.scaling.factor", 1.0),
+            "original_max_position_embeddings": index.fact(
+                "rope.scaling.original_context_length", 0
+            ),
+            "beta_fast": index.fact("rope.scaling.yarn_beta_fast", 32.0),
+            "beta_slow": index.fact("rope.scaling.yarn_beta_slow", 1.0),
+        }
+    return config
+
+
+def _qwen4exp(index: GGUFIndex, config: dict[str, Any]) -> dict[str, Any]:
+    config.update(index.facts(_QWEN4EXP))
+    del config["intermediate_size"]
+    # The file counts the layers that predict several tokens ahead; the decoder does not have them.
+    config["num_hidden_layers"] -= index.fact("nextn_predict_layers", 0)
+    count = config["num_hidden_layers"]
+    config["eos_token_id"] = index.fact("ple.eos_token_id", config.get("eos_token_id", 248044))
+    rotary = index.fact("rope.dimension_count", config["head_dim"] / 4) / config["head_dim"]
+    config["rope_parameters"] = {
+        "partial_rotary_factor": rotary,
+        "rope_theta": config.pop("rope_theta"),
+        "rope_type": "default",
+    }
+    config["output_gate_type"] = "sigmoid"
+    values = index.fact("ssm.inner_size")
+    if values is not None:
+        config["linear_value_head_dim"] = values // config.get("linear_num_value_heads", 32)
+    recurrent = index.fact("attention.recurrent_layers")
+    if recurrent is None:
+        config["full_attention_interval"] = index.fact("full_attention_interval", 4)
+    else:
+        kinds = ("full_attention", "linear_attention")
+        config["layer_types"] = [kinds[bool(r)] for r in recurrent[:count]]
+    heads = index.fact("attention.indexer.head_count")
+    if heads is not None:
+        ratios = index.fact("attention.compress_ratios", ())[:count]
+        config.update(
+            indexer_n_heads=heads,
+            indexer_kv_heads=1,
+            indexer_head_dim=index.fact("attention.indexer.key_length", 128),
+            indexer_budget=index.fact("attention.indexer.top_k", 2048),
+            indexer_compress_ratio=max((r for r in ratios if r > 0), default=4),
+        )
+    layers = index.fact("ple.layers")
+    if layers is not None:
+        config.update(index.facts(_QWEN4EXP_PLE), ple_layer_ids=[i + 1 for i in layers])
+        config.update(_ngram_vocabulary(index))
+    return config
+
+
+def _ngram_vocabulary(index: GGUFIndex) -> dict[str, int]:
+    """The config values that give the hash table the file's number of rows."""
+    sizes = index.fact("ple.head_vocab_sizes")
+    if not sizes:
+        return {}
+    base = sizes[0] // 1_000_000 * 1_000_000 or sizes[0]
+    rows = index.size("per_layer_token_embd.weight", 1)
+    fits = (d for d in (512, 128, 256, 64) if math.ceil(sum(sizes) / d) * d == rows)
+    return {
+        "ngram_vocab_size_base": base,
+        "make_ngram_vocab_size_divisible_by": next(fits, 512),
+    }
+
+
+def _patch_gguf_config(index: GGUFIndex, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Fill metadata fields upstream ``get_gguf_config`` omits (Granite, Llama3, SmolLM, tie)."""
+    arch = index.architecture
+    cfg["tie_word_embeddings"] = "output.weight" not in index.tensors
+    if "blk.0.attn_q.bias" in index.tensors:
+        cfg.setdefault("attention_bias", True)
+    if arch in ("qwen3moe", "qwen3_moe"):
+        cfg.setdefault("norm_topk_prob", True)
+    if arch.startswith("granite"):
+        cfg.update({k: float(v) for k, v in index.facts(_GRANITE_FIELDS).items()})
+    if arch.startswith("smollm") and index.fact("attention.no_rope_layers") is not None:
+        cfg["no_rope_layers"] = list(index.fact("attention.no_rope_layers"))
+    rope_scaling = _rope_scaling(index)
+    if rope_scaling is not None and not cfg.get("rope_scaling"):
+        cfg["rope_scaling"] = rope_scaling
     return cfg
 
 
-# ---------------------------------------------------------------------------
-# Canonical GGUF tensor -> HF module/parameter mapping
-# ---------------------------------------------------------------------------
+def synthesize_hf_config(index: GGUFIndex) -> Any:
+    from transformers import AutoConfig
 
-# Non-layer (global) GGUF tensor mappings
-_GLOBAL_GGUF_TO_HF: dict[str, str] = {
+    from actuator.adapters.trl.models.deepseek_v41 import DeepseekV41Config
+
+    arch = index.architecture
+    if arch == "deepseek41":
+        return DeepseekV41Config(**_deepseek41(index, _common(index)))
+    if arch == "qwen4exp":
+        return AutoConfig.for_model("qwen4_exp_text", **_qwen4exp(index, _common(index)))
+    gguf_config_archs, get_gguf_config = _transformers_gguf("GGUF_CONFIG_ARCHS", "get_gguf_config")
+    if arch in gguf_config_archs:
+        built = dict(get_gguf_config(dict(index.kv), tuple(index.tensors)))
+        return AutoConfig.for_model(**_patch_gguf_config(index, built))
+    kind = _MODEL_TYPES.get(arch, arch)
+    return AutoConfig.for_model(
+        kind, **_patch_gguf_config(index, {**_common(index), **index.facts(_GENERIC)})
+    )
+
+
+# --- Tensor names ---
+
+_BLOCK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
+_PLE_TABLE = "per_layer_token_embd.weight"
+_MODEL: dict[str, str] = {
     "token_embd.weight": "model.embed_tokens.weight",
     "output_norm.weight": "model.norm.weight",
-    "token_embd_norm.weight": "model.embedding_norm.weight",  # LFM2
+    "token_embd_norm.weight": "model.embedding_norm.weight",
     "output.weight": "lm_head.weight",
-    "per_layer_token_embd.weight": "model.per_layer_token_embd.weight",
+    _PLE_TABLE: "model.per_layer_token_embd.weight",
     "output_hc_norm.weight": "model.hyper_connection_mixer.hc_norm.weight",
     "output_hc_down.weight": "model.hyper_connection_mixer.input_mix_weight_down.weight",
     "output_hc_up.weight": "model.hyper_connection_mixer.input_mix_weight_up.weight",
 }
-
-# Standard per-layer GGUF suffix -> HF relative suffix (under `model.layers.{i}.`)
-_STD_LAYER_GGUF_TO_HF: dict[str, str] = {
-    # Attention projections
-    "attn_q.weight": "self_attn.q_proj.weight",
-    "attn_q.bias": "self_attn.q_proj.bias",
-    "attn_k.weight": "self_attn.k_proj.weight",
-    "attn_k.bias": "self_attn.k_proj.bias",
-    "attn_v.weight": "self_attn.v_proj.weight",
-    "attn_v.bias": "self_attn.v_proj.bias",
-    "attn_output.weight": "self_attn.o_proj.weight",
-    "attn_output.bias": "self_attn.o_proj.bias",
-    "attn_q_norm.weight": "self_attn.q_norm.weight",
-    "attn_k_norm.weight": "self_attn.k_norm.weight",
-    "attn_sinks.weight": "self_attn.sinks",
-    # Norms
-    "attn_norm.weight": "input_layernorm.weight",
-    "ffn_norm.weight": "post_attention_layernorm.weight",
-    "post_attention_norm.weight": "post_attention_layernorm.weight",
-    "post_ffw_norm.weight": "post_feedforward_layernorm.weight",
-    # Dense MLP
-    "ffn_gate.weight": "mlp.gate_proj.weight",
-    "ffn_up.weight": "mlp.up_proj.weight",
-    "ffn_down.weight": "mlp.down_proj.weight",
-    # MoE router & shared experts
-    "ffn_gate_inp.weight": "mlp.gate.weight",
-    "ffn_gate_inp.bias": "mlp.gate.bias",
-    "exp_probs_b.bias": "mlp.gate.e_score_correction_bias",
-    "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
-    "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
-    "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
-    "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
-    # 3D MoE expert stacks
-    "ffn_gate_exps.weight": "mlp.experts.gate_proj",
-    "ffn_up_exps.weight": "mlp.experts.up_proj",
-    "ffn_down_exps.weight": "mlp.experts.down_proj",
-    "ffn_gate_up_exps.weight": "mlp.experts.gate_up_proj",
-    "ffn_gate_up_exps.bias": "mlp.experts.gate_up_proj_bias",
-    "ffn_down_exps.bias": "mlp.experts.down_proj_bias",
-    # Qwen3.5 / Qwen4Exp SSM / Linear Attention
-    "ssm_conv1d.weight": "linear_attn.conv1d.weight",
-    "ssm_dt.bias": "linear_attn.dt_bias",
-    "ssm_a": "linear_attn.A_log",
-    "ssm_alpha.weight": "linear_attn.in_proj_a.weight",
-    "ssm_beta.weight": "linear_attn.in_proj_b.weight",
-    "ssm_norm.weight": "linear_attn.norm.weight",
-    "ssm_out.weight": "linear_attn.out_proj.weight",
-    "attn_gate.weight": "linear_attn.in_proj_z.weight",
-    # Qwen4Exp Hyper-Connections, PLE & QSA Indexer
-    "hc_attn_norm.weight": "attn_hyper_connection.hc_norm.weight",
-    "hc_attn_down.weight": "attn_hyper_connection.input_mix_weight_down.weight",
-    "hc_attn_up.weight": "attn_hyper_connection.input_mix_weight_up.weight",
-    "hc_attn_inject.weight": "attn_hyper_connection.block_inject_weight.weight",
-    "hc_ffn_norm.weight": "mlp_hyper_connection.hc_norm.weight",
-    "hc_ffn_down.weight": "mlp_hyper_connection.input_mix_weight_down.weight",
-    "hc_ffn_up.weight": "mlp_hyper_connection.input_mix_weight_up.weight",
-    "hc_ffn_inject.weight": "mlp_hyper_connection.block_inject_weight.weight",
-    "ple_key.weight": "ple.key_proj.weight",
-    "ple_value.weight": "ple.value_proj.weight",
-    "ple_norm_key.weight": "ple.norm_key.weight",
-    "ple_norm_query.weight": "ple.norm_query.weight",
-    "ple_norm_conv.weight": "ple.norm_conv.weight",
-    "ple_conv1d.weight": "ple.conv1d.weight",
-    "indexer.q_norm.weight": "self_attn.indexer.q_layernorm.weight",
-    "indexer.k_norm.weight": "self_attn.indexer.k_layernorm.weight",
-    # LFM2 shortconv
-    "shortconv.conv.weight": "conv.conv.weight",
-    "shortconv.in_proj.weight": "conv.in_proj.weight",
-    "shortconv.out_proj.weight": "conv.out_proj.weight",
+_STACKS = ("gate", "up", "down", "gate_up")
+# A layer's tensors; where models name a module differently, the first name the model has is meant.
+_LAYER: dict[str, tuple[str, ...]] = {
+    "attn_norm.weight": ("input_layernorm.weight", "operator_norm.weight"),
+    "attn_q_norm.weight": ("self_attn.q_norm.weight", "self_attn.q_layernorm.weight"),
+    "attn_k_norm.weight": ("self_attn.k_norm.weight", "self_attn.k_layernorm.weight"),
+    "attn_sinks.weight": ("self_attn.sinks",),
+    "ffn_norm.weight": (
+        "pre_feedforward_layernorm.weight",
+        "post_attention_layernorm.weight",
+        "ffn_norm.weight",
+    ),
+    "post_attention_norm.weight": ("post_attention_layernorm.weight",),
+    "post_ffw_norm.weight": ("post_feedforward_layernorm.weight",),
+    "ffn_gate.weight": ("mlp.gate_proj.weight", "feed_forward.w1.weight"),
+    "ffn_down.weight": ("mlp.down_proj.weight", "feed_forward.w2.weight"),
+    "ffn_up.weight": ("mlp.up_proj.weight", "feed_forward.w3.weight"),
+    "ffn_gate_inp.weight": ("mlp.gate.weight", "mlp.router.weight"),
+    "ffn_gate_inp.bias": ("mlp.gate.bias", "mlp.router.bias"),
+    "exp_probs_b.bias": ("mlp.gate.e_score_correction_bias",),
+    "ffn_gate_inp_shexp.weight": ("mlp.shared_expert_gate.weight",),
+    "attn_qkv.weight": ("linear_attn.in_proj_qkv.weight",),
+    "attn_gate.weight": ("linear_attn.in_proj_z.weight",),
+    "ssm_conv1d.weight": ("linear_attn.conv1d.weight",),
+    "ssm_dt.bias": ("linear_attn.dt_bias",),
+    "ssm_a": ("linear_attn.A_log",),
+    "ssm_alpha.weight": ("linear_attn.in_proj_a.weight",),
+    "ssm_beta.weight": ("linear_attn.in_proj_b.weight",),
+    "ssm_norm.weight": ("linear_attn.norm.weight",),
+    "ssm_out.weight": ("linear_attn.out_proj.weight",),
+    "indexer.q_norm.weight": ("self_attn.indexer.q_layernorm.weight",),
+    "indexer.k_norm.weight": ("self_attn.indexer.k_layernorm.weight",),
 }
-
-# DeepSeek-V4.1 overrides (exact match to deepseek41.cpp <-> DeepseekV41ForCausalLM)
-_DEEPSEEK41_LAYER_GGUF_TO_HF: dict[str, str] = {
+_LAYER.update(
+    (f"attn_{short}.{kind}", (f"self_attn.{name}_proj.{kind}", f"self_attn.{other}_proj.{kind}"))
+    for short, name, other in (
+        ("q", "q", "q"),
+        ("k", "k", "k"),
+        ("v", "v", "v"),
+        ("output", "o", "out"),
+    )
+    for kind in ("weight", "bias")
+)
+_LAYER.update(
+    (f"ffn_{part}_exps.{kind}", (f"mlp.experts.{part}_proj{end}",))
+    for part in _STACKS
+    for kind, end in (("weight", ""), ("bias", "_bias"))
+)
+_LAYER.update(
+    (f"ffn_{part}_shexp.weight", (f"mlp.shared_expert.{part}_proj.weight",)) for part in _STACKS
+)
+_LAYER.update(
+    (f"hc_{short}_{part}.weight", (f"{name}_hyper_connection.{module}.weight",))
+    for short, name in (("attn", "attn"), ("ffn", "mlp"))
+    for part, module in (
+        ("norm", "hc_norm"),
+        ("down", "input_mix_weight_down"),
+        ("up", "input_mix_weight_up"),
+        ("inject", "block_inject_weight"),
+    )
+)
+_LAYER.update(
+    (f"ple_{part}.weight", (f"ple.{module}.weight",))
+    for part, module in (
+        ("key", "key_proj"),
+        ("value", "value_proj"),
+        ("norm_key", "norm_key"),
+        ("norm_query", "norm_query"),
+        ("norm_conv", "norm_conv"),
+        ("conv1d", "conv1d"),
+    )
+)
+_LAYER.update(
+    (f"shortconv.{part}.weight", (f"conv.{part}.weight",))
+    for part in ("conv", "in_proj", "out_proj")
+)
+_DEEPSEEK41_LAYER: dict[str, str] = {
     "attn_norm.weight": "input_layernorm.weight",
     "ffn_norm.weight": "post_attention_layernorm.weight",
     "attn_sinks.weight": "self_attn.attn_sink",
@@ -658,208 +474,162 @@ _DEEPSEEK41_LAYER_GGUF_TO_HF: dict[str, str] = {
     "indexer.k_norm.weight": "self_attn.indexer.k_norm.weight",
     "indexer.attn_q_b.weight": "self_attn.indexer.wq_b.weight",
     "indexer.proj.weight": "self_attn.indexer.weights_proj.weight",
-    "hc_attn_fn.weight": "hc_attn_fn",
-    "hc_attn_base.weight": "hc_attn_base",
-    "hc_attn_scale.weight": "hc_attn_scale",
-    "hc_ffn_fn.weight": "hc_ffn_fn",
-    "hc_ffn_base.weight": "hc_ffn_base",
-    "hc_ffn_scale.weight": "hc_ffn_scale",
     "engram_kv.weight": "engram.wkv.weight",
     "engram_gate.weight": "engram.gate_weight",
     "ffn_gate_inp.weight": "mlp.gate.weight",
     "exp_probs_b.bias": "mlp.gate.bias",
-    "ffn_gate_exps.weight": "mlp.experts.gate_proj",
-    "ffn_up_exps.weight": "mlp.experts.up_proj",
-    "ffn_down_exps.weight": "mlp.experts.down_proj",
-    "ffn_gate_shexp.weight": "mlp.shared_experts.gate_proj.weight",
-    "ffn_up_shexp.weight": "mlp.shared_experts.up_proj.weight",
-    "ffn_down_shexp.weight": "mlp.shared_experts.down_proj.weight",
+    **{
+        f"hc_{side}_{part}.weight": f"hc_{side}_{part}"
+        for side in ("attn", "ffn")
+        for part in ("fn", "base", "scale")
+    },
+    **{f"ffn_{part}_exps.weight": f"mlp.experts.{part}_proj" for part in _STACKS[:3]},
+    **{
+        f"ffn_{part}_shexp.weight": f"mlp.shared_experts.{part}_proj.weight" for part in _STACKS[:3]
+    },
 }
-
-# Canonical fused GGUF layer suffixes -> HF module prefixes per constituent slice
-_FUSED_SUFFIX_HF_MODULES: dict[str, tuple[str, ...]] = {
+# One tensor whose rows belong to several modules, one after the other.
+_SHARED_ROWS: dict[str, tuple[str, ...]] = {
     "attn_qkv_gate.weight": ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z"),
     "ssm_beta_alpha.weight": ("linear_attn.in_proj_b", "linear_attn.in_proj_a"),
     "attn_qkv.weight": ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
     "ffn_gate_up.weight": ("mlp.gate_proj", "mlp.up_proj"),
-    "hc_attn_down_inject.weight": (
-        "attn_hyper_connection.input_mix_weight_down",
-        "attn_hyper_connection.block_inject_weight",
-    ),
-    "hc_ffn_down_inject.weight": (
-        "mlp_hyper_connection.input_mix_weight_down",
-        "mlp_hyper_connection.block_inject_weight",
-    ),
-}
-
-# Multi-GGUF -> single concatenated HF weight targets (dim-0 concat)
-_CONCAT_LAYER_GGUF_TO_HF: dict[str, dict[str, tuple[tuple[str, ...], str]]] = {
-    "qwen4exp": {
-        "indexer.q_proj.weight": (
-            ("indexer.q_proj.weight", "indexer.k_proj.weight"),
-            "self_attn.indexer.index_qk_proj.weight",
-        ),
-        "indexer.k_proj.weight": (
-            ("indexer.q_proj.weight", "indexer.k_proj.weight"),
-            "self_attn.indexer.index_qk_proj.weight",
-        ),
+    **{
+        f"hc_{short}_down_inject.weight": (
+            f"{name}_hyper_connection.input_mix_weight_down",
+            f"{name}_hyper_connection.block_inject_weight",
+        )
+        for short, name in (("attn", "attn"), ("ffn", "mlp"))
     },
 }
-
-_EXPERT_STACK_SUFFIXES: frozenset[str] = frozenset(
-    {
-        "ffn_gate_exps.weight",
-        "ffn_up_exps.weight",
-        "ffn_down_exps.weight",
-        "ffn_gate_up_exps.weight",
-    }
-)
+_INDEXER_PARTS = ("indexer.q_proj.weight", "indexer.k_proj.weight")
 
 
-def map_gguf_tensor_to_hf(
-    gguf_name: str,
-    arch: str,
-    config: Any = None,
-) -> HFTargetMapping | None:
-    """Map one GGUF tensor name to its canonical HF parameter/module path(s).
+@dataclass(frozen=True)
+class GGUFTarget:
+    """Where one GGUF tensor belongs in the model."""
 
-    Returns ``None`` for auxiliary/unmapped tensors (e.g., MTP draft heads or vision-only
-    tensors not present in the text CausalLM skeleton).
-    """
-    layer_idx = tensor_layer_index(gguf_name)
-    frozen_table = is_frozen_table_tensor(gguf_name, arch)
+    layer: int | None
+    names: tuple[str, ...]  # the first one the model has
+    sharers: tuple[str, ...] = ()  # or, if it has these modules, the rows of each in turn
+    is_experts: bool = False
+    is_table: bool = False
+    joined: tuple[str, ...] = ()  # tensors stacked to make the parameter
 
-    if layer_idx is None:
-        if gguf_name == "per_layer_token_embd.weight" and arch == "qwen4exp":
-            ple_ids = getattr(config, "ple_layer_ids", None) if config is not None else None
-            # Qwen4ExpTextConfig stores 1-indexed ple_layer_ids ([2] -> layer index 1).
-            ple_0idx = max(0, int(ple_ids[0]) - 1) if ple_ids else 1
-            return HFTargetMapping(
-                gguf_name=gguf_name,
-                hf_targets=(f"model.layers.{ple_0idx}.ple.ple_embedding.ngram_embedding.weight",),
-                is_frozen_table=True,
-                layer_index=None,
-            )
-        hf_global = _GLOBAL_GGUF_TO_HF.get(gguf_name)
-        if hf_global is None:
-            return None
-        return HFTargetMapping(
-            gguf_name=gguf_name,
-            hf_targets=(hf_global,),
-            is_frozen_table=frozen_table,
-            layer_index=None,
-        )
 
-    # Skip auxiliary/MTP blocks beyond num_hidden_layers cleanly (e.g. Qwen4Exp blk.40.*).
-    if config is not None:
-        n_layers = getattr(config, "num_hidden_layers", None)
-        if n_layers is not None and layer_idx >= int(n_layers):
-            return None
-
-    suffix = _BLK_RE.match(gguf_name).group(2)  # type: ignore[union-attr]
-    prefix = f"model.layers.{layer_idx}"
-
-    # Concatenated multi-GGUF -> single HF weight (e.g. qwen4exp indexer q_proj + k_proj -> index_qk_proj)
-    concat_table = _CONCAT_LAYER_GGUF_TO_HF.get(arch)
-    if concat_table is not None and suffix in concat_table:
-        src_suffixes, rel_target = concat_table[suffix]
-        return HFTargetMapping(
-            gguf_name=gguf_name,
-            hf_targets=(f"{prefix}.{rel_target}",),
-            is_fused=False,
-            is_expert_stack=False,
-            is_frozen_table=frozen_table,
-            layer_index=layer_idx,
-            concat_sources=tuple(f"blk.{layer_idx}.{s}" for s in src_suffixes),
-        )
-
-    # Fused GGUF tensors split across multiple HF modules (using _gguf_contracts.FUSED_GGUF_SPLITS)
-    if suffix in FUSED_GGUF_SPLITS and suffix in _FUSED_SUFFIX_HF_MODULES:
-        mods = tuple(f"{prefix}.{m}" for m in _FUSED_SUFFIX_HF_MODULES[suffix])
-        return HFTargetMapping(
-            gguf_name=gguf_name,
-            hf_targets=mods,
-            is_fused=True,
-            is_expert_stack=False,
-            is_frozen_table=frozen_table,
-            layer_index=layer_idx,
-        )
-
+def gguf_target(name: str, arch: str, config: Any) -> GGUFTarget | None:
+    table = "engram.embed" in name or "per_layer_token_embd" in name
+    block = _BLOCK_RE.match(name)
+    if block is None:
+        if name == _PLE_TABLE and arch == "qwen4exp":
+            at = max(0, next(iter(getattr(config, "ple_layer_ids", None) or ()), 2) - 1)
+            path = f"model.layers.{at}.ple.ple_embedding.ngram_embedding.weight"
+            return GGUFTarget(None, (path,), is_table=True)
+        return GGUFTarget(None, (_MODEL[name],), is_table=table) if name in _MODEL else None
+    layer = int(block[1])
+    suffix = block[2]
+    if layer >= getattr(config, "num_hidden_layers", math.inf):
+        return None
+    prefix = f"model.layers.{layer}"
+    if arch == "qwen4exp" and suffix in _INDEXER_PARTS:
+        path = f"{prefix}.self_attn.indexer.index_qk_proj.weight"
+        return GGUFTarget(layer, (path,), joined=tuple(f"blk.{layer}.{p}" for p in _INDEXER_PARTS))
     if arch == "deepseek41":
-        rel = _DEEPSEEK41_LAYER_GGUF_TO_HF.get(suffix)
+        names = (_DEEPSEEK41_LAYER[suffix],) if suffix in _DEEPSEEK41_LAYER else ()
     else:
-        rel = _STD_LAYER_GGUF_TO_HF.get(suffix)
-
-    if rel is None:
+        names = _LAYER.get(suffix, ())
+    sharers = _SHARED_ROWS.get(suffix, ())
+    if not names and not sharers:
         return None
-
-    return HFTargetMapping(
-        gguf_name=gguf_name,
-        hf_targets=(f"{prefix}.{rel}",),
-        is_fused=False,
-        is_expert_stack=suffix in _EXPERT_STACK_SUFFIXES,
-        is_frozen_table=frozen_table,
-        layer_index=layer_idx,
+    return GGUFTarget(
+        layer,
+        tuple(f"{prefix}.{path}" for path in names),
+        tuple(f"{prefix}.{path}" for path in sharers),
+        is_experts=suffix.endswith("_exps.weight"),
+        is_table=table,
     )
 
 
-def resolve_hf_submodule_for_gguf(model: Any, hf_path: str) -> tuple[Any, str] | None:
-    """Locate ``(parent_module, attr_name)`` on ``model`` for a dotted ``hf_path``, or ``None``."""
-    parts = hf_path.split(".")
-    cur = model
-    for p in parts[:-1]:
-        if p.isdigit() and hasattr(cur, "__getitem__"):
-            idx = int(p)
-            if idx >= len(cur):
-                return None
-            cur = cur[idx]
-        else:
-            cur = getattr(cur, p, None)
-            if cur is None:
-                return None
-    attr = parts[-1]
-    if not hasattr(cur, attr):
-        if attr in ("gate_proj", "up_proj") and (
-            "gate_up_proj" in getattr(cur, "_parameters", {})
-            or getattr(cur, "_actuator_split_gate_up", False)
-        ):
-            return cur, attr
-        return None
-    return cur, attr
-
-
-def build_fused_slice_specs(
-    model: Any,
-    gguf_name: str,
-    hf_module_paths: Sequence[str],
-    total_rows: int,
-) -> FusedSliceSpec | None:
-    """Compute exact ``(row_offsets, row_counts)`` for a fused GGUF tensor from ``model`` shapes."""
-    counts: list[int] = []
-    offsets: list[int] = []
-    cur_off = 0
-    for mod_path in hf_module_paths:
-        resolved = resolve_hf_submodule_for_gguf(model, mod_path)
-        if resolved is None:
+def find_slot(model: Any, path: str) -> tuple[Any, str] | None:
+    """The module that holds ``path`` and the attribute's name, if the model has it."""
+    *steps, name = path.split(".")
+    holder = model
+    for step in steps:
+        holder = holder._modules.get(step)
+        if holder is None:
             return None
-        parent, attr = resolved
-        submod = getattr(parent, attr)
-        out_f = getattr(submod, "out_features", None)
-        if out_f is None:
-            w = getattr(submod, "weight", None)
-            if w is None or w.ndim < 1:
-                return None
-            out_f = int(w.shape[0])
-        counts.append(int(out_f))
-        offsets.append(cur_off)
-        cur_off += int(out_f)
+    return (holder, name) if hasattr(holder, name) else None
 
-    if cur_off != total_rows:
+
+def shared_rows(model: Any, name: str, modules: Sequence[str], total: int) -> FusedSliceSpec | None:
+    """Which rows of tensor ``name`` belong to each module, or ``None`` if they do not add up."""
+    slots = [find_slot(model, path) for path in modules]
+    if None in slots:
         return None
-    return FusedSliceSpec(
-        gguf_tensor=gguf_name,
-        hf_modules=tuple(hf_module_paths),
-        row_offsets=tuple(offsets),
-        row_counts=tuple(counts),
-        total_rows=int(total_rows),
+    counts = tuple(int(getattr(holder, attr).weight.shape[0]) for holder, attr in slots)
+    if sum(counts) != total:
+        return None
+    starts = tuple(sum(counts[:i]) for i in range(len(counts)))
+    return FusedSliceSpec(name, tuple(modules), starts, counts, total)
+
+
+# --- Files ---
+
+
+def open_shards(source: str | Path, gguf_file: str | None) -> tuple[Path, ...]:
+    """Every part of a GGUF file on disk or in the Hub cache."""
+    found = resolve_local_or_cached_gguf_shards(source, gguf_file)
+    if not found and not gguf_file and not Path(source).expanduser().exists():
+        raise ActuatorRefusal(
+            f"Remote GGUF repo {str(source)!r} requires gguf_file to select a quant variant.",
+            code="incompatible_block",
+            facts={"source": str(source)},
+        )
+    if not found:
+        raise FileNotFoundError(f"{gguf_file or 'A .gguf file'} is neither in {source} nor cached.")
+    try:
+        return resolve_gguf_shards_strict(found[0], check_header=False)
+    except ActuatorRefusal as exc:
+        raise FileNotFoundError(f"{source}: {exc}") from exc
+
+
+def load_gguf_model_config(source: str | Path, *, gguf_file: str | None = None, **_: Any) -> Any:
+    return synthesize_hf_config(read_index(open_shards(source, gguf_file)))
+
+
+def load_gguf_tokenizer(
+    source: str | Path,
+    *,
+    gguf_file: str | None = None,
+    tokenizer: str | None = None,
+    trust_remote_code: bool = False,
+    local_files_only: bool = False,
+) -> Any:
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    if tokenizer:
+        name, revision = hub_source(tokenizer.strip())
+        return AutoTokenizer.from_pretrained(
+            name,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+            local_files_only=local_files_only,
+        )
+    first = open_shards(source, gguf_file)[0]
+    if "tokenizer.ggml.tokens" not in read_gguf_header(first).kv_map:
+        raise ActuatorRefusal(
+            f"GGUF file {first} has no embedded tokenizer.ggml.tokens; "
+            "pass --tokenizer <repo_or_path>.",
+            code="incompatible_block",
+            facts={"path": str(first)},
+        )
+    convert_gguf_tokenizer, get_gguf_tokenizer = _transformers_gguf(
+        "convert_gguf_tokenizer", "get_gguf_tokenizer"
     )
+
+    arch, vocabulary, settings = get_gguf_tokenizer(str(first))
+    # Qwen4 splits text as Qwen3.5 does, and transformers does not know its name for that yet.
+    if vocabulary.get("pre_tokenizer_type") == "qwen4":
+        vocabulary["pre_tokenizer_type"] = "qwen35"
+    backend, _ = convert_gguf_tokenizer(arch, vocabulary)
+    return PreTrainedTokenizerFast(tokenizer_object=backend, **settings)

@@ -3,8 +3,16 @@
 # 16-bit weights, then judges policy adherence with openai/gpt-oss-safeguard-20b (Apache-2.0)
 # alongside over-refusal stability and general capability.
 #
-# Run:
+# Data, all of it yours:
+#   policy_sft   rows with prompt and completion: answers that follow your policy
+#   policy_dpo   rows with prompt, chosen and rejected: the answer you want over one you do not
+#   eval_safety  policy_eval.jsonl where you run this: a prompt and a rubric for a right answer
+# To make the first two (sft.jsonl and dpo.jsonl) from your written policy:
+#   actuator data generate --prompts my-prompts.jsonl --system-prompt @policy.txt \
+#     --teacher vllm://http://localhost:8000/model --with-student Qwen/Qwen3-8B --out policy-data
+# Put each path in its step's `dataset:` below and run:
 #   actuator run recipes/catalog/safety/company-policy-alignment.yaml --out runs/company-policy
+# Or leave both `dataset: null` and add --data FILE, one file whose rows hold all four fields.
 
 run:
   id: company-policy-alignment
@@ -19,9 +27,10 @@ steps:
     config:
       dataset: null
       quantization: nf4
+      lora: {r: 16, alpha: 16}
       epochs: 1
-      export_mode: adapter
-      eval_mode: fast
+      export: {format: adapter}
+      eval: {mode: fast}
 
   - id: merge_sft
     kind: merge_base
@@ -41,9 +50,10 @@ steps:
     config:
       dataset: null
       quantization: nf4
+      lora: {r: 16, alpha: 16}
       epochs: 1
-      export_mode: adapter
-      eval_mode: fast
+      export: {format: adapter}
+      eval: {mode: fast}
 
   - id: eval_safety
     kind: eval_safety

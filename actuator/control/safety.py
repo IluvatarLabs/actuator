@@ -1,21 +1,21 @@
-"""Gradient-domain safety guard: NaN/Inf detection, interlock, ZClip, and LR backoff.
-
-Provides single-pass O(1)-sync gradient inspection (``walk_gradients`` and
-``NonFiniteSensor``), pre-step non-finite neutralization (``GradientInterlock``),
-adaptive EMA z-score gradient clipping (``ZClip``, arXiv:2504.02507), and
-sustained loss-spike LR backoff / checkpoint rollback signaling (``SafetyGuard``).
-"""
+"""Gradient-domain safety guard: NaN/Inf interlock, ZClip (arXiv:2504.02507), and LR backoff."""
 
 from __future__ import annotations
 
 import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
 
+from actuator.recipes.schema.control import SafetyConfig as SafetyConfig, ZClipConfig as ZClipConfig
+
 logger = logging.getLogger(__name__)
+_CUSTOM_OPS = ("iter_grad_tensors", "zero_projected_grads", "clip_grad_norm_", "grad_norm")
+NO_GRADIENTS_CAUSE = (
+    "no parameter carried a gradient at this step; norm and finiteness are undefined"
+)
 
 __all__ = [
     "ClipMode",
@@ -34,108 +34,72 @@ __all__ = [
     "walk_gradients",
 ]
 
-NO_GRADIENTS_CAUSE = (
-    "no parameter carried a gradient at this step; norm and finiteness are undefined"
-)
-
 
 def _noop_hook(args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
     return control
 
 
-def _unwrap_model(model: Any) -> Any:
-    """Unwrap DDP and ``torch.compile`` wrappers via ``._orig_mod`` and ``.module``."""
-    current = model
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        inner = getattr(current, "_orig_mod", None)
-        if inner is not None and callable(getattr(inner, "parameters", None)):
-            current = inner
-            continue
-        inner = getattr(current, "module", None)
-        if inner is not None and callable(getattr(inner, "parameters", None)):
-            current = inner
-            continue
-        break
-    return current
+class Stateful:
+    """Checkpoint state as the plain attributes named in ``_STATE``; NaN is stored as ``None``."""
+
+    _STATE: tuple[str, ...] = ()
+    _NAN_FIELDS: tuple[str, ...] = ()
+
+    def state_dict(self) -> dict[str, Any]:
+        state = {k: getattr(self, k) for k in self._STATE}
+        return {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in state.items()}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        for key in self._STATE:
+            if key in state:
+                value = state[key]
+                if value is None and key in self._NAN_FIELDS:
+                    value = math.nan
+                setattr(self, key, value)
 
 
-def _unwrap_custom_grad_optimizer(optimizer: Any) -> Any:
-    """Unwrap ``optimizer`` (including Accelerate wrappers) if it exposes custom projected gradients."""
-    opt = optimizer
+def _unwrap_attr(obj: Any, attr: str, pred: Any) -> Any:
+    """The first object down the ``attr`` chain that satisfies ``pred``, else ``None``."""
     seen: set[int] = set()
-    while opt is not None and id(opt) not in seen:
-        seen.add(id(opt))
-        if (
-            callable(getattr(opt, "iter_grad_tensors", None))
-            and callable(getattr(opt, "zero_projected_grads", None))
-            and callable(getattr(opt, "clip_grad_norm_", None))
-        ):
-            return opt
-        opt = getattr(opt, "optimizer", None)
+    while obj is not None and id(obj) not in seen:
+        if pred(obj):
+            return obj
+        seen.add(id(obj))
+        obj = getattr(obj, attr, None)
     return None
 
 
-def _collect_extra_grads(
-    parameters: Iterable[Any] | None,
-    optimizer: Any,
-    *,
-    existing_grads: Sequence[Any] | None = None,
-) -> tuple[list[Any] | None, list[Any] | None]:
-    """Return ``(materialized_params, combined_grads)`` deduplicating custom optimizer grads."""
-    custom_opt = _unwrap_custom_grad_optimizer(optimizer)
-    if custom_opt is None:
-        return (list(parameters) if parameters is not None else None), (
-            list(existing_grads) if existing_grads is not None else None
-        )
-    sync_grads = getattr(custom_opt, "sync_projected_grads_", None)
-    if callable(sync_grads):
-        sync_grads()
-    param_list = list(parameters) if parameters is not None else None
-    seen_ids: set[int] = set()
-    if param_list is not None:
-        for param in param_list:
-            if param.grad is not None:
-                seen_ids.add(id(param.grad))
-    combined: list[Any] = []
-    if existing_grads is not None:
-        for grad in existing_grads:
-            if grad is not None and id(grad) not in seen_ids:
-                seen_ids.add(id(grad))
-                combined.append(grad)
-    for grad in custom_opt.iter_grad_tensors():
-        if grad is not None and id(grad) not in seen_ids:
-            seen_ids.add(id(grad))
-            combined.append(grad)
-    return param_list, (combined if combined else None)
+def _unwrap_model(model: Any, accelerator: Any = None) -> Any:
+    if accelerator is not None and hasattr(accelerator, "unwrap_model"):
+        model = accelerator.unwrap_model(model)
+    seen: set[int] = set()
+    while model is not None and id(model) not in seen:
+        seen.add(id(model))
+        inner = getattr(model, "_orig_mod", None)
+        inner = getattr(model, "module", None) if inner is None else inner
+        if not callable(getattr(inner, "parameters", None)):
+            return model
+        model = inner
+    return model
 
 
-def _scale_lr(optimizer: Any, lr_scheduler: Any, factor: float) -> float | None:
-    new_lr: float | None = None
-    opt = optimizer
-    seen_opt: set[int] = set()
-    while opt is not None and id(opt) not in seen_opt and not hasattr(opt, "param_groups"):
-        seen_opt.add(id(opt))
-        opt = getattr(opt, "optimizer", None)
-    if opt is not None and hasattr(opt, "param_groups"):
-        for group in opt.param_groups:
-            if "lr" in group:
-                group["lr"] = float(group["lr"]) * factor
-                if new_lr is None:
-                    new_lr = float(group["lr"])
-    sched = lr_scheduler
-    seen_sched: set[int] = set()
-    while sched is not None and id(sched) not in seen_sched:
-        seen_sched.add(id(sched))
-        if hasattr(sched, "base_lrs") or hasattr(sched, "_last_lr"):
-            break
-        sched = getattr(sched, "scheduler", None)
-    if sched is not None and hasattr(sched, "base_lrs"):
-        sched.base_lrs = [float(lr) * factor for lr in sched.base_lrs]
-    if sched is not None and hasattr(sched, "_last_lr"):
-        sched._last_lr = [float(lr) * factor for lr in sched._last_lr]
-    return new_lr
+def _unwrap_custom_grad_optimizer(opt: Any) -> Any:
+    return _unwrap_attr(
+        opt, "optimizer", lambda o: all(callable(getattr(o, m, None)) for m in _CUSTOM_OPS)
+    )
+
+
+def _scale_lr(opt: Any, sched: Any, factor: float) -> None:
+    opt = _unwrap_attr(opt, "optimizer", lambda o: hasattr(o, "param_groups"))
+    for group in getattr(opt, "param_groups", ()):
+        if "lr" in group:
+            group["lr"] = float(group["lr"]) * factor
+    sched = _unwrap_attr(
+        sched, "scheduler", lambda s: hasattr(s, "base_lrs") or hasattr(s, "_last_lr")
+    )
+    for attr in ("base_lrs", "_last_lr"):
+        if hasattr(sched, attr):
+            setattr(sched, attr, [float(v) * factor for v in getattr(sched, attr)])
 
 
 def is_non_finite(tensor: Any) -> bool:
@@ -167,55 +131,62 @@ class GradWalk:
 
 
 def walk_gradients(
-    parameters: Iterable[Any] | None = None, *, grads: Sequence[Any] | None = None
+    parameters: Iterable[Any] | None = None,
+    *,
+    grads: Sequence[Any] | None = None,
+    optimizer: Any = None,
 ) -> GradWalk:
     """Global L2 grad norm and finiteness in one pass and one device->host sync."""
     import torch
 
-    collected: list[Any] = []
+    custom = _unwrap_custom_grad_optimizer(optimizer)
+    if callable(getattr(custom, "sync_projected_grads_", None)):
+        custom.sync_projected_grads_()
+    collected: dict[int, Any] = {}
     if parameters is not None:
-        collected.extend(p.grad for p in parameters if p.grad is not None)
+        for param in parameters:
+            if param.grad is not None:
+                collected[id(param.grad)] = param.grad
     if grads is not None:
-        collected.extend(grads)
+        for grad in grads:
+            if grad is not None:
+                collected[id(grad)] = grad
+    if custom is not None:
+        for grad in custom.iter_grad_tensors():
+            if grad is not None:
+                collected[id(grad)] = grad
     if not collected:
-        return GradWalk(float("nan"), True, 0, 0, unmeasurable=True)
-
-    groups: dict[tuple[type[Any], Any], list[Any]] = {}
-    for grad in collected:
-        key = (type(grad), getattr(grad, "device", None))
-        groups.setdefault(key, []).append(grad)
-
-    per_tensor: list[Any] = []
+        return GradWalk(math.nan, True, 0, 0, unmeasurable=True)
+    groups: dict[Any, list[Any]] = {}
+    for grad in collected.values():
+        groups.setdefault((type(grad), getattr(grad, "device", None)), []).append(grad)
+    norms: list[Any] = []
     for group in groups.values():
         try:
-            per_tensor.extend(torch._foreach_norm(group, 2.0))
+            norms.extend(torch._foreach_norm(group, 2.0))
         except (RuntimeError, TypeError):
-            per_tensor.extend(torch.linalg.vector_norm(t, 2.0) for t in group)
-
-    normalized: list[Any] = []
-    target_device: Any = None
-    for norm in per_tensor:
-        item = norm.detach()
-        if hasattr(item, "full_tensor"):
-            item = item.full_tensor()
-        if target_device is None:
-            target_device = getattr(item, "device", None)
-        if target_device is not None:
-            item = item.to(device=target_device, dtype=torch.float32)
-        else:
-            item = item.to(torch.float32)
-        normalized.append(item)
-
-    stacked = torch.stack(normalized)
+            norms.extend(torch.linalg.vector_norm(t, 2.0) for t in group)
+    full = [
+        n.full_tensor() if hasattr(n, "full_tensor") else n for n in (t.detach() for t in norms)
+    ]
+    target_device = getattr(full[0], "device", None)
+    stacked = torch.stack(
+        [
+            t.to(device=target_device, dtype=torch.float32)
+            if target_device is not None
+            else t.to(torch.float32)
+            for t in full
+        ]
+    )
     total = torch.linalg.vector_norm(stacked, 2.0)
     n_bad = (~torch.isfinite(stacked)).sum().to(torch.float32)
-    norm_value, bad_value = torch.stack([total, n_bad]).tolist()
-    non_finite = not math.isfinite(norm_value)
+    norm_val, bad_val = torch.stack([total, n_bad]).tolist()
+    non_finite = not math.isfinite(norm_val)
     return GradWalk(
-        float("nan") if non_finite else float(norm_value),
+        math.nan if non_finite else float(norm_val),
         non_finite,
         len(collected),
-        int(bad_value),
+        int(bad_val),
     )
 
 
@@ -255,16 +226,12 @@ class NonFiniteSensor:
                 "NonFiniteSensor.check requires walk=, parameters=, grads=, optimizer=, or loss="
             )
         if walk is None and (parameters is not None or grads is not None or optimizer is not None):
-            param_list, combined_grads = _collect_extra_grads(
-                parameters, optimizer, existing_grads=grads
-            )
-            walk = walk_gradients(param_list, grads=combined_grads)
-
+            walk = walk_gradients(parameters, grads=grads, optimizer=optimizer)
         loss_bad = loss is not None and is_non_finite(loss)
         grads_bad = walk is not None and walk.non_finite and not walk.unmeasurable
         detected = grads_bad or loss_bad
         unmeasurable = walk is not None and walk.unmeasurable and loss is None
-        value = float("nan") if unmeasurable else (1.0 if detected else 0.0)
+        value = math.nan if unmeasurable else (1.0 if detected else 0.0)
         cause = (
             walk.cause
             if (walk is not None and (unmeasurable or grads_bad))
@@ -313,22 +280,19 @@ class GradientInterlock:
             return None
         import torch
 
-        custom_opt = _unwrap_custom_grad_optimizer(optimizer)
-        unwrapped = _unwrap_model(model)
+        custom = _unwrap_custom_grad_optimizer(optimizer)
+        seen: set[int] = set()
         with torch.no_grad():
-            neutralised = 0
-            seen_ids: set[int] = set()
-            for param in unwrapped.parameters():
+            for param in _unwrap_model(model).parameters():
                 if param.grad is not None:
-                    seen_ids.add(id(param.grad))
+                    seen.add(id(param.grad))
                     param.grad.zero_()
-                    neutralised += 1
-            if custom_opt is not None:
-                for grad in custom_opt.iter_grad_tensors():
-                    if grad is not None and id(grad) not in seen_ids:
-                        seen_ids.add(id(grad))
-                        neutralised += 1
-                custom_opt.zero_projected_grads()
+            if custom is not None:
+                for grad in custom.iter_grad_tensors():
+                    if grad is not None:
+                        seen.add(id(grad))
+                custom.zero_projected_grads()
+        neutralised = len(seen)
         self.observe(step=step, prevented_tensors=neutralised)
         logger.warning(
             "gradient interlock: zeroed %d tensor(s) at step %d (%d non-finite)",
@@ -367,37 +331,6 @@ class ClipMode(str, Enum):
 
 
 @dataclass(frozen=True)
-class ZClipConfig:
-    """Configuration for adaptive EMA z-score gradient clipping."""
-
-    alpha_new: float = 0.03
-    z_threshold: float = 2.5
-    warmup_steps: int = 25
-    eps: float = 1e-6
-    mode: ClipMode = ClipMode.RECIPROCAL
-    halt_consecutive: int = 5
-    min_std: float | None = None
-
-    def __post_init__(self) -> None:
-        if not 0.0 < self.alpha_new <= 1.0:
-            raise ValueError(f"alpha_new must be in (0, 1], got {self.alpha_new}")
-        if self.z_threshold <= 0.0 or self.eps <= 0.0:
-            raise ValueError("z_threshold and eps must be > 0")
-        if self.warmup_steps < 1 or self.halt_consecutive < 1:
-            raise ValueError("warmup_steps and halt_consecutive must be >= 1")
-        if self.min_std is not None and self.min_std < 0.0:
-            raise ValueError(f"min_std must be >= 0 or None, got {self.min_std}")
-
-    @property
-    def history_weight(self) -> float:
-        return 1.0 - self.alpha_new
-
-    @property
-    def resolved_min_std(self) -> float:
-        return self.eps if self.min_std is None else self.min_std
-
-
-@dataclass(frozen=True)
 class ZClipResult:
     grad_norm: float
     clipped_norm: float
@@ -409,100 +342,78 @@ class ZClipResult:
     degenerate_variance: bool = False
 
 
-class ZClip:
-    """Adaptive EMA z-score gradient clipping tracker (arXiv:2504.02507)."""
+class ZClip(Stateful):
+    """Clip a gradient norm whose z-score against its own running mean exceeds the threshold."""
+
+    _STATE = ("mean", "variance", "initialized", "armed", "latched", "consecutive_strikes")
+    _STATE += ("warmup", "seen")
 
     def __init__(self, config: ZClipConfig | None = None) -> None:
         self.config = config or ZClipConfig()
-        self.mean: float = 0.0
-        self.variance: float = 0.0
-        self.initialized: bool = False
-        self.armed: bool = False
-        self.latched: bool = False
-        self.consecutive_strikes: int = 0
-        self._warmup: list[float] = []
-        self._seen: int = 0
+        self.mean = self.variance = 0.0
+        self.initialized = self.armed = self.latched = False
+        self.consecutive_strikes = self.seen = 0
+        self.warmup: list[float] = []
 
-    def update(self, grad_norm: float) -> ZClipResult:
-        raw = float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm)
-        if not math.isfinite(raw):
-            self.consecutive_strikes = 0
-            return ZClipResult(
-                raw, raw, float("nan"), False, not self.initialized, True, self.armed
-            )
-
-        self._seen += 1
-        if not self.initialized:
-            self._warmup.append(raw)
-            if len(self._warmup) >= self.config.warmup_steps:
-                n = len(self._warmup)
-                mean = math.fsum(self._warmup) / n
-                self.mean = mean
-                self.variance = math.fsum((v - mean) ** 2 for v in self._warmup) / n
-                self.initialized = True
-            return ZClipResult(raw, raw, float("nan"), False, True, False, False)
-
-        if not self.armed:
-            if math.sqrt(self.variance) >= self.config.resolved_min_std:
-                self.armed = True
-            else:
-                self._absorb(raw)
-                return ZClipResult(
-                    raw, raw, float("nan"), False, False, False, False, degenerate_variance=True
-                )
-
-        std = math.sqrt(self.variance)
-        z = (raw - self.mean) / (std + self.config.eps)
-        fired = z > self.config.z_threshold
-        clipped = raw
-        if fired:
-            if self.config.mode is ClipMode.RECIPROCAL:
-                zeta = (self.config.z_threshold**2) / z
-            elif self.config.mode is ClipMode.MAX:
-                zeta = self.config.z_threshold
-            else:
-                zeta = 0.0
-            clipped = max(self.config.eps, self.mean + zeta * std)
-
-        self._absorb(clipped)
-        if fired:
-            self.consecutive_strikes += 1
-            if self.consecutive_strikes >= self.config.halt_consecutive:
-                self.latched = True
-        else:
-            self.consecutive_strikes = 0
-        return ZClipResult(raw, clipped, z, fired, False, False, True)
+    def _track(self, norm: float) -> None:
+        a = self.config.alpha_new
+        self.mean = (1.0 - a) * self.mean + a * norm
+        self.variance = (1.0 - a) * self.variance + a * (norm - self.mean) ** 2
 
     def reset_latch(self) -> None:
         self.latched = False
         self.consecutive_strikes = 0
 
-    def _absorb(self, value: float) -> None:
-        a = self.config.alpha_new
-        self.mean = (1.0 - a) * self.mean + a * value
-        self.variance = (1.0 - a) * self.variance + a * (value - self.mean) ** 2
-
     def state_dict(self) -> dict[str, Any]:
-        return {
-            "mean": self.mean,
-            "variance": self.variance,
-            "initialized": self.initialized,
-            "armed": self.armed,
-            "latched": self.latched,
-            "consecutive_strikes": self.consecutive_strikes,
-            "warmup": list(self._warmup),
-            "seen": self._seen,
-        }
+        return {**super().state_dict(), "warmup": list(self.warmup)}
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        self.mean = float(state["mean"])
-        self.variance = float(state["variance"])
-        self.initialized = bool(state["initialized"])
-        self.armed = bool(state.get("armed", False))
-        self.latched = bool(state["latched"])
-        self.consecutive_strikes = int(state["consecutive_strikes"])
-        self._warmup = [float(v) for v in state.get("warmup", [])]
-        self._seen = int(state.get("seen", 0))
+        super().load_state_dict(state)
+        self.mean = float(self.mean)
+        self.variance = float(self.variance)
+        self.initialized = bool(self.initialized)
+        self.armed = bool(self.armed)
+        self.latched = bool(self.latched)
+        self.consecutive_strikes = int(self.consecutive_strikes)
+        self.seen = int(self.seen)
+        self.warmup = [float(v) for v in self.warmup]
+
+    def update(self, grad_norm: float) -> ZClipResult:
+        """Feed one pre-clip norm; returns a :class:`ZClipResult` describing whether it fired."""
+        c = self.config
+        raw = float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm)
+        if not math.isfinite(raw):
+            self.consecutive_strikes = 0
+            return ZClipResult(raw, raw, math.nan, False, not self.initialized, True, self.armed)
+        self.seen += 1
+        if not self.initialized:
+            self.warmup.append(raw)
+            n = len(self.warmup)
+            if n >= c.warmup_steps:
+                self.mean = math.fsum(self.warmup) / n
+                self.variance = math.fsum((v - self.mean) ** 2 for v in self.warmup) / n
+                self.initialized = True
+            return ZClipResult(raw, raw, math.nan, False, True, False, False)
+        std = math.sqrt(self.variance)
+        if not self.armed and std < c.resolved_min_std:
+            self._track(raw)
+            return ZClipResult(
+                raw, raw, math.nan, False, False, False, False, degenerate_variance=True
+            )
+        self.armed = True
+        z = (raw - self.mean) / (std + c.eps)
+        fired = z > c.z_threshold
+        clipped = raw
+        if fired:
+            zeta = {"reciprocal": c.z_threshold**2 / z, "max": c.z_threshold}
+            clipped = max(c.eps, self.mean + zeta.get(c.mode, 0.0) * std)
+        self._track(clipped)
+        if fired:
+            self.consecutive_strikes += 1
+            self.latched = self.latched or self.consecutive_strikes >= c.halt_consecutive
+        else:
+            self.consecutive_strikes = 0
+        return ZClipResult(raw, clipped, z, fired, False, False, True)
 
 
 @dataclass(frozen=True)
@@ -527,60 +438,29 @@ class SafetyStepResult:
     rollback_requested: bool
 
 
-@dataclass(frozen=True)
-class SafetyConfig:
-    """Configuration for :class:`SafetyGuard`."""
+class SafetyGuard(Stateful):
+    """Zeroes non-finite gradients, clips outliers, and backs off or stops on sustained trouble."""
 
-    interlock: bool = True
-    zclip: bool = True
-    zclip_config: ZClipConfig = field(default_factory=ZClipConfig)
-    max_grad_norm: float | None = None
-    max_consecutive_non_finite: int = 3
-    loss_spike_factor: float = 3.0
-    loss_spike_patience: int = 3
-    loss_ema_alpha: float = 0.1
-    loss_warmup_steps: int = 10
-    lr_backoff_factor: float = 0.5
-    max_lr_backoffs: int = 2
-    halt_on_rollback: bool = True
+    _STATE = ("clips", "consecutive_non_finite", "loss_steps", "consecutive_loss_spikes")
+    _STATE += ("lr_backoffs", "hard_max_grad_norm", "loss_ema", "latest_checkpoint")
 
-    def __post_init__(self) -> None:
-        if self.max_grad_norm is not None and self.max_grad_norm < 0.0:
-            raise ValueError(f"max_grad_norm must be >= 0 or None, got {self.max_grad_norm}")
-        if self.max_consecutive_non_finite < 1 or self.loss_spike_patience < 1:
-            raise ValueError("max_consecutive_non_finite and loss_spike_patience must be >= 1")
-        if self.loss_spike_factor <= 1.0:
-            raise ValueError(f"loss_spike_factor must be > 1.0, got {self.loss_spike_factor}")
-        if not 0.0 < self.loss_ema_alpha <= 1.0 or not 0.0 < self.lr_backoff_factor <= 1.0:
-            raise ValueError("loss_ema_alpha and lr_backoff_factor must lie in (0, 1]")
-        if self.loss_warmup_steps < 1 or self.max_lr_backoffs < 0:
-            raise ValueError("loss_warmup_steps must be >= 1 and max_lr_backoffs >= 0")
-
-
-class SafetyGuard:
-    """Unified stability guard usable standalone or as a Hugging Face TrainerCallback."""
-
-    def __init__(self, config: SafetyConfig | None = None) -> None:
+    def __init__(self, config: SafetyConfig | None = None, trainer: Any = None) -> None:
         self.config = config or SafetyConfig()
         self.non_finite_sensor = NonFiniteSensor()
         self.interlock = GradientInterlock(armed=self.config.interlock)
         self.zclip = ZClip(self.config.zclip_config)
-        self.hard_max_grad_norm: float = (
-            0.0 if self.config.max_grad_norm is None else float(self.config.max_grad_norm)
-        )
-        self.clips: int = 0
-        self.last_raw_norm: float = float("nan")
-        self.last_applied_norm: float = float("nan")
-        self.consecutive_non_finite: int = 0
+        self.clips = self.consecutive_non_finite = self.consecutive_loss_spikes = 0
+        self.loss_steps = self.lr_backoffs = 0
+        self.hard_max_grad_norm = float(self.config.max_grad_norm or 0.0)
+        self.last_raw_norm = self.last_applied_norm = math.nan
         self.loss_ema: float | None = None
-        self.loss_steps: int = 0
-        self.consecutive_loss_spikes: int = 0
-        self.lr_backoffs: int = 0
         self.latest_checkpoint: str | None = None
         self.rollback_request: RollbackRequest | None = None
         self.last_step_result: SafetyStepResult | None = None
-        self._accelerator: Any = None
+        self.accelerator: Any = None
         self._trainer: Any = None
+        if trainer is not None:
+            self.attach_trainer(trainer)
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("on_"):
@@ -590,55 +470,55 @@ class SafetyGuard:
     def attach_trainer(self, trainer: Any) -> SafetyGuard:
         """Adopt ``args.max_grad_norm`` behind ZClip sensing; refuse loss-scaled fp16."""
         self._trainer = trainer
-        self._accelerator = getattr(trainer, "accelerator", None)
+        self.accelerator = getattr(trainer, "accelerator", None)
         args = getattr(trainer, "args", None)
         if not self.config.zclip or args is None:
             return self
-        scaler = getattr(self._accelerator, "scaler", None)
-        reasons = [
-            r
-            for r, cond in (
-                ("args.fp16=True", bool(getattr(args, "fp16", False))),
-                (f"live GradScaler ({type(scaler).__name__})", scaler is not None),
-            )
-            if cond
-        ]
-        if reasons:
-            raise ValueError(
-                f"SafetyGuard with zclip=True is refused under {', '.join(reasons)}: "
-                "loss-scaled fp16 gradients distort pre-clip norm readings"
-            )
+        if getattr(args, "fp16", False) or getattr(self.accelerator, "scaler", None):
+            raise ValueError("SafetyGuard(zclip=True) refused under fp16 / GradScaler")
         fixed = float(getattr(args, "max_grad_norm", 0.0) or 0.0)
-        if self.config.max_grad_norm is None and fixed > 0.0:
-            self.hard_max_grad_norm = fixed
         if fixed > 0.0:
             args.max_grad_norm = 0.0
+            if self.config.max_grad_norm is None:
+                self.hard_max_grad_norm = fixed
         return self
 
-    def _resolve_optimizer(self, optimizer: Any = None) -> Any:
-        if optimizer is not None:
-            return optimizer
-        return getattr(self._trainer, "optimizer", None)
+    def state_dict(self) -> dict[str, Any]:
+        req = self.rollback_request
+        return {
+            "interlock": self.interlock.state_dict(),
+            "zclip": self.zclip.state_dict(),
+            **super().state_dict(),
+            "rollback_request": None if req is None else asdict(req),
+        }
 
-    def _clip_model_gradients(
-        self,
-        model: Any,
-        bound: float,
-        accelerator: Any = None,
-        optimizer: Any = None,
-    ) -> None:
-        custom_opt = _unwrap_custom_grad_optimizer(self._resolve_optimizer(optimizer))
-        if custom_opt is not None:
-            custom_opt.clip_grad_norm_(bound)
-            return
-        import torch
-
-        unwrapped = _unwrap_model(model)
-        accel = accelerator if accelerator is not None else self._accelerator
-        if accel is not None and hasattr(accel, "clip_grad_norm_"):
-            accel.clip_grad_norm_(unwrapped.parameters(), bound)
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if "interlock" in state:
+            self.interlock.load_state_dict(state["interlock"])
+        elif any(
+            k in state for k in ("interlock_breaches", "interlock_prevented", "tensors_zeroed")
+        ):
+            self.interlock.breaches = int(state.get("interlock_breaches", 0))
+            self.interlock.prevented = int(state.get("interlock_prevented", 0))
+            self.interlock.tensors_zeroed = int(state.get("tensors_zeroed", 0))
+        if "zclip" in state:
+            self.zclip.load_state_dict(state["zclip"])
+        super().load_state_dict(state)
+        self.hard_max_grad_norm = float(self.hard_max_grad_norm)
+        self.clips = int(self.clips)
+        self.consecutive_non_finite = int(self.consecutive_non_finite)
+        self.loss_ema = None if self.loss_ema is None else float(self.loss_ema)
+        self.loss_steps = int(self.loss_steps)
+        self.consecutive_loss_spikes = int(self.consecutive_loss_spikes)
+        self.lr_backoffs = int(self.lr_backoffs)
+        req = state.get("rollback_request")
+        if req is None or isinstance(req, RollbackRequest):
+            self.rollback_request = req
         else:
-            torch.nn.utils.clip_grad_norm_(unwrapped.parameters(), bound)
+            self.rollback_request = RollbackRequest(**req)
+
+    def _resolve_optimizer(self, optimizer: Any = None) -> Any:
+        return optimizer if optimizer is not None else getattr(self._trainer, "optimizer", None)
 
     def _request_rollback(self, step: int, reason: str) -> RollbackRequest:
         req = RollbackRequest(
@@ -650,13 +530,26 @@ class SafetyGuard:
             self.lr_backoffs,
         )
         self.rollback_request = req
-        logger.warning(
-            "SafetyGuard: rollback requested at step %d (reason=%s, checkpoint=%s)",
-            req.step,
-            req.reason,
-            req.checkpoint,
-        )
+        logger.warning("SafetyGuard: rollback requested at step %d (%s)", req.step, req.reason)
         return req
+
+    def _backed_off(self, opt: Any, sched: Any) -> bool:
+        c = self.config
+        if self.lr_backoffs >= c.max_lr_backoffs or c.lr_backoff_factor >= 1.0:
+            return False
+        _scale_lr(opt, sched, c.lr_backoff_factor)
+        self.lr_backoffs += 1
+        return True
+
+    def _clip_gradients(self, params: list[Any], bound: float, opt: Any, accel: Any) -> None:
+        custom = _unwrap_custom_grad_optimizer(opt)
+        if custom is not None:
+            custom.clip_grad_norm_(bound)
+            return
+        import torch
+
+        clip = getattr(accel, "clip_grad_norm_", torch.nn.utils.clip_grad_norm_)
+        clip(params, bound)
 
     def before_optimizer_step(
         self,
@@ -668,109 +561,106 @@ class SafetyGuard:
         lr_scheduler: Any = None,
     ) -> SafetyStepResult:
         """Inspect gradients, neutralize non-finite grads, and apply adaptive ZClip."""
+        c = self.config
         resolved_opt = self._resolve_optimizer(optimizer)
-        unwrapped = _unwrap_model(model)
-        param_list, extra_grads = _collect_extra_grads(unwrapped.parameters(), resolved_opt)
-        walk = walk_gradients(param_list, grads=extra_grads)
+        params = list(_unwrap_model(model).parameters())
+        walk = walk_gradients(params, optimizer=resolved_opt)
         nf = self.non_finite_sensor.check(walk=walk)
         self.last_raw_norm = walk.grad_norm
-
         if walk.unmeasurable:
             res = SafetyStepResult(int(step), walk, nf, None, None, None, False, False)
             self.last_step_result = res
             return res
-
         if walk.non_finite:
             zeroed = self.interlock.check_and_neutralize(model, walk, step, optimizer=resolved_opt)
             self.consecutive_non_finite += 1
-            z_res = self.zclip.update(float("nan")) if self.config.zclip else None
-            self.last_applied_norm = float("nan")
-            rb = self.consecutive_non_finite >= self.config.max_consecutive_non_finite
+            z_res = self.zclip.update(math.nan) if c.zclip else None
+            self.last_applied_norm = math.nan
+            rb = self.consecutive_non_finite >= c.max_consecutive_non_finite
             if rb:
                 self._request_rollback(step, "repeated_non_finite_gradients")
             res = SafetyStepResult(int(step), walk, nf, zeroed, z_res, None, False, rb)
             self.last_step_result = res
             return res
-
         self.consecutive_non_finite = 0
-        z_res = self.zclip.update(walk.grad_norm) if self.config.zclip else None
-        bound = self.hard_max_grad_norm
-        if z_res is not None and z_res.fired:
-            bound = min(z_res.clipped_norm, bound) if bound > 0.0 else z_res.clipped_norm
-
+        z_res = self.zclip.update(walk.grad_norm) if c.zclip else None
+        z_bound = z_res.clipped_norm if (z_res is not None and z_res.fired) else None
+        bound = min((b for b in (z_bound, self.hard_max_grad_norm) if b), default=0.0)
         applied_bound: float | None = None
         if bound > 0.0:
-            self._clip_model_gradients(
-                model, bound, accelerator=accelerator, optimizer=resolved_opt
-            )
+            accel = accelerator if accelerator is not None else self.accelerator
+            self._clip_gradients(params, bound, resolved_opt, accel)
             applied_bound = bound
             self.last_applied_norm = min(walk.grad_norm, bound)
-            if walk.grad_norm > bound:
-                self.clips += 1
+            self.clips += int(walk.grad_norm > bound)
         else:
             self.last_applied_norm = walk.grad_norm
-
         lr_backed_off = False
         rollback_now = False
         if z_res is not None and self.zclip.latched:
-            if (
-                self.lr_backoffs < self.config.max_lr_backoffs
-                and self.config.lr_backoff_factor < 1.0
-            ):
-                _scale_lr(resolved_opt, lr_scheduler, self.config.lr_backoff_factor)
-                self.lr_backoffs += 1
+            if self._backed_off(resolved_opt, lr_scheduler):
                 self.zclip.reset_latch()
                 lr_backed_off = True
             else:
                 self._request_rollback(step, "sustained_gradient_spikes")
                 rollback_now = True
-
         res = SafetyStepResult(
             int(step), walk, nf, None, z_res, applied_bound, lr_backed_off, rollback_now
         )
         self.last_step_result = res
         return res
 
+    def check_gradients(self, model: Any, step: int, opt: Any, sched: Any) -> bool:
+        """Guard one optimizer step; ``True`` when training should stop and roll back."""
+        return self.before_optimizer_step(
+            model, step=step, optimizer=opt, lr_scheduler=sched
+        ).rollback_requested
+
     def observe_loss(
-        self, loss: float, *, step: int, optimizer: Any = None, lr_scheduler: Any = None
+        self,
+        loss: float,
+        *,
+        step: int | None = None,
+        optimizer: Any = None,
+        lr_scheduler: Any = None,
     ) -> str:
         """Track loss EMA; trigger LR backoff or rollback on sustained spikes."""
+        c = self.config
+        current_step = self.loss_steps if step is None else int(step)
         val = float(loss)
         if not math.isfinite(val):
             self.consecutive_non_finite += 1
-            if self.consecutive_non_finite >= self.config.max_consecutive_non_finite:
-                self._request_rollback(step, "repeated_non_finite_loss")
+            if self.consecutive_non_finite >= c.max_consecutive_non_finite:
+                self._request_rollback(current_step, "repeated_non_finite_loss")
                 return "rollback"
             return "non_finite"
-
         self.loss_steps += 1
         if self.loss_ema is None:
             self.loss_ema = val
             self.consecutive_loss_spikes = 0
             return "ok"
-
-        if (
-            self.loss_steps > self.config.loss_warmup_steps
-            and val > self.config.loss_spike_factor * max(self.loss_ema, 1e-8)
+        if self.loss_steps > c.loss_warmup_steps and val > c.loss_spike_factor * max(
+            self.loss_ema, 1e-8
         ):
             self.consecutive_loss_spikes += 1
-            if self.consecutive_loss_spikes >= self.config.loss_spike_patience:
-                if (
-                    self.lr_backoffs < self.config.max_lr_backoffs
-                    and self.config.lr_backoff_factor < 1.0
-                ):
-                    _scale_lr(optimizer, lr_scheduler, self.config.lr_backoff_factor)
-                    self.lr_backoffs += 1
+            if self.consecutive_loss_spikes >= c.loss_spike_patience:
+                if self._backed_off(optimizer, lr_scheduler):
                     self.consecutive_loss_spikes = 0
                     return "lr_backoff"
-                self._request_rollback(step, "sustained_loss_spike")
+                self._request_rollback(current_step, "sustained_loss_spike")
                 return "rollback"
             return "spike"
-
         self.consecutive_loss_spikes = 0
-        a = self.config.loss_ema_alpha
-        self.loss_ema = (1.0 - a) * self.loss_ema + a * val
+        self.loss_ema = (1.0 - c.loss_ema_alpha) * self.loss_ema + c.loss_ema_alpha * val
         return "ok"
+
+    def check_loss(self, loss: float, step: int, opt: Any, sched: Any) -> bool:
+        """Track the logged loss; ``True`` when training should stop and roll back."""
+        return self.observe_loss(loss, step=step, optimizer=opt, lr_scheduler=sched) == "rollback"
+
+    def note_checkpoint(self, step: int) -> None:
+        if self.consecutive_non_finite == 0 and self.consecutive_loss_spikes == 0:
+            self.latest_checkpoint = f"checkpoint-{step}"
 
     def on_pre_optimizer_step(
         self,
@@ -784,13 +674,10 @@ class SafetyGuard:
     ) -> Any:
         if model is None:
             return control
-        res = self.before_optimizer_step(
-            model,
-            step=int(getattr(state, "global_step", 0)),
-            optimizer=optimizer,
-            lr_scheduler=lr_scheduler,
+        stop = self.check_gradients(
+            model, int(getattr(state, "global_step", 0)), optimizer, lr_scheduler
         )
-        if res.rollback_requested and self.config.halt_on_rollback and control is not None:
+        if stop and self.config.halt_on_rollback and control is not None:
             control.should_training_stop = True
         return control
 
@@ -805,58 +692,13 @@ class SafetyGuard:
         **kwargs: Any,
     ) -> Any:
         if logs and isinstance(logs.get("loss"), (int, float)):
-            action = self.observe_loss(
-                float(logs["loss"]),
-                step=int(getattr(state, "global_step", 0)),
-                optimizer=optimizer,
-                lr_scheduler=lr_scheduler,
+            stop = self.check_loss(
+                float(logs["loss"]), int(getattr(state, "global_step", 0)), optimizer, lr_scheduler
             )
-            if action == "rollback" and self.config.halt_on_rollback and control is not None:
+            if stop and self.config.halt_on_rollback and control is not None:
                 control.should_training_stop = True
         return control
 
     def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
-        if self.consecutive_non_finite == 0 and self.consecutive_loss_spikes == 0:
-            self.latest_checkpoint = f"checkpoint-{int(getattr(state, 'global_step', 0))}"
+        self.note_checkpoint(int(getattr(state, "global_step", 0)))
         return control
-
-    def state_dict(self) -> dict[str, Any]:
-        req = self.rollback_request
-        return {
-            "interlock": self.interlock.state_dict(),
-            "zclip": self.zclip.state_dict(),
-            "hard_max_grad_norm": self.hard_max_grad_norm,
-            "clips": self.clips,
-            "consecutive_non_finite": self.consecutive_non_finite,
-            "loss_ema": self.loss_ema,
-            "loss_steps": self.loss_steps,
-            "consecutive_loss_spikes": self.consecutive_loss_spikes,
-            "lr_backoffs": self.lr_backoffs,
-            "latest_checkpoint": self.latest_checkpoint,
-            "rollback_request": None
-            if req is None
-            else {
-                "step": req.step,
-                "reason": req.reason,
-                "checkpoint": req.checkpoint,
-                "consecutive_non_finite": req.consecutive_non_finite,
-                "consecutive_loss_spikes": req.consecutive_loss_spikes,
-                "lr_backoffs": req.lr_backoffs,
-            },
-        }
-
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        if "interlock" in state:
-            self.interlock.load_state_dict(state["interlock"])
-        if "zclip" in state:
-            self.zclip.load_state_dict(state["zclip"])
-        self.hard_max_grad_norm = float(state.get("hard_max_grad_norm", self.hard_max_grad_norm))
-        self.clips = int(state.get("clips", 0))
-        self.consecutive_non_finite = int(state.get("consecutive_non_finite", 0))
-        self.loss_ema = None if state.get("loss_ema") is None else float(state["loss_ema"])
-        self.loss_steps = int(state.get("loss_steps", 0))
-        self.consecutive_loss_spikes = int(state.get("consecutive_loss_spikes", 0))
-        self.lr_backoffs = int(state.get("lr_backoffs", 0))
-        self.latest_checkpoint = state.get("latest_checkpoint")
-        req = state.get("rollback_request")
-        self.rollback_request = None if req is None else RollbackRequest(**req)

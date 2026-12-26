@@ -4,7 +4,7 @@
 import type { ConvertDocuments, LongContextRecall, AgentVerdict, QuantizedDocument } from "./types/audits";
 import type {
   ArtifactKind, CompatReport, HarnessArtifactInfo, HarnessVerdictSummary, PipelinePlan,
-  PipelineStepSummary, ReadinessItem, ShownCompatibility,
+  PipelineStepSummary, ReadinessItem,
 } from "./types/pipeline";
 
 export type * from "./types/pipeline";
@@ -96,10 +96,11 @@ export interface TrainPreviewResponse {
   recipe: string | null; settings: { key: string; value: unknown; why?: string }[] | null;
   split: { train?: number; dev?: number; unseen?: number } | null; command: string | null;
   estimate: { peak_gib?: number; basis?: string; toggles?: { key: string; value: unknown; peak_gib: number }[]; fit?: PlanFit | null; host_ram_bytes?: number; ssd_mmap_bytes?: number; resident_layers?: number; offloaded_layers?: number } | null;
-  refused: RefusalRecord | null; plan?: PlanPreview | null; compatibility?: CompatReport | ShownCompatibility | null; readiness?: ReadinessItem[] | null;
+  refused: RefusalRecord | null; plan?: PlanPreview | null; compatibility?: CompatReport | null; readiness?: ReadinessItem[] | null;
 }
 
-export interface TrainOption { name: string; flag: string; type: "number" | "text" | "choice" | "switch"; choices: (string | number)[] | null; default: unknown; help: string; group: string; choice_words?: Record<string, string>; }
+/** `keys` are its other names: its place in a recipe, and those of earlier versions. */
+export interface TrainOption { name: string; flag: string; keys?: string[]; type: "number" | "text" | "choice" | "switch"; choices: (string | number)[] | null; default: unknown; help: string; group: string; choice_words?: Record<string, string>; }
 export interface BuiltinEnvironment { name: string; title: string; spec: string; description: string; multi_turn: boolean; max_turns: number; num_tasks: number; }
 export interface ProviderCliItem { id: string; name: string; spec: string; spec_prefix?: string; available: boolean; installed?: boolean; isolated?: boolean; usable?: boolean; isolation_note?: string | null; command?: string | null; path?: string | null; version?: string | null; }
 export interface ApiProviderItem { id: string; name: string; env_var: string; configured: boolean; spec_prefix: string; spec?: string; }

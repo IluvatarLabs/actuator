@@ -1,570 +1,515 @@
-"""Flag validation, dataset loading, split planning, and ``compile_train`` entry point."""
+"""``actuator train``: what a command asks for, the method its rows call for, and the recipe."""
 
 from __future__ import annotations
 
-import math
-from collections.abc import Callable, Mapping
+import functools
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from actuator.data.cli import SPLIT_DEFAULTS
-from actuator.data.rows import parse_columns
-from actuator.errors import ActuatorRefusal
-from actuator.eval.spec import (
-    EPISTEMIC,
-    SAFETY,
-    eval_unscored,
-    format_canary_suites,
-    is_pack,
-    judge_target,
-    normalize_canary_suites,
+import yaml
+
+from actuator.adapters.mlx import mlx_unavailable
+from actuator.data import rows as tables
+from actuator.data.quality import exclude_datasets_of
+from actuator.eval.judge import resolve_artifact
+from actuator.probes.reward import default_for
+from actuator.recipes import compat, hardware, named
+from actuator.recipes.catalog import catalog_root
+from actuator.recipes.memory import adapter_shape
+from actuator.recipes.pipeline import FlowError, local_dataset_path, looks_like_local_dataset_path
+from actuator.recipes.pipeline.heldout import HeldOut
+from actuator.recipes.pipeline.types import _is_local_lora_adapter_dir, pinned_base_ref
+from actuator.recipes.schema import (
+    HARBOR,
+    HEADS,
+    about,
+    hub_source,
+    vllm_weight_sharing_active,
 )
-from actuator.recipes import hardware, named
-from actuator.recipes.pipeline import local_dataset_path
-from actuator.recipes.schema import HARBOR
-from actuator.recipes.train._compile_validate import (
-    _CompileState,
-    _load_and_validate_sources,
-    _refuse_if,
-    _validate_method_and_rewards,
-    _validate_training_options_and_plan_split,
-)
-from actuator.recipes.train.assemble import _select_model_and_emit
-from actuator.recipes.train.constants import (
-    _COOPT_MODES,
-    _GOAL_MAP,
-    _HARNESS_OPT_ENGINES,
-    _MANAGED_ENV_PREFIXES,
-    _SELF_DISTILL_ALIASES,
-    DEFAULT_EVAL,
-    Note,
-    _example,
-    _mix_weights,
-)
+from actuator.recipes.schema.options import option
+from actuator.recipes.schema.places import PASSTHROUGHS, every_setting, former, leaves
+from actuator.recipes.stages import agent_tasks_refusal
+from actuator.recipes.train import draft as drafts, split
+from actuator.recipes.train.draft import Draft
+from actuator.recipes.train.render import GOALS, KINDS, Note, as_yaml, example, note, refusal
 
-_COMPILE_TRAIN_OPTIONS = frozenset(
-    {
-        "split_counts",
-        "harness",
-        "coopt",
-        "harness_opt",
-        "guard",
-        "efficiency_shaping",
-        "reflection_model",
-        "reflection_api_base",
-    }
-)
+_PLAIN_ROWS = {
+    "text": "plain text",
+    "messages": "conversations",
+    "prompt-completion": "prompts with answers",
+    "preference": "preference pairs",
+    "unpaired-preference": "answers labelled good or bad",
+    "prompt-only": "prompts without answers",
+    "tasks": "a container task set",
+    "retrieval-pairs": "search queries with matching passages",
+    "scored-pairs": "query-document pairs with relevance scores",
+    "decision": "decision examples (state + expected_output)",
+    "router-traces": "multi-model routing traces",
+}
+_PROMPTED = ("prompt-only", "prompt-completion")
+_DATASET = "transform.dataset"
+_TEACHER = "transform.teacher_model"
 
 
-def _opt(options: Mapping[str, Any], args: Any, name: str, default: Any = None) -> Any:
-    return options[name] if options.get(name) is not None else getattr(args, name, default)
+@dataclass
+class Request:
+    """What one ``actuator train`` command asks for, and what its data turned out to be.
+
+    ``asked`` holds the settings given as flags. The recipe names ``out``, and what the run reads is
+    written under ``folder``.
+    """
+
+    args: Any
+    asked: Any
+    machine: hardware.Machine
+    out: Path
+    folder: Path
+    names: list[str]
+    environment: str | None = None
+    specs: list[str] = field(default_factory=list)
+    files: list[Path | None] = field(default_factory=list)
+    weights: list[float] | None = None
+    columns: Any = None
+    sources: list[tables.Validated] = field(default_factory=list)
+    rows: tables.Validated | None = None
+    kind: str = ""
+    notes: list[Note] = field(default_factory=list)
+
+    @property
+    def train_file(self) -> Path:
+        return self.folder / "data" / "train.jsonl"
+
+    @property
+    def source(self) -> str:
+        """The kind of data, as a named recipe knows it."""
+        if self.rows is None:
+            return "environment" if self.environment else "own_examples"
+        return "tasks" if self.rows.shape == "tasks" else "rows"
+
+    def unread_columns(self) -> list[str]:
+        """The data's columns this method does not train on."""
+        from actuator.adapters.trl import self_distill
+
+        read = (*self_distill.HINT_COLUMNS, *self_distill.ANSWER_COLUMNS)
+        found = self.rows.unused_columns
+        return [c for c in found if self.kind != "self_distill" or c not in read]
 
 
-def _str_opt(val: Any) -> str | None:
-    return s if (val is not None and (s := str(val).strip())) else None
+@dataclass
+class Compiled:
+    """The recipe a command asks for: a value and a reason for each line, and its rows.
+
+    ``rows`` is the file of rows on this computer, which a dry run does not write under the recipe's
+    own name.
+    """
+
+    document: dict[str, Any]
+    why: dict[str, str]
+    left_out: dict[str, str]
+    notes: list[Note]
+    split: dict[str, int]
+    rows: Path | None
+    gpus: int
+
+    @property
+    def settings(self) -> list[dict[str, Any]]:
+        """Each line as the app lists it."""
+        held = leaves(self.document)
+        return [{"key": path, "value": value, "why": self.why.get(path)} for path, value in held]
+
+    def text(self, head: tuple[str, ...] = ()) -> str:
+        return as_yaml(self.document, self.why, self.left_out, head)
 
 
-def _init_harness_and_teacher(
-    args: Any, typed: dict[str, Any], options: Mapping[str, Any]
-) -> dict[str, Any]:
-    raw_method = getattr(args, "method", None)
-    raw_goal = getattr(args, "goal", "auto") or "auto"
-    effective_goal = raw_goal
-    if raw_method:
-        norm = str(raw_method).strip().lower()
-        if raw_goal not in ("auto", norm):
-            raise ActuatorRefusal(
-                (
-                    f"--goal {raw_goal} conflicts with --method {raw_method}: pass one of "
-                    "them. Nothing was written."
-                )
-            )
-        effective_goal = raw_goal = norm
-    is_self_distill = effective_goal in _SELF_DISTILL_ALIASES
-    eff_harness = _str_opt(_opt(options, args, "harness"))
-    raw_coopt = _opt(options, args, "coopt")
-    raw_hopt = _opt(options, args, "harness_opt")
-    eff_coopt = (_str_opt(raw_coopt) or "off").lower()
-    eff_hopt = s.lower() if (s := _str_opt(raw_hopt)) is not None else None
-    wants_pipe = eff_coopt == "alternating" or eff_hopt is not None
-    _refuse_if(
-        (
-            (
-                eff_coopt not in _COOPT_MODES,
-                (
-                    f"--coopt {raw_coopt!r} is not supported; choose one of "
-                    f"{', '.join(_COOPT_MODES)}. Nothing was written."
-                ),
-            ),
-            (
-                eff_hopt is not None and eff_hopt not in _HARNESS_OPT_ENGINES,
-                (
-                    f"--harness-opt {raw_hopt!r} is not supported; choose one of "
-                    f"{', '.join(_HARNESS_OPT_ENGINES)}. Nothing was written."
-                ),
-            ),
-            (
-                wants_pipe and eff_harness is None,
-                (
-                    f"{'--coopt alternating' if eff_coopt == 'alternating' else f'--harness-opt {eff_hopt}'}"
-                    " requires naming the external agent harness with --harness NAME (for "
-                    "example --harness pi). Nothing was written."
-                ),
-            ),
-        )
-    )
-    if eff_harness is not None:
-        from actuator.harness.contracts import container_runs_refusal
-        from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE
-
-        platform_reason = container_runs_refusal()
-        if platform_reason is not None:
-            raise ActuatorRefusal(
-                f"{platform_reason} Nothing was written.", code=AGENT_TASKS_PLATFORM_CODE
-            )
-    typed_dt = typed.get("training.distill_teacher")
-    if (
-        args.teacher is not None
-        and typed_dt is not None
-        and str(args.teacher).strip() != str(typed_dt).strip()
-    ):
-        raise ActuatorRefusal(
-            (
-                f"--teacher {args.teacher!r} conflicts with --distill-teacher {typed_dt!r}: "
-                "pass one of them. Nothing was written."
-            )
-        )
-    raw_teacher = args.teacher if args.teacher is not None else typed_dt
-    if is_self_distill and raw_teacher:
-        raise ActuatorRefusal(
-            f"--goal {raw_goal} with --teacher: self-distillation uses the model's own weights "
-            "in memory (--teacher-model-kind base|ema|live) rather than an external --teacher. "
-            "Leave out --teacher, or use --goal distill with --teacher. Nothing was written.",
-            code="incompatible",
-            facts={
-                "rules": ["self_distill_external_teacher_conflict"],
-                "plain": (
-                    "Learning from hints uses the model as its own teacher, so it cannot "
-                    "also take a separate teacher model. Remove the teacher model, or switch "
-                    "the goal to learning from a teacher."
-                ),
-            },
-            remedies=(
-                {"set": {"teacher": None}, "label": "Remove the teacher model"},
-                {"set": {"goal": "distill"}, "label": "Learn from a teacher model"},
-            ),
-        )
-    raw_weight = getattr(args, "teacher_weight", None)
-    bad_weight = raw_weight is not None and not (
-        isinstance(raw_weight, (int, float))
-        and not isinstance(raw_weight, bool)
-        and math.isfinite(float(raw_weight))
-        and float(raw_weight) > 0
-    )
-    _refuse_if(
-        (
-            (
-                effective_goal == "distill" and not raw_teacher,
-                (
-                    "--goal distill without --teacher: --teacher / --distill-teacher is "
-                    "required by --goal distill. Distillation trains toward a frozen teacher "
-                    "(pass --distill-teacher self to distill from the frozen base model). "
-                    "Nothing was written."
-                ),
-            ),
-            (
-                effective_goal == "mopd" and not raw_teacher,
-                (
-                    "--goal mopd without --teacher: pass --teacher <model> (or write a "
-                    "recipe with transform.teacher_models / transform.teacher_server_urls). "
-                    "Nothing was written."
-                ),
-            ),
-            (
-                typed_dt is not None and effective_goal != "distill",
-                (
-                    f"--goal {effective_goal} with --distill-teacher: --distill-teacher is "
-                    "required by --goal distill and used by nothing else. Distillation "
-                    "trains toward a frozen teacher (pass --distill-teacher self to distill "
-                    "from the frozen base model). Nothing was written."
-                ),
-            ),
-            (
-                bool(args.teacher) and effective_goal not in ("distill", "mopd", "embed", "auto"),
-                (
-                    f"--goal {effective_goal} with --teacher: --teacher is used with --goal "
-                    "distill or --goal mopd (learn from a teacher), --goal embed (guide "
-                    "model for GISTEmbedLoss), or on prompts alone (--goal auto, which "
-                    "trains GRPO) together with --teacher-weight. Nothing was written."
-                ),
-            ),
-            (
-                bad_weight,
-                (
-                    f"--teacher-weight {raw_weight}: the teacher's weight must be a number "
-                    "above 0 (for example 0.1). Nothing was written."
-                ),
-            ),
-        )
-    )
-    return {
-        "raw_goal": raw_goal,
-        "effective_goal": effective_goal,
-        "is_self_distill": is_self_distill,
-        "raw_teacher": raw_teacher,
-        "self_teacher": isinstance(raw_teacher, str) and raw_teacher.strip().lower() == "self",
-        "eff_harness": eff_harness,
-        "eff_coopt": eff_coopt,
-        "eff_harness_opt": eff_hopt,
-        "eff_guard": bool(_opt(options, args, "guard", False)),
-        "eff_efficiency_shaping": bool(_opt(options, args, "efficiency_shaping", False)),
-        "eff_reflection_model": _str_opt(_opt(options, args, "reflection_model")),
-        "eff_reflection_api_base": _str_opt(_opt(options, args, "reflection_api_base")),
-        "wants_harness_pipeline": wants_pipe,
-    }
+# What the command says
 
 
-def _init_eval_and_mac(
-    args: Any, typed: dict[str, Any], effective_goal: str, gpus: int, eff_harness: str | None
-) -> dict[str, Any]:
-    eval_mode = (
-        "strict"
-        if getattr(args, "verify_export", False)
-        else (
-            "none"
-            if getattr(args, "no_eval", False)
-            else (getattr(args, "eval_mode", None) or "fast")
-        )
-    )
-    canary_suites = normalize_canary_suites(getattr(args, "canary", None))
-    safety_canary = bool(getattr(args, "safety_canary", False))
-    preserve_safety = bool(getattr(args, "preserve_safety", False))
-    safety_data = getattr(args, "safety_data", None)
-    _refuse_if(
-        (
-            (
-                safety_data is not None and not preserve_safety,
-                (
-                    "--safety-data requires --preserve-safety. Pass --preserve-safety or "
-                    "remove --safety-data. Nothing was written."
-                ),
-            ),
-            (
-                safety_data is not None and not Path(str(safety_data)).expanduser().is_file(),
-                (
-                    f"--safety-data {safety_data}: file not found. Provide an existing JSONL "
-                    "or JSON file. Nothing was written."
-                ),
-            ),
-        )
-    )
-    raw_eval = getattr(args, "eval", DEFAULT_EVAL) or DEFAULT_EVAL
-    judge = getattr(args, "judge", None)
-    safety_audit = (
-        bool(getattr(args, "safety_audit", False))
-        or safety_canary
-        or preserve_safety
-        or ("safety" in canary_suites)
-    )
-    epistemic_explicit = epistemic = bool(getattr(args, "epistemic", False))
-    if judge_target(raw_eval) is not None:
-        judge = judge or raw_eval
-        eval_spec = DEFAULT_EVAL
-    else:
-        tokens = [tok.strip().lower() for tok in str(raw_eval).split(",") if tok.strip()]
-        if tokens and all(tok in (SAFETY, EPISTEMIC) for tok in tokens):
-            safety_audit = safety_audit or (SAFETY in tokens)
-            if EPISTEMIC in tokens:
-                epistemic = epistemic_explicit = True
-            eval_spec = DEFAULT_EVAL
-        else:
-            eval_spec = raw_eval
-    if _GOAL_MAP.get(effective_goal) == "circuit_breaker":
-        mf = "--verify-export" if getattr(args, "verify_export", False) else "--eval strict"
-        _refuse_if(
-            (
-                (
-                    eval_mode == "strict",
-                    (
-                        f"--method circuit-breaker cannot combine with {mf}: Circuit Breaker "
-                        "runs single-process 1x-VRAM representation rerouting and uses "
-                        "in-process --eval fast with --safety-canary (or --no-eval). Drop "
-                        "--eval strict / --verify-export. Nothing was written."
-                    ),
-                ),
-                (
-                    gpus > 1,
-                    (
-                        f"--method circuit-breaker cannot combine with --gpus {gpus}: Circuit "
-                        "Breaker runs in a single process (1x VRAM via disable_adapter()) "
-                        "with in-process --eval fast / --safety-canary. Pass --gpus 1 (or "
-                        "omit --gpus). Nothing was written."
-                    ),
-                ),
-            )
-        )
-    if eval_mode != "fast":
-        mf = (
-            "--no-eval"
-            if getattr(args, "no_eval", False)
-            else (
-                "--verify-export"
-                if getattr(args, "verify_export", False)
-                else f"--eval {eval_mode}"
-            )
-        )
-        for label, flag_s, on in (
-            ("canary check", format_canary_suites(canary_suites), bool(canary_suites)),
-            (
-                "safety calibration check",
-                "--safety-canary"
-                if safety_canary
-                else ("--preserve-safety" if preserve_safety else "--eval safety"),
-                safety_audit,
-            ),
-            ("epistemic calibration check", "--eval epistemic", epistemic),
-        ):
-            if on:
-                msg = eval_unscored(
-                    label,
-                    flag_s,
-                    eval_mode,
-                    mf,
-                    leave_mode=f"Leave out {mf}",
-                    leave_check=f"leave out {flag_s}",
-                )
-                if msg:
-                    raise ActuatorRefusal(f"{msg} Nothing was written.", code="canary_unscored")
-    from actuator.adapters.mlx import MLX_CANNOT, mlx_cannot_check, mlx_refusal
+def _goal(args: Any) -> str:
+    asked = []
+    for flag, given in (("--goal", args.goal), ("--method", args.method)):
+        goal = str(given or "auto").strip().lower()
+        if goal not in GOALS:
+            raise refusal(f"Unknown {flag} {given!r}. Valid goals: {', '.join(GOALS)}.")
+        asked += [goal] if goal != "auto" else []
+    if len(set(asked)) > 1:
+        raise refusal(f"--goal {args.goal} conflicts with --method {args.method}: pass one.")
+    return asked[0] if asked else "auto"
 
-    mac_lacks = [
-        (MLX_CANNOT[name], flag, "leave out", flag)
-        for name, flag, asked in (
-            (
-                "canary",
-                format_canary_suites(canary_suites),
-                bool(canary_suites) and eval_mode == "fast",
-            ),
-            *(
-                (n, f"--{n.replace('_', '-')}", getattr(args, n, None) is not None)
-                for n in ("preserve_kl", "replay_mix", "adaptive_kl")
-            ),
-            ("preserve", "--agem", bool(getattr(args, "agem", False))),
-            ("early_stop", "--early-stop", bool(getattr(args, "early_stop", False))),
-            *(
-                (k, named.flag(f"training.{k}"), typed.get(f"training.{k}") not in (None, False))
-                for k in ("select_best", "early_stopping_patience")
-            ),
-        )
-        if asked
+
+def _named_environment(args: Any, harness: str | None) -> str | None:
+    """The RL environment the data argument names, where it is one rather than a file."""
+    searches = "--coopt alternating" if args.coopt == "alternating" else ""
+    searches = searches or ("--harness-opt" if args.harness_opt else "")
+    if searches and not harness:
+        raise refusal(f"{searches} needs an agent harness: name one with --harness (e.g. pi).")
+    only = args.data[0] if len(args.data) == 1 else ""
+    folder = Path(only).expanduser()
+    found = only if only.startswith(("env:", "vf:", "openenv:")) else None
+    if harness and only.startswith(HARBOR):
+        found = only
+    elif harness and only and folder.is_dir() and any(folder.rglob("task.toml")):
+        found = f"{HARBOR}{folder.resolve()}"
+    if harness and not (found or "").startswith(HARBOR):
+        given = " and ".join(args.data) or "<none>"
+        needs = "a Harbor task set: harbor:<owner/repo>, or a folder of tasks with task.toml"
+        raise refusal(f"--harness {harness} needs {needs}, not {given!r}.")
+    return found
+
+
+# What its rows are, and what follows
+
+
+def _choose_method(request: Request, goal: str) -> None:
+    """Read the rows, and settle from them which method trains."""
+    wanted = KINDS.get(goal)
+    asked = request.asked.settings
+    if request.environment is not None:
+        if wanted not in (None, "grpo", "sdpo", "distill"):
+            why = f"--goal {goal} trains on examples, not on {request.environment}"
+            raise refusal(f"{why}. Use --goal auto for it.")
+        request.kind = "sdpo" if wanted == "sdpo" else "grpo"
+        return
+    request.kind = wanted or ""
+    if not request.args.data:
+        return
+    _read_rows(request, None if wanted == "circuit_breaker" else wanted)
+    shape = request.rows.shape
+    usual = "rerank" if shape == "scored-pairs" else tables.SHAPES[shape][0]
+    kind = request.kind = wanted or usual
+    on_policy = kind == "distill" and asked.get("training.distill_on_policy")
+    if on_policy and shape == "messages":
+        request.rows = tables.prompted(request.rows)
+        shape = request.rows.shape
+    trains = request.rows.methods
+    needs = "Use --goal auto, or give matching data"
+    if on_policy or kind == "self_distill":
+        trains = (kind,) if shape in (*_PROMPTED, *(("messages",) * (not on_policy))) else ()
+        needs = "Give prompts" if on_policy else "Give prompts with a hint or reference column"
+    if kind not in (*trains, "circuit_breaker"):
+        held = f"Your data ({' and '.join(request.specs)}) holds {_PLAIN_ROWS[shape]}"
+        unread = ", ".join(request.unread_columns())
+        if unread:
+            how = "--columns YOUR_PROMPT_COLUMN=prompt,YOUR_ANSWER_COLUMN=completion"
+            needs = f"If {unread} holds the answers, name the columns to read ({how}). {needs}"
+        raise refusal(f"{held}, which --goal {goal} cannot train on. {needs}.")
+    if request.rows.images and not request.args.model:
+        raise refusal("Your data holds pictures: name a vision-language model with --model.")
+
+
+def _read_rows(request: Request, prefer: str | None) -> None:
+    args = request.args
+    request.specs = list(args.data)
+    paths = [example(spec) for spec in args.data]
+    request.files = [local_dataset_path(path) for path in paths]
+    request.weights = split.mix_weights(args.mix_weights, len(paths))
+    request.columns = tables.parse_columns(args.columns) if args.columns else None
+    how = {"columns": request.columns, "prefer": prefer}
+    sources = [
+        tables.hub_validated(path, **how) if file is None else tables.validate(file, **how)
+        for path, file in zip(paths, request.files, strict=True)
     ]
-    if preserve_safety:
-        mac_lacks.append(
-            (
-                "anchor safety guardrails during training",
-                "--preserve-safety",
-                "leave out",
-                "--preserve-safety",
-            )
-        )
-    if safety_audit and eval_mode == "fast" and not preserve_safety:
-        sf = "--safety-canary" if safety_canary else "--eval safety"
-        mac_lacks.append(("run the safety calibration check", sf, "leave out", sf))
-    if eval_mode == "fast" and "science" in canary_suites:
-        epistemic = True
-    if epistemic_explicit and eval_mode == "fast":
-        mac_lacks.append(
-            (
-                "run the epistemic calibration check",
-                "--eval epistemic",
-                "leave out",
-                "--eval epistemic",
-            )
-        )
-    if getattr(args, "control", None) and not any(
-        f in ("--preserve-kl", "--replay-mix", "--adaptive-kl", "--preserve-safety", "--agem")
-        for _, f, _, _ in mac_lacks
-    ):
-        mac_lacks.append((MLX_CANNOT["control"], "control", "leave out", "control"))
-    if eval_mode == "fast" and is_pack(eval_spec):
-        mac_lacks.append(
-            (mlx_cannot_check(eval_spec), f"--eval {eval_spec}", "leave out", f"--eval {eval_spec}")
-        )
-    if getattr(args, "rubric_mode", None) == "veto":
-        mac_lacks.append(
-            (
-                "let a judge only take points away",
-                "--rubric-mode veto",
-                "leave out",
-                "--rubric-mode",
-            )
-        )
-    typed_norm = getattr(args, "reward_normalization", None)
-    if typed_norm not in (None, "group"):
-        mac_lacks.append(
-            (
-                "scale the rewards other than within each group",
-                f"--reward-normalization {typed_norm}",
-                "leave out",
-                "--reward-normalization",
-            )
-        )
-    if args.teacher and getattr(args, "teacher_weight", None) is not None:
-        mac_lacks.append(
-            ("take guidance from a teacher model", "--teacher", "leave out", "--teacher")
-        )
-    if mac_lacks and typed.get("training.engine") == "mlx":
-        raise ActuatorRefusal(
-            mlx_refusal(mac_lacks, engine="Leave out --engine mlx", ends="Nothing was written.")
-        )
-    if eff_harness is not None and typed.get("training.engine") == "mlx":
-        raise ActuatorRefusal(
-            f"--harness {eff_harness} cannot run with --engine mlx: the MLX engine does not support external agent harness RL. "
-            "Use frozen-weight --harness-opt gepa|skillopt against a local server, or run weight training on an NVIDIA CUDA host. Nothing was written."
-        )
-    embed_cfg = {
-        k: getattr(args, k, None)
-        for k in (
-            "embed_loss",
-            "matryoshka_dims",
-            "embed_mini_batch",
-            "query_prefix",
-            "document_prefix",
-        )
-    }
-    embed_flags = [
-        f"--{k.replace('_', '-')}" for k, v in embed_cfg.items() if v not in (None, False, "")
-    ]
-    explicit_exp = getattr(args, "export_mode", None)
-    return {
-        "dry_run": bool(getattr(args, "dry_run", False)),
-        "eval_mode": eval_mode,
-        "strict_eval": eval_mode == "strict",
-        "strict_gate": bool(getattr(args, "strict_gate", False)),
-        "explicit_export_mode": explicit_exp,
-        "export_mode": explicit_exp or "adapter",
-        "embed_cfg": embed_cfg,
-        "embed_flags_given": embed_flags,
-        "canary_suites": canary_suites,
-        "safety_audit": safety_audit,
-        "epistemic": epistemic,
-        "judge": judge,
-        "preserve_safety": preserve_safety,
-        "safety_data": safety_data,
-        "eval_spec": eval_spec,
-        "mac_lacks": mac_lacks,
-    }
+    excluded = [spec.strip() for spec in args.exclude_datasets_of if spec.strip()]
+    if excluded:
+        removed = 0
+        for at, source in enumerate(sources):
+            kept, report = exclude_datasets_of(source.rows, excluded)
+            if not kept:
+                raise refusal(f"--exclude-datasets-of removed every row of {source.path}.")
+            removed += int(report.get("excluded_rows", 0))
+            sources[at] = replace(source, rows=kept)
+        said = f"--exclude-datasets-of removed {removed} row(s) matching {', '.join(excluded)}"
+        request.notes.append(note(said))
+    request.sources = sources
+    request.rows = tables.joined(sources) if len(sources) > 1 else sources[0]
+    prompt = request.asked.settings.get("transform.system_prompt")
+    if prompt:
+        request.rows = tables.with_system_prompt(request.rows, prompt)
 
 
-def compile_train(
-    args: Any,
-    *,
-    mps_available: Callable[[], bool | None],
-    cuda_levers_unavailable: Callable[..., str | None],
-    vllm_unavailable: Callable[[], str | None],
-    notices: list[Note] | None = None,
-    **options: Any,
-) -> tuple[dict[str, Any], list[str], Path]:
-    """Compile ``actuator train`` CLI flags and data into ``(recipe_doc, comments, train_split_path)``."""
-    unknown = set(options) - _COMPILE_TRAIN_OPTIONS
-    if unknown:
-        raise TypeError(
-            f"compile_train() got unexpected keyword argument(s): {', '.join(sorted(unknown))}"
-        )
-    typed = named.typed(args)
-    ht = _init_harness_and_teacher(args, typed, options)
-    if typed.get("training.engine") == "unsloth":
-        from actuator.adapters.trl.unsloth import vllm_problem
+def resolved_reward(spec: str) -> str:
+    """``spec`` with the paths of local reward functions and reward models made absolute."""
+    entries = []
+    for item in spec.split(","):
+        head, equals, weight = item.rpartition("=")
+        entry = (head if equals else item).strip()
+        path, _, function = entry.rpartition(":")
+        if function and path.endswith(".py"):
+            entry = f"{Path(path).expanduser().resolve()}:{function}"
+        elif path == "rm" and function:
+            local = Path(function.strip()).expanduser()
+            if local.exists():
+                entry = f"rm:{local.resolve()}"
+        entries.append(f"{entry}={weight.strip()}" if equals else entry)
+    return ",".join(entries)
 
-        vllm_here = vllm_unavailable
 
-        def _unsloth_vllm() -> str | None:
-            return vllm_problem(vllm_here)
+def _resolved(request: Request, flag: str, spec: str) -> str:
+    """The model a flag names: a folder, or what a run folder kept, by its full path; or a Hub id."""
+    path = Path(spec).expanduser()
+    if path.exists():
+        return str(Path(resolve_artifact(str(path))).resolve())
+    if looks_like_local_dataset_path(spec):
+        ways = "Name a model folder, or a Hub id (owner/repo@revision)"
+        raise refusal(f"--{flag} {spec}: {path.resolve()} does not exist. {ways}.")
+    repo, revision = hub_source(spec)
+    if revision is None:
+        said = f"the {flag} {repo} is used as it is today, so a later run may get a changed one"
+        request.notes.append(note(said, f": give it as {spec}@<revision>"))
+    return spec
 
-        vllm_unavailable = _unsloth_vllm
-    gpus = int(getattr(args, "gpus", 1) or 1)
-    machine = hardware.detect()
-    apple = machine.kind == "mps"
-    no_cuda = (
-        None
-        if machine.kind == "cuda"
-        else (
-            "this is an Apple Silicon Mac, which has no CUDA"
-            if apple
-            else "no NVIDIA GPU here (nvidia-smi lists none)"
-        )
-    )
+
+# The recipe
+
+
+def _started(request: Request) -> Draft:
+    """The lines that the command and its rows call for, before anything is chosen for them."""
+    args = request.args
+    known = {"read_hub": not args.dry_run}
+    where = {"gpus": args.gpus, "offload": args.fsdp_offload, "known": known}
+    draft = Draft(request.kind, request.machine, source=request.source, **where)
+    draft.add("report", str(request.out), "the folder of the run")
+    _add_asked(request, draft)
+    known["strict"] = draft.value("eval.mode") == "strict"
+    why = "an environment scores what the model tries"
+    goal = args.goal if args.goal not in (None, "auto") else args.method
+    if goal:
+        why = f"--goal {goal}"
+    elif request.rows is not None:
+        why = f"your data holds {_PLAIN_ROWS[request.rows.shape]}"
+    draft.add("transform.kind", request.kind, why)
+    if request.environment:
+        draft.add("transform.environment", request.environment, "its tasks train the model")
+    elif request.source == "tasks":
+        draft.add("transform.environment", str(request.rows.path), "its tasks train the model")
+    if request.rows is not None:
+        draft.add(_DATASET, str(request.out / "data" / "train.jsonl"), "your rows")
+        _add_reward(request, draft)
+    if request.kind == "circuit_breaker" and draft.value("eval.mode", "fast") == "fast":
+        safe = "checks that harmful requests are refused, and others not"
+        draft.add("eval.safety_audit", True, safe)
+    draft.add("named_recipes.names", request.names, "each says a few of these lines")
+    if request.asked.settings:
+        draft.add("named_recipes.overrides", dict(request.asked.settings), "the flags you gave")
+    return draft
+
+
+def _add_asked(request: Request, draft: Draft) -> None:
+    """The settings given as flags, each where it stands in the recipe."""
+    moved = former(request.kind)
+    for path, value in request.asked.settings.items():
+        flag = request.asked.typed[path]
+        if value is None:
+            draft.leave_out(path, flag)
+            continue
+        if path == "transform.reward":
+            value = resolved_reward(value)
+        elif path == _TEACHER and str(value).strip().lower() != "self":
+            value = _resolved(request, "teacher", value)
+        elif about(every_setting()[path].field).file and Path(str(value)).expanduser().exists():
+            value = str(Path(value).expanduser().resolve())
+        opened = path in PASSTHROUGHS
+        for place, said in leaves({path: value}) if opened else ((path, value),):
+            place = moved.get(place, place)
+            known = every_setting().get(place)
+            draft.add(place, said, f"{flag}: {known.field.description}" if known else flag)
+    shares = vllm_weight_sharing_active(draft.value("training.vllm_weight_sharing"))
+    if shares or drafts.VLLM_MODE in draft.lines:
+        draft.add(drafts.VLLM, True, "what you asked of vLLM needs it")
+
+
+def _add_reward(request: Request, draft: Draft) -> None:
+    """The reward that the columns of prompts without answers imply, where none is named."""
+    on_policy = request.kind == "distill" and draft.value("training.distill_on_policy")
+    if request.kind != "grpo" and not (on_policy and request.rows.shape == "prompt-only"):
+        return
+    if request.source != "tasks" and "transform.reward" not in draft.lines:
+        columns = dict.fromkeys(name for row in request.rows.rows for name in row)
+        found = default_for(columns)
+        if found:
+            draft.add("transform.reward", found[0], f"your data's column fits it ({found[1]})")
+
+
+def _add_model(request: Request, draft: Draft, model: str, why: str) -> None:
+    """The model; an adapter is trained on, in its own shape, on the model it was made for."""
+    adapter = _is_local_lora_adapter_dir(model)
+    draft.add("model", pinned_base_ref(adapter, model), why)
+    if adapter is not None:
+        goes_on = "--model names this adapter, and the training goes on from it"
+        draft.add("transform.init_adapter_path", str(adapter), goes_on)
+        for path, value in adapter_shape(adapter).items() if "lora" not in draft.left_out else ():
+            draft.add(path, value, "that adapter's own")
+
+
+def _drafted(request: Request, model: str, why: str) -> Draft:
+    """The recipe for ``request`` on ``model``, before it is made to fit."""
+    start = _started(request)
+    _add_model(request, start, model, why)
+    if request.rows is not None:
+        _write_rows(request, start)
+        start.rows = request.train_file
+    return drafts.filled(start, request.names, refuses=functools.partial(_mac_refuses, request))
+
+
+def _write_rows(request: Request, draft: Draft) -> None:
+    """The rows as a run of this recipe divides them, for the rules that look at them."""
+    recipe = draft.recipe()
+    split.write(request, split.cut(request, recipe), recipe, [])
+
+
+def _mac_refuses(request: Request, draft: Draft) -> str | None:
+    if request.rows is not None:
+        _write_rows(request, draft)
+    return mlx_unavailable(draft.with_rows())
+
+
+def _refuse_clashes(request: Request, draft: Draft) -> None:
+    """Refuse what cannot work, before a model is chosen or fetched."""
+    recipe = draft.with_rows()
+    problem = agent_tasks_refusal(recipe)
+    if problem is not None:
+        raise problem
+    known = {"machine": request.machine, "gpus": draft.gpus, "offload": draft.offload}
+    known |= {"draft": True, "looks_up": False}
+    compat.check(recipe, **known).raise_if_incompatible(FlowError)
+
+
+def _sized(request: Request) -> Draft:
+    """The recipe on the model named, or on the largest listed one that fits what it asks for."""
+    listed = hardware.listed(request.machine)
+    model = why = ""
+    if request.args.model:
+        model = _resolved(request, "model", request.args.model)
+        why = "--model"
+    elif request.kind in HEADS:
+        model = "Qwen/Qwen3-0.6B"
+        why = "a small model that reads each example"
+    draft = _drafted(request, model or hardware.pinned(listed[-1]), why)
+    _refuse_clashes(request, draft)
+    if not model:
+        how = {"gpus": draft.gpus, "strict": draft.known["strict"]}
+        entry, why = hardware.default_model(request.machine, draft.recipe(), **how)
+        if entry is None:
+            raise refusal(f"No --model given, and {why}.")
+        draft = _drafted(request, hardware.pinned(entry), why)
+    drafts.fit(draft)
+    return draft
+
+
+def _place_rows(request: Request, draft: Draft) -> HeldOut:
+    """Write the rows the recipe names, and say how many of them train, and for how long."""
+    recipe = draft.recipe()
+    held = split.cut(request, recipe)
+    dry = request.args.dry_run
+    split.write(request, held, recipe, [] if dry else split.tests_of(recipe))
+    if held.parts.get("unseen") and recipe.eval.mode != "none":
+        why = "both models are asked about rows they have not seen"
+        draft.add("eval.checks", ["heldout"], why, "default")
+    if held.advisory:
+        request.notes.append(note(request.asked.words(held.advisory).removesuffix(".")))
+    drafts.add_length(draft, len(held.parts["train"]), request.rows.shape)
+    # A dry run writes nothing, so its recipe names what the user has, where a run can read that.
+    changed = request.columns or request.args.exclude_datasets_of or len(request.specs) > 1
+    named_file = request.specs[0] if dry and not changed else draft.value(_DATASET)
+    draft.change(_DATASET, named_file, split.said_of_data(request, held), "typed")
+    return held
+
+
+def compile_train(args: Any, asked: Any, *, out: Path, folder: Path) -> Compiled:
+    """The recipe a command line asks for, the reason for each line, and the rows it trains on.
+
+    ``asked`` are the settings its flags name.
+    """
     names = named.compose(args.recipes or [])
-    composed: dict[str, tuple[Any, str]] = {}
-    for n in names:
-        composed.update({k: (v, n) for k, v in named.read(n).items()})
-    ev = _init_eval_and_mac(args, typed, ht["effective_goal"], gpus, ht["eff_harness"])
-    env_flag = getattr(args, "environment", None)
-    raw_data = list(getattr(args, "data", None) or ())
-    managed_env: str | None = None
-    wants_h = ht["eff_harness"] is not None or ht["wants_harness_pipeline"]
-    if env_flag:
-        managed_env = str(env_flag)
-    elif len(raw_data) == 1 and (
-        str(raw_data[0]).startswith(_MANAGED_ENV_PREFIXES)
-        or (wants_h and str(raw_data[0]).startswith(HARBOR))
-    ):
-        managed_env = str(raw_data[0])
-        raw_data = []
+    request = Request(args, asked, hardware.detect(), out, folder, names)
+    harness = asked.settings.get("transform.harness")
+    request.environment = _named_environment(args, harness)
+    _choose_method(request, _goal(args))
+    draft = _sized(request)
+    rows = request.rows and request.train_file
+    counts = {}
+    if rows is not None:
+        held = _place_rows(request, draft)
+        counts = {part: len(found) for part, found in held.parts.items()}
     else:
-        if (wants_h) and (len(raw_data) == 1):
-            cand = Path(str(raw_data[0])).expanduser()
-            if (cand.is_dir()) and (any(cand.rglob("task.toml"))):
-                managed_env = f"{HARBOR}{cand.resolve()}"
-                raw_data = []
-    if wants_h and not (managed_env and managed_env.startswith(HARBOR)):
-        active = [
-            f
-            for f, on in (
-                (f"--harness {ht['eff_harness']}", ht["eff_harness"] is not None),
-                (f"--coopt {ht['eff_coopt']}", ht["eff_coopt"] == "alternating"),
-                (f"--harness-opt {ht['eff_harness_opt']}", ht["eff_harness_opt"] is not None),
-            )
-            if on
-        ]
-        raise ActuatorRefusal(
-            (
-                f"{', '.join(active)} requires a verifiable Harbor task dataset "
-                "(harbor:<owner/repo> or a local directory containing task.toml folders), "
-                f"not {' and '.join(raw_data) if raw_data else str(managed_env or '<none>')!r}"
-                ". Nothing was written."
-            )
-        )
-    data = [_example(spec) for spec in raw_data]
-    out = Path(args.out)
-    ctx = _CompileState(
-        args=args,
-        typed=typed,
-        composed=composed,
-        names=names,
-        machine=machine,
-        apple=apple,
-        mps=mps_available() if apple else False,
-        no_cuda=no_cuda,
-        gpus=gpus,
-        managed_env=managed_env,
-        raw_data=raw_data,
-        data=data,
-        shown=" and ".join(raw_data) if raw_data else str(managed_env or "safety-calibration"),
-        weights=_mix_weights(getattr(args, "mix_weights", None), len(data)),
-        columns=parse_columns(args.columns) if getattr(args, "columns", None) else None,
-        locals_=[local_dataset_path(spec) for spec in data],
-        out=out,
-        train_rows=out / "data" / "train.jsonl",
-        seed=SPLIT_DEFAULTS["seed"],
-        cuda_levers_unavailable=cuda_levers_unavailable,
-        vllm_unavailable=vllm_unavailable,
-        notices=notices,
-        split_counts=options.get("split_counts"),
-        **ht,
-        **ev,
-    )
-    _load_and_validate_sources(ctx)
-    _validate_method_and_rewards(ctx)
-    _validate_training_options_and_plan_split(ctx)
-    return _select_model_and_emit(ctx)
+        drafts.add_length(draft, 0)
+    notes = [*request.notes, *split.about_the_hub(request), *draft.notes]
+    document = draft.document
+    why = draft.reasons
+    searched = args.coopt == "alternating" or args.harness_opt
+    if searched or (harness and draft.value("eval.mode") != "none"):
+        document, why = harness_pipeline(args, document, why, tasks=request.environment, out=out)
+    return Compiled(document, why, draft.left_out, notes, counts, rows, draft.gpus)
+
+
+# A harness run: a shipped `steps:` pipeline on your own model and tasks
+
+_PIPELINE_ONLY = ("run", "report", "named_recipes", "eval", "export", "model")
+_WHERE_VLLM = ("execution_mode", "vllm_sleep_level", "max_concurrent_containers")
+
+
+def harness_pipeline(
+    args: Any, document: Mapping[str, Any], reasons: Mapping[str, str], *, tasks: str, out: Path
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The catalog's pipeline for this kind of harness run, with its model, tasks and settings."""
+    plays = document["transform"]
+    harness = plays["harness"]
+    name = f"harness-only-{args.harness_opt}" if args.harness_opt else "harness-adapter-local-1gpu"
+    name = "coopt-alternating" if args.coopt == "alternating" else name
+    path = catalog_root() / "harness" / f"{name}.yaml"
+    shipped = yaml.safe_load(path.read_text(encoding="utf-8"))
+    run = name.replace("alternating", harness).replace("local-1gpu", harness)
+    settings = {
+        "dataset": tasks,
+        "harness": harness,
+        "sandbox": "docker" if tasks.startswith(HARBOR) else "local",
+        "guard": plays.get("guard", False),
+        "harness_engine": args.harness_opt or "gepa",
+        "efficiency_weight": plays.get("efficiency_weight"),
+        "reflection_model": args.reflection_model or os.environ.get("ACTUATOR_REFLECTION_MODEL"),
+    }
+    api_base = args.reflection_api_base or os.environ.get("ACTUATOR_REFLECTION_BASE_URL")
+    why = {"run.id": "the name of the run", "run.seed": reasons["run.seed"]}
+    why |= {key: reasons[key] for key in ("model", "report")}
+    why["harness"] = "--harness: the agent that plays the tasks"
+    for at, step in enumerate(shipped["steps"]):
+        config = step["config"]
+        above = f"steps.{at}"
+        if "reflection_model" in config and api_base:
+            config["reflection_api_base"] = api_base
+        config.update({key: value for key, value in settings.items() if key in config})
+        if "recipe" in step:
+            step["recipe"] = _trained(document, config)
+            why |= {f"{above}.recipe.{path}": said for path, said in reasons.items()}
+        step["config"] = {key: value for key, value in config.items() if value is not None}
+        why |= {
+            f"{above}.id": f"as in the catalog's harness/{name}",
+            f"{above}.kind": "what it does",
+        }
+        for key in step["config"]:
+            about = option(step["kind"], key) or {}
+            why[f"{above}.config.{key}"] = about.get("description") or "its input"
+    top = {"model": document["model"], "harness": harness}
+    top |= {"run": {"id": run, "seed": document["run"]["seed"]}, "report": str(out)}
+    left = {key: value for key, value in shipped.items() if key not in ("harness_versions", *top)}
+    return {**top, **left}, why
+
+
+def _trained(document: Mapping[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """The run's own recipe as its training step's, and where the step's vLLM runs."""
+    recipe = {key: value for key, value in document.items() if key not in _PIPELINE_ONLY}
+    recipe |= {"eval": {"mode": "none"}, "export": {"format": "adapter"}}
+    for key in _WHERE_VLLM:
+        config.pop(key, None)
+    training = recipe.get("training") or {}
+    if training.get("vllm_mode") == "async":
+        config["execution_mode"] = "shared_vllm_async"
+    elif training.get("use_vllm"):
+        config.update(execution_mode="sleep_wake_1gpu", vllm_sleep_level=1)
+        recipe["training"] = {**training, "vllm_mode": "server"}
+    if "weight_steps_per_cycle" in config:
+        steps = int((recipe.get("budget") or {}).get("steps") or 50)
+        config["weight_steps_per_cycle"] = max(1, steps // 2)
+    return recipe

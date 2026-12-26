@@ -1,8 +1,4 @@
-"""``python -m actuator.cli`` — the same entry point as the ``actuator`` script.
-
-Useful before an editable install exists, and it keeps the two spellings from
-drifting: both call :func:`actuator.cli.main`.
-"""
+"""``python -m actuator.cli``: the ``actuator`` command, also where nothing is installed."""
 
 import sys
 

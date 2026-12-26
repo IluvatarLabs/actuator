@@ -150,9 +150,10 @@ converted = actuator.convert(
 )
 
 # Pre-load compatibility check (zero-torch, before downloads)
-compat = actuator.check_compatibility(
-    "compress/local-agent-8gb",  # accepts block list, recipe dict, or format="gguf" kwargs
-)
+# (a catalog id, a recipe path or dict, a list of block names, or format="gguf" with its options)
+compat = actuator.check_compatibility("compress/local-agent-8gb")
+for finding in compat.findings:
+    print(finding.state, finding.message, finding.remedy)
 
 # Run, dry-run, or resume a linear PipelineRecipe
 result = actuator.run_pipeline(

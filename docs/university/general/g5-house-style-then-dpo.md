@@ -78,15 +78,29 @@ actuator train prepared_style_dpo/train.jsonl \
 ```yaml
 schema: actuator.pipeline/v1
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: sft
-    dataset: prepared_style_sft/train.jsonl
-  - kind: train
-    method: dpo
-    dataset: prepared_style_dpo/train.jsonl
-  - kind: eval
-    canary: true
+steps:
+  - id: style_sft
+    kind: sft
+    config:
+      dataset: prepared_style_sft/train.jsonl
+      quantization: nf4          # with the next line: a small adapter on 4-bit weights
+      lora: {}
+  - id: style_dpo
+    kind: dpo
+    inputs:
+      adapter: $style_sft.adapter
+    config:
+      dataset: prepared_style_dpo/train.jsonl
+      quantization: nf4
+      lora: {}
+  - id: eval
+    kind: eval_heldout
+    inputs:
+      adapter: $style_dpo.adapter
+    config:
+      data: prepared_style_dpo/unseen.jsonl
+      canary: true
+deliver: $style_dpo.adapter
 ```
 
 ```bash

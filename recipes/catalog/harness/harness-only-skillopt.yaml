@@ -33,8 +33,6 @@ steps:
     kind: verifier_hygiene
     config:
       dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
-      sandbox: docker
-      timeout_sec: 120
 
   - id: qualify
     kind: qualify
@@ -63,7 +61,7 @@ steps:
       harness: pi
       weights_frozen: true
       reflection_model: claude-sonnet-5-5
-      skill_token_budget: 1500
+      skill_max_tokens: 1500
       max_iterations: 6
       rollout_budget: 280
       k_dev_attempts: 2
@@ -102,7 +100,6 @@ steps:
         from_step: eval_harness
         artifact: verdict
     config:
-      format: harness_patch
       include_verifiers_manifest: true
 
 deliver: bundle

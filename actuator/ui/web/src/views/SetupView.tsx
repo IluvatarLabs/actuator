@@ -214,9 +214,8 @@ export function SetupView(props: SetupViewProps) {
       } else go({ to: "setup", project: draft.project || null, kind: "recipe", ...(recipe.path ? { recipe: recipe.path } : { from: recipe.id }) });
       return;
     }
-    if ((Array.isArray(recipe.steps?.steps) && recipe.steps.steps.length > 0) || (Array.isArray(recipe.stages) && recipe.stages.length > 0)) {
-      const targetKind = Array.isArray(recipe.stages) && cat === "compress" ? "compress" : "recipe";
-      go({ to: "setup", project: draft.project || null, kind: targetKind, ...(recipe.path && targetKind === "recipe" ? { recipe: recipe.path } : { from: recipe.id }) });
+    if (Array.isArray(recipe.steps?.steps) && recipe.steps.steps.length > 0) {
+      go({ to: "setup", project: draft.project || null, kind: "recipe", ...(recipe.path ? { recipe: recipe.path } : { from: recipe.id }) });
       return;
     }
     setDraft((d) => {

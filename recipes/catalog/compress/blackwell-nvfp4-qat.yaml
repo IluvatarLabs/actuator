@@ -21,7 +21,7 @@ steps:
       epochs: 1
       qat_scheme: nvfp4
       qat_warmup_steps: 20
-      export_mode: merged
+      export: {format: merged}
 
   - id: quantize
     kind: quantize

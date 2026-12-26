@@ -1,125 +1,29 @@
-"""Unified cross-runtime quantized model evaluation package (<= 2 model loads per verdict).
-
-Re-exports all public symbols and canonical ``actuator.runtime.llama_server`` /
-``actuator.runtime.vllm_server`` helpers so downstream callers stay 100% compatible.
-"""
+"""Judging a quantized model beside its 16-bit reference, on the runtime that will serve it."""
 
 from __future__ import annotations
 
+from actuator.eval.quantized import _backend_gguf as _backend_gguf
+from actuator.eval.quantized._backend_gguf import judge_lora_gguf as judge_lora_gguf
 from actuator.eval.quantized._metrics import (
-    CONTEXT,
-    DEFAULT_AGENT_ENVS,
-    DEFAULT_LONG_CONTEXT_LENGTHS,
-    DEFAULT_NEEDLE_DEPTHS,
-    DEFAULT_NEEDLES_PER_LENGTH,
-    MAX_KLD_CONTEXT,
-    MAX_LONG_CONTEXT_LENGTH,
-    MIN_LONG_CONTEXT_LENGTH,
-    MLX_KV_BITS,
-    QUANTIZED_FILE,
-    RUNTIMES,
-    SCHEMA,
-    TOOL_CALL_JSON_PROBES,
-    TORCHAO_KV_TYPES,
-    VLLM_KV_TYPES,
-    NeedleCase,
-    _render_rollout_prompt,
-    _run_agent_pass_via_chat_fn,
-    aggregate_paired_binary_verdict,
-    aggregate_tool_call_json_verdict,
-    check_calibration_eval_overlap,
-    compute_kld_metrics,
-    compute_rollout_divergence,
-    detect_runtime,
-    evaluate_long_context_recall_status,
-    evaluate_quantized_strict_verdict,
-    evaluate_rollout_sanity,
-    generate_needle_cases,
-    grade_passkey_reply,
-    grade_tool_call_json_response,
-    resolve_agent_envs,
-    resolve_long_context_lengths,
-    summarize_long_context_results,
+    compute_rollout_divergence as compute_rollout_divergence,
+    evaluate_quantized_strict_verdict as evaluate_quantized_strict_verdict,
+    evaluate_rollout_sanity as evaluate_rollout_sanity,
+    resolve_agent_envs as resolve_agent_envs,
+)
+from actuator.eval.quantized._metrics_needles import (
+    resolve_long_context_lengths as resolve_long_context_lengths,
+)
+from actuator.eval.quantized._request import (
+    CONTEXT as CONTEXT,
+    MAX_KLD_CONTEXT as MAX_KLD_CONTEXT,
+    EvalRequest as EvalRequest,
 )
 from actuator.eval.quantized._runner import (
-    evaluate_agent_verdict,
-    evaluate_long_context_recall,
-    judge_artifact,
-    judge_export,
-    judge_lora_gguf,
+    detect_runtime as detect_runtime,
+    judge_artifact as judge_artifact,
+    judge_export as judge_export,
+    judge_quantized as judge_quantized,
 )
-from actuator.eval.quantized._sessions import (
-    LlamaEvalSession,
-    TorchEvalSession,
-    VllmEvalSession,
-    build_vllm_server_argv,
-    vllm_max_lora_rank,
-)
-from actuator.eval.quantized._sessions import (  # noqa: PLC0415
-    _VLLM_ROLLOUTS as _VLLM_ROLLOUTS,
-    _vllm_rollouts_child as _vllm_rollouts_child,
-)
-from actuator.runtime.vllm_server import VLLM_SUPPORTED_MAX_LORA_RANKS
 from actuator.runtime.llama_server import (
-    GGUF_KV_TYPES,
-    build_llama_server_argv,
-    build_llama_server_rollout_cmd,
-    parse_llama_server_completion_logprobs,
-    plan_llama_server_offload,
-    resolve_complete_gguf_shards,
-    resolve_llama_server_bin,
+    resolve_complete_gguf_shards as resolve_complete_gguf_shards,
 )
-
-__all__ = [
-    "CONTEXT",
-    "DEFAULT_AGENT_ENVS",
-    "DEFAULT_LONG_CONTEXT_LENGTHS",
-    "DEFAULT_NEEDLE_DEPTHS",
-    "DEFAULT_NEEDLES_PER_LENGTH",
-    "GGUF_KV_TYPES",
-    "MAX_KLD_CONTEXT",
-    "MAX_LONG_CONTEXT_LENGTH",
-    "MIN_LONG_CONTEXT_LENGTH",
-    "MLX_KV_BITS",
-    "QUANTIZED_FILE",
-    "RUNTIMES",
-    "SCHEMA",
-    "TOOL_CALL_JSON_PROBES",
-    "TORCHAO_KV_TYPES",
-    "VLLM_KV_TYPES",
-    "VLLM_SUPPORTED_MAX_LORA_RANKS",
-    "LlamaEvalSession",
-    "NeedleCase",
-    "TorchEvalSession",
-    "VllmEvalSession",
-    "_render_rollout_prompt",
-    "_run_agent_pass_via_chat_fn",
-    "aggregate_paired_binary_verdict",
-    "aggregate_tool_call_json_verdict",
-    "build_llama_server_argv",
-    "build_llama_server_rollout_cmd",
-    "build_vllm_server_argv",
-    "check_calibration_eval_overlap",
-    "compute_kld_metrics",
-    "compute_rollout_divergence",
-    "detect_runtime",
-    "evaluate_agent_verdict",
-    "evaluate_long_context_recall",
-    "evaluate_long_context_recall_status",
-    "evaluate_quantized_strict_verdict",
-    "evaluate_rollout_sanity",
-    "generate_needle_cases",
-    "grade_passkey_reply",
-    "grade_tool_call_json_response",
-    "judge_artifact",
-    "judge_export",
-    "judge_lora_gguf",
-    "parse_llama_server_completion_logprobs",
-    "plan_llama_server_offload",
-    "resolve_agent_envs",
-    "resolve_complete_gguf_shards",
-    "resolve_llama_server_bin",
-    "resolve_long_context_lengths",
-    "summarize_long_context_results",
-    "vllm_max_lora_rank",
-]

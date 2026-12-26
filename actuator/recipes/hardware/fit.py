@@ -1,792 +1,368 @@
-"""Model fit judgement, default model selection, and vLLM memory checks."""
+"""Whether a run fits this computer's memory, and if not, what makes it fit."""
 
 from __future__ import annotations
 
-import importlib.metadata
+import contextlib
 import importlib.util
 import json
-import math
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterator, Mapping
+from dataclasses import dataclass, replace
 from importlib import resources
-from typing import Any
+from typing import Any, NamedTuple
 
-from actuator.recipes.hardware.detect import (
-    _GIB,
-    _WORDS,
-    Machine,
-    detect,
-    mac_room,
-    spill_bound,
-    training_cards,
-    vram_limit_gib,
-)
+from actuator.errors import ActuatorRefusal
+from actuator.recipes import memory, named
+from actuator.recipes.hardware.detect import MACHINES, Machine, cards, detect, spill_bound
+from actuator.recipes.schema import ApplianceRecipe, parse_recipe
 
+_GIB = 1024**3
+_BATCH = "training.per_device_train_batch_size"
+_STEPS = "training.gradient_accumulation_steps"
+_CHECKPOINTS = "training.gradient_checkpointing"
+_DTYPE = "training.dtype"
+_OPTIM = "training.optim"
+# What a vLLM engine takes of a GPU where nobody says: beside training, and on a GPU of its own.
 TRL_VLLM_SHARE = 0.3
 UNSLOTH_VLLM_SHARE = 0.5
 SERVER_VLLM_SHARE = 0.80
-_VLLM_HARNESS_FITS_OPTIONS = frozenset(
-    {"gpu_memory_utilization", "graph_overhead_bytes", "sleep_wake_1gpu", "read_hub"}
-)
+_CACHE_BESIDE = int(1.5 * _GIB)
+_ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
+_LATENT_ATTENTION = ("wq_a", "wq_b", "wkv", "wo_a", "wo_b")
 
 
-def _listed() -> list[dict[str, Any]]:
-    return list(
-        json.loads(resources.files("actuator.ui").joinpath("models.json").read_text()).get(
-            "models", ()
-        )
-    )
+class Way(NamedTuple):
+    """One way to make a run fit: its settings by their places, and what it takes then."""
 
-
-def _spec(entry: Mapping[str, Any]) -> str:
-    return f"{entry['id']}@{entry['revision']}" if entry.get("revision") else str(entry["id"])
-
-
-def _candidates(machine: Machine) -> list[dict[str, Any]]:
-    return sorted(
-        (e for e in _listed() if machine.kind in e.get("hardware", ())),
-        key=lambda e: e.get("parameters", 0),
-        reverse=True,
-    )
-
-
-def _row(entry: Mapping[str, Any], fit: str, peak: float | None, reason: str) -> dict[str, Any]:
-    from actuator.recipes import memory
-
-    return {
-        "id": entry["id"],
-        "revision": entry["revision"],
-        "fit": fit,
-        "peak_gib": None if peak is None else round(peak, 1),
-        "reason": reason,
-        "downloaded": memory.downloaded(_spec(entry)),
-    }
-
-
-def _trains(row: Mapping[str, Any], kind: str | None) -> bool:
-    from actuator.recipes import memory
-
-    try:
-        config = memory.read_config(_spec(row))
-    except memory.Unavailable:
-        return True
-    from actuator.adapters.loading import trains
-
-    return trains(config, kind) is not False
-
-
-def _parsed(document: Mapping[str, Any]) -> Any:
-    from actuator.recipes import memory
-    from actuator.recipes.schema import RecipeValidationError, parse_recipe
-
-    try:
-        return parse_recipe(document)
-    except RecipeValidationError as exc:
-        raise memory.Unavailable(f"the recipe does not validate: {exc}") from None
-
-
-def default_model(
-    machine: Machine,
-    document: Mapping[str, Any] | None = None,
-    *,
-    processes: int = 1,
-    strict_eval: bool = False,
-    plain: bool = False,
-) -> tuple[dict[str, Any] | None, str]:
-    """Return ``(models.json entry, why)`` for the largest listed model fitting ``machine``."""
-    words = _WORDS[machine.kind]
-    kind = ((document or {}).get("transform") or {}).get("kind")
-    judged = [
-        (row, whole)
-        for row, whole in _fits(machine, document, processes, strict_eval=strict_eval)
-        if _trains(row, kind)
-    ]
-    listed = [row for row, _ in judged]
-    here = {"mps": "this Mac", "cuda": "this computer's graphics card", "cpu": "this computer"}[
-        machine.kind
-    ]
-    if not listed:
-        return None, (
-            "Actuator lists no model for this computer that can train these examples; choose one."
-            if plain
-            else f"Actuator lists no model for {words} that can train these examples; choose one "
-            "(--model owner/repo@revision, a Hugging Face model, pinned, or a local model directory)"
-        )
-    entries = {e["id"]: e for e in _candidates(machine)}
-    smallest = entries[listed[-1]["id"]]
-    other = "--model owner/repo@revision trains another"
-    if machine.kind == "cpu":
-        return smallest, (
-            "The smallest model Actuator lists, since this computer trains on its processor."
-            if plain
-            else f"the smallest of the models Actuator lists for {words}; {other}"
-        )
-    for index, (row, whole) in enumerate(judged):
-        if row["fit"] == "fits" and whole:
-            if plain:
-                return entries[row["id"]], (
-                    f"The largest model Actuator lists whose training, by the memory estimate, "
-                    f"fits {here} (about {row['peak_gib']:g} GiB)."
-                )
-            floor = [r["id"] for r, w in judged[:index] if r["fit"] == "fits" and not w]
-            passed = (
-                f" ({', '.join(floor)}, larger, {'is' if len(floor) == 1 else 'are'} estimated "
-                f"only before {'its' if len(floor) == 1 else 'their'} activations, so not chosen)"
-                if floor
-                else ""
-            )
-            return (
-                entries[row["id"]],
-                (
-                    f"the largest of the models Actuator lists for {words} whose "
-                    f"{row['reason']}{passed}; {other}"
-                ),
-            )
-    larger_low = any(row["fit"] == "fits_low_memory" for row in listed[:-1])
-    this_low = listed[-1]["fit"] == "fits_low_memory"
-    if plain:
-        suffix = (
-            " (a larger one fits with Low Memory)."
-            if larger_low
-            else (" (it fits with Low Memory)." if this_low else ".")
-        )
-        return (
-            smallest,
-            f"The smallest model Actuator lists, since none is known to fit {here}{suffix}",
-        )
-    reasons = {row["reason"] for row in listed}
-    said = (
-        next(iter(reasons))
-        if len(reasons) == 1
-        else "; ".join(f"{r['id']}: {r['reason']}" for r in listed)
-    )
-    low = (
-        "; --low-memory makes a larger one fit"
-        if larger_low
-        else ("; --low-memory makes it fit" if this_low else "")
-    )
-    return (
-        smallest,
-        (
-            f"the smallest of the models Actuator lists for {words}: none is known to fit ("
-            f"{said}){low}; {other}"
-        ),
-    )
-
-
-def fits(
-    machine: Machine,
-    document: Mapping[str, Any] | None = None,
-    *,
-    processes: int = 1,
-    strict_eval: bool = False,
-) -> list[dict[str, Any]]:
-    """Evaluate fit status for every model listed in ``models.json`` for ``machine``."""
-    return [row for row, _ in _fits(machine, document, processes, strict_eval=strict_eval)]
+    name: str
+    sets: dict[str, Any]
+    size: str
+    batch: int
+    need: int
 
 
 @dataclass(frozen=True)
 class Fit:
-    """Fit judgement: ``fit`` status plus current (``here``) and ``--low-memory`` (``low``) shares."""
+    """How a run compares with the memory it has.
 
-    fit: str
-    here: Any
-    low: Any | None
+    ``verdict`` is ``fits``, ``fits_low_memory``, ``too_big`` or ``not_checked``, and ``reason`` says
+    why nothing was compared, ``unknown`` why there is no estimate. ``room`` is what vLLM leaves of
+    the smallest GPU's ``card``, and ``vllm`` why it cannot write the answers of this run here,
+    where the recipe asks it to.
+    """
+
+    verdict: str
+    reason: str = ""
+    unknown: str = ""
+    run: Any = None
+    estimate: Any = None
+    here: Any = None
+    card: int | None = None
+    vllm_share: float = 0.0
+    vllm_whose: str = ""
+    vllm: str = ""
+    gpus: int = 1
+    offload: bool = False
+    mac: bool = False
+
+    @property
+    def room(self) -> int:
+        return int((self.card or 0) * (1 - self.vllm_share))
+
+    @property
+    def fits(self) -> bool:
+        return self.here is not None and self.here.need <= self.room
+
+    @property
+    def shared(self) -> bool:
+        """Whether the GPUs share the model (FSDP2), and do not each hold it whole (DDP)."""
+        return self.here is not None and self.here.route == "fsdp2"
+
+    @property
+    def against(self) -> str:
+        """The memory it is held against, by name."""
+        size = f"{self.card / _GIB:.1f} GiB"
+        if self.mac:
+            return f"the {size} of memory this Mac lets its graphics use"
+        of = f"the smallest of the {self.gpus} GPUs" if self.gpus > 1 else "the GPU"
+        left = f"the {1 - self.vllm_share:.0%} that {self.vllm_whose} leaves of "
+        left = left if self.vllm_share else ""
+        return f"{left}the {size} of {of} it trains on"
+
+    @property
+    def told(self) -> str:
+        """``training takes about 9.1 GiB ..., within the 24.0 GiB of the GPU it trains on``."""
+        if self.here is None:
+            return self.reason
+        where = "in this Mac's memory" if self.mac else self.here.where
+        takes = "is spread over the GPUs and main memory"
+        takes = takes if self.offload else f"takes {self.here.size} {where}"
+        said = f"training {takes} by the memory estimate ({self.run.basis}), "
+        said += f"{'within' if self.fits else 'more than'} {self.against}"
+        if self.fits and not self.here.counted:
+            said += "; what this model's activations take is found when training starts"
+        return said
+
+    def takes(self, sets: Mapping[str, Any]) -> bool:
+        """Whether the rules let this recipe have ``sets`` too."""
+        from actuator.recipes.compat import check
+
+        known = {"gpus": self.gpus, "shares": self.shared, "offload": self.offload}
+        now, then = (
+            {finding.code for finding in check(recipe, looks_up=False, **known).blocking}
+            for recipe in (self.run.recipe, self.run.recipe.having(sets))
+        )
+        return then <= now
+
+    def levers(
+        self,
+        fixed: Collection[str] = (),
+        takes: Callable[[Mapping[str, Any]], bool] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """What lowers the memory of the run, in the order in which it costs the least quality and
+        speed: each with the settings that it changes, but for those in ``fixed``.
+
+        ``takes`` says whether the recipe can have some settings; the rules do where it is left out.
+        """
+        run = self.run
+        low = named.read("low-memory", run.s.engine)
+        idle = [_OPTIM] * ("8bit" in run.optim) + ["quantization"] * bool(run.quantization)
+        latent = (
+            run.gguf and "deepseek" in str(run.gguf.get("arch") or run.model.model_type).lower()
+        )
+        streams = run.lora and not self.mac and self.gpus == 1
+        found = {
+            "checkpointing": {} if run.checkpoints else {_CHECKPOINTS: True},
+            "low-memory": {path: value for path, value in low.items() if path not in idle},
+            "attention": {"lora.targets": _LATENT_ATTENTION if latent else _ATTENTION},
+            "lora": {} if run.lora else {"lora": {}, _DTYPE: None},
+            "bfloat16": {_DTYPE: "bfloat16", "training.device": "cuda"},
+            "offload-layers": {"training.offload_layers": "auto"} if streams else {},
+        }
+        if not run.gguf:
+            del found["attention"]
+        if run.lora or self.mac or run.dtype != "float32":
+            del found["bfloat16"]
+        works: dict[str, dict[str, Any]] = {}
+        for name, sets in found.items():
+            sets = {k: v for k, v in sets.items() if k not in fixed and run.recipe.setting(k) != v}
+            alone = [{path: value} for path, value in sets.items()]
+            for part in alone if name == "low-memory" else [sets]:
+                with contextlib.suppress(ActuatorRefusal):
+                    if part and (takes or self.takes)(part):
+                        works.setdefault(name, {}).update(part)
+        if "attention" in works:
+            works["attention"].update(works.get("low-memory", {}))
+        return works
+
+    def _batches(self, fixed: Collection[str] = ()) -> list[int]:
+        """The batches that divide the one asked for, the largest first.
+
+        Where a run fits but for its activations, which are not known, that is only the smallest.
+        """
+        run = self.run
+        args = run.recipe.trainer_args
+        stays = {_BATCH, _STEPS} & {*fixed} or args.get("auto_find_batch_size")
+        stays = stays or run.kind in ("embed", "rerank") or args.get("steps_per_generation")
+        least = run.batch if stays else 2 if run.kind == "kto" else 1
+        found = [n for n in range(run.batch, 0, -1) if run.batch % n == 0 and n >= least]
+        return found[-1:] if self.fits and not self.here.counted else found
+
+    def way(
+        self, name: str, sets: Mapping[str, Any], fixed: Collection[str] = (), **on: Any
+    ) -> Way | None:
+        """The run with ``sets``, at the largest batch that fits, if any does.
+
+        A smaller batch adds up more of them, so that each step still learns from as many rows.
+        ``on`` are other ``gpus``, another ``card`` or ``offload``.
+        """
+        run = self.run
+        where = {"gpus": self.gpus, "card": self.card, "offload": self.offload, **on}
+        rows = run.batch * (run.s.gradient_accumulation_steps or 1) * self.gpus
+        for batch in self._batches(fixed):
+            smaller = {_BATCH: batch, _STEPS: max(1, rows // (batch * where["gpus"]))}
+            changed = {**sets, **(smaller if batch < run.batch else {})}
+            try:
+                here = memory.share(memory.estimate(run.having(changed)), **where)
+            except memory.Unavailable:
+                return None
+            if here.need <= int(where["card"] * (1 - self.vllm_share)):
+                return Way(name, changed, here.size, batch, here.need)
+        return None
+
+    def ways(self, fixed: Collection[str] = (), **by: Any) -> Iterator[Way]:
+        """What makes the run fit, the least cost in quality and speed first; see :meth:`levers`."""
+        if self.here is None or (self.fits and self.here.counted):
+            return
+        levers = {} if self.fits else self.levers(fixed, **by)
+        for name, sets in {"batch": {}, **levers}.items():
+            way = self.way(name, sets, fixed)
+            if way and way.sets:
+                yield way
 
 
-def judge(
-    config: Mapping[str, Any],
-    s: Any,
-    card: int,
-    room: int,
-    processes: int = 1,
+def fit(
+    recipe: ApplianceRecipe,
+    machine: Machine | None = None,
     *,
+    gpus: int = 1,
     offload: bool = False,
+    config: Mapping[str, Any] | None = None,
+    **known: Any,
 ) -> Fit:
-    """Judge whether a training plan fits ``room`` bytes across ``processes`` devices."""
-    from actuator.recipes import memory
+    """Whether ``recipe`` trains in the memory of ``machine``, or of this computer.
 
-    here = memory.share(memory.estimate(config, s), processes, card, offload=offload)
-    low = (
-        memory.share(
-            memory.estimate(config, memory.low_memory(s)), processes, card, offload=offload
-        )
-        if memory.low_keys(s)
-        else None
-    )
-    if here.need is not None and here.need <= room:
-        status = "fits"
-    elif here.need is None and here.floor <= room:
-        status = "not_checked"
-    elif low is not None and low.need is not None and low.need <= room:
-        status = "fits_low_memory"
-    else:
-        status = "too_big"
-    return Fit(status, here, low)
-
-
-def _fits(
-    machine: Machine,
-    document: Mapping[str, Any] | None,
-    processes: int,
-    *,
-    strict_eval: bool = False,
-) -> list[tuple[dict[str, Any], bool]]:
-    candidates = _candidates(machine)
-    if machine.kind == "cpu":
-        return [
-            (
-                _row(e, "not_checked", None, "training on the CPU, whose memory is not estimated"),
-                False,
-            )
-            for e in candidates
-        ]
-    cards = training_cards(machine, processes) if machine.kind == "cuda" else []
-    memory_gib = (
-        (None if not cards or None in cards else min(cards))
-        if machine.kind == "cuda"
-        else min(machine.gpu_memory_gib, default=None)
-    )
-    if memory_gib is None:
-        return [
-            (_row(e, "not_checked", None, "this machine did not report its GPU memory"), False)
-            for e in candidates
-        ]
-    if machine.kind == "mps":
-        graphics = mac_room() if machine == detect() else int(memory_gib * _GIB)
-        return [_mps_fit(e, document, memory_gib, graphics) for e in candidates]
-    return _cuda_fits(
-        candidates,
-        document,
-        [c for c in cards if c is not None],
-        processes,
-        strict_eval=strict_eval,
-    )
-
-
-def _mps_fit(
-    entry: Mapping[str, Any],
-    document: Mapping[str, Any] | None,
-    memory_gib: float,
-    graphics: int | None,
-) -> tuple[dict[str, Any], bool]:
-    from actuator.recipes import memory
-
-    if graphics is None:
-        engine = any(importlib.util.find_spec(name) is not None for name in ("mlx", "torch"))
+    ``known`` are ``strict``, for a strict check the recipe does not name, and ``read_hub``.
+    """
+    machine = machine or detect()
+    s = recipe.trainer_settings
+    mac = machine.kind == "mps"
+    gpus = 1 if mac else gpus
+    run = e = None
+    silent = unknown = ""
+    try:
+        run = memory.load(recipe, config=config, device=machine.kind, **known)
+        e = memory.estimate(run)
+    except memory.Unavailable as why:
+        unknown = str(why)
+        silent = f"there is no memory estimate ({why})"
+    found = Fit("not_checked", silent, unknown, run, e, gpus=gpus, offload=offload, mac=mac)
+    target = s.device or ("mps" if s.engine == "mlx" else machine.kind)
+    if target == "cpu" or target != machine.kind:
         why = (
-            "this Mac did not say how much of its memory its graphics may use"
-            if engine
-            else "how much memory each model needs is known once the training engine is "
-            "installed: the app's Training Engine, or pip install 'actuator-train[mlx]'"
+            "training on the processor, whose memory is not checked"
+            if target == "cpu"
+            else f"training targets {target}, not this computer ({machine.kind})"
         )
-        return _row(entry, "not_checked", None, why), False
+        return replace(found, reason=why)
+    sizes = cards(machine, gpus, limit_gb=s.vram_limit_gb)
+    card = None if None in sizes else min(sizes, default=None)
+    if card is None:
+        silent = "this Mac did not say how much memory its graphics may use"
+        if not mac:
+            silent = "the graphics card did not say how much memory it has"
+        elif not any(map(importlib.util.find_spec, ("mlx", "torch"))):
+            silent = "the memory of this Mac's graphics is known once the training engine is here"
+    if card is None or unknown:
+        return replace(found, reason=silent, card=card, vllm=silent)
+    vllm = {} if mac or not s.use_vllm else _vllm(run, e, machine, card, gpus)
+    here = memory.share(e, gpus, card, offload=offload)
+    found = replace(found, here=here, card=card, **vllm)
+    if found.fits:
+        return replace(found, verdict="fits" if here.counted else "not_checked")
+    low = found.levers().get("low-memory")
+    way = low and found.way("low-memory", low)
+    fits_low = way and way.batch == run.batch
+    return replace(found, verdict="fits_low_memory" if fits_low else "too_big")
+
+
+def _vllm(run: Any, e: Any, machine: Machine, card: int, gpus: int) -> dict[str, Any]:
+    """What the vLLM that writes a run's answers takes of the training GPU, and why it cannot."""
+    from actuator.adapters.trl.vllm_placement import is_colocated_vllm, is_dedicated_vllm_server
+    from actuator.recipes.compat import sharing_for
+
+    s = run.s
+    said = run.recipe.trainer_args.get("vllm_gpu_memory_utilization")
+    beside = is_colocated_vllm(s.use_vllm, s.vllm_mode)
+    if beside and sharing_for(run.recipe, gpus=gpus) == "shared":
+        need = e.weights + e.frozen + e.optimizer + e.overhead + _CACHE_BESIDE
+        takes = f"training and vLLM need {need / _GIB:.1f} GiB with one copy of the weights"
+        why = f"{takes}, more than the GPU's {card / _GIB:.1f} GiB"
+        return {} if need <= card else {"vllm": why}
+    unsloth = s.engine == "unsloth"
+    share = said or (UNSLOTH_VLLM_SHARE if unsloth else TRL_VLLM_SHARE)
+    found = {"vllm_share": share, "vllm_whose": "Unsloth's vLLM" if unsloth else "vLLM"}
+    if not beside:
+        found = {}
+        share = said or SERVER_VLLM_SHARE
+    if is_dedicated_vllm_server(s.vllm_mode):
+        card = cards(machine, len(machine.gpu_ids) or gpus)[-1] or 0
+    room = int(card * share)
+    copy = memory.weights(run.config, quantization=run.quantization)
+    if copy > room:
+        takes = f"vLLM's copy of the model takes {copy / _GIB:.1f} GiB"
+        found["vllm"] = f"{takes}, more than its {room / _GIB:.1f}"
+    return found
+
+
+# The models Actuator lists
+
+
+def pinned(entry: Mapping[str, Any]) -> str:
+    """The name of a listed model, with its revision."""
+    return f"{entry['id']}@{entry['revision']}" if entry.get("revision") else str(entry["id"])
+
+
+def listed(machine: Machine) -> list[dict[str, Any]]:
+    """The models Actuator lists for a computer of this kind, the largest first."""
+    raw = json.loads(resources.files("actuator.ui").joinpath("models.json").read_text())
+    known = (e for e in raw.get("models", ()) if machine.kind in e.get("hardware", ()))
+    return sorted(known, key=lambda e: e.get("parameters", 0), reverse=True)
+
+
+def _usual(machine: Machine) -> ApplianceRecipe:
+    engine = "mlx" if machine.kind == "mps" else "actuator"
+    training = {"engine": engine, "per_device_train_batch_size": 1}
+    said = {"transform": {"kind": "sft", "dataset": "yours"}, "lora": {}, "training": training}
+    return parse_recipe({"model": "listed", "budget": {"steps": 1}, **said})
+
+
+def fits(
+    machine: Machine, recipe: ApplianceRecipe | None = None, *, gpus: int = 1, strict: bool = False
+) -> list[dict[str, Any]]:
+    """Every listed model, largest first, and whether ``recipe`` or a plain run trains it here."""
+    recipe = recipe or _usual(machine)
+    rows = []
+    for entry in listed(machine):
+        spec = pinned(entry)
+        mine = recipe.model_copy(update={"model": spec})
+        found = fit(mine, machine, gpus=gpus, strict=strict, read_hub=machine.kind != "cpu")
+        verdict = found.verdict
+        why = found.told
+        if verdict in ("too_big", "fits_low_memory"):
+            verdicts = {"batch": "fits", "low-memory": "fits_low_memory"}
+            way = next((w for w in found.ways() if w.name in verdicts), None)
+            verdict = verdicts.get(way and way.name)
+            smaller = f" {way.batch} at a time" if way and way.batch < found.run.batch else ""
+            how = "with Low Memory" if way and way.name == "low-memory" else "with"
+            why += f"; {how}{smaller} it takes {way.size}" if way else ""
+        if verdict is not None and strict and found.estimate:
+            holds = spill_bound(cards(machine, gpus))
+            if found.estimate.scoring > holds:
+                verdict = None
+                why = f"the strict check loads {found.estimate.scoring / _GIB:.1f} GiB in 16 bits"
+        peak = found.here and round(found.here.need / _GIB, 1)
+        row = {"id": entry["id"], "revision": entry["revision"], "fit": verdict or "too_big"}
+        row |= {"peak_gib": peak, "reason": why, "downloaded": memory.downloaded(spec)}
+        rows.append(row)
+    return rows
+
+
+def _trains(spec: str, method: str) -> bool:
+    from actuator.adapters.loading import trains
+
     try:
-        settings = (
-            memory.train_default_settings(engine="mlx", device="mps")
-            if document is None
-            else memory.settings_of(_parsed(document))
-        )
-        config = memory.read_config(_spec(entry))
-        loaded = memory.as_loaded(config, settings)
-        judged = judge(config, loaded, graphics, graphics)
-    except memory.Unavailable as why:
-        return _row(entry, "not_checked", None, f"no estimate ({why})"), False
-    here = judged.here
-    low = judged.low
-    figure = here.floor if here.need is None else here.need
-    said = (
-        f"estimated unified-memory peak, {'at least ' if here.need is None else ''}{figure / _GIB:.1f} GiB "
-        f"({memory.basis(loaded)}{'; its activations are not counted' if here.need is None else ''})"
-    )
-    mac = (
-        f"the {graphics / _GIB:.1f} GiB of its {memory_gib:.1f} GiB of unified memory this "
-        "Mac lets its graphics use"
-    )
-    if judged.fit == "fits":
-        reason = f"{said}, fits {mac}"
-    elif judged.fit == "not_checked":
-        reason = f"{said}, within {mac}; whether its batch fits is found when training starts"
-    elif judged.fit == "fits_low_memory" and low is not None and low.need is not None:
-        reason = (
-            f"{said}, does not fit {mac}; with --low-memory ("
-            f"{memory.basis(memory.low_memory(loaded))}) it is {low.need / _GIB:.1f} GiB, "
-            "which fits"
-        )
-    else:
-        reason = f"{said}, does not fit {mac}"
-    return _row(entry, judged.fit, figure / _GIB, reason), here.need is not None
-
-
-def _explicit_batch(document: Mapping[str, Any] | None) -> bool:
-    return bool(document) and any(
-        isinstance(b := document.get(sec), Mapping)
-        and b.get("per_device_train_batch_size") is not None
-        for sec in ("training", "sft")
-    )
-
-
-def _best_cuda_fit(
-    config: Mapping[str, Any],
-    s: Any,
-    e: Any,
-    *,
-    processes: int,
-    card_bytes: int,
-    target_room: float,
-    can_refit: bool,
-) -> tuple[Any, int]:
-    from actuator.recipes import memory
-
-    each = memory.share(e, processes, card_bytes)
-    used = each.floor if each.need is None else each.need
-    if used <= target_room or not can_refit:
-        return s, used
-    found = memory.fit_batch(config, s, processes, card_bytes, int(target_room))
-    if found is None:
-        return s, used
-    return found[0], (found[2].floor if found[2].need is None else found[2].need)
-
-
-def _cuda_fits(
-    candidates: list[dict[str, Any]],
-    document: Mapping[str, Any] | None,
-    cards: list[float],
-    processes: int,
-    *,
-    strict_eval: bool = False,
-) -> list[tuple[dict[str, Any], bool]]:
-    from actuator.recipes import memory
-
-    card_gib = min(cards)
-    card_bytes = int(card_gib * _GIB)
-    card = (
-        f"the {card_gib:.1f} GiB of the GPU it trains on"
-        if processes <= 1
-        else f"the smallest of the {processes} GPUs it trains on, {card_gib:.1f} GiB"
-    )
-    hold = "the GPU holds" if processes <= 1 else f"the {processes} GPUs hold"
-    if document is None:
-        settings = memory.train_default_settings(strict_eval=strict_eval)
-    else:
-        try:
-            settings = memory.settings_of(_parsed(document), strict_eval=strict_eval, device="cuda")
-        except memory.Unavailable as why:
-            msg = f"the memory estimate cannot be made for this recipe ({why})"
-            return [(_row(e, "not_checked", None, msg), False) for e in candidates]
-    can_refit = (not _explicit_batch(document)) and memory.refittable(
-        settings.kind, (document or {}).get("trainer_args")
-    )
-    share_frac, whose = colocated_share(document)
-    if share_frac:
-        card += f", less the {share_frac:g} of it {whose}"
-    per = " per GPU" if processes > 1 else ""
-    bound_gib = spill_bound(cards)
-    auto_sharing = ((document or {}).get("training") or {}).get("vllm_weight_sharing") == "auto"
-
-    out: list[dict[str, Any]] = []
-    whole: dict[str, bool] = {}
-    for entry in candidates:
-        try:
-            config = memory.read_config(_spec(entry))
-            loaded = memory.as_loaded(config, settings)
-            e = memory.estimate(config, loaded)
-            cand_share, cand_whose = (
-                colocated_share(document, config=config) if auto_sharing else (share_frac, whose)
-            )
-            cand_room = card_gib * _GIB * (1 - cand_share)
-            copy = memory.weights(config, quantization=loaded.quantization) if cand_share else 0
-        except memory.Unavailable as why:
-            out.append(_row(entry, "not_checked", None, f"no estimate ({why})"))
-            continue
-        whole[entry["id"]] = e.activations is not None
-        eff_s, training = _best_cuda_fit(
-            config,
-            loaded,
-            e,
-            processes=processes,
-            card_bytes=card_bytes,
-            target_room=cand_room,
-            can_refit=can_refit,
-        )
-        strict_load = e.strict_scoring or e.scoring
-        peak = (max(training, strict_load) if (strict_eval and processes <= 1) else training) / _GIB
-        if copy > cand_share * card_gib * _GIB:
-            out.append(
-                _row(
-                    entry,
-                    "too_big",
-                    peak,
-                    (
-                        f"vLLM's copy of it needs {copy / _GIB:.1f} GiB for its weights, more "
-                        f"than {cand_whose}: {cand_share:g} of the GPU's {card_gib:.1f} GiB"
-                    ),
-                )
-            )
-            continue
-        said = (
-            f"estimated training peak, {'' if e.activations is not None else 'at least '}{training / _GIB:.1f} GiB{per} "
-            f"({memory.basis(eff_s)}{'' if e.activations is not None else '; its activations are not counted'})"
-        )
-        also = ""
-        if strict_eval:
-            measuring = f"strict 16-bit evaluation loads {strict_load / _GIB:.1f} GiB"
-            if strict_load > bound_gib * _GIB:
-                out.append(
-                    _row(
-                        entry,
-                        "too_big",
-                        peak,
-                        f"{said}; {measuring}, more than {hold} for it, {bound_gib:.1f} GiB",
-                    )
-                )
-                continue
-            also = f"; {measuring}, which {hold} ({bound_gib:.1f} GiB)" if processes > 1 else ""
-        if training <= cand_room:
-            out.append(_row(entry, "fits", peak, f"{said}, fits {card}{also}"))
-            continue
-        lowered = memory.low_memory(loaded)
-        low_s, low = (
-            _best_cuda_fit(
-                config,
-                lowered,
-                memory.estimate(config, lowered),
-                processes=processes,
-                card_bytes=card_bytes,
-                target_room=cand_room,
-                can_refit=can_refit,
-            )
-            if lowered != loaded
-            else (eff_s, training)
-        )
-        if low <= cand_room:
-            out.append(
-                _row(
-                    entry,
-                    "fits_low_memory",
-                    peak,
-                    (
-                        f"{said}, does not fit {card}; with --low-memory ("
-                        f"{memory.basis(low_s)}) it is {low / _GIB:.1f} GiB{per}, which fits"
-                    ),
-                )
-            )
-        else:
-            out.append(
-                _row(
-                    entry,
-                    "too_big",
-                    peak,
-                    f"{said}, does not fit {card}, nor with --low-memory ({low / _GIB:.1f} GiB)",
-                )
-            )
-    return [(row, whole.get(row["id"], False)) for row in out]
-
-
-def _valid_vllm_share(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    share = float(value)
-    return share if (math.isfinite(share) and 0.0 < share <= 1.0) else None
-
-
-def _declared_vllm_share(document: Mapping[str, Any] | None) -> float | None:
-    return _valid_vllm_share(
-        ((document or {}).get("trainer_args") or {}).get("vllm_gpu_memory_utilization")
-    )
-
-
-def colocated_share(
-    document: Mapping[str, Any] | None, *, config: Mapping[str, Any] | None = None
-) -> tuple[float, str]:
-    """GPU fraction reserved for colocated vLLM, or ``(0.0, '')`` when unused/shared/dedicated."""
-    from actuator.adapters.trl.vllm_placement import is_colocated_vllm
-
-    training = (document or {}).get("training") or {}
-    if not is_colocated_vllm(training.get("use_vllm"), training.get("vllm_mode")):
-        return 0.0, ""
-    raw_sh = training.get("vllm_weight_sharing")
-    sharing = raw_sh.strip().lower() if isinstance(raw_sh, str) else raw_sh
-    if sharing == "shared":
-        return 0.0, ""
-    if sharing == "auto":
-        from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
-
-        cfg = config
-        if cfg is None:
-            model = (document or {}).get("model")
-            if (isinstance(model, str)) and (model.strip()):
-                from actuator.recipes import memory
-
-                try:
-                    cfg = memory.read_config(
-                        model, read_hub=False, gguf_file=(document or {}).get("gguf_file")
-                    )
-                except (memory.Unavailable, OSError, ValueError):
-                    cfg = None
-        if resolve_vllm_weight_sharing_auto(cfg, document) == "shared":
-            return 0.0, ""
-    passed = _declared_vllm_share(document)
-    if training.get("engine") == "unsloth":
-        return (
-            passed or UNSLOTH_VLLM_SHARE,
-            "the share Unsloth gives its vLLM engine (gpu_memory_utilization)",
-        )
-    return (
-        passed or TRL_VLLM_SHARE,
-        "the share TRL gives its colocated vLLM engine (vllm_gpu_memory_utilization)",
-    )
-
-
-def _check_shared_vllm_fits(
-    document: Mapping[str, Any],
-    training: Mapping[str, Any],
-    config: Mapping[str, Any],
-    *,
-    model: str,
-    weights: int,
-    card_gib: float,
-    processes: int,
-) -> tuple[bool, str | None]:
-    """Check zero-copy shared vLLM fit; returns ``(handled, refusal_or_None)``."""
-    from actuator.recipes import memory
-    from actuator.recipes.optimizers import resolve_vllm_weight_sharing_auto
-
-    raw = training.get("vllm_weight_sharing")
-    sh = raw.strip().lower() if isinstance(raw, str) else None
-    eff = (
-        resolve_vllm_weight_sharing_auto(
-            config, {**document, "training": {**training, "use_vllm": True}}, gpus=processes
-        )
-        if sh == "auto"
-        else sh
-    )
-    if eff != "shared":
-        return False, None
-    if processes > 1:
-        return (
-            True,
-            (
-                f"training.vllm_weight_sharing: shared requires a single GPU, not {processes} "
-                "processes; use --gpus 1 or training.vllm_mode: async"
-            ),
-        )
-    vram_cap = vram_limit_gib(training.get("vram_limit_gb"))
-    eff_card = min(card_gib, vram_cap) if vram_cap is not None else card_gib
-    kv_floor = int(1.5 * _GIB)
-    try:
-        est = memory.estimate(
-            config,
-            memory.as_loaded(
-                config, memory.settings_of(_parsed(document), device="cuda", read_hub=False)
-            ),
-        )
-        shared_w = est.weights
-        other = est.frozen + est.optimizer + est.overhead
+        return trains(memory.read_config(spec), method) is not False
     except memory.Unavailable:
-        shared_w = weights
-        other = memory.OVERHEAD
-    need = shared_w + other + kv_floor
-    if need <= eff_card * _GIB:
-        return True, None
-    return True, (
-        f"zero-copy shared vLLM for {model} needs {need / _GIB:.1f} GiB during rollout "
-        f"({shared_w / _GIB:.1f} GiB weights + {other / _GIB:.1f} GiB persistent state/overhead "
-        f"+ {kv_floor / _GIB:.1f} GiB KV cache floor), more than the GPU's {eff_card:.1f} GiB"
-    )
+        return True
 
 
-def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int = 1) -> str | None:
-    """Return why vLLM's copy of the model does not fit on ``machine``, or ``None`` when it fits."""
-    from actuator.adapters.trl.vllm_placement import (
-        is_dedicated_vllm_server,
-        is_sequential_vllm,
-        uses_dedicated_vllm_memory_share,
-    )
-    from actuator.recipes import memory
-
-    training = document.get("training") or {}
-    vllm_mode = training.get("vllm_mode")
-    server = is_dedicated_vllm_server(vllm_mode, use_vllm=True)
-    sequential = is_sequential_vllm(vllm_mode, use_vllm=True)
-    full_share = uses_dedicated_vllm_memory_share(vllm_mode, use_vllm=True)
-    every = training_cards(machine, len(machine.gpu_ids) or len(machine.gpu_memory_gib))
-    cards = every[-1:] if server else training_cards(machine, processes)
-    if machine.kind != "cuda" or not cards or None in cards:
-        return "this machine reports no memory for the NVIDIA GPU vLLM would use (nvidia-smi)"
-    card_gib = min(cards)
-    if full_share:
-        passed = _declared_vllm_share(document)
-        share, whose = (
-            (
-                passed,
-                "the share given to the vLLM server (trainer_args.vllm_gpu_memory_utilization)",
-            )
-            if passed is not None
-            else (
-                SERVER_VLLM_SHARE,
-                "Actuator's default share for sequential stop-and-swap vLLM"
-                if sequential
-                else "Actuator's default share for the vLLM server GPU",
-            )
-        )
-    else:
-        share, whose = colocated_share({**document, "training": {**training, "use_vllm": True}})
-    model = str(document.get("model", ""))
-    if training.get("experts_in_4bit") is True:
-        return (
-            "training.experts_in_4bit holds 3D MoE expert weights in 4-bit parametrized form, "
-            "which vLLM weight sync cannot accept; GRPO samples with the model being trained "
-            "instead (several times slower)"
-        )
-    try:
-        config = memory.read_config(model)
-        quant = document.get("quantization") or memory.stored_quantization(config)
-        weights = memory.weights(config, quantization=quant)
-    except memory.Unavailable as why:
-        return f"the weights of {model} could not be counted to check they fit vLLM's share ({why})"
-    held = memory.bitsandbytes_4bit(config, quant)
-    stored_q = memory.stored_quantization(config)
-    transform = document.get("transform")
-    t_kind = (
-        str(transform.get("kind") or "").strip().lower() if isinstance(transform, Mapping) else ""
-    )
-    disk_lora_sync = bool(
-        (
-            server
-            and isinstance(transform, Mapping)
-            and (
-                transform.get("harness") or (t_kind == "mopd" and document.get("lora") is not None)
-            )
-        )
-        or (sequential and document.get("lora") is not None and not stored_q)
-    )
-    if held:
-        cannot = vllm_4bit_unavailable(server=full_share, disk_lora_sync=disk_lora_sync)
-        if cannot:
-            return (
-                f"the base is held in 4 bits, and {cannot}; GRPO samples with the model being "
-                "trained instead (several times slower)"
-            )
-    if not full_share:
-        handled, shared_err = _check_shared_vllm_fits(
-            document,
-            training,
-            config,
-            model=model,
-            weights=weights,
-            card_gib=card_gib,
-            processes=processes,
-        )
-        if handled:
-            return shared_err
-    room = share * card_gib * _GIB
-    if weights <= room:
-        return None
-    return (
-        f"vLLM's copy of {model} needs {weights / _GIB:.1f} GiB for its weights, more than "
-        f"{whose}: {share:g} of the GPU's {card_gib:.1f} GiB is {room / _GIB:.1f} GiB; GRPO "
-        "samples with the model being trained instead (several times slower)"
-    )
-
-
-def vllm_harness_fits(
-    machine: Machine,
-    model_or_config: str | Mapping[str, Any],
-    *,
-    seq_len: int = 16384,
-    lora_r: int = 16,
-    max_loras: int = 2,
-    min_concurrent_seqs: int = 2,
-    quantization: str | None = None,
-    dtype: str | None = None,
-    **options: Any,
-) -> str | None:
-    """Return why a vLLM harness rollout server does not fit on ``machine``, or ``None``."""
-    unknown = set(options) - _VLLM_HARNESS_FITS_OPTIONS
-    if unknown:
-        raise TypeError(
-            f"vllm_harness_fits() got unexpected keyword argument(s): {', '.join(sorted(unknown))}"
-        )
-    gpu_util = options.get("gpu_memory_utilization", SERVER_VLLM_SHARE)
-    graph_overhead_bytes = options.get("graph_overhead_bytes")
-    sleep_wake_1gpu = bool(options.get("sleep_wake_1gpu", False))
-    read_hub = bool(options.get("read_hub", True))
-
-    from actuator.recipes import memory
-
-    if machine.kind != "cuda":
-        return "vLLM harness rollout serving requires an NVIDIA CUDA GPU"
-    every = training_cards(machine, len(machine.gpu_ids) or len(machine.gpu_memory_gib))
-    cards = every[:1] if (sleep_wake_1gpu or len(every) <= 1) else every[-1:]
-    if not cards or None in cards:
-        return "this machine reports no memory for the NVIDIA GPU vLLM would use (nvidia-smi)"
-    card_gib = float(cards[0])
-    util = _valid_vllm_share(gpu_util)
-    if util is None:
-        return f"invalid gpu_memory_utilization={gpu_util!r}; expected (0, 1]"
-    try:
-        config = (
-            dict(model_or_config)
-            if isinstance(model_or_config, Mapping)
-            else memory.read_config(str(model_or_config), read_hub=read_hub)
-        )
-        extra = (
-            {"graph_overhead_bytes": graph_overhead_bytes}
-            if graph_overhead_bytes is not None
-            else {}
-        )
-        est = memory.estimate_harness_memory(
-            config,
-            seq_len=seq_len,
-            lora_r=lora_r,
-            max_loras=max_loras,
-            min_concurrent_seqs=min_concurrent_seqs,
-            quantization=quantization,
-            dtype=dtype,
-            **extra,
-        )
-    except (memory.Unavailable, ValueError) as why:
-        return f"vLLM harness memory could not be estimated ({why})"
-    if sleep_wake_1gpu and card_gib <= 26.0 and est.exceeds_1gpu_24g_ceiling:
-        return (
-            f"requested seq_len={seq_len} exceeds the 1x 24 GB sleep-level-2 ceiling "
-            f"({est.recommended_max_seq_len_1gpu_24g} tokens) for this model size; "
-            f"lower max_length to <= {est.recommended_max_seq_len_1gpu_24g} or use 2 GPUs"
-        )
-    room = int(util * card_gib * _GIB)
-    if est.vllm_total_bytes <= room:
-        return None
-    return (
-        f"vLLM harness server needs {est.vllm_total_bytes / _GIB:.1f} GiB "
-        f"(weights {est.base_weights_bytes / _GIB:.1f} + LoRA pool {est.lora_pool_bytes / _GIB:.2f} "
-        f"+ graph {est.graph_overhead_bytes / _GIB:.1f} + KV cache {est.kv_cache_bytes / _GIB:.1f} GiB "
-        f"for {min_concurrent_seqs}x{seq_len} tokens), exceeding {util:g} of the {card_gib:.1f} GiB GPU "
-        f"({room / _GIB:.1f} GiB)"
-    )
-
-
-def vllm_4bit_unavailable(*, server: bool, disk_lora_sync: bool = False) -> str | None:
-    """Return why vLLM cannot generate from a bitsandbytes 4-bit base here, or ``None``."""
-    if server:
-        return (
-            None
-            if disk_lora_sync
-            else (
-                "vLLM's server holds the model in full precision, while TRL's weight sync would send "
-                "it each weight in 4 bits, the adapter merged in"
-            )
-        )
-    try:
-        served = importlib.metadata.version("vllm")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    major, _, rest = served.partition(".")
-    minor = rest.partition(".")[0]
-    older = major.isdigit() and minor.isdigit() and (int(major), int(minor)) < (0, 28)
-    if older or importlib.util.find_spec("vllm_bnb_plugin"):
-        return None
-    return (
-        f"vLLM {served} loads bitsandbytes 4-bit weights only through its separate "
-        "vllm-bnb-plugin package, which is not installed"
-    )
+def default_model(
+    machine: Machine, recipe: ApplianceRecipe | None = None, **asked: Any
+) -> tuple[dict[str, Any] | None, str]:
+    """The largest listed model that ``recipe`` or a plain run trains here, and why that one."""
+    method = recipe.transform.kind if recipe else "sft"
+    rows = [row for row in fits(machine, recipe, **asked) if _trains(pinned(row), method)]
+    if not rows:
+        return None, f"no model Actuator lists for {MACHINES[machine.kind]} trains these examples"
+    entries = {entry["id"]: entry for entry in listed(machine)}
+    found = next((row for row in rows if row["fit"] == "fits"), None)
+    if found:
+        gib = f" (about {found['peak_gib']:g} GiB)" if found["peak_gib"] else ""
+        return entries[found["id"]], f"the largest listed model that fits here{gib}"
+    last = rows[-1]
+    why = "the smallest listed model, since this computer trains on its processor"
+    if machine.kind != "cpu":
+        low = any(row["fit"] == "fits_low_memory" for row in rows)
+        more = "; a larger one fits with Low Memory (--low-memory)" if low else ""
+        why = f"the smallest listed model, since none is known to fit ({last['reason']}){more}"
+    return entries[last["id"]], why

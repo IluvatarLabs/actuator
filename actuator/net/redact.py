@@ -1,270 +1,181 @@
-"""Unified pure-stdlib secret and PII redaction across traces, providers, and storage."""
+"""Unified secret and PII redaction across text, nested mappings, headers, and URLs."""
 
 from __future__ import annotations
 
 import re
 import urllib.parse
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = [
-    "PII_CATEGORIES",
-    "SECRET_CATEGORIES",
-    "SENSITIVE_FIELD_NAMES",
-    "SENSITIVE_HEADERS",
-    "SENSITIVE_QUERY_KEYS",
-    "RedactionStats",
-    "mask_pii_and_secrets",
-    "redact_headers",
-    "redact_mapping",
-    "redact_text",
-    "redact_url",
-]
-
 SENSITIVE_HEADERS: frozenset[str] = frozenset(
-    {
+    (
         "authorization",
         "proxy-authorization",
-        "x-api-key",
-        "x-goog-api-key",
-        "api-key",
         "cookie",
         "set-cookie",
+        "api-key",
+        "x-api-key",
+        "x-goog-api-key",
         "x-auth-token",
         "x-actuator-token",
         "x-sitrep-token",
-    }
+    )
 )
+_SECRET_NAMES = ("apikey", "access_token", "secret", "password", "passwd")
+SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
+    ("refresh_token", "client_secret", "private_key", *_SECRET_NAMES)
+) | {name.replace("-", "_") for name in SENSITIVE_HEADERS}
 SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
-    {
-        "key",
-        "api_key",
-        "apikey",
-        "access_token",
-        "token",
-        "auth",
-        "secret",
-        "password",
-        "passwd",
-        "signature",
-        "sig",
+    (
         "x-api-key",
         "x-goog-api-key",
-    }
-)
-SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
-    {
+        "key",
         "api_key",
-        "apikey",
-        "authorization",
-        "proxy_authorization",
-        "access_token",
-        "refresh_token",
-        "secret",
-        "client_secret",
-        "private_key",
-        "password",
-        "passwd",
-        "cookie",
-        "set_cookie",
-        "x_api_key",
-        "x_goog_api_key",
-        "x_auth_token",
-        "x_actuator_token",
-        "x_sitrep_token",
-    }
+        "token",
+        "auth",
+        "signature",
+        "sig",
+        *_SECRET_NAMES,
+    )
 )
-SECRET_CATEGORIES: frozenset[str] = frozenset(
-    {
-        "private_key",
-        "api_secret",
-        "github_token",
-        "aws_access_key",
-        "google_api_key",
-        "jwt",
-        "url_credentials",
-        "query_secret",
-        "bearer_token",
-        "extra_secret",
-        "sensitive_header",
-        "sensitive_field",
-    }
-)
-PII_CATEGORIES: frozenset[str] = frozenset({"email", "ssn", "credit_card", "phone", "home_path"})
-
-_PLAIN_SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+_DIGITS = "0123456789"
+_SECRET_RULES = (
     (
         "private_key",
-        re.compile(
-            r"-----BEGIN [0-9A-Za-z ]*PRIVATE KEY-----[\s\S]+?-----END [0-9A-Za-z ]*PRIVATE KEY-----"
-        ),
+        ("private key-----",),
+        r"-----BEGIN [0-9A-Za-z ]*PRIVATE KEY-----[\s\S]+?-----END [0-9A-Za-z ]*PRIVATE KEY-----",
         "[REDACTED_PRIVATE_KEY]",
     ),
     (
         "github_token",
-        re.compile(
-            r"\b(?:github_pat_[A-Za-z0-9_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,})\b"
-        ),
+        ("github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+        r"\b(?:github_pat_[A-Za-z0-9_]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,})\b",
         "[REDACTED_GITHUB_TOKEN]",
     ),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{25,}\b"), "[REDACTED_GOOGLE_KEY]"),
+    ("aws_access_key", ("akia", "asia"), r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[REDACTED_AWS_KEY]"),
+    ("google_api_key", ("aiza",), r"\bAIza[0-9A-Za-z_\-]{25,}\b", "[REDACTED_GOOGLE_KEY]"),
     (
         "jwt",
-        re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+        (".eyj",),
+        r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b",
         "[REDACTED_JWT]",
     ),
     (
         "api_secret",
-        re.compile(
-            r"\b(?:sk-ant-[A-Za-z0-9_\-]{12,}|sk-act-[A-Za-z0-9_\-.]{12,}"
-            r"|sk-(?:proj-|svcacct-|admin-|or-v1-|live-|test-)?[A-Za-z0-9_\-]{16,}"
-            r"|hf_[A-Za-z0-9]{16,}|xox[baprs]-[0-9A-Za-z\-]{10,})\b"
-        ),
+        ("sk-", "hf_", "xox"),
+        r"\b(?:sk-ant-[A-Za-z0-9_\-]{12,}|sk-act-[A-Za-z0-9_\-.]{12,}"
+        r"|sk-(?:proj-|svcacct-|admin-|or-v1-|live-|test-)?[A-Za-z0-9_\-]{16,}"
+        r"|hf_[A-Za-z0-9]{16,}|xox[baprs]-[0-9A-Za-z\-]{10,})\b",
         "[REDACTED_SECRET]",
     ),
-)
-
-_PREFIX_SECRET_RULES: tuple[tuple[str, re.Pattern[str], str, str], ...] = (
     (
         "url_credentials",
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)(?!\[REDACTED)([^/\s:@]+):([^/\s@]+)@"),
-        "[REDACTED_URL_CREDS]",
-        "@",
+        ("://",),
+        r"([a-zA-Z][a-zA-Z0-9+.\-]*://)(?!\[REDACTED)([^/\s:@]+):([^/\s@]+)@",
+        r"\g<1>[REDACTED_URL_CREDS]@",
     ),
     (
         "query_secret",
-        re.compile(
-            r"(?i)([?&](?:key|api_key|apikey|access_token|token|auth|secret|password|passwd"
-            r"|signature|sig|x-api-key|x-goog-api-key)=)(?!\[REDACTED)([^&\s#\"'<>]+)"
-        ),
-        "[REDACTED_QUERY_SECRET]",
-        "",
+        ("?", "&"),
+        rf"(?i)([?&](?:{'|'.join(sorted(SENSITIVE_QUERY_KEYS))})=)(?!\[REDACTED)([^&\s#\"'<>]+)",
+        r"\g<1>[REDACTED_QUERY_SECRET]",
     ),
     (
         "bearer_token",
-        re.compile(
-            r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)(?!\[REDACTED)[A-Za-z0-9._\-~+/=]{6,}"
-        ),
-        "[REDACTED_TOKEN]",
-        "",
+        ("author",),
+        r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)(?!\[REDACTED)[A-Za-z0-9._\-~+/=]{6,}",
+        r"\g<1>[REDACTED_TOKEN]",
     ),
     (
         "bearer_token",
-        re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._\-~+/=]{12,}"),
-        "[REDACTED_TOKEN]",
-        "",
+        ("bearer",),
+        r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._\-~+/=]{12,}",
+        r"\g<1>[REDACTED_TOKEN]",
     ),
     (
         "bearer_token",
-        re.compile(
-            r"\b(Basic\s+)(?!\[REDACTED)(?=[A-Za-z0-9+/]*[0-9+/=]|.[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])"
-        ),
-        "[REDACTED_TOKEN]",
+        ("basic",),
+        r"\b(Basic\s+)(?!\[REDACTED)(?=[A-Za-z0-9+/]*[0-9+/=]|.[A-Za-z0-9+/]*[A-Z])"
+        r"[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])",
+        r"\g<1>[REDACTED_TOKEN]",
+    ),
+)
+_PII_RULES = (
+    ("email", ("@",), r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b", "[REDACTED_EMAIL]"),
+    ("ssn", _DIGITS, r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b", "[REDACTED_SSN]"),
+    (
+        "phone",
+        _DIGITS,
+        r"(?<!\w)(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]\d{3}[\s.\-]\d{4}(?!\w)",
+        "[REDACTED_PHONE]",
+    ),
+    ("home_path", ("users",), r"(?<![A-Za-z0-9_])/[U]sers/[^/\s\"'`,;:\]\)]+", ""),
+    ("home_path", ("home/",), r"(?<![A-Za-z0-9_])/[h]ome/[^/\s\"'`,;:\]\)]+", ""),
+    (
+        "home_path",
+        ("users",),
+        r"[A-Za-z]:(?:\\{1,2}|/)[U]sers(?:\\{1,2}|/)[^\\/\s\"'`,;:\]\)]+",
         "",
     ),
 )
-
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
-_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
-_CREDIT_CARD_RE = re.compile(r"\b\d(?:[ \-]?\d){12,18}\b")
-_PHONE_RE = re.compile(
-    r"(?<!\w)(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]\d{3}[\s.\-]\d{4}(?!\w)"
+_SECRETS = [(k, c, re.compile(f), p) for k, c, f, p in _SECRET_RULES]
+_PERSONAL = [(k, c, re.compile(f), p) for k, c, f, p in _PII_RULES]
+_CLUES = {clue for _, clues, *_ in (*_SECRETS, *_PERSONAL) for clue in clues}
+_CARDS = (
+    re.compile(r"\b\d(?:[ \-]?\d){12,18}\b"),
+    re.compile(r"(?<!\b\d[ \-])\b\d(?:[ \-]\d){12,18}\b(?![ \-]\d\b)"),
 )
-_HOME_PATH_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<![A-Za-z0-9_])/[U]sers/[^/\s\"'`,;:\]\)]+"),
-    re.compile(r"(?<![A-Za-z0-9_])/[h]ome/[^/\s\"'`,;:\]\)]+"),
-    re.compile(r"[A-Za-z]:(?:\\{1,2}|/)[U]sers(?:\\{1,2}|/)[^\\/\s\"'`,;:\]\)]+"),
+_CARD_GROUPS = (
+    *(
+        rf"\d{{4}}(?:\1\d{{4}}){{{(s - 1) // 4 - 1}}}\1\d{{{(s - 1) % 4 + 1}}}"
+        for s in range(13, 20)
+    ),
+    r"\d{4}\1\d{6}\1\d{5}",
+    r"\d{4}\1\d{6}\1\d{4}",
 )
+_GROUPED_CARD = re.compile(
+    r"\b(?=[3-6]|22(?:2[1-9]|[3-9])|2[3-6]|27(?:[01]|20))(?=\d{4}([ \-]?))"
+    + "".join(rf"(?=({g}\b)?)" for g in _CARD_GROUPS)
+)
+SECRET_CATEGORIES: frozenset[str] = frozenset(
+    ("extra_secret", "sensitive_header", "sensitive_field", *(r[0] for r in _SECRET_RULES))
+)
+Redacted = tuple[str, dict[str, int]]
 
 
 @dataclass
 class RedactionStats:
-    """Cumulative counts of redacted categories without retaining raw secret values."""
-
     total: int = 0
     by_kind: dict[str, int] = field(default_factory=dict)
 
-    def add(self, kind: str, count: int = 1) -> None:
-        if count > 0:
-            self.total += count
-            self.by_kind[kind] = self.by_kind.get(kind, 0) + count
-
     def merge_counts(self, counts: Mapping[str, int]) -> None:
-        for kind, count in counts.items():
-            self.add(kind, count)
-
-    def merge(self, other: RedactionStats) -> None:
-        self.merge_counts(other.by_kind)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"total": self.total, "by_kind": dict(sorted(self.by_kind.items()))}
+        self.by_kind = dict(Counter(self.by_kind) + Counter(counts))
+        self.total = sum(self.by_kind.values())
 
 
-def _passes_luhn(digits: str) -> bool:
-    if not (13 <= len(digits) <= 19) or not digits.isdigit():
-        return False
-    total = 0
-    for idx, ch in enumerate(digits[::-1]):
-        d = int(ch)
-        total += (d * 2 - 9 if d > 4 else d * 2) if idx % 2 == 1 else d
-    return total % 10 == 0
+def _is_card(number: str) -> bool:
+    digits = [int(ch) for ch in reversed(number) if ch.isdigit()]
+    return sum(sum(divmod(2 * d, 10)) if i % 2 else d for i, d in enumerate(digits)) % 10 == 0
 
 
-def _merge_counts(target: dict[str, int], delta: Mapping[str, int]) -> None:
-    for kind, count in delta.items():
-        if count > 0:
-            target[kind] = target.get(kind, 0) + count
-
-
-def _redact_secrets(text: str, counts: dict[str, int], extra_secrets: Sequence[str]) -> str:
-    out = text
-    for secret in sorted({s for s in extra_secrets if s and len(s) >= 8}, key=len, reverse=True):
-        hits = out.count(secret)
-        if hits:
-            out = out.replace(secret, "[REDACTED_SECRET]")
-            counts["extra_secret"] = counts.get("extra_secret", 0) + hits
-    for kind, pattern, repl in _PLAIN_SECRET_RULES:
-        out, n = pattern.subn(repl, out)
-        if n:
-            counts[kind] = counts.get(kind, 0) + n
-    for kind, pattern, repl, suffix in _PREFIX_SECRET_RULES:
-
-        def _sub(match: re.Match[str], _k: str = kind, _r: str = repl, _s: str = suffix) -> str:
-            counts[_k] = counts.get(_k, 0) + 1
-            return f"{match.group(1)}{_r}{_s}"
-
-        out = pattern.sub(_sub, out)
-    return out
-
-
-def _redact_pii(text: str, counts: dict[str, int], home_replacement: str) -> str:
-    out = text
-    for kind, pattern, repl in (
-        ("email", _EMAIL_RE, "[REDACTED_EMAIL]"),
-        ("ssn", _SSN_RE, "[REDACTED_SSN]"),
-    ):
-        out, n = pattern.subn(repl, out)
-        if n:
-            counts[kind] = counts.get(kind, 0) + n
-
-    def _cc_sub(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        if _passes_luhn(re.sub(r"\D", "", raw)):
-            counts["credit_card"] = counts.get("credit_card", 0) + 1
-            return "[REDACTED_CARD]"
-        return raw
-
-    out = _CREDIT_CARD_RE.sub(_cc_sub, out)
-    out, phone_n = _PHONE_RE.subn("[REDACTED_PHONE]", out)
-    if phone_n:
-        counts["phone"] = counts.get("phone", 0) + phone_n
-    for pattern in _HOME_PATH_RES:
-        out, home_n = pattern.subn(home_replacement, out)
-        if home_n:
-            counts["home_path"] = counts.get("home_path", 0) + home_n
-    return out
+def _redact_numbers(text: str, phone: re.Pattern[str], counts: dict[str, int]) -> str:
+    runs = [m for card in _CARDS for m in card.finditer(text)]
+    cards = [m.span() for m in runs if _is_card(m[0])]
+    for m in _GROUPED_CARD.finditer(text) if runs else ():
+        cards += [m.span(at) for at, num in enumerate(m.groups()[1:], 2) if num and _is_card(num)]
+    found = [(*s, "credit_card", "[REDACTED_CARD]") for s in cards] + [
+        (*m.span(), "phone", "[REDACTED_PHONE]") for m in phone.finditer(text)
+    ]
+    pieces: list[str] = []
+    done = 0
+    for start, end, kind, put in sorted(found):
+        if start >= done:
+            pieces += [text[done:start], put]
+            counts[kind] = counts.get(kind, 0) + 1
+        done = max(done, end)
+    return "".join([*pieces, text[done:]])
 
 
 def redact_text(
@@ -274,120 +185,112 @@ def redact_text(
     redact_pii: bool = True,
     extra_secrets: Sequence[str] = (),
     home_replacement: str = "[REDACTED_HOME]",
-) -> tuple[str, dict[str, int]]:
-    """Redact all supported secret classes and/or customer PII from ``text``."""
+) -> Redacted:
     if not text:
         return text, {}
     counts: dict[str, int] = {}
-    out = _redact_secrets(text, counts, extra_secrets) if redact_secrets else text
-    if redact_pii:
-        out = _redact_pii(out, counts, home_replacement)
-    return out, counts
+
+    def replace(kind: str, finder: re.Pattern[str], replacement: str) -> str:
+        def swap(match: re.Match[str]) -> str:
+            counts[kind] = counts.get(kind, 0) + 1
+            return match.expand(replacement)
+
+        return finder.sub(swap, text)
+
+    if redact_secrets:
+        for secret in sorted(
+            {s for s in extra_secrets if s and len(s) >= 8}, key=len, reverse=True
+        ):
+            text = replace("extra_secret", re.compile(re.escape(secret)), "[REDACTED_SECRET]")
+    lower = text.lower()
+    seen = {clue for clue in _CLUES if clue in lower}
+    if not text.isascii():
+        seen.update(_DIGITS)
+    if not seen:
+        return text, counts
+    for kind, clues, finder, put in _SECRETS * redact_secrets + _PERSONAL * redact_pii:
+        if seen.isdisjoint(clues):
+            continue
+        if kind == "phone":
+            text = _redact_numbers(text, finder, counts)
+        text = replace(kind, finder, put or home_replacement)
+    return text, counts
 
 
-def mask_pii_and_secrets(text: str) -> tuple[str, dict[str, int]]:
-    """Drop-in compatible alias redacting all secret and PII classes from ``text``."""
-    return redact_text(text, redact_secrets=True, redact_pii=True)
+def mask_pii_and_secrets(text: str) -> Redacted:
+    return redact_text(text)
 
 
 def redact_mapping(
-    obj: Any,
-    *,
-    redact_secrets: bool = True,
-    redact_pii: bool = True,
-    extra_secrets: Sequence[str] = (),
-    redact_sensitive_fields: bool = True,
-    home_replacement: str = "[REDACTED_HOME]",
+    obj: Any, *, redact_sensitive_fields: bool = True, redact_keys: bool = False, **how: Any
 ) -> tuple[Any, dict[str, int]]:
-    """Recursively redact nested mappings, lists, and tuples while preserving structure."""
-    counts: dict[str, int] = {}
+    if isinstance(obj, str):
+        return redact_text(obj, **how)
+    counts: Counter[str] = Counter()
+    by_name = redact_sensitive_fields and how.get("redact_secrets", True)
 
-    def _walk(value: Any) -> Any:
+    def walk(value: Any) -> Any:
         if isinstance(value, str):
-            cleaned, delta = redact_text(
-                value,
-                redact_secrets=redact_secrets,
-                redact_pii=redact_pii,
-                extra_secrets=extra_secrets,
-                home_replacement=home_replacement,
-            )
-            _merge_counts(counts, delta)
-            return cleaned
-        if isinstance(value, Mapping):
-            out: dict[str, Any] = {}
-            for raw_k, raw_v in value.items():
-                key = str(raw_k)
-                norm = str(raw_k).strip().lower().replace("-", "_")
-                if (
-                    redact_secrets
-                    and redact_sensitive_fields
-                    and norm in SENSITIVE_FIELD_NAMES
-                    and raw_v not in (None, "")
-                    and not isinstance(raw_v, (Mapping, list, tuple))
-                ):
-                    counts["sensitive_field"] = counts.get("sensitive_field", 0) + 1
-                    out[key] = "[REDACTED_SENSITIVE_FIELD]"
-                else:
-                    out[key] = _walk(raw_v)
-            return out
-        if isinstance(value, list):
-            return [_walk(item) for item in value]
-        if isinstance(value, tuple):
-            return tuple(_walk(item) for item in value)
+            value, found = redact_text(value, **how)
+            if found:
+                counts.update(found)
+        elif isinstance(value, Mapping):
+            return {walk(str(k)) if redact_keys else str(k): entry(k, v) for k, v in value.items()}
+        elif isinstance(value, (list, tuple)):
+            return type(value)([walk(item) for item in value])
         return value
 
-    return _walk(obj), counts
+    def entry(name: Any, value: Any) -> Any:
+        plain = value not in (None, "") and not isinstance(value, (Mapping, list, tuple))
+        if (
+            by_name
+            and plain
+            and str(name).strip().lower().replace("-", "_") in SENSITIVE_FIELD_NAMES
+        ):
+            counts["sensitive_field"] += 1
+            return "[REDACTED_SENSITIVE_FIELD]"
+        return walk(value)
+
+    return walk(obj), dict(counts)
 
 
 def redact_headers(
-    headers: Mapping[str, str],
-    *,
-    redact_secrets: bool = True,
-    redact_pii: bool = False,
-    extra_secrets: Sequence[str] = (),
+    headers: Mapping[str, str], *, redact_secrets: bool = True, redact_pii: bool = False, **how: Any
 ) -> tuple[dict[str, str], dict[str, int]]:
-    """Drop sensitive HTTP auth/cookie headers and redact remaining header values."""
-    counts: dict[str, int] = {}
-    clean: dict[str, str] = {}
-    for raw_k, raw_v in headers.items():
-        key = str(raw_k)
-        if redact_secrets and key.strip().lower() in SENSITIVE_HEADERS:
-            counts["sensitive_header"] = counts.get("sensitive_header", 0) + 1
-            continue
-        cleaned, delta = redact_text(
-            str(raw_v),
-            redact_secrets=redact_secrets,
-            redact_pii=redact_pii,
-            extra_secrets=extra_secrets,
-        )
-        _merge_counts(counts, delta)
-        clean[key] = cleaned
+    kept = {
+        str(k): str(v)
+        for k, v in headers.items()
+        if not (redact_secrets and str(k).strip().lower() in SENSITIVE_HEADERS)
+    }
+    clean, counts = redact_mapping(
+        kept,
+        redact_sensitive_fields=False,
+        **(how | {"redact_secrets": redact_secrets, "redact_pii": redact_pii}),
+    )
+    left_out = len(headers) - len(kept)
+    if left_out:
+        counts["sensitive_header"] = left_out
     return clean, counts
 
 
-def redact_url(
-    url: str, *, redact_secrets: bool = True, redact_pii: bool = False
-) -> tuple[str, dict[str, int]]:
-    """Strip embedded URL credentials and sensitive query parameters, then redact text."""
+def redact_url(url: str, *, redact_secrets: bool = True, redact_pii: bool = False) -> Redacted:
     if not url:
         return url, {}
-    counts: dict[str, int] = {}
-    parsed = urllib.parse.urlsplit(url)
-    netloc = parsed.netloc
-    if redact_secrets and "@" in netloc:
-        netloc = netloc.rsplit("@", 1)[1]
-        counts["url_credentials"] = counts.get("url_credentials", 0) + 1
-    clean_pairs: list[tuple[str, str]] = []
-    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
-        if redact_secrets and k.strip().lower() in SENSITIVE_QUERY_KEYS:
-            counts["query_secret"] = counts.get("query_secret", 0) + 1
-            continue
-        cleaned_v, delta = redact_text(v, redact_secrets=redact_secrets, redact_pii=redact_pii)
-        _merge_counts(counts, delta)
-        clean_pairs.append((k, cleaned_v))
-    rebuilt = urllib.parse.urlunsplit(
-        (parsed.scheme, netloc, parsed.path, urllib.parse.urlencode(clean_pairs), parsed.fragment)
-    )
-    final_url, delta = redact_text(rebuilt, redact_secrets=redact_secrets, redact_pii=redact_pii)
-    _merge_counts(counts, delta)
-    return final_url, counts
+    counts: Counter[str] = Counter()
+    how = {"redact_secrets": redact_secrets, "redact_pii": redact_pii}
+    parts = urllib.parse.urlsplit(url)
+    asked = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if redact_secrets:
+        kept = [p for p in asked if p[0].strip().lower() not in SENSITIVE_QUERY_KEYS]
+        counts["query_secret"] = len(asked) - len(kept)
+        asked = kept
+        counts["url_credentials"] = int("@" in parts.netloc)
+        parts = parts._replace(netloc=parts.netloc.rpartition("@")[2])
+    pairs = []
+    for name, value in asked:
+        clean, found = redact_text(value, **how)
+        counts.update(found)
+        pairs.append((name, clean))
+    text, found = redact_text(parts._replace(query=urllib.parse.urlencode(pairs)).geturl(), **how)
+    counts.update(found)
+    return text, dict(+counts)

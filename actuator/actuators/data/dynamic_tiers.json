@@ -1,0 +1,146 @@
+[
+ {
+  "name": "dynamic_q6",
+  "base_type": "q6_k",
+  "requires_imatrix": false,
+  "role_types": {
+   "token_embd": "q6_k",
+   "output": "q8_0",
+   "shared_expert": "q8_0",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q8_0",
+   "attn_qk": "q6_k",
+   "mlp_down": "q6_k",
+   "mlp_gate_up": "q6_k",
+   "other": "q6_k"
+  },
+  "edge_attn_type": "q8_0",
+  "edge_mlp_type": "q8_0"
+ },
+ {
+  "name": "dynamic_q5",
+  "base_type": "q5_k_m",
+  "requires_imatrix": false,
+  "role_types": {
+   "token_embd": "q6_k",
+   "output": "q6_k",
+   "shared_expert": "q6_k",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q6_k",
+   "attn_qk": "q5_k",
+   "mlp_down": "q6_k",
+   "mlp_gate_up": "q5_k",
+   "other": "q5_k"
+  },
+  "edge_attn_type": "q6_k",
+  "edge_mlp_type": "q6_k"
+ },
+ {
+  "name": "dynamic_q4_xl",
+  "base_type": "q4_k_m",
+  "requires_imatrix": false,
+  "role_types": {
+   "token_embd": "q6_k",
+   "output": "q6_k",
+   "shared_expert": "q6_k",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q6_k",
+   "attn_qk": "q5_k",
+   "mlp_down": "q5_k",
+   "mlp_gate_up": "q4_k",
+   "other": "q5_k"
+  },
+  "edge_attn_type": "q6_k",
+  "edge_mlp_type": "q5_k"
+ },
+ {
+  "name": "dynamic_q4",
+  "base_type": "q4_k_m",
+  "requires_imatrix": false,
+  "role_types": {
+   "token_embd": "q6_k",
+   "output": "q6_k",
+   "shared_expert": "q5_k",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q5_k",
+   "attn_qk": "q4_k",
+   "mlp_down": "q4_k",
+   "mlp_gate_up": "q4_k",
+   "other": "q4_k"
+  },
+  "edge_attn_type": "q6_k",
+  "edge_mlp_type": "q5_k"
+ },
+ {
+  "name": "dynamic_q3_xl",
+  "base_type": "q3_k_m",
+  "requires_imatrix": false,
+  "role_types": {
+   "token_embd": "q6_k",
+   "output": "q6_k",
+   "shared_expert": "q5_k",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q5_k",
+   "attn_qk": "q4_k",
+   "mlp_down": "iq4_xs",
+   "mlp_gate_up": "q3_k",
+   "other": "q4_k"
+  },
+  "edge_attn_type": "q5_k",
+  "edge_mlp_type": "q4_k"
+ },
+ {
+  "name": "dynamic_q3",
+  "base_type": "iq3_xs",
+  "requires_imatrix": true,
+  "role_types": {
+   "token_embd": "q5_k",
+   "output": "q6_k",
+   "shared_expert": "q4_k",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q4_k",
+   "attn_qk": "iq3_s",
+   "mlp_down": "iq3_s",
+   "mlp_gate_up": "iq3_xxs",
+   "other": "q4_k"
+  },
+  "edge_attn_type": "q4_k",
+  "edge_mlp_type": "q4_k"
+ },
+ {
+  "name": "dynamic_q2_xl",
+  "base_type": "q2_k",
+  "requires_imatrix": true,
+  "role_types": {
+   "token_embd": "q4_k",
+   "output": "q5_k",
+   "shared_expert": "q4_k",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "q4_k",
+   "attn_qk": "iq3_xxs",
+   "mlp_down": "q2_k",
+   "mlp_gate_up": "iq2_s",
+   "other": "q3_k"
+  },
+  "edge_attn_type": "q4_k",
+  "edge_mlp_type": "q3_k"
+ },
+ {
+  "name": "dynamic_iq2_xs",
+  "base_type": "iq2_xs",
+  "requires_imatrix": true,
+  "role_types": {
+   "token_embd": "q4_k",
+   "output": "q5_k",
+   "shared_expert": "iq4_xs",
+   "ssm_out": "q8_0",
+   "attn_v_or_o": "iq3_s",
+   "attn_qk": "iq2_s",
+   "mlp_down": "iq2_xs",
+   "mlp_gate_up": "iq2_xxs",
+   "other": "iq3_s"
+  },
+  "edge_attn_type": "iq3_s",
+  "edge_mlp_type": "iq3_s"
+ }
+]

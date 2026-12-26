@@ -4,9 +4,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../context";
 import { canTrainAgain } from "../exportHelpers";
-import { examplesName, keyFlag, SAMPLE_SPEC } from "../draft";
+import { examplesName, SAMPLE_SPEC } from "../draft";
 import { readRun, runName } from "../run";
-import { formatSettingValue, groupOptions, groupTitle, isSetting, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { formatSettingValue, groupOptions, groupTitle, isSetting, optionForKey, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, formatGib, words } from "../strings";
 import type { JobSummary, SetupDraft, TrainOption, TrainPreviewResponse, ValidateResponse } from "../types";
 import { Failure, RecipeCheck, type Where } from "./Refusal";
@@ -177,18 +177,18 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
   const [query, setQuery] = useState("");
 
   const planned = useMemo(() => {
-    const byFlag = new Map<string, { value: unknown; why?: string }>();
-    for (const s of preview?.settings || []) byFlag.set(keyFlag(s.key), { value: s.value, why: s.why });
-    return byFlag;
-  }, [preview]);
+    const byName = new Map<string, { value: unknown; why?: string }>();
+    for (const s of preview?.settings || []) byName.set(optionForKey(options, s.key)?.name ?? s.key, { value: s.value, why: s.why });
+    return byName;
+  }, [options, preview]);
   const costs = useMemo(() => {
-    const byFlag = new Map<string, { value: unknown; peak_gib: number }[]>();
+    const byName = new Map<string, { value: unknown; peak_gib: number }[]>();
     for (const t of preview?.estimate?.toggles || []) {
-      const flag = keyFlag(t.key);
-      byFlag.set(flag, [...(byFlag.get(flag) || []), t]);
+      const name = optionForKey(options, t.key)?.name ?? t.key;
+      byName.set(name, [...(byName.get(name) || []), t]);
     }
-    return byFlag;
-  }, [preview]);
+    return byName;
+  }, [options, preview]);
 
   useEffect(() => {
     if (!focus) return;
@@ -238,8 +238,8 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
               const value = draft.values[o.name];
               const shownOpt = optionForMachine(o, doctor, catalog, value);
               const mlxBlocksAgem = o.name === "agem" && draft.values.engine === "mlx" && value !== true;
-              const plan = planned.get(o.flag);
-              const cost = costs.get(o.flag);
+              const plan = planned.get(o.name);
+              const cost = costs.get(o.name);
               return (
                 <div key={o.name} id={`setting-${o.name}`} className={`setting ${value !== undefined ? "is-changed" : ""}`}>
                   <div className="setting-top">

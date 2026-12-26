@@ -1,58 +1,69 @@
-"""Lazy registration of all built-in modular pipeline block executors.
-
-Importing this package stores ``'module.path:callable'`` strings in
-:mod:`actuator.recipes.contracts` without importing any heavy ML/runtime dependencies.
-"""
+"""Which function runs each kind of pipeline step. Nothing is imported until a step runs."""
 
 from __future__ import annotations
 
-from actuator.recipes.contracts import register_block
+from collections.abc import Mapping
+from typing import Any
+
+from actuator.recipes.registry import register_block
 from actuator.recipes.stages import TRAINING_RECIPE_KINDS
 
+# Every training kind shares one block, except ``abliterate``, which edits weights.
 _BUILTIN_BLOCK_PATHS: dict[str, str] = {
-    "acl_filter": "actuator.recipes.blocks.data_prep:run_acl_filter",
-    "company_brain": "actuator.recipes.blocks.data_prep:run_company_brain",
-    "task_synth": "actuator.recipes.blocks.data_prep:run_task_synth",
-    "verifier_hygiene": "actuator.recipes.blocks.data_prep:run_verifier_hygiene",
-    "qualify": "actuator.recipes.blocks.data_prep:run_qualify",
-    "trace_repair": "actuator.recipes.blocks.traces:run_trace_repair",
-    "trace_sft": "actuator.recipes.blocks.traces:run_trace_sft",
-    "skillopt_sleep": "actuator.recipes.blocks.traces:run_skillopt_sleep",
-    "abliterate": "actuator.recipes.blocks.surgery:run_abliterate_step",
-    "harness_refine": "actuator.recipes.blocks.harness_ops:run_harness_refine",
-    "coopt": "actuator.recipes.blocks.harness_ops:run_coopt",
-    "eval_harness": "actuator.recipes.blocks.harness_ops:run_eval_harness",
-    "soft_prompt_compose": "actuator.recipes.blocks.compose:run_soft_prompt_compose",
-    "lora_soup": "actuator.recipes.blocks.compose:run_adapter_compose",
-    "super_adapter": "actuator.recipes.blocks.compose:run_adapter_compose",
-    "mergekit": "actuator.recipes.blocks.compose:run_mergekit",
-    "bundle": "actuator.recipes.blocks.delivery:run_bundle",
-    "export": "actuator.recipes.blocks.delivery:run_export",
-    "merge_base": "actuator.recipes.blocks.transform:run_merge_base",
-    "convert": "actuator.recipes.blocks.transform:run_convert",
-    "rotate": "actuator.recipes.blocks.transform:run_rotate",
-    "prune_moe": "actuator.recipes.blocks.transform:run_prune_moe",
-    "recover_eora": "actuator.recipes.blocks.transform:run_recover_eora",
-    "kernel_opt": "actuator.recipes.blocks.transform:run_kernel_opt",
-    "quantize": "actuator.recipes.blocks.quantize:run_quantize",
-    "eval_heldout": "actuator.recipes.blocks.eval_blocks:run_eval_heldout",
-    "eval_safety": "actuator.recipes.blocks.eval_blocks:run_eval_safety",
-    "eval_epistemic": "actuator.recipes.blocks.eval_blocks:run_eval_epistemic",
-    "eval_quantized": "actuator.recipes.blocks.eval_blocks:run_eval_quantized",
-    **{k: "actuator.recipes.blocks.train_step:run_training_block" for k in TRAINING_RECIPE_KINDS},
+    **dict.fromkeys(TRAINING_RECIPE_KINDS, "train_step:run_training"),
+    "abliterate": "transform:run_abliterate",
+    "acl_filter": "data_prep:run_acl_filter",
+    "bundle": "delivery:run_bundle",
+    "company_brain": "data_prep:run_company_brain",
+    "convert": "transform:run_convert",
+    "coopt": "coopt:run_coopt",
+    "eval_epistemic": "eval_blocks:run_audit",
+    "eval_harness": "coopt:run_eval_harness",
+    "eval_heldout": "eval_blocks:run_eval_heldout",
+    "eval_quantized": "eval_blocks:run_eval_quantized",
+    "eval_safety": "eval_blocks:run_audit",
+    "export": "delivery:run_export",
+    "harness_refine": "harness:run_harness_refine",
+    "kernel_opt": "transform:run_kernel_opt",
+    "lora_soup": "transform:run_adapter_compose",
+    "merge_base": "transform:run_merge_base",
+    "mergekit": "transform:run_mergekit",
+    "prune_moe": "transform:run_prune_moe",
+    "qualify": "data_prep:run_qualify",
+    "quantize": "delivery:run_quantize",
+    "recover_eora": "transform:run_recover_eora",
+    "rotate": "transform:run_rotate",
+    "skillopt_sleep": "traces:run_skillopt_sleep",
+    "soft_prompt_compose": "transform:run_soft_prompt_compose",
+    "super_adapter": "transform:run_adapter_compose",
+    "task_synth": "data_prep:run_task_synth",
+    "trace_repair": "traces:run_trace_repair",
+    "trace_sft": "traces:run_trace_sft",
+    "verifier_hygiene": "data_prep:run_verifier_hygiene",
 }
 
-_REGISTERED = False
+# What a step leaves of the model it is given. A verdict about a model holds for the ``same`` one:
+# merged into its own base, or written in another format. One that was trained, mixed, edited or cut
+# is ``new`` and needs a verdict of its own. The rest make data, skills, kernels or verdicts.
+MODEL_AFTER: dict[str, str] = {
+    **dict.fromkeys(("bundle", "export", "merge_base", "quantize"), "same"),
+    **dict.fromkeys(TRAINING_RECIPE_KINDS, "new"),
+    **dict.fromkeys(("convert", "coopt", "lora_soup", "mergekit", "prune_moe"), "new"),
+    **dict.fromkeys(("recover_eora", "rotate", "soft_prompt_compose", "super_adapter"), "new"),
+    "trace_sft": "new",
+    **dict.fromkeys(("acl_filter", "company_brain", "qualify", "task_synth"), "none"),
+    **dict.fromkeys(("harness_refine", "kernel_opt", "skillopt_sleep", "trace_repair"), "none"),
+    **dict.fromkeys(("eval_epistemic", "eval_harness", "eval_heldout", "eval_quantized"), "none"),
+    **dict.fromkeys(("eval_safety", "verifier_hygiene"), "none"),
+}
+# Settings with which an export cuts the model as well.
+_CUTS = ("prune_experts", "trim_vocab")
 
 
-def register_builtin_blocks(*, force: bool = False) -> None:
-    """Register lazy module paths for every built-in executable block kind."""
-    global _REGISTERED
-    if _REGISTERED and not force:
-        return
-    for kind, path in _BUILTIN_BLOCK_PATHS.items():
-        register_block(kind, path, replace=True)
-    _REGISTERED = True
+def same_model(kind: str, config: Mapping[str, Any]) -> bool:
+    """Whether a verdict about the model a step was given also holds for what it makes of it."""
+    return MODEL_AFTER.get(kind) == "same" and not any(config.get(cut) for cut in _CUTS)
 
 
-__all__ = ["register_builtin_blocks"]
+for _kind, _path in _BUILTIN_BLOCK_PATHS.items():
+    register_block(_kind, f"{__name__}.{_path}", replace=True)

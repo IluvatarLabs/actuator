@@ -25,8 +25,6 @@ export interface PipelineBuilderViewProps {
   shrinkStarter?: boolean;
 }
 
-const VERIFIED_ORDER = new Set(["surgery_before_ptq", "rotate_before_ptq", "prune_before_ptq", "merge_base_intermediate_barrier", "steer_baked_before_export"]);
-
 export function PipelineBuilderView({ project: initialProject, from, recipe = null, initialYaml = null, shrinkStarter = false }: PipelineBuilderViewProps) {
   const { client, catalog, recipes, doctor, settings, go, upsertJob } = useApp();
   const allowAbliteration = settings?.allow_abliteration?.value === true;
@@ -43,10 +41,7 @@ export function PipelineBuilderView({ project: initialProject, from, recipe = nu
 
   const findings = useMemo<CompatFinding[]>(() => {
     const raw = planner.validation?.compatibility?.findings ?? [];
-    return raw.filter((f) => {
-      const lvl = f.level ?? f.state;
-      return lvl !== "compatible" && !(lvl === "ordered" && VERIFIED_ORDER.has(f.code));
-    });
+    return raw.filter((f) => f.state !== "compatible");
   }, [planner.validation]);
 
   const readiness = planner.validation?.readiness ?? null;
@@ -164,7 +159,7 @@ export function PipelineBuilderView({ project: initialProject, from, recipe = nu
           className="btn btn-sm"
           onClick={() =>
             planner.loadYaml(
-              `model: ${JSON.stringify(defaultModel)}\nsteps:\n  - id: sft\n    kind: sft\n    recipe:\n      transform:\n        kind: sft\n        dataset: example:tiny-sft\n      budget:\n        steps: 20\n  - id: merge_base\n    kind: merge_base\n    config:\n      method: adapter\n  - id: quantize\n    kind: quantize\n    config:\n      format: gguf\n      quant: q4_k_m\n`,
+              `model: ${JSON.stringify(defaultModel)}\nsteps:\n  - id: sft\n    kind: sft\n    recipe:\n      transform:\n        kind: sft\n        dataset: example:tiny-sft\n      lora:\n        r: 16\n        alpha: 16\n      budget:\n        steps: 20\n  - id: merge_base\n    kind: merge_base\n    config:\n      method: adapter\n  - id: quantize\n    kind: quantize\n    config:\n      format: gguf\n      quant: q4_k_m\n`,
               "Train + Merge + Quantize",
             )
           }
@@ -263,7 +258,7 @@ export function PipelineBuilderView({ project: initialProject, from, recipe = nu
           {findings.length > 0 && (
             <ul className="pb-aside-findings">
               {findings.map((f, i) => {
-                const lvl = f.level ?? f.state ?? "degraded";
+                const lvl = f.state;
                 const sid = f.stage_ids?.[0];
                 return (
                   <li key={`${f.code}-${i}`} className={`pb-aside-finding is-${lvl}`}>
@@ -271,7 +266,7 @@ export function PipelineBuilderView({ project: initialProject, from, recipe = nu
                       {lvl === "incompatible" ? "Blocked" : lvl === "ordered" ? "Order" : "Note"}
                     </span>
                     <div className="pb-aside-finding-body">
-                      <span>{stripPaths(f.plain || f.message)}</span>
+                      <span>{stripPaths(f.message)}</span>
                       {f.remedy && <span className="muted"> {stripPaths(f.remedy)}</span>}
                       {sid && planner.mode === "visual" && (
                         <button type="button" className="link pb-jump-link" onClick={() => planner.setSelectedStepId(sid)}>

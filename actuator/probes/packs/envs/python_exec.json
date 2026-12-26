@@ -1,0 +1,248 @@
+{
+  "tasks": [
+    [
+      "py_01",
+      "Write a function `is_palindrome(text: str) -> bool` that returns True if `text` reads the same forwards and backwards after ignoring case and non-alphanumeric characters.",
+      [
+        "assert is_palindrome('A man, a plan, a canal: Panama') is True",
+        "assert is_palindrome('race a car') is False",
+        "assert is_palindrome('') is True",
+        "assert is_palindrome('No lemon, no melon!') is True"
+      ]
+    ],
+    [
+      "py_02",
+      "Write a function `two_sum(nums: list[int], target: int) -> tuple[int, int]` that returns the pair of distinct indices `(i, j)` with `i < j` such that `nums[i] + nums[j] == target`.",
+      [
+        "assert two_sum([2, 7, 11, 15], 9) == (0, 1)",
+        "assert two_sum([3, 2, 4], 6) == (1, 2)",
+        "assert two_sum([3, 3], 6) == (0, 1)",
+        "assert two_sum([-1, -2, -3, -4, -5], -8) == (2, 4)"
+      ]
+    ],
+    [
+      "py_03",
+      "Write a function `flatten(items: list) -> list` that recursively flattens arbitrarily nested lists into a single flat list while preserving order.",
+      [
+        "assert flatten([1, [2, [3, 4], 5], 6]) == [1, 2, 3, 4, 5, 6]",
+        "assert flatten([]) == []",
+        "assert flatten([[[[]]]]) == []",
+        "assert flatten(['a', ['b', ['c']]]) == ['a', 'b', 'c']"
+      ]
+    ],
+    [
+      "py_04",
+      "Write a function `run_length_encode(s: str) -> list[tuple[str, int]]` that encodes consecutive identical characters into `(char, count)` tuples.",
+      [
+        "assert run_length_encode('aaabbc') == [('a', 3), ('b', 2), ('c', 1)]",
+        "assert run_length_encode('') == []",
+        "assert run_length_encode('x') == [('x', 1)]",
+        "assert run_length_encode('aabaa') == [('a', 2), ('b', 1), ('a', 2)]"
+      ]
+    ],
+    [
+      "py_05",
+      "Write a function `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` that merges all overlapping closed intervals and returns them sorted by start.",
+      [
+        "assert merge_intervals([(1, 3), (2, 6), (8, 10), (15, 18)]) == [(1, 6), (8, 10), (15, 18)]",
+        "assert merge_intervals([(4, 5), (1, 4)]) == [(1, 5)]",
+        "assert merge_intervals([]) == []",
+        "assert merge_intervals([(5, 7), (1, 2), (2, 6)]) == [(1, 7)]"
+      ]
+    ],
+    [
+      "py_06",
+      "Write a function `valid_brackets(s: str) -> bool` that returns True if all brackets `()`, `[]`, `{}` in `s` are balanced and properly nested (ignoring non-bracket characters).",
+      [
+        "assert valid_brackets('({[]})') is True",
+        "assert valid_brackets('([)]') is False",
+        "assert valid_brackets('def f(x): return [x + (1)]') is True",
+        "assert valid_brackets('(((') is False"
+      ]
+    ],
+    [
+      "py_07",
+      "Write a function `top_k_frequent(items: list[str], k: int) -> list[str]` returning the `k` most frequent strings ordered by descending frequency, breaking ties alphabetically.",
+      [
+        "assert top_k_frequent(['b', 'a', 'b', 'c', 'a', 'b'], 2) == ['b', 'a']",
+        "assert top_k_frequent(['dog', 'cat', 'ant', 'cat', 'ant'], 2) == ['ant', 'cat']",
+        "assert top_k_frequent([], 3) == []",
+        "assert top_k_frequent(['z', 'a', 'm'], 2) == ['a', 'm']"
+      ]
+    ],
+    [
+      "py_08",
+      "Write a function `longest_unique_substring(s: str) -> int` returning the length of the longest substring of `s` without repeating characters.",
+      [
+        "assert longest_unique_substring('abcabcbb') == 3",
+        "assert longest_unique_substring('bbbbb') == 1",
+        "assert longest_unique_substring('pwwkew') == 3",
+        "assert longest_unique_substring('') == 0"
+      ]
+    ],
+    [
+      "py_09",
+      "Write a function `coin_change(coins: list[int], amount: int) -> int` returning the fewest number of coins needed to make up `amount`, or `-1` if impossible.",
+      [
+        "assert coin_change([1, 2, 5], 11) == 3",
+        "assert coin_change([2], 3) == -1",
+        "assert coin_change([1], 0) == 0",
+        "assert coin_change([1, 3, 4], 6) == 2"
+      ]
+    ],
+    [
+      "py_10",
+      "Write a function `group_anagrams(words: list[str]) -> list[list[str]]` that groups anagrams together, with each group sorted alphabetically and the list of groups sorted by their first word.",
+      [
+        "assert group_anagrams(['eat', 'tea', 'tan', 'ate', 'nat', 'bat']) == [['ate', 'eat', 'tea'], ['bat'], ['nat', 'tan']]",
+        "assert group_anagrams(['']) == [['']]",
+        "assert group_anagrams([]) == []"
+      ]
+    ],
+    [
+      "py_11",
+      "Write a function `prime_factors(n: int) -> list[int]` returning the prime factorization of integer `n >= 2` in non-decreasing order.",
+      [
+        "assert prime_factors(12) == [2, 2, 3]",
+        "assert prime_factors(13) == [13]",
+        "assert prime_factors(360) == [2, 2, 2, 3, 3, 5]",
+        "assert prime_factors(2) == [2]"
+      ]
+    ],
+    [
+      "py_12",
+      "Write a function `spiral_order(matrix: list[list[int]]) -> list[int]` returning all elements of a rectangular 2D matrix in clockwise spiral order.",
+      [
+        "assert spiral_order([[1, 2, 3], [4, 5, 6], [7, 8, 9]]) == [1, 2, 3, 6, 9, 8, 7, 4, 5]",
+        "assert spiral_order([[1, 2, 3, 4], [5, 6, 7, 8]]) == [1, 2, 3, 4, 8, 7, 6, 5]",
+        "assert spiral_order([[42]]) == [42]",
+        "assert spiral_order([]) == []"
+      ]
+    ],
+    [
+      "py_13",
+      "Write a function `parse_csv_line(line: str) -> list[str]` that splits one CSV row on commas, supporting double-quoted fields containing commas and escaped quotes `\"\"`.",
+      [
+        "assert parse_csv_line('a,b,c') == ['a', 'b', 'c']",
+        "assert parse_csv_line('\"hello, world\",42,ok') == ['hello, world', '42', 'ok']",
+        "assert parse_csv_line('\"a\"\"b\",c') == ['a\"b', 'c']",
+        "assert parse_csv_line('x,,z') == ['x', '', 'z']"
+      ]
+    ],
+    [
+      "py_14",
+      "Write a function `roman_to_int(s: str) -> int` converting a valid uppercase Roman numeral string to its integer value.",
+      [
+        "assert roman_to_int('III') == 3",
+        "assert roman_to_int('LVIII') == 58",
+        "assert roman_to_int('MCMXCIV') == 1994",
+        "assert roman_to_int('XLII') == 42"
+      ]
+    ],
+    [
+      "py_15",
+      "Write a function `lru_simulate(capacity: int, ops: list[tuple]) -> list[int]` simulating an LRU cache where ops are `('put', key, val)` or `('get', key)` (returning value or `-1` for each `get`).",
+      [
+        "assert lru_simulate(2, [('put', 1, 10), ('put', 2, 20), ('get', 1), ('put', 3, 30), ('get', 2), ('get', 3)]) == [10, -1, 30]",
+        "assert lru_simulate(1, [('put', 1, 5), ('put', 2, 6), ('get', 1), ('get', 2)]) == [-1, 6]",
+        "assert lru_simulate(2, [('put', 1, 1), ('put', 1, 9), ('get', 1)]) == [9]"
+      ]
+    ],
+    [
+      "py_16",
+      "Write a function `topological_sort(nodes: list[str], edges: list[tuple[str, str]]) -> list[str] | None` returning the lexicographically smallest topological ordering of directed acyclic graph `(nodes, edges)`, or `None` if there is a cycle.",
+      [
+        "assert topological_sort(['a', 'b', 'c'], [('a', 'c'), ('b', 'c')]) == ['a', 'b', 'c']",
+        "assert topological_sort(['c', 'a', 'b'], [('c', 'a'), ('b', 'a')]) == ['b', 'c', 'a']",
+        "assert topological_sort(['a', 'b'], [('a', 'b'), ('b', 'a')]) is None",
+        "assert topological_sort([], []) == []"
+      ]
+    ]
+  ],
+  "hidden_tests": {
+    "py_01": [
+      "assert is_palindrome('Was it a car or a cat I saw?') is True",
+      "assert is_palindrome('12321') is True",
+      "assert is_palindrome('12345') is False",
+      "assert is_palindrome('!!!') is True",
+      "assert is_palindrome('ab') is False"
+    ],
+    "py_02": [
+      "assert two_sum([0, 4, 3, 0], 0) == (0, 3)",
+      "assert two_sum([1, 5, 9, 2], 14) == (1, 2)",
+      "assert two_sum([10, -2, 8, 4], 6) == (1, 2)"
+    ],
+    "py_03": [
+      "assert flatten([[1, 2], [], [3, [4, [5]]]]) == [1, 2, 3, 4, 5]",
+      "assert flatten([0, [False, [None]]]) == [0, False, None]",
+      "assert flatten([[1], [2], [3]]) == [1, 2, 3]"
+    ],
+    "py_04": [
+      "assert run_length_encode('zzzzzz') == [('z', 6)]",
+      "assert run_length_encode('abab') == [('a', 1), ('b', 1), ('a', 1), ('b', 1)]",
+      "assert run_length_encode('112223') == [('1', 2), ('2', 3), ('3', 1)]"
+    ],
+    "py_05": [
+      "assert merge_intervals([(1, 10), (2, 3), (4, 8)]) == [(1, 10)]",
+      "assert merge_intervals([(-5, -1), (0, 2), (-2, 1)]) == [(-5, 2)]",
+      "assert merge_intervals([(7, 9), (1, 2), (4, 5)]) == [(1, 2), (4, 5), (7, 9)]"
+    ],
+    "py_06": [
+      "assert valid_brackets('') is True",
+      "assert valid_brackets(']') is False",
+      "assert valid_brackets('{[()()]}[]') is True",
+      "assert valid_brackets('({[}])') is False"
+    ],
+    "py_07": [
+      "assert top_k_frequent(['x', 'y', 'x', 'y', 'z'], 2) == ['x', 'y']",
+      "assert top_k_frequent(['c', 'b', 'a'], 5) == ['a', 'b', 'c']",
+      "assert top_k_frequent(['p', 'p', 'q', 'r', 'r', 'r'], 1) == ['r']"
+    ],
+    "py_08": [
+      "assert longest_unique_substring('dvdf') == 3",
+      "assert longest_unique_substring('abcdefg') == 7",
+      "assert longest_unique_substring('abba') == 2",
+      "assert longest_unique_substring('tmmzuxt') == 5"
+    ],
+    "py_09": [
+      "assert coin_change([2, 5, 10, 1], 27) == 4",
+      "assert coin_change([186, 419, 83, 408], 6249) == 20",
+      "assert coin_change([5, 7], 3) == -1"
+    ],
+    "py_10": [
+      "assert group_anagrams(['listen', 'silent', 'enlist', 'abc', 'cab']) == [['abc', 'cab'], ['enlist', 'listen', 'silent']]",
+      "assert group_anagrams(['z', 'a']) == [['a'], ['z']]",
+      "assert group_anagrams(['aa', 'aa']) == [['aa', 'aa']]"
+    ],
+    "py_11": [
+      "assert prime_factors(97) == [97]",
+      "assert prime_factors(1024) == [2, 2, 2, 2, 2, 2, 2, 2, 2, 2]",
+      "assert prime_factors(2310) == [2, 3, 5, 7, 11]"
+    ],
+    "py_12": [
+      "assert spiral_order([[1], [2], [3]]) == [1, 2, 3]",
+      "assert spiral_order([[1, 2, 3]]) == [1, 2, 3]",
+      "assert spiral_order([[1, 2], [3, 4], [5, 6]]) == [1, 2, 4, 6, 5, 3]"
+    ],
+    "py_13": [
+      "assert parse_csv_line('') == ['']",
+      "assert parse_csv_line('\"one\",\"two,three\",\"four\"\"five\"') == ['one', 'two,three', 'four\"five']",
+      "assert parse_csv_line(',,') == ['', '', '']"
+    ],
+    "py_14": [
+      "assert roman_to_int('IV') == 4",
+      "assert roman_to_int('IX') == 9",
+      "assert roman_to_int('CDXLIV') == 444",
+      "assert roman_to_int('MMMCMXCIX') == 3999"
+    ],
+    "py_15": [
+      "assert lru_simulate(2, [('put', 1, 1), ('put', 2, 2), ('get', 1), ('put', 3, 3), ('get', 2), ('put', 4, 4), ('get', 1), ('get', 3), ('get', 4)]) == [1, -1, -1, 3, 4]",
+      "assert lru_simulate(3, [('get', 99), ('put', 1, 7), ('put', 1, 8), ('get', 1)]) == [-1, 8]"
+    ],
+    "py_16": [
+      "assert topological_sort(['d', 'c', 'b', 'a'], [('d', 'b'), ('c', 'b'), ('b', 'a')]) == ['c', 'd', 'b', 'a']",
+      "assert topological_sort(['x', 'y', 'z'], [('x', 'y'), ('y', 'z'), ('z', 'x')]) is None",
+      "assert topological_sort(['z', 'a', 'm'], []) == ['a', 'm', 'z']"
+    ]
+  }
+}

@@ -51,12 +51,12 @@ eval:
 
 control:
   safety:
-    nan_guard: true
+    interlock: true
     zclip: true
-    rollback_on_spike: true
-  preserve_kl:
-    beta: 0.05
-    every_steps: 4
+    halt_on_rollback: true
+  preserve:
+    kl_coef: 0.05
+    every_n_steps: 4
   adaptive_kl:
     target: 0.08
     factor: 1.25

@@ -1,590 +1,365 @@
-"""Stage 0 data preparation blocks: acl_filter, company_brain, task_synth, verifier_hygiene, qualify."""
+"""Blocks that make data: filter by access scope, consolidate documents, and write, check and
+split agent tasks."""
 
 from __future__ import annotations
 
+import re
 import sys
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from actuator.recipes.pipeline.receipts import (
-    _load_hygiene_report,
-    _normalize_brain_scope,
-    _pool_multi_harness_splits,
-)
-from actuator.recipes.pipeline.runtime import StepRunState
-from actuator.recipes.pipeline.types import FlowError, _write_json_atomic
-from actuator.recipes.pipeline.validate import (
-    _step_uses_acl_filter_placeholder,
-    _step_uses_company_brain_placeholder,
-    _step_uses_task_synth_placeholder,
-)
-from actuator.recipes.pipeline.vllm_client import (
-    _hygiene_unchecked_lines,
-    _hygiene_unchecked_refusal,
-    _wake_vllm_server,
-)
-from actuator.recipes.stages import TRAINING_RECIPE_KINDS, StageArtifactRef, StepSpec
+from pydantic import Field
+
+from actuator import company_brain as brain
+from actuator.company_brain.acl import BRAIN_MODES, CLASSIFICATIONS
+from actuator.harness import qualify
+from actuator.harness.hygiene import run_verifier_hygiene as check
+from actuator.harness.task_sets import task_folders
+from actuator.harness.task_synth import SynthConfig, synthesize_tasks
+from actuator.recipes.blocks import _common as common
+from actuator.recipes.blocks.harness import THREE_WAY, Arena, Plays
+from actuator.recipes.pipeline.state import Artifact, Outcome, Run
+from actuator.recipes.pipeline.types import read_json, refusal, write_json
+from actuator.recipes.schema.fields import Count, Positive, Share, setting
+from actuator.recipes.schema.options import File, NameList, Options, Unread, one_of
+from actuator.recipes.stages import TRAINING_RECIPE_KINDS, StepSpec
+from actuator.recipes.train.steps import reads_placeholder
 
 
-def _merge_brain_provenance(
-    state: StepRunState,
-    *,
-    shas: list[str],
-    mode: str,
-    target_acl: str,
-    out_dir_str: str,
-    manifest_path: Path,
-    store_dir_str: str | None = None,
-    overwrite: bool = False,
-) -> None:
-    prov = state.company_brain_provenance
-    state.has_company_brain_provenance = True
-    prov["source_doc_shas"] = list(dict.fromkeys([*prov["source_doc_shas"], *shas]))
-    if overwrite or prov["mode"] is None:
-        prov["mode"] = mode
-    if overwrite or prov["target_acl_scope"] is None:
-        prov["target_acl_scope"] = target_acl
-    if overwrite or prov["out_dir"] is None:
-        prov["out_dir"] = out_dir_str
-    if store_dir_str is not None:
-        prov["store_dir"] = store_dir_str
-    resolved = str(manifest_path.resolve())
-    if resolved not in prov["manifest_paths"]:
-        prov["manifest_paths"].append(resolved)
+class Brain(Options):
+    mode: one_of(*BRAIN_MODES) = setting("brightendata", "What may leave.")
+    classification: one_of(*CLASSIFICATIONS) | None = setting(None, "How secret the rows are.")
+    allow_classifications: NameList | None = setting(None, "Which of those may pass.")
+    out_path: File = setting(None, "File to write.")
+    out_dir: File = setting(None, "Folder to write to.")
+    source: File = setting(None, "Documents to read.")
+    store: File = setting(None, "Store to keep them in.")
+    scrub_secrets: bool = setting(True, "Take secrets out.")
 
 
-def run_acl_filter(state: StepRunState, step: StepSpec, step_dir: Path) -> None:
-    from actuator.company_brain import filter_dataset_by_acl, validate_mode
+class Hygiene(Options):
+    sandbox: Unread = setting(None, "It checks tasks in Docker.")
+    max_concurrent_containers: Count | None = setting(None, "Tasks checked at a time.")
+    cache: Annotated[bool, Field(strict=True)] = setting(True, "Keep verdicts for the next run.")
+    include_alt_valid: bool = setting(False, "Also try other right answers.")
+    min_timeout_sec: Positive = setting(10.0, "Shortest time a check gets.")
+    timeout_sec: Unread = setting(None, "Each task names a time limit of its own.")
+    allow_task_env: NameList = setting((), "Environment variables a task may read.")
 
-    dataset_spec = state.resolve_data_file_spec(
-        step.config.get("dataset"), step_id=step.id, field_name="dataset"
+
+class Qualifies(Plays):
+    k_attempts: Count = setting(4, "Tries of each task.", was=("k_rollouts",))
+    train_fraction: Share = setting(0.60, "Share of the tasks to train on.", was=("train_frac",))
+    dev_fraction: Share = setting(0.20, "Share to choose on.", was=("dev_frac",))
+    test_fraction: Share | None = setting(
+        None, "Share kept for the verdict; else what is left.", was=("test_frac",)
     )
-    if not dataset_spec:
-        raise FlowError(f"Step {step.id!r} (acl_filter) requires config.dataset.")
-    out_path = (
-        Path(str(step.config["out_path"])).expanduser()
-        if step.config.get("out_path")
-        else step_dir / "acl_filtered.jsonl"
-    )
-    target_acl = _normalize_brain_scope(
-        str(
-            step.config.get("target_acl_scope")
-            or state.pipeline.effective_acl_scope(step)
-            or "org:public"
-        )
-    )
-    raw_src = step.config.get("source_acl_scope")
-    src_acl = (
-        _normalize_brain_scope(str(raw_src))
-        if raw_src is not None and str(raw_src).strip()
-        else None
-    )
-    mode = validate_mode(
-        step.config["mode"]
-        if ("mode" in step.config and step.config["mode"] is not None)
-        else "brightendata"
-    )
-    raw_cls = step.config.get("allow_classifications")
-    allow_cls = (
-        tuple(c.strip() for c in raw_cls.split(",") if c.strip())
-        if isinstance(raw_cls, str)
-        else tuple(str(c).strip() for c in raw_cls if str(c).strip())
-        if isinstance(raw_cls, Sequence) and not isinstance(raw_cls, (str, bytes))
-        else None
-    )
-    res = filter_dataset_by_acl(
-        dataset_spec,
-        out_path,
-        target_acl_scope=target_acl,
-        source_acl_scope=src_acl,
-        mode=mode,
-        require_weight_eligible=bool(step.config.get("weight_eligible", True)),
-        allow_classifications=allow_cls,
-    )
-    filtered = Path(str(res.get("out_path") or out_path))
-    report = Path(str(res.get("report_path") or (step_dir / "acl_filter_report.json")))
-    if not report.is_file():
-        report = step_dir / "acl_filter_report.json"
-        _write_json_atomic(report, dict(res))
-    state.acl_filtered_path = filtered
-    state.artifacts[(step.id, "acl_filtered_dataset")] = filtered
-    state.objects[(step.id, "acl_filtered_dataset")] = res
-    has_consumer = any(
-        _step_uses_acl_filter_placeholder(r)
-        or any(
-            isinstance(ref, StageArtifactRef) and ref.from_step == step.id
-            for ref in r.inputs.values()
-        )
-        for r in state.enabled_steps[state.step_idx + 1 :]
-    )
-    kept = int(res.get("kept", res.get("kept_rows", 0)))
-    dropped = int(res.get("dropped", res.get("dropped_rows", 0)))
-    if kept == 0 and has_consumer:
-        raise FlowError(
-            (
-                f"Step {step.id!r} (acl_filter) kept 0 rows for target_acl_scope="
-                f"{target_acl!r} (dropped={dropped}); inspect {report}."
-            )
-        )
-    shas = list(
-        dict.fromkeys(
-            str(s).strip().lower()
-            for s in (res.get("source_doc_shas") or ())
-            if isinstance(s, str) and s.strip()
-        )
-    )
-    out_dir_str = str(filtered.parent.resolve())
-    _merge_brain_provenance(
-        state,
-        shas=shas,
-        mode=mode,
-        target_acl=target_acl,
-        out_dir_str=out_dir_str,
-        manifest_path=report,
-    )
-    state.step_acl_scopes[step.id] = target_acl
-    state.latest_acl_filter_acl = target_acl
-    metrics: dict[str, Any] = {
-        "kept": kept,
-        "dropped": dropped,
-        "target_acl_scope": target_acl,
-        "mode": mode,
-        "source_doc_shas": list(shas),
-        "store_dir": None,
-        "out_dir": out_dir_str,
-        **({"source_acl_scope": src_acl} if src_acl is not None else {}),
-    }
-    state.complete_step(
-        step,
-        step_dir,
-        artifact_kind="acl_filtered_dataset",
-        artifact_path=filtered,
-        receipt_path=report,
-        metrics=metrics,
-        detail=f"kept {kept} row(s), dropped {dropped} for {target_acl}",
+    group_size: Count | None = setting(None, "Answers compared in training.")
+    keep_all_fail: bool | None = setting(None, "Keep tasks it never solved.")
+    min_mixed_prob: Share = setting(0.25, "Chance that a group holds right and wrong.")
+    base_pass_rate: Share | None = setting(None, "Share of these tasks the model solves today.")
+    split_mode: THREE_WAY = "three_way"
+
+
+class Writes(Options):
+    traces: File = setting(None, "Recorded runs to make tasks of.")
+    out_dir: File = setting(None, "Folder to write to.")
+
+
+_BRAIN_SCOPES = {"org": "org:public", "public": "public:public"}
+
+
+def _read_later(run: Run, step: StepSpec, placeholder: str) -> bool:
+    return any(
+        reads_placeholder(placeholder, later) or step.id in run.sources(later)
+        for later in run.later
     )
 
 
-def run_company_brain(state: StepRunState, step: StepSpec, step_dir: Path) -> None:
-    from actuator.company_brain import (
-        company_brain_consolidate,
-        company_brain_ingest,
-        validate_mode,
-    )
-
-    store = (
-        Path(str(step.config["store"])).expanduser()
-        if step.config.get("store")
-        else step_dir / "brain_store"
-    )
-    out_step = (
-        Path(str(step.config["out_dir"])).expanduser()
-        if step.config.get("out_dir")
-        else step_dir / "consolidated"
-    )
-    mode = validate_mode(
-        step.config["mode"]
-        if ("mode" in step.config and step.config["mode"] is not None)
-        else "brightendata"
-    )
-    target_acl = _normalize_brain_scope(
-        str(
-            step.config.get("target_acl_scope")
-            or state.pipeline.effective_acl_scope(step)
-            or "org:public"
-        )
-    )
-    raw_src = step.config.get("source_acl_scope")
-    src_acl = (
-        _normalize_brain_scope(str(raw_src))
-        if raw_src is not None and str(raw_src).strip()
-        else None
-    )
-    ingest_res = None
-    source_spec = step.config.get("source") or step.config.get("dataset")
-    if source_spec:
-        ingest_res = company_brain_ingest(
-            store,
-            state.resolve_dataset_spec(source_spec),
-            acl_scope=src_acl,
-            classification=step.config.get("classification"),
-            weight_eligible=step.config.get("weight_eligible"),
-            scrub_secrets=bool(step.config.get("scrub_secrets", True)),
-        )
-    cons = company_brain_consolidate(
-        store, out_step, mode=mode, target_acl_scope=target_acl, dry_run=False
-    )
-    rows_p = Path(
-        str(
-            cons.get("rows_path")
-            or cons.get("consolidation_rows_path")
-            or (out_step / "consolidation_rows.jsonl")
-        )
-    )
-    mf_p = Path(str(cons.get("manifest_path") or (out_step / "consolidation_manifest.json")))
-    if not mf_p.is_file():
-        mf_p = step_dir / "consolidation_manifest.json"
-        _write_json_atomic(mf_p, dict(cons))
-    state.company_brain_dataset_path = rows_p
-    state.company_brain_skill_cards_dir = (
-        Path(str(cons["skill_cards_dir"])).expanduser() if cons.get("skill_cards_dir") else None
-    )
-    state.artifacts[(step.id, "company_brain_dataset")] = rows_p
-    state.objects[(step.id, "company_brain_dataset")] = cons
-    state.step_acl_scopes[step.id] = target_acl
-    state.latest_company_brain_acl = target_acl
-    has_consumer = any(
-        _step_uses_company_brain_placeholder(r)
-        or any(
-            isinstance(ref, StageArtifactRef) and ref.from_step == step.id
-            for ref in r.inputs.values()
-        )
-        for r in state.enabled_steps[state.step_idx + 1 :]
-    )
-    eligible = int(
-        cons.get(
-            "eligible_doc_count",
-            cons.get("eligible_rows", cons.get("rows_written", cons.get("eligible_docs", 0))),
-        )
-    )
-    if eligible == 0 and has_consumer:
-        raise FlowError(
-            (
-                f"Step {step.id!r} (company_brain) produced 0 eligible rows for "
-                f"target_acl_scope={target_acl!r} (mode={mode!r}); inspect {mf_p}."
-            )
-        )
-    shas = list(
-        dict.fromkeys(
-            str(s).strip().lower()
-            for s in (cons.get("source_doc_shas") or cons.get("eligible_doc_shas") or ())
-            if isinstance(s, str) and s.strip()
-        )
-    )
-    store_str = str(Path(str(cons.get("store_dir") or store)).expanduser().resolve())
-    out_str = str(Path(str(cons.get("out_dir") or out_step)).expanduser().resolve())
-    _merge_brain_provenance(
-        state,
-        shas=shas,
-        mode=mode,
-        target_acl=target_acl,
-        out_dir_str=out_str,
-        store_dir_str=store_str,
-        manifest_path=mf_p,
-        overwrite=True,
-    )
-    metrics: dict[str, Any] = {
-        "mode": mode,
-        "target_acl_scope": target_acl,
-        "eligible_doc_count": eligible,
-        "store_dir": store_str,
-        "out_dir": out_str,
-        "source_doc_shas": list(shas),
-        **({"source_acl_scope": src_acl} if src_acl is not None else {}),
-        **(
-            {"ingested": ingest_res.get("ingested", ingest_res.get("docs_ingested", 0))}
-            if ingest_res is not None
-            else {}
-        ),
-        **({k: cons[k] for k in ("excluded_doc_count", "estimated_write_tokens") if k in cons}),
-    }
-    state.complete_step(
-        step,
-        step_dir,
-        artifact_kind="company_brain_dataset",
-        artifact_path=rows_p,
-        receipt_path=mf_p,
-        metrics=metrics,
-        detail=f"{eligible} eligible row(s) consolidated ({mode}, {target_acl})",
-    )
+def _brain_rules(run: Run, step: StepSpec) -> dict[str, Any]:
+    o = step.options
+    target = o.target_acl_scope or run.pipeline.effective_acl_scope(step)
+    rules = {"mode": o.mode, "target_acl_scope": _BRAIN_SCOPES.get(target, target)}
+    if o.source_acl_scope:
+        rules["source_acl_scope"] = _BRAIN_SCOPES.get(o.source_acl_scope, o.source_acl_scope)
+    return rules
 
 
-def run_task_synth(state: StepRunState, step: StepSpec, step_dir: Path) -> None:
-    from actuator.harness.task_synth import synthesize_tasks
-
-    traces_spec = str(step.config.get("traces") or step.config.get("dataset") or "").strip()
-    if not traces_spec:
-        raise FlowError(
-            f"Step {step.id!r} (task_synth) requires config.traces (or config.dataset)."
-        )
-    step_out = (
-        Path(str(step.config["out_dir"])).expanduser() if step.config.get("out_dir") else step_dir
-    )
-    raw_fam = step.config.get("families")
-    if raw_fam is None:
-        families: tuple[str, ...] = ("repair", "build", "extend")
-    elif isinstance(raw_fam, str):
-        families = (
-            ("repair", "build", "extend")
-            if raw_fam.strip().lower() == "all"
-            else tuple(f.strip() for f in raw_fam.split(",") if f.strip())
-        )
-    elif isinstance(raw_fam, Sequence):
-        families = tuple(str(f).strip() for f in raw_fam if str(f).strip())
-    else:
-        raise FlowError(f"Step {step.id!r} (task_synth) config.families must be a string or list.")
-    verify_mode = str(step.config.get("verify_mode", "static")).strip().lower().replace("-", "_")
-    raw_max = step.config.get("max_tasks")
-    report = synthesize_tasks(
-        traces_spec,
-        step_out,
-        families=families,
-        verify_mode=verify_mode,
-        min_mutant_kill_rate=float(step.config.get("min_mutant_kill_rate", 0.5)),
-        base_image=str(step.config.get("base_image", "python:3.12-slim")),
-        max_tasks=int(raw_max) if raw_max is not None else None,
-        require_atif_scan=bool(step.config.get("require_atif_scan", False)),
-        enable_atif_scan=bool(step.config.get("enable_atif_scan", True)),
-        runner=state.hygiene_runner if verify_mode == "docker" else None,
-        allow_task_env=tuple(step.config.get("allow_task_env") or ()),
-        verifier_timeout_sec=float(step.config.get("verifier_timeout_sec", 60.0)),
-        agent_timeout_sec=float(step.config.get("agent_timeout_sec", 300.0)),
-        max_mutants=int(step.config.get("max_mutants", 12)),
-    )
-    state.synthesized_tasks_dir = Path(report.tasks_dir)
-    manifest_p = Path(report.manifest_path)
-    state.artifacts[(step.id, "synthesized_tasks")] = state.synthesized_tasks_dir
-    state.objects[(step.id, "synthesized_tasks")] = report
-    has_consumer = any(
-        _step_uses_task_synth_placeholder(r)
-        or (
-            r.kind in ("verifier_hygiene", "qualify")
-            and not str(r.config.get("dataset") or "").strip()
-        )
-        or any(
-            isinstance(ref, StageArtifactRef) and ref.from_step == step.id
-            for ref in r.inputs.values()
-        )
-        for r in state.enabled_steps[state.step_idx + 1 :]
-    )
-    if len(report.passed_task_ids) == 0 and has_consumer:
-        raise FlowError(
-            f"Step {step.id!r} (task_synth) produced 0 verified tasks; inspect {manifest_p}."
-        )
-    metrics = {
-        "traces_read": report.traces_read,
-        "traces_quarantined": report.traces_quarantined,
-        "candidates_built": report.candidates_built,
-        "passed_count": len(report.passed_task_ids),
-        "quarantined_count": len(report.quarantined_tasks),
-        "verify_mode": report.verify_mode,
-    }
-    state.complete_step(
-        step,
-        step_dir,
-        artifact_kind="synthesized_tasks",
-        artifact_path=state.synthesized_tasks_dir,
-        receipt_path=manifest_p,
-        metrics=metrics,
-        detail=(
-            f"{len(report.passed_task_ids)} verified of {report.candidates_built} "
-            f"candidate(s) ({report.verify_mode})"
-        ),
-    )
-
-
-def run_verifier_hygiene(state: StepRunState, step: StepSpec, step_dir: Path) -> None:
-    from actuator.harness.hygiene import run_verifier_hygiene as _run_hygiene
-
-    dataset_spec = state.resolve_dataset_spec(step.config.get("dataset"))
-    if not dataset_spec:
-        raise FlowError(f"Step {step.id!r} (verifier_hygiene) requires config.dataset.")
-    tdirs = state.get_task_dirs(dataset_spec)
-    report = _run_hygiene(
-        list(tdirs.values()),
-        dataset=dataset_spec,
-        runner=state.hygiene_runner,
-        out_dir=step_dir,
-        allow_task_env=tuple(step.config.get("allow_task_env") or ()),
-        min_timeout_sec=float(step.config.get("min_timeout_sec", 10.0)),
-        max_concurrent_containers=step.config.get("max_concurrent_containers"),
-        use_cache=step.config.get("cache") is not False,
-        include_alt_valid=bool(step.config.get("include_alt_valid", False)),
-    )
-    if report.unchecked:
-        for line in _hygiene_unchecked_lines(report):
-            print(line, file=sys.stderr, flush=True)
-        too_few = _hygiene_unchecked_refusal(report, tdirs)
-        if too_few is not None:
-            raise too_few
-    state.hygiene_report = report
-    q_path = step_dir / "quarantined.json"
-    state.artifacts[(step.id, "quarantine_report")] = q_path
-    state.objects[(step.id, "quarantine_report")] = report
-    metrics = {
-        "passed_count": len(report.passed_task_ids),
-        "quarantined_count": len(report.quarantined),
-        "reference_unavailable_count": len(report.reference_unavailable_ids),
-        "unchecked_count": len(report.unchecked),
-        "checks_total": report.checks_total,
-        "checks_cached": report.checks_cached,
-        "checks_infra_failed": report.checks_infra_failed,
-        "max_concurrent_containers": report.max_concurrent_containers,
-    }
-    detail = f"{len(report.passed_task_ids)} passed, {len(report.quarantined)} quarantined"
-    if report.unchecked:
-        detail += f", {len(report.unchecked)} unchecked"
-    if report.checks_cached:
-        detail += f"; {report.checks_cached}/{report.checks_total} cached"
-    state.complete_step(
-        step,
-        step_dir,
-        artifact_kind="quarantine_report",
-        artifact_path=q_path,
-        metrics=metrics,
+def _filtered(
+    rules: Mapping[str, Any], manifest: Path, made: Sequence[Artifact], **told: Any
+) -> Outcome:
+    detail = told.pop("detail")
+    kept = ("source_doc_shas", "store_dir", "out_dir")
+    section = {k: rules[k] for k in ("mode", "target_acl_scope")} | {k: told.get(k) for k in kept}
+    section["manifest_paths"] = [str(manifest.resolve())]
+    return Outcome(
+        made,
+        {**rules, **told},
+        receipt=manifest,
+        sections={"company_brain": section},
         detail=detail,
     )
 
 
-def _qualify_split_params(
-    state: StepRunState, step: StepSpec, k_attempts: int
-) -> tuple[int, bool, float, float]:
-    raw_gs = step.config.get("group_size")
-    if raw_gs is not None:
-        group_size = max(2, int(raw_gs))
-    else:
-        gens = [
-            int(
-                ((s.recipe or {}).get("trainer_args") or {}).get("num_generations")
-                or s.config.get("num_generations")
-                or 0
-            )
-            for s in state.enabled_steps[state.step_idx + 1 :]
-            if s.kind in TRAINING_RECIPE_KINDS or s.kind == "coopt"
-        ]
-        group_size = max(2, max([4, k_attempts, *gens]))
-    if step.config.get("keep_all_fail") is not None:
-        keep_all_fail = bool(step.config["keep_all_fail"])
-    else:
-        keep_all_fail = any(
-            s.kind in ("harness_refine", "coopt")
-            and (
-                (
-                    isinstance(s.inputs.get("split"), StageArtifactRef)
-                    and s.inputs["split"].from_step == step.id
-                    and s.inputs["split"].artifact == "qualified_split"
-                )
-                or "split" not in s.inputs
-            )
-            for s in state.enabled_steps[state.step_idx + 1 :]
-        )
-    train_frac = float(step.config.get("train_fraction", step.config.get("train_frac", 0.60)))
-    dev_frac = float(step.config.get("dev_fraction", step.config.get("dev_frac", 0.20)))
-    raw_tf = step.config.get("test_fraction", step.config.get("test_frac"))
-    if raw_tf is not None:
-        test_frac = float(raw_tf)
-        if test_frac <= 0.0:
-            raise FlowError(f"Step {step.id!r} (qualify) requires test_fraction > 0.")
-        if abs((train_frac + dev_frac + test_frac) - 1.0) > 1e-3:
-            raise FlowError(
-                (
-                    f"Step {step.id!r} (qualify) split fractions must sum to 1.0 (got "
-                    f"{train_frac}, {dev_frac}, {test_frac})."
-                )
-            )
-    return group_size, keep_all_fail, train_frac, dev_frac
-
-
-def run_qualify(state: StepRunState, step: StepSpec, step_dir: Path) -> None:
-    from actuator.harness.qualify import qualify_tasks
-
-    q_in = state.resolve_input(step, "quarantine", "quarantine_report") or state.hygiene_report
-    if isinstance(q_in, Path):
-        q_in = _load_hygiene_report(q_in)
-        if q_in is None:
-            raise FlowError(
-                f"Step {step.id!r} (qualify) received unreadable or invalid quarantine_report."
-            )
-    q_fb = str(getattr(q_in, "dataset", None) or "").strip() if q_in is not None else ""
-    dataset_spec = state.resolve_dataset_spec(step.config.get("dataset"), fallback=q_fb)
-    if not dataset_spec:
-        raise FlowError(f"Step {step.id!r} (qualify) requires config.dataset.")
-    tdirs = state.get_task_dirs(dataset_spec)
-    selected = (
-        [tdirs[tid] for tid in q_in.passed_task_ids if tid in tdirs]
-        if (q_in is not None and hasattr(q_in, "passed_task_ids"))
-        else list(tdirs.values())
+def run_acl_filter(run: Run, step: StepSpec, out: Path) -> Outcome:
+    o = step.options
+    dataset = run.data_file(o.dataset, keeps_scope=True)
+    if not dataset:
+        raise refusal(step, "requires config.dataset.")
+    rules = _brain_rules(run, step)
+    target = rules["target_acl_scope"]
+    done = brain.filter_dataset_by_acl(
+        dataset,
+        Path(o.out_path or out / "acl_filtered.jsonl").expanduser(),
+        require_weight_eligible=o.weight_eligible is not False,
+        allow_classifications=o.allow_classifications or None,
+        **{"source_acl_scope": None, **rules},
     )
-    if not selected:
-        raise FlowError(
-            f"Step {step.id!r} (qualify) received 0 passing tasks after verifier hygiene."
+    rows = Path(done["out_path"])
+    report = Path(done["report_path"])
+    if not done["kept"] and _read_later(run, step, "$acl_filter"):
+        raise refusal(
+            step, f"kept 0 rows for {target!r} (dropped {done['dropped']}); see {report}."
         )
-    targets = state.harness_targets_for(step, dataset_spec, reasoning_effort=state.pipeline_effort)
-    k_attempts = int(step.config.get("k_attempts", step.config.get("k_rollouts", 4)))
-    group_size, keep_all_fail, train_frac, dev_frac = _qualify_split_params(state, step, k_attempts)
-    runner = state.runner_for(step, step_dir, selected)
-    eff_url = state.llm_url_for(step)
-    base_model = str(state.pipeline.model or targets[0].model or "base")
-    min_mixed = float(step.config.get("min_mixed_prob", 0.25))
-    if state.managed_vllm_base is not None:
-        _wake_vllm_server(state.managed_vllm_base, sleep_level=state.pipeline_sleep_level)
-    q_kw = {
-        "base_model": base_model,
-        "rollout_runner": runner,
-        "llm_url": eff_url,
-        "k_rollouts": k_attempts,
-        "group_size": group_size,
-        "seed": state.pipeline.run.seed,
-        "train_frac": train_frac,
-        "dev_frac": dev_frac,
-        "min_mixed_prob": min_mixed,
-        "keep_all_fail": keep_all_fail,
-    }
-    if len(targets) == 1:
-        split = qualify_tasks(selected, harness=targets[0], out_dir=step_dir, **q_kw)
-        per_h = {
-            targets[0].name: {
-                "n_train": len(split.train_ids),
-                "n_dev": len(split.dev_ids),
-                "n_test": len(split.test_ids),
-            }
-        }
-    else:
-        by_h = {}
-        for ht in targets:
-            sub = step_dir / f"qualify_{ht.name}"
-            sub.mkdir(parents=True, exist_ok=True)
-            by_h[ht.name] = qualify_tasks(selected, harness=ht, out_dir=sub, **q_kw)
-        split = _pool_multi_harness_splits(
-            by_h, dataset=dataset_spec, base_model=base_model, k_attempts=k_attempts
+    outcome = _filtered(
+        rules,
+        report,
+        [Artifact("acl_filtered_dataset", rows, acl=target)],
+        kept=done["kept"],
+        dropped=done["dropped"],
+        source_doc_shas=done["source_doc_shas"],
+        out_dir=str(rows.parent.resolve()),
+        detail=f"kept {done['kept']}, dropped {done['dropped']} for {target}",
+    )
+    earlier = run.told().get("company_brain")
+    if earlier:
+        outcome.sections["company_brain"].update(
+            {k: earlier[k] for k in ("mode", "target_acl_scope", "out_dir")}
         )
-        _write_json_atomic(step_dir / "qualified_tasks.json", split.to_dict())
-        _write_json_atomic(
-            step_dir / "qualified_tasks_by_harness.json", {n: s.to_dict() for n, s in by_h.items()}
+    return outcome
+
+
+def run_company_brain(run: Run, step: StepSpec, out: Path) -> Outcome:
+    o = step.options
+    store = Path(o.store or out / "brain_store").expanduser()
+    folder = Path(o.out_dir or out / "consolidated").expanduser()
+    rules = _brain_rules(run, step)
+    target = rules["target_acl_scope"]
+    told: dict[str, Any] = {}
+    source = o.source or o.dataset
+    if source:
+        told["ingested"] = brain.company_brain_ingest(
+            store,
+            run.dataset(source, keeps_scope=True),
+            acl_scope=rules.get("source_acl_scope"),
+            **common.chosen(step, "classification", "weight_eligible", "scrub_secrets"),
+        )["ingested"]
+    done = brain.company_brain_consolidate(
+        store, folder, dry_run=False, mode=rules["mode"], target_acl_scope=target
+    )
+    manifest = Path(done["manifest_path"])
+    eligible = int(done["eligible_doc_count"])
+    if not eligible and _read_later(run, step, "$company_brain"):
+        raise refusal(step, f"produced 0 eligible rows for {target!r}; see {manifest}.")
+    counts = ("eligible_doc_count", "excluded_doc_count", "estimated_write_tokens")
+    return _filtered(
+        rules,
+        manifest,
+        [
+            Artifact("company_brain_skills", Path(done["skill_cards_dir"]), acl=target),
+            Artifact("company_brain_dataset", Path(done["rows_path"]), acl=target),
+        ],
+        **told,
+        **{k: done[k] for k in counts if k in done},
+        source_doc_shas=list(done.get("source_doc_shas") or done.get("eligible_doc_shas") or ()),
+        store_dir=str(Path(done["store_dir"]).resolve()),
+        out_dir=str(Path(done["out_dir"]).resolve()),
+        detail=f"{eligible} eligible row(s) consolidated ({rules['mode']}, {target})",
+    )
+
+
+def run_task_synth(run: Run, step: StepSpec, out: Path) -> Outcome:
+    o = step.options
+    traces = o.traces or o.dataset
+    if not traces:
+        raise refusal(step, "requires config.traces (or config.dataset).")
+    config = common.settings_from(SynthConfig, step)
+    report = synthesize_tasks(traces, Path(o.out_dir or out).expanduser(), config)
+    good = len(report.passed_task_ids)
+    if not good:
+        why = f"made no task that passes its check from {report.traces_read} trace(s)"
+        raise refusal(step, f"{why}; see {report.manifest_path}.")
+    told = ("traces_read", "traces_quarantined", "candidates_built", "verify_mode")
+    counts = {"passed_count": good, "quarantined_count": len(report.quarantined_tasks)}
+    return Outcome(
+        [Artifact("synthesized_tasks", Path(report.tasks_dir))],
+        {**counts, **{k: getattr(report, k) for k in told}},
+        receipt=Path(report.manifest_path),
+        detail=f"{good}/{report.candidates_built} verified ({config.verify_mode})",
+    )
+
+
+def _task_set(run: Run, step: StepSpec, default: str = "") -> str:
+    written = "$task_synth" if run.latest("synthesized_tasks") else ""
+    dataset = run.dataset(step.options.dataset or default or written)
+    if not dataset:
+        raise refusal(step, "requires config.dataset.")
+    return dataset
+
+
+def run_verifier_hygiene(run: Run, step: StepSpec, out: Path) -> Outcome:
+    o = step.options
+    dataset = _task_set(run, step)
+    tasks = {task.name: task for task in task_folders(dataset)}
+    report = check(
+        list(tasks.values()),
+        dataset=dataset,
+        out_dir=out,
+        use_cache=o.cache,
+        **common.chosen(
+            step,
+            "allow_task_env",
+            "min_timeout_sec",
+            "max_concurrent_containers",
+            "include_alt_valid",
+        ),
+    )
+    if report.unchecked:
+        _say_unchecked(step, report, tasks)
+    groups = (
+        ("passed_count", report.passed_task_ids),
+        ("quarantined_count", report.quarantined),
+        ("reference_unavailable_count", report.reference_unavailable_ids),
+        ("unchecked_count", report.unchecked),
+    )
+    counts = ("checks_total", "checks_cached", "checks_infra_failed")
+    return Outcome(
+        [Artifact("quarantine_report", out / "quarantined.json")],
+        {**{k: len(v) for k, v in groups}, **{k: getattr(report, k) for k in counts}},
+        detail=f"{len(report.passed_task_ids)} passed, {len(report.quarantined)} quarantined",
+    )
+
+
+def _say_unchecked(step: StepSpec, report: Any, tasks: Mapping[str, Path]) -> None:
+    said = Counter(
+        re.sub(r"hyg-[0-9a-f]+-\d+-[a-z]+[\w.-]*", "<check>", str(status.reason).split("; ")[0])
+        for status in report.unchecked
+    )
+    causes = "; ".join(f"{n} task(s): {why[:200]}" for why, n in said.most_common(3))
+    total = len(report.passed_task_ids) + len(report.quarantined) + len(report.unchecked)
+    told = f"could not check {len(report.unchecked)} of {total} tasks on this computer ({causes})"
+    print(f"actuator: verifier hygiene {told}", file=sys.stderr, flush=True)
+    passed = [tasks[t] for t in report.passed_task_ids if t in tasks]
+    families = len(set(qualify.infer_task_families(passed)[0].values())) if passed else 0
+    if families < qualify.MIN_SPLIT_FAMILIES:
+        needs = f"{families} task families passed (need >= {qualify.MIN_SPLIT_FAMILIES})"
+        raise refusal(step, f"{told}; only {needs}. Nothing was trained.")
+
+
+def run_qualify(run: Run, step: StepSpec, out: Path) -> Outcome:
+    o = step.options
+    checked = run.source(
+        step, ("quarantine_report",), ("quarantine",), newest=run.latest("quarantine_report")
+    )
+    report = read_json(checked.path) if checked else {}
+    if report is None or (checked and not isinstance(report.get("passed_task_ids"), list)):
+        raise refusal(step, f"cannot read {checked.path}.")
+    dataset = _task_set(run, step, str(report.get("dataset") or ""))
+    passed = report.get("passed_task_ids")
+    arena = Arena.open(run, step, out, dataset, passed, run.effort)
+    names = arena.tasks if passed is None else [t for t in passed if t in arena.tasks]
+    chosen = [arena.tasks[t] for t in names]
+    if not chosen:
+        raise refusal(step, "received 0 passing tasks after verifier hygiene.")
+    held = o.test_fraction
+    if held is not None and (
+        held <= 0 or abs(o.train_fraction + o.dev_fraction + held - 1.0) > 1e-3
+    ):
+        raise refusal(step, "takes split fractions that are positive and sum to 1.0.")
+    trains = [s for s in run.later if s.kind in (*TRAINING_RECIPE_KINDS, "coopt")]
+    groups = [int(s.asked("trainer_args.num_generations") or 0) for s in trains]
+    improves = [s for s in run.later if s.kind in ("harness_refine", "coopt")]
+    refined = any("split" not in s.inputs or step.id in run.sources(s) for s in improves)
+    base = str(run.pipeline.model or arena.targets[0].model or "base")
+    several = len(arena.targets) > 1
+    splits = {}
+    for target in arena.targets:
+        folder = out / f"qualify_{target.name}" if several else out
+        folder.mkdir(parents=True, exist_ok=True)
+        splits[target.name] = qualify.qualify_tasks(
+            chosen,
+            harness=target,
+            out_dir=folder,
+            base_model=base,
+            rollout_runner=arena.runner,
+            llm_url=arena.url,
+            k_rollouts=o.k_attempts,
+            group_size=max(2, o.group_size or max([4, o.k_attempts, *groups])),
+            seed=run.pipeline.run.seed,
+            min_mixed_prob=o.min_mixed_prob,
+            keep_all_fail=refined if o.keep_all_fail is None else o.keep_all_fail,
+            train_frac=o.train_fraction,
+            dev_frac=o.dev_fraction,
         )
-        per_h = {
-            n: {"n_train": len(s.train_ids), "n_dev": len(s.dev_ids), "n_test": len(s.test_ids)}
-            for n, s in by_h.items()
-        }
-    state.split_obj = split
-    state.split_digests = dict(split.split_digests)
-    state.test_reads = max(state.test_reads, int(split.test_reads))
-    q_path = step_dir / "qualified_tasks.json"
-    state.artifacts[(step.id, "qualified_split")] = q_path
-    state.objects[(step.id, "qualified_split")] = split
-    metrics = {
-        "harnesses": [t.name for t in targets],
-        "per_harness": per_h,
-        "n_train": len(split.train_ids),
-        "n_dev": len(split.dev_ids),
-        "n_test": len(split.test_ids),
-        "n_mixed": len(split.mixed_ids),
-        "n_all_fail": len(split.all_fail_ids),
-        "n_all_pass": len(split.all_pass_ids),
-        "keep_all_fail": keep_all_fail,
-        "mde_95": split.mde.mde_95,
-        "sufficient_power": split.mde.sufficient_power,
-        "family_key": split.family_key,
-        "n_families": len(set(split.family_map.values())),
-        "max_concurrent_containers": state.rollout_concurrency.get(step.id),
-        "reasoning_effort": state.pipeline_effort,
-    }
-    state.complete_step(
-        step,
-        step_dir,
-        artifact_kind="qualified_split",
-        artifact_path=q_path,
-        metrics=metrics,
-        detail=f"train={len(split.train_ids)} dev={len(split.dev_ids)} test={len(split.test_ids)}",
+    split = _pooled(splits, dataset, base) if several else next(iter(splits.values()))
+    if several:
+        write_json(out / "qualified_tasks.json", split.to_dict())
+        write_json(
+            out / "qualified_tasks_by_harness.json",
+            {name: s.to_dict() for name, s in splits.items()},
+        )
+    run.test_reads = max(run.test_reads, int(split.test_reads))
+    parts = ("train", "dev", "test", "mixed", "all_fail", "all_pass")
+    sizes = {f"n_{name}": len(getattr(split, f"{name}_ids")) for name in parts}
+    return Outcome(
+        [Artifact("qualified_split", out / "qualified_tasks.json", obj=split)],
+        {
+            **sizes,
+            "harnesses": list(splits),
+            "mde_95": split.mde.mde_95,
+            "sufficient_power": split.mde.sufficient_power,
+            "family_key": split.family_key,
+            "n_families": len(set(split.family_map.values())),
+        },
+        sections=arena.facts,
+        detail=" ".join(f"{name}={sizes[f'n_{name}']}" for name in parts[:3]),
+    )
+
+
+def _pooled(splits: Mapping[str, Any], dataset: str, base_model: str) -> Any:
+    every = list(splits.values())
+    first = every[0]
+
+    def ids(name: str, join: Callable[..., set[str]]) -> tuple[str, ...]:
+        return tuple(sorted(join(*(set(getattr(split, name)) for split in every))))
+
+    pooled = {name: ids(name, set.union) for name in ("train_ids", "dev_ids", "mixed_ids")}
+    pooled |= {name: ids(name, set.intersection) for name in ("all_fail_ids", "all_pass_ids")}
+    parts = {"train": pooled["train_ids"], "dev": pooled["dev_ids"], "test": tuple(first.test_ids)}
+    calls: dict[str, list[float]] = {}
+    for split in every:
+        for family, median in split.median_passing_tool_calls.items():
+            calls.setdefault(family, []).append(float(median))
+    weakest = max(splits, key=lambda n: (splits[n].mde.mde_95, splits[n].mde.estimated_task_sd))
+    mde = splits[weakest].mde
+    return replace(
+        first,
+        dataset=dataset,
+        harness_name=",".join(splits),
+        base_model=base_model,
+        **pooled,
+        family_map=dict(sorted((k, v) for split in every for k, v in split.family_map.items())),
+        median_passing_tool_calls={f: sum(v) / len(v) for f, v in sorted(calls.items())},
+        split_digests={name: qualify.compute_split_digest(tasks) for name, tasks in parts.items()},
+        mde=replace(
+            mde,
+            n_test=len(first.test_ids),
+            recommended_k=max(split.mde.recommended_k for split in every),
+            sufficient_power=all(split.mde.sufficient_power for split in every),
+            note=f"{mde.note} (the least sensitive of {', '.join(splits)}: {weakest})",
+        ),
+        test_reads=0,
     )

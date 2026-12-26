@@ -425,16 +425,14 @@ export const canTrainAgain = (job: JobSummary, jobs: readonly JobSummary[]): boo
 export const stripMarks = (text: string): string => text.replace(/`/g, "").trim();
 
 const BLOCK_WORDS: Record<string, string> = {
-  "export-gguf": "The shrink for Ollama or LM Studio", "export-mlx": "The shrink for a Mac",
-  "export-vllm": "The shrink for a vLLM server", "export-torchao": "The torchao shrink",
-  quantize: "Shrinking the model", rotate: "Rotating the weights", prune: "Removing experts",
-  prune_moe: "Removing experts", "recover-eora": "Recovering quality (EoRA)", recover_eora: "Recovering quality (EoRA)",
-  "eval-quantized": "The check", eval_quantized: "The check", train: "Training",
-  merge: "Merging", merge_base: "Merging", convert: "Converting to hybrid", pipeline: "These steps",
+  quantize_gguf: "The shrink for Ollama or LM Studio", quantize_mlx: "The shrink for a Mac",
+  quantize_vllm: "The shrink for a vLLM server", quantize_torchao: "The torchao shrink",
+  rotate: "Rotating the weights", prune_moe: "Removing experts", recover_eora: "Recovering quality (EoRA)",
+  eval_quantized: "The check", merge_base: "Merging", convert: "Converting to hybrid",
 };
 const KIND_WORDS: Record<string, string> = {
-  gguf: "a GGUF file", mlx: "an MLX model", "compressed-tensors": "a vLLM checkpoint",
-  torchao: "a torchao checkpoint", "hf-16bit": "the full-size model", "peft-adapter": "an adapter",
+  gguf: "a GGUF file", mlx: "an MLX model", vllm: "a vLLM checkpoint",
+  torchao: "a torchao checkpoint", merged: "the full-size model", adapter: "an adapter",
 };
 
 export function issueWords(issue: { code: string; block: string; message: string; facts?: Record<string, unknown> }): string {
@@ -445,17 +443,16 @@ export function issueWords(issue: { code: string; block: string; message: string
     case "calibration_data_missing": return `${who} tunes itself on examples, and none were given: choose a file of examples like the ones it will see.`;
     case "eval_data_missing": return "The check needs examples neither model has seen: choose a file to check it on.";
     case "calibration_eval_overlap": return "The examples it is checked on are the ones it is tuned on, so the check would not be fair: choose different ones.";
-    case "check_before_shrink": return "The check compares the smaller copy with the full model, so it comes after the shrink.";
-    case "mutation_after_eora": case "mutation_after_recover": return "Quality recovery (EoRA) is bound to the final quantized weights: move it after the shrink (only the check may follow).";
     case "unmerged_adapter": return "This run kept what it learned as an adapter beside the original model, so it is merged into the model before anything else.";
-    case "prune_requires_moe": return "This model has no experts to remove: removing experts is only for mixture-of-experts models.";
+    case "dense_with_prunes": return "This model has no experts to remove: removing experts is only for mixture-of-experts models.";
     case "kv_quant_eval_mismatch": return "The check keeps the conversation in a different memory format from the one the shrink was sized for, so it measures the copy differently from how it will run.";
     case "kv_quant_unsupported_runtime": return `${who}: that conversation-memory format does not work where this copy runs.`;
     case "sm_unsupported": return `${who} needs a newer NVIDIA graphics card than this computer has.`;
     case "offline_missing": return "This model is not downloaded, and Offline is on in Settings.";
     case "gguf_drops_output": return "A GGUF file of this model would leave out part of it, so it cannot be shrunk for Ollama or LM Studio.";
-    case "images_unsupported": return `${who} keeps text only, and this model also reads images.`;
-    case "engine_unavailable": return issue.block === "export-mlx" ? "MLX copies are made only on an Apple silicon Mac." : `${who} cannot run on this computer.`;
+    case "vlm_text_only_export": return `${who} keeps text only, and this model also reads images.`;
+    case "hardware_mlx_requires_apple_silicon": return "MLX copies are made only on an Apple silicon Mac.";
+    case "engine_unavailable": return `${who} cannot run on this computer.`;
     default: return stripMarks(issue.message);
   }
 }

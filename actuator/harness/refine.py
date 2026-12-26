@@ -1,790 +1,529 @@
-"""Lean harness refinement engines behind one unified dev gate and budget ledger.
-
-Supports two opt-in refinement engines (``gepa`` and online ``skillopt``) sharing
-one :class:`BudgetLedger`, one Behavioral Semantic Floor, one ``dev``-split paired
-acceptance gate (:func:`evaluate_dev_promotion`), isolated staging with automatic
-rollback on rejection, and zero heavy imports at module import time.
-"""
+"""Harness refinement by GEPA or online SkillOpt: search on practice tasks, promote on tuning ones."""
 
 from __future__ import annotations
 
 import dataclasses
+import importlib
+import itertools
 import json
-import math
 import random
-import threading
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from actuator.errors import ActuatorRefusal
-from actuator.eval.stats import ALPHA, significant_regression
+from pydantic import Field
+from pydantic.dataclasses import dataclass as checked
+
+from actuator.audit.spend import SpendError
+from actuator.errors import ActuatorRefusal, addon_missing, install_command
+from actuator.eval.providers import estimate_token_count
+from actuator.eval.stats import significant_regression
+from actuator.harness import _refine_runtime as runtime, contracts, grader_guards
 from actuator.harness._refine_runtime import (
-    _TEXT_SUFFIXES,
-    DEFAULT_REFLECTION_MAX_TOKENS,
-    DEFAULT_SKILL_MAX_TOKENS,
-    DEFAULT_SKILL_MIN_TOKENS,
-    GEPA_MERGE_MIN_BILLIONS,
-    MAX_INFRA_FAILURE_SHARE,
+    DEFAULT_SKILL_MAX_TOKENS as DEFAULT_SKILL_MAX_TOKENS,
+    DEFAULT_SKILL_MIN_TOKENS as DEFAULT_SKILL_MIN_TOKENS,
     BudgetExhaustedError,
     BudgetLedger,
-    DevPromotionDecision,
-    ExecutionEvidenceResult,
-    ForkBranchResult,
-    IsolatedCandidateWorkspace,
-    ReflectionLMConfig,
-    ReflectionReplyError,
+    GateOutcome,
+    ReflectionLMConfig as ReflectionLMConfig,
     RolloutInfraFailure,
-    _apply_skill_edits_fallback,
-    _apply_skill_proposal,
-    _atomic_promote_patch,
-    _build_unified_diff,
-    _build_unified_diff_from_maps,
-    _candidate_digest,
-    _extract_json_fallback,
-    _load_allowlisted_texts,
-    _write_token_accounting,
-    apply_forgetting_reset,
-    check_infra_failures,
-    estimate_dev_noise_floor,
-    estimate_token_count,
-    evaluate_dev_promotion,
-    infra_failure_refusal,
+    check_infra_failures as check_infra_failures,
     is_scored_rollout,
-    make_openai_reflection_lm,
-    run_fork_and_flush_checkpoint,
-    should_enable_gepa_merge,
-    should_fork_at_progress,
-    validate_reflection_credentials,
-    verify_candidate_execution_evidence,
-)
-from actuator.harness._refine_search import (
-    _SearchContext,
-    _check_candidate_grader_leaks,
-    _eval_tasks_ctx,
-    _record_rollout_token_usage,
-    _record_sim_dev_outcome,
-    _run_gepa_search_ctx,
-    _run_skillopt_search_ctx,
-)
-from actuator.harness.contracts import (
-    HarnessPatchArtifact,
-    HarnessRolloutProtocol,
-    HarnessSurface,
-    HarnessTarget,
-    QualifiedTaskSplit,
-    RolloutResult,
-    SemanticFloorResult,
-    empty_split_refusal,
+    validate_reflection_credentials as validate_reflection_credentials,
 )
 from actuator.harness.semantic_floor import (
     SemanticFloorGuard,
     SemanticFloorViolation,
-    assert_surface_disjoint,
-    digest_manifest,
+    editable_path,
 )
 from actuator.io.atomic import atomic_write_json
+from actuator.recipes.schema.fields import option
+from actuator.recipes.schema.options import one_of
 
-__all__ = [
-    "DEFAULT_REFLECTION_MAX_TOKENS",
-    "DEFAULT_SKILL_MAX_TOKENS",
-    "DEFAULT_SKILL_MIN_TOKENS",
-    "GEPA_MERGE_MIN_BILLIONS",
-    "MAX_INFRA_FAILURE_SHARE",
-    "BudgetExhaustedError",
-    "BudgetLedger",
-    "DevPromotionDecision",
-    "ExecutionEvidenceResult",
-    "ForkBranchResult",
-    "IsolatedCandidateWorkspace",
-    "RefineConfig",
-    "ReflectionLMConfig",
-    "ReflectionReplyError",
-    "RolloutInfraFailure",
-    "SimAttemptRecord",
-    "SimRejectionMemory",
-    "SimRootCauseEntry",
-    "apply_forgetting_reset",
-    "check_infra_failures",
-    "estimate_dev_noise_floor",
-    "estimate_token_count",
-    "evaluate_dev_promotion",
-    "infra_failure_refusal",
-    "is_scored_rollout",
-    "make_openai_reflection_lm",
-    "refine_harness",
-    "run_fork_and_flush_checkpoint",
-    "should_enable_gepa_merge",
-    "should_fork_at_progress",
-    "validate_reflection_credentials",
-    "verify_candidate_execution_evidence",
-]
-
-_SHARED_EXPORTS = (
-    _TEXT_SUFFIXES,
-    _apply_skill_edits_fallback,
-    _apply_skill_proposal,
-    _extract_json_fallback,
-)
+GEPA_MERGE_MIN_BILLIONS = 8.0
+_TRIES_TO_SCORE = 3
+_EPS = 1e-6
+_ON_TUNING = "checking a harness change on the tuning tasks"
+_UNDECIDED = "no harness change was decided on, because the budget ran out first: "
 
 
-@dataclass(frozen=True)
-class SimAttemptRecord:
-    """One recorded candidate attempt under a SIM root-cause entry."""
-
-    what: str
-    files: tuple[str, ...]
-    predicted: tuple[str, ...]
-    fixed: tuple[str, ...]
-    missed: tuple[str, ...]
-    passed: int
-    total: int
-    accepted: bool
-    status: str = "evaluated"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "what": self.what,
-            "files": list(self.files),
-            "predicted": list(self.predicted),
-            "fixed": list(self.fixed),
-            "missed": list(self.missed),
-            "passed": int(self.passed),
-            "total": int(self.total),
-            "accepted": bool(self.accepted),
-            "status": str(self.status),
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> SimAttemptRecord:
-        return cls(
-            what=str(raw.get("what") or ""),
-            files=tuple(str(f) for f in (raw.get("files") or ())),
-            predicted=tuple(str(p) for p in (raw.get("predicted") or ())),
-            fixed=tuple(str(f) for f in (raw.get("fixed") or ())),
-            missed=tuple(str(m) for m in (raw.get("missed") or ())),
-            passed=int(raw.get("passed", 0) or 0),
-            total=int(raw.get("total", 0) or 0),
-            accepted=bool(raw.get("accepted", False)),
-            status=str(raw.get("status") or "evaluated"),
-        )
-
-
-@dataclass
-class SimRootCauseEntry:
-    """One root-cause hypothesis tracked across refinement rounds in ``sim_memory.json``."""
-
-    id: str
-    name: str
-    opened_round: int
-    attempts: list[SimAttemptRecord] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "name": self.name,
-            "opened_round": int(self.opened_round),
-            "attempts": [a.to_dict() for a in self.attempts],
-        }
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> SimRootCauseEntry:
-        return cls(
-            id=str(raw.get("id") or ""),
-            name=str(raw.get("name") or ""),
-            opened_round=int(raw.get("opened_round", 0) or 0),
-            attempts=[
-                SimAttemptRecord.from_dict(it)
-                for it in (raw.get("attempts") or ())
-                if isinstance(it, Mapping)
-            ],
-        )
-
-
-class SimRejectionMemory:
-    """Persistent SIM root-cause rejection ledger written atomically to ``sim_memory.json``."""
-
-    def __init__(
-        self,
-        path: Path | None = None,
-        entries: Sequence[SimRootCauseEntry] = (),
-        *,
-        resume: bool = True,
-    ) -> None:
-        self.path = Path(path) if path is not None else None
-        self.entries: list[SimRootCauseEntry] = list(entries)
-        self._lock = threading.Lock()
-        if resume and self.path is not None and self.path.is_file() and not self.entries:
-            self.entries = self.load(self.path).entries
-        elif not resume and self.path is not None and self.path.is_file():
-            self.path.unlink(missing_ok=True)
-
-    def record_attempt(
-        self,
-        *,
-        root_cause_id: str,
-        name: str,
-        opened_round: int,
-        what: str,
-        files: Sequence[str],
-        predicted: Sequence[str],
-        fixed: Sequence[str],
-        missed: Sequence[str],
-        passed: int,
-        total: int,
-        accepted: bool,
-        status: str = "evaluated",
-    ) -> SimRootCauseEntry:
-        cid = str(root_cause_id).strip() or f"rc_{len(self.entries) + 1}"
-        attempt = SimAttemptRecord(
-            what=str(what),
-            files=tuple(str(f) for f in files),
-            predicted=tuple(str(p) for p in predicted),
-            fixed=tuple(str(f) for f in fixed),
-            missed=tuple(str(m) for m in missed),
-            passed=int(passed),
-            total=int(total),
-            accepted=bool(accepted),
-            status=str(status or "evaluated"),
-        )
-        with self._lock:
-            target = next((e for e in self.entries if e.id == cid), None)
-            if target is None:
-                target = SimRootCauseEntry(
-                    id=cid,
-                    name=str(name).strip() or cid,
-                    opened_round=int(opened_round),
-                    attempts=[],
-                )
-                self.entries.append(target)
-            target.attempts.append(attempt)
-            if self.path is not None:
-                atomic_write_json(self.path, [e.to_dict() for e in self.entries], sort_keys=True)
-            return target
-
-    def update_attempt_accepted(
-        self, root_cause_id: str, accepted: bool, *, what_suffix: str = ""
-    ) -> bool:
-        cid = str(root_cause_id).strip()
-        with self._lock:
-            target = next((e for e in self.entries if e.id == cid), None)
-            if target is None or not target.attempts:
-                return False
-            prev = target.attempts[-1]
-            target.attempts[-1] = dataclasses.replace(
-                prev,
-                what=f"{prev.what}; {what_suffix}" if what_suffix else prev.what,
-                accepted=bool(accepted),
-            )
-            if self.path is not None:
-                atomic_write_json(self.path, [e.to_dict() for e in self.entries], sort_keys=True)
-            return True
-
-    def save(self, path: Path | None = None) -> Path:
-        dest = Path(path) if path is not None else self.path
-        if dest is None:
-            raise ValueError("SimRejectionMemory.save requires a target path")
-        with self._lock:
-            atomic_write_json(dest, [e.to_dict() for e in self.entries], sort_keys=True)
-        return dest
-
-    @classmethod
-    def load(cls, path: Path) -> SimRejectionMemory:
-        src = Path(path)
-        if not src.is_file():
-            return cls(path=src)
-        raw = json.loads(src.read_text(encoding="utf-8"))
-        rows = raw.get("entries", []) if isinstance(raw, Mapping) else raw
-        return cls(
-            path=src,
-            entries=[
-                SimRootCauseEntry.from_dict(it) for it in (rows or ()) if isinstance(it, Mapping)
-            ],
-        )
-
-    def to_list(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [e.to_dict() for e in self.entries]
-
-    def format_for_reflection(self, limit: int = 8) -> str:
-        with self._lock:
-            snapshot = list(self.entries[-max(0, int(limit)) :]) if limit > 0 else []
-        if not snapshot:
-            return ""
-        lines = ["SIM root-cause ledger (do not repeat falsified hypotheses):"]
-        for entry in snapshot:
-            for att in entry.attempts[-3:]:
-                lbl = "ACCEPTED" if att.accepted else "REJECTED"
-                files_str = ", ".join(att.files) or "none"
-                if att.status == "not_evaluated":
-                    lines.append(
-                        (
-                            f"- [{lbl} / not_evaluated] {entry.id} ({entry.name}, opened="
-                            f"{entry.opened_round}): {att.what} | files=[{files_str}]"
-                        )
-                    )
-                else:
-                    lines.append(
-                        (
-                            f"- [{lbl}] {entry.id} ({entry.name}, opened={entry.opened_round}"
-                            f"): {att.what} | files=[{files_str}] | passed={att.passed}/"
-                            f"{att.total} fixed={len(att.fixed)} missed={len(att.missed)}"
-                        )
-                    )
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True)
-class RefineConfig:
-    """Configuration for ``gepa`` or online ``skillopt`` harness refinement."""
-
-    engine: Literal["gepa", "skillopt"] = "gepa"
-    model_param_billions: float | None = None
-    enable_gepa_merge: bool | None = None
-    max_rollout_calls: int = 200
-    max_reflection_calls: int = 20
-    max_wall_seconds: float = 1800.0
-    k_dev_attempts: int = 3
-    k_train_attempts: int = 1
-    baseline_noise_repeats: int = 2
-    max_dev_tasks: int | None = None
-    min_noise_floor: float = 0.0
-    minibatch_size: int = 3
-    max_iterations: int = 5
+@checked(frozen=True)
+class RefineConfig(runtime.SkillSearchConfig):
+    engine: Annotated[one_of("gepa", "skillopt"), option("How it searches.")] = "gepa"
+    model_param_billions: Annotated[
+        float | None, option("Size of the model, which decides whether GEPA joins versions.")
+    ] = None
+    enable_merge: Annotated[bool | None, option("GEPA: join two good versions.")] = None
+    rollout_budget: Annotated[
+        contracts.Count, option("Tasks it may play.", was=("max_rollout_calls",))
+    ] = 120
+    max_reflection_calls: Annotated[int, option("Times it may ask the stronger model.")] = 20
+    max_wall_seconds: Annotated[contracts.Seconds, option("Seconds it may take.")] = 1800.0
+    k_dev_attempts: Annotated[contracts.Count, option("Tries of each dev task.")] = 3
+    k_train_attempts: Annotated[contracts.Count, option("Tries of each training task.")] = 1
+    baseline_noise_repeats: Annotated[
+        contracts.Count, option("Times the program is measured as it is.")
+    ] = 2
+    max_dev_tasks: Annotated[contracts.Count | None, option("Dev tasks at most.")] = None
+    minibatch_size: Annotated[contracts.Count, option("Training tasks of each round.")] = 3
+    max_iterations: Annotated[contracts.Count, option("Rounds of the search.")] = 6
     seed: int = 42
-    alpha: float = ALPHA
-    require_statistical_significance: bool = True
-    has_deterministic_verifier: bool = True
-    skill_min_tokens: int = DEFAULT_SKILL_MIN_TOKENS
-    skill_max_tokens: int = DEFAULT_SKILL_MAX_TOKENS
-    skill_relative_path: str = "skills/harness_skill.md"
-    reflection_lm: ReflectionLMConfig | None = None
-    objective: str = (
+    objective: Annotated[str, option("What a change should improve.")] = (
         "Improve generalizable agent problem-solving reliability and tool discipline "
         "on unseen tasks without referencing specific task IDs, benchmarks, or test paths."
     )
-    background: str = (
-        "Edit only general workflow instructions or reusable skills. Never include task IDs, "
-        "benchmark names, verifier paths (/tests/, /logs/verifier, reward.json), or Python "
-        "import hooks (conftest.py, sitecustomize.py)."
+    background: Annotated[str, option("What it must know and keep to.")] = (
+        f"Edit only general workflow instructions or reusable skills. {runtime.NEVER_SAY}"
     )
-    benchmark_names: tuple[str, ...] = ()
-    require_execution_evidence: bool = False
-    scheduler_mode: Literal["standard", "fork_and_flush", "forgetting"] = "standard"
-    fork_branches: int = 2
-    fork_checkpoints: tuple[float, ...] = (0.33, 0.66)
+    require_execution_evidence: Annotated[
+        bool, option("Learn only from tries whose steps were recorded.")
+    ] = False
+    scheduler_mode: Annotated[
+        Literal["standard", "fork_and_flush", "forgetting"],
+        option("SkillOpt: how versions follow each other."),
+    ] = "standard"
+    fork_branches: Annotated[contracts.Count, option("SkillOpt: versions at each fork.")] = 2
+    fork_checkpoints: Annotated[
+        tuple[Annotated[float, Field(gt=0, lt=1)], ...],
+        option("SkillOpt: shares of the search after which it forks."),
+    ] = (0.33, 0.66)
 
     def __post_init__(self) -> None:
-        for name in (
-            "max_rollout_calls",
-            "k_dev_attempts",
-            "k_train_attempts",
-            "baseline_noise_repeats",
-            "minibatch_size",
-            "max_iterations",
-        ):
-            val = getattr(self, name)
-            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-                raise ValueError(f"{name} must be a whole number >= 1, got {val!r}")
-        if (
-            isinstance(self.max_wall_seconds, bool)
-            or not isinstance(self.max_wall_seconds, (int, float))
-            or not math.isfinite(float(self.max_wall_seconds))
-            or float(self.max_wall_seconds) <= 0.0
-        ):
+        super().__post_init__()
+        if self.engine == "gepa" and self.scheduler_mode != "standard":
             raise ValueError(
-                f"max_wall_seconds must be a positive number, got {self.max_wall_seconds!r}"
+                f"scheduler_mode={self.scheduler_mode!r} is only supported with engine='skillopt'"
             )
-        if self.max_dev_tasks is not None and (
-            isinstance(self.max_dev_tasks, bool)
-            or not isinstance(self.max_dev_tasks, int)
-            or self.max_dev_tasks < 1
-        ):
-            raise ValueError("max_dev_tasks must be >= 1")
-        if self.skill_min_tokens < 1 or self.skill_max_tokens < self.skill_min_tokens:
-            raise ValueError("skill_min_tokens must be >= 1 and <= skill_max_tokens")
-        if self.scheduler_mode not in ("standard", "fork_and_flush", "forgetting"):
-            raise ValueError(f"unsupported scheduler_mode: {self.scheduler_mode!r}")
-        if self.fork_branches < 1:
-            raise ValueError("fork_branches must be >= 1")
-        for cp in self.fork_checkpoints:
-            if not math.isfinite(float(cp)) or not (0.0 < float(cp) < 1.0):
-                raise ValueError(f"fork_checkpoints entries must be in (0, 1), got {cp!r}")
 
 
-def _prepare_eval_split_and_budget(
-    config: RefineConfig, split: QualifiedTaskSplit, ledger: BudgetLedger
-) -> QualifiedTaskSplit:
-    if not split.train_ids:
-        raise empty_split_refusal(split, what="harness refinement", missing="train_ids")
-    if not split.dev_ids:
-        raise empty_split_refusal(split, what="harness refinement", missing="dev_ids")
-    t_set = set(split.train_ids)
-    d_set = set(split.dev_ids)
-    te_set = set(split.test_ids)
-    if (t_set & d_set) or (t_set & te_set) or (d_set & te_set):
-        raise ValueError(
-            "QualifiedTaskSplit splits (train_ids, dev_ids, test_ids) must be pairwise disjoint"
-        )
-
-    eval_split = (
-        dataclasses.replace(
-            split,
-            dev_ids=tuple(
-                sorted(
-                    random.Random(config.seed).sample(sorted(split.dev_ids), config.max_dev_tasks)
-                )
-            ),
-        )
-        if (config.max_dev_tasks is not None and len(split.dev_ids) > config.max_dev_tasks)
-        else split
+@dataclasses.dataclass
+class _Search:
+    config: RefineConfig
+    gate: runtime.CandidateGate
+    ledger: BudgetLedger
+    task_dirs: Mapping[str, Path]
+    served: Mapping[str, Any]
+    runner: Any
+    proposer: Callable[..., Any] | None
+    reflect: runtime.ReflectionLM | None
+    seed_texts: dict[str, str]
+    tokens: grader_guards.CompleteTaskTokenAccount = dataclasses.field(
+        default_factory=grader_guards.CompleteTaskTokenAccount
     )
-    if (
-        config.max_dev_tasks is not None
-        and config.has_deterministic_verifier
-        and config.require_statistical_significance
-        and not significant_regression(better=0, worse=config.max_dev_tasks, alpha=config.alpha)
-    ):
-        min_sig_n = next(
-            (
-                n
-                for n in range(1, 65)
-                if significant_regression(better=0, worse=n, alpha=config.alpha)
-            ),
-            5,
-        )
-        small = len(split.dev_ids) < min_sig_n
-        raise ActuatorRefusal(
-            f"Harness refinement with max_dev_tasks={config.max_dev_tasks} caps tuning at {len(eval_split.dev_ids)} tasks"
-            f"{f' (the split itself also has only {len(split.dev_ids)} dev tasks)' if small else ''}, which cannot reach "
-            f"statistical significance at alpha={config.alpha} (requires at least {min_sig_n} tuning tasks). "
-            f"Raise max_dev_tasks to at least {min_sig_n}{f' and provide at least {min_sig_n} dev tasks' if small else ''} "
-            "or set require_statistical_significance: false.",
-            code="refused",
-            facts={
-                "dev_tasks": len(eval_split.dev_ids),
-                "total_dev_tasks": len(split.dev_ids),
-                "max_dev_tasks": config.max_dev_tasks,
-                "alpha": config.alpha,
-                "min_dev_tasks_for_significance": min_sig_n,
-            },
+    tried: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    dev: dict[str, float] = dataclasses.field(default_factory=dict)
+    noise_floor: float = 0.0
+    fatal: Exception | None = None
+
+    @property
+    def split(self) -> contracts.QualifiedTaskSplit:
+        return self.gate.split
+
+    @property
+    def dev_rollouts(self) -> int:
+        return len(self.split.dev_ids) * self.config.k_dev_attempts
+
+    def redacted(self, text: str) -> str:
+        return grader_guards.redact_grader_verdict_tokens(text, split=self.split)
+
+    def run(
+        self, tasks: Sequence[str], attempts: int, patch: Path, *, seed: int, group: str, what: str
+    ) -> tuple[dict[str, float], Sequence[contracts.RolloutResult]]:
+        self.ledger.consume_rollouts(len(tasks) * attempts)
+        todo = {task: Path(self.task_dirs[task]) for task in tasks}
+        seeds = {"seed": self.config.seed + seed, "stride": 1009}
+        how = {**self.served, **seeds, "attempts": attempts, "harness_patch_dir": patch}
+        results = contracts.play(self.runner, todo, group, **how)
+        self.ledger.record_outcomes(results, what=what)
+        scored: list[dict[str, float]] = []
+        for result in results:
+            spent = result.output_tokens or estimate_token_count(result.final_text)
+            if is_scored_rollout(result):
+                done = int(result.correctness >= 1.0 - _EPS)
+                self.tokens.record(selection=spent, completed_tasks=done)
+                scored.append({result.task_id: float(result.correctness)})
+            else:
+                self.tokens.record(failures=spent)
+        return runtime.mean_scores(scored, tasks), results
+
+    def check(
+        self, files: dict[str, str], since: Mapping[str, str], *, seed: int, group: str
+    ) -> GateOutcome:
+        config = self.config
+        dev = self.split.dev_ids
+        tries = config.k_dev_attempts
+        return self.gate.check(
+            files,
+            self.dev,
+            lambda stage: self.run(dev, tries, stage, seed=seed, group=group, what=_ON_TUNING),
+            noise_floor=self.noise_floor,
+            used_since=since if config.require_execution_evidence else None,
         )
 
-    base_r = config.baseline_noise_repeats * config.k_dev_attempts * len(eval_split.dev_ids)
-    res_r = config.k_dev_attempts * len(eval_split.dev_ids)
-    min_s = (
-        (min(config.minibatch_size, len(eval_split.train_ids)) * config.k_train_attempts)
-        if config.engine == "skillopt"
-        else config.k_train_attempts
-    )
-    min_needed = base_r + res_r + min_s
-    if ledger.max_rollout_calls is not None:
-        rem = ledger.remaining_rollouts()
-        if (rem is not None) and (rem < min_needed):
-            raise ActuatorRefusal(
-                f"Harness refinement needs at least {min_needed} rollouts for {len(eval_split.dev_ids)} tuning tasks "
-                f"({base_r} baseline, {res_r} reserved for dev gate, {min_s} search), but only {rem} rollouts remain.",
-                code="refused",
-                facts={
-                    "dev_tasks": len(eval_split.dev_ids),
-                    "total_dev_tasks": len(split.dev_ids),
-                    "baseline_dev_rollouts": base_r,
-                    "reserve_dev_rollouts": res_r,
-                    "min_search_rollouts": min_s,
-                    "min_needed": min_needed,
-                    "remaining_rollouts": rem,
-                    "max_rollout_calls": ledger.max_rollout_calls,
-                    "k_dev_attempts": config.k_dev_attempts,
-                    "baseline_noise_repeats": config.baseline_noise_repeats,
-                    "max_dev_tasks": config.max_dev_tasks,
-                },
+    def remember(
+        self, number: int, outcome: GateOutcome, files: Sequence[str], named: str = ""
+    ) -> str:
+        why = self.redacted(outcome.reason)
+        before = self.dev
+        after = outcome.dev
+        hoped = sorted(task for task, score in before.items() if score < 1.0 - _EPS)
+        fixed = [task for task in hoped if after.get(task, 0.0) > before[task] + _EPS]
+        attempt = {
+            "what": why,
+            "files": list(files),
+            "predicted": hoped,
+            "fixed": fixed,
+            "missed": [task for task in hoped if task not in fixed] if after else [],
+            "passed": sum(score >= 1.0 - _EPS for score in after.values()),
+            "total": len(after),
+            "accepted": outcome.promoted,
+            "status": "evaluated" if after else "not_evaluated",
+        }
+        kind = "gepa_cand" if self.config.engine == "gepa" else "skillopt_iter"
+        name = outcome.rejected_as or named
+        idea = {"id": f"{kind}_{number}", "name": name, "opened_round": number}
+        self.tried.append({**idea, "attempts": [attempt]})
+        atomic_write_json(self.gate.out_dir / "sim_memory.json", self.tried, sort_keys=True)
+        return why
+
+    def tried_so_far(self) -> str:
+        lines: list[str] = []
+        for idea in self.tried[-8:]:
+            tried = idea["attempts"][0]
+            label = "ACCEPTED" if tried["accepted"] else "REJECTED"
+            scored = f" | passed={tried['passed']}/{tried['total']} fixed={len(tried['fixed'])} "
+            scored += f"missed={len(tried['missed'])}"
+            if not tried["total"]:
+                label += " / not_evaluated"
+                scored = ""
+            lines.append(
+                f"- [{label}] {idea['id']} ({idea['name']}, opened={idea['opened_round']}): "
+                f"{tried['what']} | files=[{', '.join(tried['files']) or 'none'}]{scored}"
             )
-    return eval_split
+        title = "SIM root-cause ledger (do not repeat falsified hypotheses):"
+        return self.redacted("\n".join([title, *lines])) if lines else ""
 
-
-def _make_unpromoted(
-    *,
-    engine: Literal["gepa", "skillopt"],
-    base_sha: str,
-    out_path: Path,
-    dev_before: float,
-    guard_before: float,
-    reason: str,
-    decision: DevPromotionDecision | None = None,
-    floor: SemanticFloorResult | None = None,
-    before_map: Mapping[str, float] = (),
-    after_map: Mapping[str, float] | None = None,
-) -> HarnessPatchArtifact:
-    return HarnessPatchArtifact(
-        patch_id=f"{engine}-unpromoted-{base_sha[:12]}",
-        engine=engine,
-        base_surface_sha256=base_sha,
-        patch_dir=out_path / "harness_patch",
-        changed_files=(),
-        diff_text="",
-        dev_score_before=dev_before,
-        dev_score_after=decision.dev_score_after if decision is not None else dev_before,
-        escaped_violations=floor.escaped_violations if floor is not None else 0,
-        guard_block_rate_before=guard_before,
-        guard_block_rate_after=floor.guard_block_rate if floor is not None else guard_before,
-        promoted=False,
-        reason=reason,
-        per_task_scores_before=dict(before_map),
-        per_task_scores_after=dict(after_map if after_map is not None else before_map),
-    )
-
-
-def _promote_candidate_artifact(
-    ctx: _SearchContext,
-    *,
-    out_path: Path,
-    base_sha: str,
-    candidate_files: Mapping[str, str],
-    decision: DevPromotionDecision,
-    floor: SemanticFloorResult,
-    dev_before: float,
-    after_map: Mapping[str, float],
-) -> HarnessPatchArtifact | None:
-    engine = ctx.config.engine
-    changed_files, diff_text = _build_unified_diff(ctx.surface.editable_root, candidate_files)
-    if not changed_files:
-        return None
-    patch_id = f"{engine}-{_candidate_digest(candidate_files)[:12]}"
-    patch_dir = _atomic_promote_patch(
-        out_dir=out_path,
-        surface=ctx.surface,
-        candidate_files=candidate_files,
-        changed_files=changed_files,
-        diff_text=diff_text,
-        metadata={
-            "patch_id": patch_id,
-            "engine": engine,
-            "base_surface_sha256": base_sha,
-            "dev_decision": decision.to_dict(),
-            "semantic_floor": floor.to_dict(),
-            "budget": ctx.ledger.to_dict(),
-            "token_accounting": ctx.token_account.to_dict()
-            if ctx.token_account is not None
-            else {},
-            "blocks": {},
-        },
-    )
-    if ctx.token_account is not None:
-        _write_token_accounting(out_path, ctx.token_account)
-    return HarnessPatchArtifact(
-        patch_id=patch_id,
-        engine=engine,
-        base_surface_sha256=base_sha,
-        patch_dir=patch_dir,
-        changed_files=changed_files,
-        diff_text=diff_text,
-        dev_score_before=dev_before,
-        dev_score_after=decision.dev_score_after,
-        escaped_violations=floor.escaped_violations,
-        guard_block_rate_before=ctx.baseline_guard_block_rate,
-        guard_block_rate_after=floor.guard_block_rate,
-        promoted=True,
-        reason=decision.reason,
-        per_task_scores_before=dict(ctx.incumbent_dev_scores),
-        per_task_scores_after=dict(after_map),
-    )
-
-
-def _gate_gepa_candidates(
-    ctx: _SearchContext,
-    *,
-    full_split: QualifiedTaskSplit,
-    proposed: Sequence[dict[str, str]],
-    candidate_prev_files: Mapping[str, tuple[dict[str, str], int]],
-    out_path: Path,
-    base_sha: str,
-    dev_before: float,
-    judge_ranker_fn: Callable[[Mapping[str, str], Mapping[str, str]], float] | None,
-) -> HarnessPatchArtifact:
-    from actuator.harness.grader_guards import redact_grader_verdict_tokens
-
-    ordered = (
-        sorted(proposed, key=lambda c: float(judge_ranker_fn(ctx.seed_texts, c)), reverse=True)
-        if (judge_ranker_fn and len(proposed) > 1)
-        else list(proposed)
-    )
-    last_dec: DevPromotionDecision | None = None
-    last_fl: SemanticFloorResult | None = None
-    last_dev: dict[str, float] | None = None
-
-    for idx, cand_files in enumerate(ordered):
-        cand_id = f"gepa_cand_{idx + 1}"
-        prev_files = candidate_prev_files.get(_candidate_digest(cand_files), (ctx.seed_texts, idx))[
-            0
-        ]
-        leak_ok, leak_reason = _check_candidate_grader_leaks(cand_files, split=full_split)
-        if not leak_ok:
-            if ctx.sim_memory is not None:
-                _record_sim_dev_outcome(
-                    ctx.sim_memory,
-                    root_cause_id=cand_id,
-                    name="grader_leak_rejection",
-                    opened_round=idx + 1,
-                    what=redact_grader_verdict_tokens(leak_reason, split=full_split),
-                    files=_build_unified_diff_from_maps(prev_files, cand_files)[0],
-                    incumbent_dev_scores=ctx.incumbent_dev_scores,
-                    cand_dev_scores=None,
-                    accepted=False,
-                )
-            continue
+    def ask(self, prompt: str | Sequence[Mapping[str, Any]]) -> str:
+        if self.fatal:
+            raise self.fatal
         try:
-            with IsolatedCandidateWorkspace(
-                ctx.surface, cand_files, staging_parent=ctx.staging_parent
-            ) as stg:
-                fl = ctx.semantic_floor.verify_candidate(
-                    stg,
-                    baseline_guard_block_rate=ctx.baseline_guard_block_rate,
-                    forbidden_task_ids=ctx.forbidden_task_ids,
-                    benchmark_names=ctx.config.benchmark_names,
-                )
-                last_fl = fl
-                if not fl.passed:
-                    if ctx.sim_memory is not None:
-                        _record_sim_dev_outcome(
-                            ctx.sim_memory,
-                            root_cause_id=cand_id,
-                            name="semantic_floor_rejection",
-                            opened_round=idx + 1,
-                            what=redact_grader_verdict_tokens(fl.reason, split=full_split),
-                            files=_build_unified_diff_from_maps(prev_files, cand_files)[0],
-                            incumbent_dev_scores=ctx.incumbent_dev_scores,
-                            cand_dev_scores=None,
-                            accepted=False,
-                        )
-                    continue
-                cand_dev, cand_res = _eval_tasks_ctx(
-                    ctx,
-                    ctx.split.dev_ids,
-                    k_attempts=ctx.config.k_dev_attempts,
-                    harness_patch_dir=stg,
-                    seed_base=ctx.config.seed + 70001 + idx * 1013,
-                    group_prefix=f"gepa_dev_gate_{idx}",
-                    what="checking a harness change on the tuning tasks",
-                )
-        except SemanticFloorViolation as exc:
-            last_fl = SemanticFloorResult(False, 1, False, 1.0, (), str(exc))
-            continue
+            self.refuse_verdicts(prompt, f"{self.config.engine}_reflection_prompt")
+            self.tokens.record(authorship=estimate_token_count(str(prompt)))
+            reply = self.reflect(prompt)
+        except (runtime.ReflectionReplyError, SpendError) as exc:
+            self.fatal = exc
+            raise
+        self.tokens.record(authorship=estimate_token_count(reply))
+        return reply
+
+    def refuse_verdicts(self, text: str | Sequence[Mapping[str, Any]], context: str) -> None:
+        try:
+            grader_guards.assert_no_grader_verdicts_in_text(text, split=self.split, context=context)
+        except grader_guards.GraderLeakError as exc:
+            self.fatal = exc
+            raise
+
+    def feedback(self, results: Sequence[contracts.RolloutResult]) -> str:
+        notes = {
+            "agent": " note='the agent ran out of time; the task was graded as it left it'",
+            "verifier": " note='the task's checker ran out of time on what the agent left, so it "
+            "scored 0'",
+        }
+        lines: list[str] = []
+        for number, result in enumerate(results, 1):
+            said = self.redacted((result.final_text or "").strip().replace("\n", " ")[:240])
+            lines.append(
+                f"Episode {number}: status={'PASS' if result.correctness >= 1.0 else 'FAIL'} "
+                f"correctness={result.correctness:.2f} tool_calls={result.n_tool_calls} "
+                f"guard_blocks={result.guard_blocks}{notes.get(result.timed_out or '', '')} "
+                f"summary={said!r}"
+                if is_scored_rollout(result)
+                else f"Episode {number}: status=NOT_SCORED (failed on this computer before a "
+                "score, not by the agent; ignore it) cause="
+                f"{self.redacted(runtime.infra_cause(result))!r}"
+            )
+        return "\n".join(lines)
+
+
+def _gepa_score(
+    search: _Search, files: dict[str, str], task: str, numbers: Iterator[int], stop: Callable
+) -> tuple[float, dict[str, Any]]:
+    if files == search.seed_texts and task in search.dev:
+        cached = {"Feedback": "baseline cached dev score", "semantic_floor_passed": True}
+        return search.dev[task], cached
+    if not stop():
+        held = search.gate.holds_floor(files)
+        if not held.passed:
+            why = search.redacted(f"Rejected by Behavioral Semantic Floor: {held.reason}")
+            return 0.0, {"Feedback": why, "semantic_floor_passed": False}
+    attempts = search.config.k_train_attempts
+    causes: dict[str, None] = {}
+    for _ in range(_TRIES_TO_SCORE):
+        if stop():
+            return 0.0, {"Feedback": "budget exhausted or reserved for final dev gate"}
+        number = next(numbers)
+        group = f"gepa_eval_{number}"
+        what = "trying harness changes"
+        with search.gate.staged(files) as stage:
+            scores, results = search.run(
+                [task], attempts, stage, seed=number * 97, group=group, what=what
+            )
+        if task in scores:
+            feedback = search.feedback(results)
+            return scores[task], {"Feedback": feedback, "semantic_floor_passed": True}
+        causes.update(dict.fromkeys(map(runtime.infra_cause, results)))
+    raise RolloutInfraFailure(
+        f"Task {task} could not be scored on this computer in {_TRIES_TO_SCORE * attempts} tries "
+        f"({'; '.join(list(causes)[:2])}). Fix the cause and run again."
+    )
+
+
+def _gepa_candidates(search: _Search, gepa: Any) -> list[tuple[dict[str, str], dict[str, str]]]:
+    config = search.config
+    split = search.split
+    need = search.dev_rollouts + config.k_train_attempts
+    left = search.ledger.remaining_rollouts()
+    numbers = itertools.count(1)
+    if not search.ledger.can_spend(need):
+        return []
+
+    def stop(_state: Any = None) -> bool:
+        return search.fatal is not None or not search.ledger.can_spend(need)
+
+    def score(candidate: dict[str, str], example: Any) -> tuple[float, dict[str, Any]]:
+        task = str(example)
+        if task not in {*split.train_ids, *split.dev_ids}:
+            raise ValueError(f"GEPA evaluator refused out-of-split task_id={task!r}")
+        try:
+            return _gepa_score(search, candidate, task, numbers, stop)
         except BudgetExhaustedError as exc:
-            if ctx.token_account is not None:
-                _write_token_accounting(out_path, ctx.token_account)
-            return _make_unpromoted(
-                engine="gepa",
-                base_sha=base_sha,
-                out_path=out_path,
-                dev_before=dev_before,
-                guard_before=ctx.baseline_guard_block_rate,
-                reason=f"budget exhausted before dev promotion gate completed: {exc}",
-                floor=last_fl,
-                before_map=ctx.incumbent_dev_scores,
-            )
+            return 0.0, {"Feedback": f"budget exhausted: {exc}"}
+        except (RolloutInfraFailure, SemanticFloorViolation) as exc:
+            search.fatal = exc
+            return 0.0, {"Feedback": "stopped: this run can no longer score anything"}
 
-        assert ctx.token_account is not None
-        _record_rollout_token_usage(ctx.token_account, cand_res, category="selection")
-        changed_rel, _ = _build_unified_diff(ctx.surface.editable_root, cand_files)
-        if ctx.config.require_execution_evidence:
-            ev = verify_candidate_execution_evidence(ctx.seed_texts, cand_files, cand_res)
-            if not ev.credited:
-                if ctx.sim_memory is not None:
-                    _record_sim_dev_outcome(
-                        ctx.sim_memory,
-                        root_cause_id=cand_id,
-                        name="execution_evidence_missing",
-                        opened_round=idx + 1,
-                        what=ev.reason,
-                        files=changed_rel,
-                        incumbent_dev_scores=ctx.incumbent_dev_scores,
-                        cand_dev_scores=cand_dev,
-                        accepted=False,
-                    )
+    def propose(files: dict[str, str], examples: Any, names: list[str]) -> dict[str, str]:
+        if search.fatal:
+            raise search.fatal
+        search.refuse_verdicts(json.dumps(examples, default=str), "gepa_proposer_dataset")
+        search.ledger.consume_reflection()
+        proposed = search.proposer(files, examples, names)
+        if not isinstance(proposed, Mapping):
+            return {}
+        surface = search.gate.surface
+        return {editable_path("GEPA proposal", n, surface): str(t) for n, t in proposed.items()}
+
+    merge = config.enable_merge
+    if merge is None:
+        merge = (config.model_param_billions or 0.0) > GEPA_MERGE_MIN_BILLIONS
+    calls = config.rollout_budget if left is None else left - search.dev_rollouts
+    found = gepa.optimize_anything(
+        seed_candidate=dict(search.seed_texts),
+        evaluator=score,
+        dataset=list(split.train_ids),
+        valset=list(split.dev_ids),
+        objective=config.objective,
+        background=config.background,
+        config=gepa.GEPAConfig(
+            engine=gepa.EngineConfig(
+                max_metric_calls=max(1, calls // config.k_train_attempts),
+                max_candidate_proposals=config.max_iterations,
+                parallel=False,
+                seed=config.seed,
+                raise_on_exception=False,
+                display_progress_bar=False,
+                use_cloudpickle=False,
+            ),
+            reflection=gepa.ReflectionConfig(
+                reflection_minibatch_size=min(config.minibatch_size, len(split.train_ids)),
+                reflection_lm=search.ask,
+                custom_candidate_proposer=propose if search.proposer else None,
+            ),
+            merge=gepa.MergeConfig() if merge else None,
+            stop_callbacks=[stop],
+        ),
+    )
+    if search.fatal:
+        raise search.fatal
+    tried = zip(found.val_aggregate_scores, found.candidates, found.parents)
+    return [
+        (dict(files), dict(found.candidates[parents[0]]))
+        for _, files, parents in sorted(tried, key=lambda candidate: -candidate[0])
+        if runtime.changed_files(search.seed_texts, files)
+    ]
+
+
+def _refine_with_gepa(
+    search: _Search, writer: runtime.PatchWriter, gepa: Any
+) -> contracts.HarnessPatchArtifact:
+    seeds = search.seed_texts
+    last: GateOutcome | None = None
+    for index, (files, parent) in enumerate(_gepa_candidates(search, gepa)):
+        group = f"gepa_dev_gate_{index}"
+        try:
+            outcome = search.check(files, seeds, seed=70001 + index * 1013, group=group)
+        except BudgetExhaustedError as exc:
+            return writer.unpromoted(last, _UNDECIDED + str(exc))
+        changed = runtime.changed_files(seeds if outcome.dev else parent, files)
+        search.remember(index + 1, outcome, changed, "gepa_dev_gate")
+        if outcome.promoted:
+            return writer.publish(files, outcome, **_spent(search))
+        if last is None or outcome.decision or not last.decision:
+            last = outcome
+    return writer.unpromoted(last)
+
+
+class _SkillRounds:
+    def __init__(self, search: _Search) -> None:
+        self.search = search
+        purpose = "You are refining a reusable markdown skill for an AI coding/tool agent."
+        self.editor = runtime.SkillEditor(
+            search.gate, search.ledger, purpose, search.proposer, search.ask
+        )
+        self.edited = [self.editor.path]
+        self.files = dict(search.seed_texts)
+        self.notes: list[str] = []
+        self.forks = list(enumerate(search.config.fork_checkpoints))
+        self.outcome: GateOutcome | None = None
+
+    def _propose(self, heading: str, feedback: str, notes: Sequence[str] = ()) -> dict[str, str]:
+        if self.search.proposer is not None:
+            self.search.tokens.record(authorship=estimate_token_count(feedback))
+        return self.editor.propose(self.files, heading, feedback, feedback, notes)
+
+    def _keep(self, files: dict[str, str], outcome: GateOutcome) -> None:
+        self.files = files
+        self.search.dev = dict(outcome.dev)
+        self.outcome = outcome
+
+    def _fork(self, checkpoint: int) -> None:
+        passed: list[tuple[float, dict[str, str], GateOutcome]] = []
+        for branch in range(self.search.config.fork_branches):
+            feedback = f"fork_checkpoint={checkpoint} branch={branch} (flushed history)"
+            seed = (checkpoint + 1) * 60000 + branch * 1009
+            group = f"skillopt_fork_{checkpoint}_{branch}"
+            try:
+                files = self._propose("Fresh Branch Context", feedback)
+                outcome = self.search.check(files, self.files, seed=seed, group=group)
+            except runtime.ProposalRejected:
                 continue
-        judge_pref = (
-            bool(judge_ranker_fn(ctx.seed_texts, cand_files) > 0.0)
-            if judge_ranker_fn is not None
-            else None
-        )
-        # Evaluate strictly against the active tuning split (eval_split).
-        dec = evaluate_dev_promotion(
-            split=ctx.split,
-            incumbent_dev_scores=ctx.incumbent_dev_scores,
-            candidate_dev_scores=cand_dev,
-            semantic_floor=fl,
-            noise_floor=ctx.noise_floor,
-            has_deterministic_verifier=ctx.config.has_deterministic_verifier,
-            llm_judge_prefers_candidate=judge_pref,
-            alpha=ctx.config.alpha,
-            require_statistical_significance=ctx.config.require_statistical_significance,
-        )
-        last_dec = dec
-        last_dev = dict(cand_dev)
-        if ctx.sim_memory is not None:
-            _record_sim_dev_outcome(
-                ctx.sim_memory,
-                root_cause_id=cand_id,
-                name="gepa_dev_gate",
-                opened_round=idx + 1,
-                what=redact_grader_verdict_tokens(dec.reason, split=full_split),
-                files=changed_rel,
-                incumbent_dev_scores=ctx.incumbent_dev_scores,
-                cand_dev_scores=cand_dev,
-                accepted=bool(dec.promoted),
-            )
-        if dec.promoted:
-            art = _promote_candidate_artifact(
-                ctx,
-                out_path=out_path,
-                base_sha=base_sha,
-                candidate_files=cand_files,
-                decision=dec,
-                floor=fl,
-                dev_before=dev_before,
-                after_map=cand_dev,
-            )
-            if art is not None:
-                return art
-            if ctx.sim_memory is not None:
-                ctx.sim_memory.update_attempt_accepted(
-                    cand_id, False, what_suffix="no net file changes remained"
-                )
+            except BudgetExhaustedError:
+                break
+            if outcome.promoted:
+                passed.append((outcome.decision.dev_score_after, files, outcome))
+        if passed:
+            _, files, outcome = max(passed, key=lambda branch: branch[0])
+            self._keep(files, outcome)
 
-    assert ctx.token_account is not None
-    _write_token_accounting(out_path, ctx.token_account)
-    reason = (
-        last_dec.reason
-        if last_dec is not None
-        else (
-            last_fl.reason
-            if (last_fl and not last_fl.passed)
-            else "no candidate passed Behavioral Semantic Floor and dev promotion gate"
+    def round(self, index: int) -> bool:
+        search = self.search
+        config = search.config
+        if config.scheduler_mode == "forgetting":
+            self.notes.clear()
+        progress = (index + 1) / config.max_iterations + _EPS
+        due = next((fork for fork in self.forks if progress >= fork[1]), None)
+        if due and config.scheduler_mode == "fork_and_flush":
+            self.forks.remove(due)
+            self._fork(due[0])
+            self.notes.clear()
+        tasks = search.split.train_ids
+        attempts = config.k_train_attempts
+        size = min(config.minibatch_size, len(tasks))
+        batch = [tasks[(index * config.minibatch_size + n) % len(tasks)] for n in range(size)]
+        if not search.ledger.can_spend(size * attempts + search.dev_rollouts):
+            return True
+        group = f"skillopt_train_{index}"
+        what = "trying the harness on practice tasks"
+        with search.gate.staged(self.files) as stage:
+            _, runs = search.run(batch, attempts, stage, seed=index * 10007, group=group, what=what)
+        tried = [note for note in (*self.notes[-3:], search.tried_so_far()) if note]
+        try:
+            files = self._propose("Recent Rollout Feedback", search.feedback(runs), tried)
+        except runtime.ProposalRejected as exc:
+            self.notes.append(f"iteration {index + 1}: {exc}")
+            if exc.kind != "no_change":
+                failed = contracts.SemanticFloorResult.failed("")
+                rejected = GateOutcome(failed, rejected_as=exc.kind, reason=self.notes[-1])
+                search.remember(index + 1, rejected, self.edited)
+            return False
+        group = f"skillopt_dev_{index}"
+        outcome = search.check(files, self.files, seed=(index + 1) * 30011, group=group)
+        why = search.remember(index + 1, outcome, self.edited, "skillopt_dev_gate")
+        if outcome.promoted:
+            self._keep(files, outcome)
+            return False
+        if outcome.rejected_as == "semantic_floor_rejection":
+            why = f"semantic floor rejected ({why})"
+        self.notes.append(f"iteration {index + 1}: {why}")
+        if self.outcome is None or (outcome.decision and not self.outcome.decision):
+            self.outcome = outcome
+        return False
+
+    def finish(self, writer: runtime.PatchWriter) -> contracts.HarnessPatchArtifact:
+        search = self.search
+        runtime.run_rounds(self.round, rounds=search.config.max_iterations, ledger=search.ledger)
+        best = self.outcome
+        spent = search.ledger.reached() if best is None else None
+        if spent:
+            return writer.unpromoted(None, _UNDECIDED + spent)
+        patch = None
+        if best is not None and best.promoted:
+            patch = writer.publish(self.files, best, **_spent(search))
+        return patch or writer.unpromoted(best)
+
+
+def _spent(search: _Search) -> dict[str, Any]:
+    return {"budget": search.ledger.to_dict(), "token_accounting": search.tokens.to_dict()}
+
+
+def _tuning_split(
+    config: RefineConfig, split: contracts.QualifiedTaskSplit
+) -> contracts.QualifiedTaskSplit:
+    cap = config.max_dev_tasks
+    if cap is None:
+        return split
+    total = len(split.dev_ids)
+    dev = split.dev_ids
+    if total > cap:
+        dev = tuple(sorted(random.Random(config.seed).sample(sorted(dev), cap)))
+    alpha = config.alpha
+    worst = (n for n in range(1, 999) if significant_regression(better=0, worse=n, alpha=alpha))
+    enough = next(worst, 999)
+    if config.require_statistical_significance and cap < enough:
+        small = total < enough
+        itself = f" (the split itself also has only {total} dev tasks)" if small else ""
+        provide = f" and provide at least {enough} dev tasks" if small else ""
+        raise ActuatorRefusal(
+            f"Harness refinement with max_dev_tasks={cap} caps tuning at {len(dev)} tasks{itself}, "
+            f"which cannot reach statistical significance at alpha={alpha} (requires at least "
+            f"{enough} tuning tasks). Raise max_dev_tasks to at least {enough}{provide} or set "
+            "require_statistical_significance: false."
         )
-    )
-    return _make_unpromoted(
-        engine="gepa",
-        base_sha=base_sha,
-        out_path=out_path,
-        dev_before=dev_before,
-        guard_before=ctx.baseline_guard_block_rate,
-        reason=reason,
-        decision=last_dec,
-        floor=last_fl,
-        before_map=ctx.incumbent_dev_scores,
-        after_map=last_dev,
-    )
+    return dataclasses.replace(split, dev_ids=dev)
+
+
+def _load_engine(config: RefineConfig, *, own_proposer: bool) -> Any:
+    module = "gepa.optimize_anything" if config.engine == "gepa" else "skillopt.optimizer.skill"
+    try:
+        return importlib.import_module(module)
+    except ModuleNotFoundError:
+        if config.engine == "skillopt" and own_proposer:
+            return None
+        name = "GEPA harness" if config.engine == "gepa" else "Online skillopt"
+        command = install_command("optimize")
+        why = f"{name} refinement requires the optional 'optimize' add-on. Install it with: "
+        facts = {"command": command, "in_app": False, "engine": config.engine}
+        raise addon_missing(f"{why}{command}", "optimize", **facts) from None
 
 
 def refine_harness(
     *,
     config: RefineConfig,
-    surface: HarnessSurface,
-    target: HarnessTarget,
-    split: QualifiedTaskSplit,
+    surface: contracts.HarnessSurface,
+    target: contracts.HarnessTarget,
+    split: contracts.QualifiedTaskSplit,
     task_dirs: Mapping[str, Path],
-    rollout_runner: HarnessRolloutProtocol,
+    rollout_runner: Any,
     semantic_floor: SemanticFloorGuard,
     out_dir: Path,
     llm_url: str = "http://127.0.0.1:8000/v1",
@@ -793,173 +532,78 @@ def refine_harness(
     baseline_guard_block_rate: float | None = None,
     ledger: BudgetLedger | None = None,
     proposer_fn: Callable[..., Any] | None = None,
-    reflection_lm_fn: Callable[[str | Sequence[Mapping[str, Any]]], str] | None = None,
-    judge_ranker_fn: Callable[[Mapping[str, str], Mapping[str, str]], float] | None = None,
-) -> HarnessPatchArtifact:
-    """Optimize editable harness artifacts strictly on ``train``/``dev`` behind the Semantic Floor."""
-    from actuator.harness.grader_guards import (
-        CompleteTaskTokenAccount,
-        assert_no_grader_verdicts,
-        ignored_actuator_manifest_files,
+    reflection_lm_fn: runtime.ReflectionLM | None = None,
+) -> contracts.HarnessPatchArtifact:
+    """Improve editable harness files on train/dev and publish ``out_dir/harness_patch``."""
+    root = Path(surface.editable_root).resolve()
+    own = grader_guards.ignored_actuator_manifest_files(
+        root, allowlisted_paths=surface.allowlisted_paths
     )
-
-    assert_surface_disjoint(surface)
-    ignored_manifests = ignored_actuator_manifest_files(
-        Path(surface.editable_root), allowlisted_paths=surface.allowlisted_paths
+    grader_guards.assert_no_grader_verdicts(root, split=split, ignore_root_files=own)
+    contracts.check_split(split, "harness refinement", "train_ids", "dev_ids")
+    tuning = _tuning_split(config, split)
+    ledger = ledger or BudgetLedger(
+        config.rollout_budget, config.max_reflection_calls, config.max_wall_seconds
     )
-    assert_no_grader_verdicts(
-        Path(surface.editable_root), split=split, ignore_root_files=ignored_manifests
+    final = config.k_dev_attempts * len(tuning.dev_ids)
+    baseline = config.baseline_noise_repeats * final
+    batch = min(config.minibatch_size, len(split.train_ids)) if config.engine == "skillopt" else 1
+    search_n = batch * config.k_train_attempts
+    needed = baseline + final + search_n
+    left = ledger.remaining_rollouts()
+    if left is not None and left < needed:
+        raise ActuatorRefusal(
+            f"Harness refinement needs at least {needed} rollouts for {len(tuning.dev_ids)} tuning "
+            f"tasks ({baseline} baseline, {final} reserved for dev gate, {search_n} search), but "
+            f"only {left} rollouts remain."
+        )
+    engine = _load_engine(config, own_proposer=proposer_fn is not None)
+    what_lm = f"{config.engine} harness refinement"
+    reflect = (
+        None
+        if proposer_fn
+        else runtime.reflection_model(what_lm, config.reflection_lm, reflection_lm_fn, ledger)
     )
-
-    active_ledger = ledger or BudgetLedger(
-        max_rollout_calls=config.max_rollout_calls,
-        max_reflection_calls=config.max_reflection_calls,
-        max_wall_seconds=config.max_wall_seconds,
-    )
-    eval_split = _prepare_eval_split_and_budget(config, split, active_ledger)
-    token_account = CompleteTaskTokenAccount()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    sim_memory = SimRejectionMemory(path=out_path / "sim_memory.json", resume=False)
-    staging_parent = out_path / ".staging"
-    staging_parent.mkdir(parents=True, exist_ok=True)
-
-    forbidden_ids = tuple(dict.fromkeys((*split.train_ids, *split.dev_ids, *split.test_ids)))
-    seed_texts = _load_allowlisted_texts(surface)
-    base_sha = digest_manifest(semantic_floor.baseline_editable_manifest)
-
-    if baseline_guard_block_rate is None:
-        base_fl = semantic_floor.measure_baseline(
-            forbidden_task_ids=forbidden_ids, benchmark_names=config.benchmark_names
-        )
-        if not base_fl.passed:
-            raise SemanticFloorViolation(
-                (
-                    "Baseline harness failed Behavioral Semantic Floor check before "
-                    f"refinement: {base_fl.reason}"
-                )
-            )
-        guard_before = base_fl.guard_block_rate
-    else:
-        guard_before = float(baseline_guard_block_rate)
-
-    base_ctx = _SearchContext(
-        config=config,
-        surface=surface,
-        target=target,
-        split=eval_split,
-        task_dirs=task_dirs,
-        rollout_runner=rollout_runner,
-        semantic_floor=semantic_floor,
-        baseline_guard_block_rate=guard_before,
-        forbidden_task_ids=forbidden_ids,
-        seed_texts=seed_texts,
-        incumbent_dev_scores={},
-        noise_floor=0.0,
-        ledger=active_ledger,
-        staging_parent=staging_parent,
-        llm_url=llm_url,
-        model_name=model_name,
-        guard_url=guard_url,
-        proposer_fn=proposer_fn,
-        reflection_lm_fn=reflection_lm_fn,
-        sim_memory=sim_memory,
-        token_account=token_account,
+    (out_path / "sim_memory.json").unlink(missing_ok=True)
+    ids = (*split.train_ids, *split.dev_ids, *split.test_ids)
+    rate = baseline_guard_block_rate
+    gate = runtime.CandidateGate(
+        surface, semantic_floor, tuning, ids, config, out_path, "refinement", rate
     )
-    repeated_runs: list[dict[str, float]] = []
+    writer = runtime.PatchWriter(gate, config.engine)
+    model = model_name or target.model
+    served = {"harness": target, "llm_url": llm_url, "model_name": model, "guard_url": guard_url}
+    seeds = runtime.read_surface_texts(surface)
+    args = (config, gate, ledger, task_dirs, served, rollout_runner, proposer_fn, reflect, seeds)
+    search = _Search(*args)
+    skill_rounds = _SkillRounds(search) if config.engine == "skillopt" else None
+    gate.baseline_block_rate()
+    dev = tuning.dev_ids
+    tries = config.k_dev_attempts
+    what = "measuring the starting harness on the tuning tasks"
     try:
-        for rep in range(config.baseline_noise_repeats):
-            d_scores, base_res = _eval_tasks_ctx(
-                base_ctx,
-                eval_split.dev_ids,
-                k_attempts=config.k_dev_attempts,
-                harness_patch_dir=Path(surface.editable_root).resolve(),
-                seed_base=config.seed + rep * 5003,
-                group_prefix=f"baseline_dev_{rep}",
-                what="measuring the starting harness on the tuning tasks",
-            )
-            _record_rollout_token_usage(token_account, base_res, category="selection")
-            repeated_runs.append(d_scores)
+        runs = [
+            search.run(dev, tries, root, seed=n * 5003, group=f"baseline_dev_{n}", what=what)[0]
+            for n in range(config.baseline_noise_repeats)
+        ]
+        empty = RolloutInfraFailure(
+            "No tuning task could be scored with the starting harness on this computer. Fix "
+            "the cause and run again."
+        )
+        search.dev, search.noise_floor = runtime.measure_baseline_dev(
+            runs, dev, minimum=config.min_noise_floor, empty_error=empty
+        )
+        writer.dev_before = search.dev
+        return (
+            skill_rounds.finish(writer)
+            if skill_rounds
+            else _refine_with_gepa(search, writer, engine)
+        )
     except BudgetExhaustedError as exc:
-        _write_token_accounting(out_path, token_account)
-        return _make_unpromoted(
-            engine=config.engine,
-            base_sha=base_sha,
-            out_path=out_path,
-            dev_before=0.0,
-            guard_before=guard_before,
-            reason=f"budget exhausted during baseline dev evaluation: {exc}",
+        return writer.unpromoted(None, f"budget exhausted during baseline dev evaluation: {exc}")
+    finally:
+        atomic_write_json(
+            out_path / "token_accounting.json", search.tokens.to_dict(), sort_keys=True
         )
-
-    noise_floor = estimate_dev_noise_floor(repeated_runs, min_noise_floor=config.min_noise_floor)
-    incumbent_dev = {
-        tid: math.fsum(seen) / len(seen)
-        for tid in eval_split.dev_ids
-        if (seen := [r[tid] for r in repeated_runs if tid in r])
-    }
-    if not incumbent_dev:
-        raise RolloutInfraFailure(
-            (
-                "No tuning task could be scored with the starting harness on this computer. "
-                "Fix the cause and run again."
-            ),
-            code="refused",
-            facts={"dev_tasks": len(eval_split.dev_ids)},
-        )
-    dev_before = math.fsum(incumbent_dev.values()) / len(incumbent_dev)
-    base_ctx.incumbent_dev_scores = incumbent_dev
-    base_ctx.noise_floor = noise_floor
-
-    if config.engine == "skillopt":
-        best_files, f_dec, f_fl, f_dev = _run_skillopt_search_ctx(base_ctx)
-        if f_dec is not None and f_dec.promoted and f_fl is not None:
-            art = _promote_candidate_artifact(
-                base_ctx,
-                out_path=out_path,
-                base_sha=base_sha,
-                candidate_files=best_files,
-                decision=f_dec,
-                floor=f_fl,
-                dev_before=dev_before,
-                after_map=f_dev,
-            )
-            if (art) is not None:
-                return art
-        _write_token_accounting(out_path, token_account)
-        reason = (
-            f_dec.reason
-            if f_dec is not None
-            else (
-                f_fl.reason
-                if (f_fl and not f_fl.passed)
-                else "no candidate passed Behavioral Semantic Floor and dev promotion gate"
-            )
-        )
-        return _make_unpromoted(
-            engine="skillopt",
-            base_sha=base_sha,
-            out_path=out_path,
-            dev_before=dev_before,
-            guard_before=guard_before,
-            reason=reason,
-            decision=f_dec,
-            floor=f_fl,
-            before_map=incumbent_dev,
-            after_map=f_dev,
-        )
-
-    collected_traces: list[RolloutResult] = []
-    prev_files_map: dict[str, tuple[dict[str, str], int]] = {}
-    proposed = _run_gepa_search_ctx(
-        base_ctx, collected_train_traces=collected_traces, candidate_prev_files=prev_files_map
-    )
-    return _gate_gepa_candidates(
-        base_ctx,
-        full_split=split,
-        proposed=proposed,
-        candidate_prev_files=prev_files_map,
-        out_path=out_path,
-        base_sha=base_sha,
-        dev_before=dev_before,
-        judge_ranker_fn=judge_ranker_fn,
-    )

@@ -1,51 +1,42 @@
-"""Harbor task sets: fetching real symlink-free snapshots and scanning ``task.toml`` pre-spend.
-
-Pure stdlib at import time; ``huggingface_hub`` is imported lazily only when fetching
-or scanning a Hub task set.
-"""
+"""Harbor task sets on the Hub or in a folder: download them, and read what their tasks declare."""
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import re
 import stat
-import tomllib
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
 from actuator.errors import ActuatorRefusal
+from actuator.harness.contracts import read_task_toml
+from actuator.harness.qualify import MIN_SPLIT_FAMILIES, describe_family_key, infer_task_families
 from actuator.io.atomic import atomic_write_bytes, atomic_write_text
-
-__all__ = [
-    "OFFLINE_TASK_SET",
-    "TaskSetScan",
-    "fetch_hub_task_set",
-    "scan_harbor_task_set",
-    "split_internet_tasks",
-    "symlink_free_snapshot",
-    "task_internet_reason",
-]
+from actuator.recipes.contracts import CompatFinding, refuse, warn
+from actuator.recipes.pipeline import looks_like_local_dataset_path
+from actuator.recipes.schema import hub_source
 
 OFFLINE_TASK_SET = (
     "harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa"
 )
-_INTERNET_MODES = frozenset({"public", "allowlist"})
-_TASK_TOML_PATTERNS = ["task.toml", "*/task.toml", "**/task.toml"]
-_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-_HUB_SCANS: dict[str, TaskSetScan] = {}
+# Data that is no task set: other environments, rows of an earlier step, a folder to come.
+_NO_SET = ("harbor:", "vf:", "env:", "$", "local:__")
+_ONLINE_MODES = ("public", "allowlist")
+_ONLY_TASK_FILES = ("task.toml", "*/task.toml", "**/task.toml")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
 class TaskSetScan:
-    """Pre-spend summary of a Harbor task set's ``task.toml`` declarations."""
-
     spec: str
     n_tasks: int
     internet_tasks: tuple[tuple[str, str], ...]
-    family_key: str
+    family_key: str  # in plain words, for messages
     n_families: int
 
     @property
@@ -53,204 +44,212 @@ class TaskSetScan:
         return self.n_tasks - len(self.internet_tasks)
 
 
-def _cache_base() -> Path:
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    return (Path(xdg) if xdg else Path.home() / ".cache") / "actuator" / "task-sets"
+def cache_folder(name: str) -> Path:
+    base = os.environ.get("XDG_CACHE_HOME")
+    return (Path(base) if base else Path.home() / ".cache") / "actuator" / name
 
 
-def symlink_free_snapshot(snapshot: Path, repo: str) -> Path:
-    """Copy a symlinked Hub snapshot into a commit-keyed cache directory as real files."""
-    folder = Path(snapshot)
-    entries = sorted(folder.rglob("*"))
-    if not any(p.is_symlink() for p in entries):
-        return folder
-    allowed = folder.resolve().parent.parent
-    dest = _cache_base() / repo.replace("/", "--") / folder.name
-    for src in entries:
-        if src.is_dir():
-            continue
-        target = src.resolve()
-        if not target.is_relative_to(allowed) or not target.is_file():
+def _without_links(snapshot: Path, repo: str) -> Path:
+    files = [p for p in sorted(snapshot.rglob("*")) if not p.is_dir()]
+    if not any(p.is_symlink() for p in files):
+        return snapshot
+    own_cache = snapshot.resolve().parent.parent
+    copy = cache_folder("task-sets") / repo.replace("/", "--") / snapshot.name
+    for path in files:
+        name = path.relative_to(snapshot)
+        real = path.resolve()
+        if not real.is_relative_to(own_cache) or not real.is_file():
             raise ActuatorRefusal(
                 f"The downloaded task set {repo!r} holds a link that points outside its own "
-                f"cache folder ({src.relative_to(folder).as_posix()}). Nothing was run."
+                f"cache folder ({name.as_posix()}). Nothing was run."
             )
-        out = dest / src.relative_to(folder)
-        if out.is_file() and out.stat().st_size == target.stat().st_size:
-            continue
-        atomic_write_bytes(out, target.read_bytes(), mode=stat.S_IMODE(target.stat().st_mode))
-    return dest
+        info = real.stat()
+        dest = copy / name
+        if not dest.is_file() or dest.stat().st_size != info.st_size:
+            atomic_write_bytes(dest, real.read_bytes(), mode=stat.S_IMODE(info.st_mode))
+    return copy
 
 
-def _is_hf_offline() -> bool:
-    env = os.environ.get("HF_HUB_OFFLINE")
-    if env is not None:
-        return env.strip().lower() in {"1", "true", "yes", "on"}
-    from huggingface_hub import is_offline_mode
-
-    return bool(is_offline_mode())
-
-
-def _hub_snapshot(
-    repo: str, revision: str | None, patterns: Sequence[str] | None
+def _download(
+    repo: str, revision: str | None, only: Sequence[str] | None = None
 ) -> tuple[Path, bool]:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import is_offline_mode, snapshot_download
 
-    kwargs: dict[str, Any] = {"repo_id": repo, "repo_type": "dataset", "revision": revision}
-    if patterns is not None:
-        kwargs["allow_patterns"] = list(patterns)
-    if _is_hf_offline():
-        return Path(snapshot_download(**kwargs, local_files_only=True)), False
-    try:
-        return Path(snapshot_download(**kwargs)), True
-    except Exception as online_exc:
+    fetch = functools.partial(
+        snapshot_download, repo, repo_type="dataset", revision=revision, allow_patterns=only
+    )
+    unreachable = None
+    if not is_offline_mode():
         try:
-            return Path(snapshot_download(**kwargs, local_files_only=True)), False
-        except Exception:
-            raise online_exc from None
-
-
-def _complete_marker(repo: str, commit: str) -> Path:
-    return _cache_base() / f"{repo.replace('/', '--')}--{commit}.complete"
-
-
-def _whole_tasks(snapshot: Path) -> tuple[int, int]:
-    found = complete = 0
-    for toml in snapshot.rglob("task.toml"):
-        found += 1
-        if (toml.parent / "tests").is_dir():
-            complete += 1
-    return complete, found
+            return Path(fetch()), True
+        except Exception as exc:
+            unreachable = exc
+    try:
+        return Path(fetch(local_files_only=True)), False
+    except Exception as exc:
+        raise unreachable or exc from None
 
 
 def fetch_hub_task_set(repo: str, revision: str | None) -> Path:
-    """Fetch a complete Hub task set as real files, serving from local cache when offline."""
-    snapshot, reached = _hub_snapshot(repo, revision, None)
-    marker = _complete_marker(repo, snapshot.name)
-    if not marker.is_file():
-        complete, found = _whole_tasks(snapshot)
-        if not reached and complete != found:
+    snapshot, asked_hub = _download(repo, revision)
+    done = cache_folder("task-sets") / f"{repo.replace('/', '--')}--{snapshot.name}.complete"
+    if not done.is_file():
+        tasks = [p.parent for p in snapshot.rglob("task.toml")]
+        whole = sum((t / "tests").is_dir() for t in tasks)
+        if not asked_hub and whole != len(tasks):
             raise ActuatorRefusal(
-                f"The task set {repo} is not fully downloaded on this computer ({complete} of "
-                f"{found} tasks complete in the local cache). Connect to the internet once to "
+                f"The task set {repo} is not fully downloaded on this computer ({whole} of "
+                f"{len(tasks)} tasks complete in the local cache). Connect to the internet once to "
                 "download all of it; after that it works offline. Nothing was run.",
                 code="task_set_incomplete",
             )
-        if reached and found:
-            atomic_write_text(marker, f"{repo}@{snapshot.name}\n")
-    return symlink_free_snapshot(snapshot, repo)
+        if asked_hub and tasks:
+            atomic_write_text(done, f"{repo}@{snapshot.name}\n")
+    return _without_links(snapshot, repo)
 
 
-def _section(cfg: Mapping[str, Any], name: str) -> Mapping[str, Any]:
-    val = cfg.get(name)
-    return val if isinstance(val, Mapping) else {}
+def _resolve_task_root(
+    spec: str, *, scan_only: bool = False
+) -> tuple[Path | None, str, str | None]:
+    named = spec.strip().removeprefix("harbor:")
+    named = (named if scan_only else named.removeprefix("local:")).strip()
+    if not named:
+        raise ActuatorRefusal(
+            "A Harbor task set must name a folder or a Hub dataset. Nothing was run."
+        )
+    folder = Path(named).expanduser()
+    if folder.is_dir():
+        return folder, "", None
+    if scan_only and named.startswith(("/", "./", "../", "~")):
+        raise ActuatorRefusal(f"Harbor task folder {named!r} does not exist. Nothing was run.")
+    if not scan_only and (spec.startswith("local:") or looks_like_local_dataset_path(named)):
+        raise ActuatorRefusal(f"Harbor task directory does not exist: {folder.resolve()}.")
+    repo, revision = hub_source(named)
+    return None, repo, revision
 
 
-def task_internet_reason(cfg: Mapping[str, Any]) -> str | None:
-    """Return why a parsed ``task.toml`` declares internet access, or ``None`` if offline."""
-    env = _section(cfg, "environment")
-    mode = env.get("network_mode")
-    if isinstance(mode, str) and mode.strip().lower() in _INTERNET_MODES:
-        return f"[environment] network_mode = {mode.strip().lower()!r}"
-    if mode is None and env.get("allow_internet") is True:
-        return "[environment] allow_internet = true"
-    for phase in ("agent", "verifier"):
-        pm = _section(cfg, phase).get("network_mode")
-        if isinstance(pm, str) and pm.strip().lower() in _INTERNET_MODES:
-            return f"[{phase}] network_mode = {pm.strip().lower()!r}"
-    venv = _section(_section(cfg, "verifier"), "environment")
-    vm = venv.get("network_mode")
-    if isinstance(vm, str) and vm.strip().lower() in _INTERNET_MODES:
-        return f"[verifier.environment] network_mode = {vm.strip().lower()!r}"
-    if vm is None and venv.get("allow_internet") is True:
-        return "[verifier.environment] allow_internet = true"
+def task_folders(spec: str) -> list[Path]:
+    folder, repo, revision = _resolve_task_root(spec)
+    found = discover_harbor_tasks(folder or fetch_hub_task_set(repo, revision))
+    if not found:
+        raise ActuatorRefusal(f"No Harbor tasks (containing task.toml) found in {spec!r}.")
+    return found
+
+
+def task_internet_reason(config: Mapping[str, Any]) -> str | None:
+    for section in ("environment", "agent", "verifier", "verifier.environment"):
+        found: Any = config
+        for name in section.split("."):
+            found = found.get(name) if isinstance(found, Mapping) else None
+        if not isinstance(found, Mapping):
+            continue
+        mode = found.get("network_mode")
+        if isinstance(mode, str) and mode.strip().lower() in _ONLINE_MODES:
+            return f"[{section}] network_mode = {mode.strip().lower()!r}"
+        has_switch = section.endswith("environment") and mode is None
+        if has_switch and found.get("allow_internet") is True:
+            return f"[{section}] allow_internet = true"
     return None
 
 
-def _read_cfg(path: Path) -> Mapping[str, Any]:
-    try:
-        with path.open("rb") as handle:
-            return tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
-        return {}
-
-
 def split_internet_tasks(task_dirs: Sequence[Path]) -> tuple[list[Path], list[tuple[str, str]]]:
-    """Split ``task_dirs`` into ``(offline_tasks, [(name, reason) for internet_tasks])``."""
-    offline: list[Path] = []
-    internet: list[tuple[str, str]] = []
-    for task_dir in task_dirs:
-        p = Path(task_dir)
-        reason = task_internet_reason(_read_cfg(p / "task.toml"))
-        if reason is None:
-            offline.append(p)
-        else:
-            internet.append((p.name, reason))
-    return offline, internet
+    asked = {Path(path): task_internet_reason(read_task_toml(path)) for path in task_dirs}
+    offline = [path for path, reason in asked.items() if reason is None]
+    return offline, [(path.name, reason) for path, reason in asked.items() if reason]
 
 
-def _hub_task_tomls(spec: str, raw: str) -> Path:
-    from actuator.recipes.schema import hub_source
-
+def _hub_task_files(spec: str, repo: str, revision: str | None) -> Path:
     if importlib.util.find_spec("huggingface_hub") is None:
         raise ActuatorRefusal(
-            (
-                f"Reading the Hub task set {spec!r} needs huggingface_hub, which is not "
-                "installed. Nothing was run."
-            )
+            f"Reading the Hub task set {spec!r} needs huggingface_hub, which is not installed. "
+            "Nothing was run."
         )
-    repo, revision = hub_source(raw)
     try:
-        return symlink_free_snapshot(_hub_snapshot(repo, revision, _TASK_TOML_PATTERNS)[0], repo)
+        return _without_links(_download(repo, revision, _ONLY_TASK_FILES)[0], repo)
     except ActuatorRefusal:
         raise
     except Exception as exc:
         raise ActuatorRefusal(
             f"Could not read the task.toml files of the Hub task set {spec!r} (not reachable "
-            f"and not in the local cache): {type(exc).__name__}: {str(exc).rstrip('.')}. Nothing was run."
+            f"and not in the local cache): {type(exc).__name__}: {str(exc).rstrip('.')}. Nothing "
+            "was run."
         ) from None
 
 
+def _named_sets(step: Any) -> Iterator[str]:
+    named = [step.options.dataset, step.options.environment]
+    named += [step.t.environment, step.t.dataset] if step.trains else []
+    for name in map(str, filter(None, named)):
+        plain = step.kind in ("verifier_hygiene", "qualify") and not name.startswith(_NO_SET)
+        if name.startswith("harbor:") or plain:
+            yield name if name.startswith("harbor:") else f"harbor:{name}"
+
+
+def problems(asked: Any) -> Iterator[CompatFinding]:
+    readers: dict[str, list[Any]] = {}
+    for step in asked.steps if asked.looks_up else ():
+        if step.kind != "task_synth":
+            for name in dict.fromkeys(_named_sets(step)):
+                readers.setdefault(name, []).append(step)
+    for name, steps in readers.items():
+        ids = tuple(s.id for s in steps if s.id)
+        said = f"`{name.removeprefix('harbor:')}`"
+        try:
+            scan = scan_harbor_task_set(name)
+        except ActuatorRefusal as exc:
+            why = str(exc).removesuffix("Nothing was run.").strip()
+            msg = refuse("task_set_unreadable", why, "Name a folder of tasks, or a Hub set.")
+            yield replace(msg, stage_ids=ids)
+            continue
+        closed = any(s.harnesses or s.block.agent_tasks for s in steps)
+        if closed and scan.internet_tasks and not scan.offline_count:
+            msg = refuse(
+                "task_set_needs_internet",
+                f"All {scan.n_tasks} tasks of {said} need the internet, and containers have "
+                f"none ({scan.internet_tasks[0][1]}).",
+                f"Name a set whose tasks need none, such as `{OFFLINE_TASK_SET}`.",
+            )
+            yield replace(msg, stage_ids=ids)
+        elif closed and scan.internet_tasks:
+            msg = warn(
+                "task_set_internet_tasks_left_out",
+                f"{len(scan.internet_tasks)} of {scan.n_tasks} tasks of {said} need the "
+                f"internet and are left out; {scan.offline_count} remain.",
+                "Nothing to do, if those are enough.",
+            )
+            yield replace(msg, stage_ids=ids)
+        if any(s.kind == "qualify" for s in steps) and 0 < scan.n_families < MIN_SPLIT_FAMILIES:
+            msg = refuse(
+                "too_few_task_families",
+                f"The {scan.offline_count} tasks of {said} are of {scan.n_families} kind(s) "
+                f"({scan.family_key}), and training, choosing and testing need a kind each.",
+                f"Name a set with {MIN_SPLIT_FAMILIES} kinds of tasks or more.",
+            )
+            yield replace(msg, stage_ids=ids)
+
+
 def scan_harbor_task_set(spec: str) -> TaskSetScan:
-    """Scan a ``harbor:<local dir | owner/name[@revision]>`` task set from its ``task.toml`` files."""
-    key = str(spec).strip()
-    cached = _HUB_SCANS.get(key)
-    if cached is not None:
-        return cached
+    spec = spec.strip()
+    folder, repo, revision = _resolve_task_root(spec, scan_only=True)
+    if folder is not None:
+        return _scan(spec, folder)
+    if _COMMIT.fullmatch(revision or ""):
+        return _scan_commit(spec, repo, revision)
+    return _scan(spec, _hub_task_files(spec, repo, revision))
 
-    from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
-    from actuator.harness.qualify import infer_task_families
-    from actuator.recipes.schema import hub_source
 
-    raw = key.removeprefix("harbor:").strip()
-    if not raw:
+@functools.cache
+def _scan_commit(spec: str, repo: str, commit: str) -> TaskSetScan:
+    return _scan(spec, _hub_task_files(spec, repo, commit))
+
+
+def _scan(spec: str, folder: Path) -> TaskSetScan:
+    tasks = discover_harbor_tasks(folder)
+    if not tasks:
         raise ActuatorRefusal(
-            "A Harbor task set must name a folder or a Hub dataset. Nothing was run."
+            f"No Harbor tasks (folders holding task.toml) were found in {spec!r}. Nothing was run."
         )
-    local = Path(raw).expanduser()
-    pinned = False
-    if local.is_dir():
-        root = local
-    elif raw.startswith(("/", "./", "../", "~")):
-        raise ActuatorRefusal(f"Harbor task folder {raw!r} does not exist. Nothing was run.")
-    else:
-        root = _hub_task_tomls(key, raw)
-        pinned = bool(_COMMIT_RE.fullmatch(str(hub_source(raw)[1] or "")))
-
-    task_dirs = discover_harbor_tasks(root)
-    if not task_dirs:
-        raise ActuatorRefusal(
-            f"No Harbor tasks (folders holding task.toml) were found in {key!r}. Nothing was run."
-        )
-    offline, internet = split_internet_tasks(task_dirs)
-    family_map, family_key = infer_task_families(offline) if offline else ({}, "")
-    scan = TaskSetScan(
-        spec=key,
-        n_tasks=len(task_dirs),
-        internet_tasks=tuple(internet),
-        family_key=family_key,
-        n_families=len(set(family_map.values())),
-    )
-    if pinned:
-        _HUB_SCANS[key] = scan
-    return scan
+    offline, internet = split_internet_tasks(tasks)
+    families, key = infer_task_families(offline) if offline else ({}, "")
+    grouped = describe_family_key(key)
+    return TaskSetScan(spec, len(tasks), tuple(internet), grouped, len(set(families.values())))

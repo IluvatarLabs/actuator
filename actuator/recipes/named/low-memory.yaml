@@ -3,3 +3,10 @@ quantization: nf4
 training:
   optim: paged_adamw_8bit
   use_liger_kernel: true
+# Apple's MLX has 4 bits and an optimizer of its own.
+mlx:
+  quantization: affine4
+  training:
+    optim: null
+    use_liger_kernel: null
+    gradient_checkpointing: true

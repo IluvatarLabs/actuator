@@ -65,7 +65,7 @@ actuator export Qwen/Qwen3-8B \
   --kv-quant q8_0 \
   --imatrix \
   --calibration-mode assistant-dense \
-  --data cal_chat.jsonl \
+  --calibration-data cal_chat.jsonl \
   --out runs/qwen3-8b-12gb
 
 # Verify KV-matched long-context passkey recall + paired tool/schema accuracy
@@ -106,7 +106,7 @@ Inspect `runs/qwen3-8b-8gb/02-eval/quantized.json` (or run `actuator explain --p
 ## 5. Where It Loses
 
 - **The 2-bit cliff:** Pushing an 8B model below ~3 bits per weight (`<3.5 GB`) degrades reasoning and tool-calling sharply regardless of imatrix tuning. Whenever `--max-kld 0.05` cannot fit inside your VRAM budget, prefer a well-quantized 4B model at 4–6 bits over a broken 2-bit 8B model.
-- **Non-disjoint calibration/eval files:** Passing the same file to `--data` and `--eval-data` is refused pre-load (`compat_conflict`). Always hold out a clean evaluation slice first.
+- **Non-disjoint calibration/eval files:** Passing the same file to `--data` and `--eval-data` is refused pre-load (`calibration_eval_overlap`). Always hold out a clean evaluation slice first.
 - **Vocabulary trimming (`trim-vocab`) on general-purpose assistants:** Rule-P vocabulary trimming is byte-exact on kept tokens, but dropped tokens cannot be emitted as single tokens on off-domain text. Reserve `--trim-vocab` strictly for closed-domain specialists.
 
 ---

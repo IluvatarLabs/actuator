@@ -1,26 +1,4 @@
-"""flash-linear-attention's gated-delta rule as one opaque operation, so a compiled region can hold
-a hybrid model's linear-attention layer whole (``compile_layers`` on Qwen3.5).
-
-A Qwen3.5 Gated DeltaNet layer calls its chunked gated-delta rule through a module global that
-transformers points at ``fla``'s function, which ``fla`` decorates with ``torch.compiler.disable``.
-To compile the entire decoder layer as one graph without graph breaks, this module wraps ``fla``'s
-forward and backward as an opaque custom op with fake shape declarations:
-
-- :func:`_chunk` is the forward: ``fla``'s query/key L2 norms followed by its chunked rule,
-  returning the output and saved backward intermediates; :func:`_chunk_backward` is the backward.
-  Each registers a fake shape kernel so ``torch.compile`` plans around it without executing it.
-- :func:`_rule` replaces the module global inside a compiled region only, for the training call
-  (no state carried in or out, no packed lengths, norms in kernel); all other calls pass through.
-- :func:`_conv` replaces the layer's short causal convolution inside compiled regions with an
-  explicit float32 shifted-product sum so the compiled backward stays length-generic.
-- :func:`install` verifies bit-exact forward and backward parity plus fake-shape consistency on
-  the model's dimensions and device once per process before installing the stand-ins. When ``fla``
-  is absent or verification fails, it leaves the module untouched and reports why.
-
-Packed rows never reach these layers on this engine (the family has no decoder stack in
-``families.FAMILIES``, so padding-free batching is not offered for it), and Unsloth's operation for
-them is not copied.
-"""
+"""Opaque custom op wrapping ``fla``'s gated-delta rule for ``compile_layers`` on Qwen3.5."""
 
 from __future__ import annotations
 
@@ -31,21 +9,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-__all__ = ["install"]
-
 _FLA: Any = None
-"""``fla``'s (forward, backward, L2 norm forward, L2 norm backward) once :func:`install` has checked
-the operation against ``fla``'s own function; ``False`` when it could not."""
-
 _RULE_PARAMETERS: frozenset[str] = frozenset()
-"""The keywords ``fla``'s public function takes, which transformers' wrapper passes on to it and
-drops the rest of (``hub_kernels.py:793-797``)."""
 
 
 def _meta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor) -> tuple:
-    """The shapes and dtypes of what the forward returns beside the output, in ``fla`` 0.4's
-    layout: the normalised query and its reciprocal norms, the same for the key, the cumulative
-    gate in float32, and the chunk's 64-wide triangular solve per head (``chunk.py:38-57``)."""
     return (
         (q.shape, q.dtype),
         (q.shape[:-1], torch.float32),
@@ -152,19 +120,16 @@ _chunk.register_autograd(_backward, setup_context=_setup)
 
 
 def _rule_for(original: Any) -> Any:
-    """The stand-in for the module global ``original`` (transformers' wrapper of ``fla``'s rule)."""
-
     def chunk_gated_delta_rule(q, k, v, g=None, beta=None, **kwargs):
         if (
             torch.compiler.is_compiling()
             and kwargs.get("use_qk_l2norm_in_kernel") is True
             and all(
-                value is None or value is False
-                for key, value in kwargs.items()
-                if key != "use_qk_l2norm_in_kernel" and key in _RULE_PARAMETERS
+                v_ is None or v_ is False
+                for k_, v_ in kwargs.items()
+                if k_ != "use_qk_l2norm_in_kernel" and k_ in _RULE_PARAMETERS
             )
         ):
-            # Custom op guards on input strides: materialize contiguous tensors to avoid stride-mismatch recompiles.
             q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
             return _chunk(q, k, v, g, beta, q.shape[-1] ** -0.5)[0], None
         return original(q, k, v, g=g, beta=beta, **kwargs)
@@ -174,8 +139,6 @@ def _rule_for(original: Any) -> Any:
 
 
 def _depthwise(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """A causal depthwise convolution of ``x`` (batch, channels, length) by ``weight`` (channels,
-    width) as ``width`` shifted products summed in float32."""
     length = x.shape[-1]
     padding = weight.shape[-1] - 1
     padded = F.pad(x, (padding, 0)).float()
@@ -187,8 +150,6 @@ def _depthwise(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def _conv_for(original: Any) -> Any:
-    """The stand-in for the module global ``original`` (transformers' causal convolution)."""
-
     def causal_conv1d_fn(hidden_states, weight, bias=None, activation=None, **kwargs):
         if (
             torch.compiler.is_compiling()
@@ -210,21 +171,19 @@ def _conv_for(original: Any) -> Any:
 
 
 def _check(heads: int, k_dim: int, v_dim: int, device: torch.device, dtype: torch.dtype) -> bool:
-    """Verify bit-exact output and gradient parity against ``fla``'s public function plus fake
-    shape consistency on inputs of the layer's dimensions using an isolated RNG generator."""
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-    generator = torch.Generator(device=device).manual_seed(0)
+    gen = torch.Generator(device=device).manual_seed(0)
 
-    def draw(*shape: int, kind: torch.dtype = dtype) -> torch.Tensor:
-        return torch.randn(*shape, device=device, dtype=kind, generator=generator)
+    def draw(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device=device, dtype=dtype, generator=gen)
 
     rows = 2
     length = 160
     q = draw(rows, length, heads, k_dim)
     k = draw(rows, length, heads, k_dim)
     v = draw(rows, length, heads, v_dim)
-    g = -torch.rand(rows, length, heads, device=device, generator=generator) * 0.1
+    g = -torch.rand(rows, length, heads, device=device, generator=gen) * 0.1
     beta = draw(rows, length, heads).sigmoid()
     do = draw(rows, length, heads, v_dim)
     with torch.enable_grad():
@@ -235,7 +194,7 @@ def _check(heads: int, k_dim: int, v_dim: int, device: torch.device, dtype: torc
         out = _chunk(*second, k_dim**-0.5)
         grads = torch.autograd.grad(out[0], second, do)
     shapes = [(t.shape, t.dtype) for t in out[1:]]
-    declared = [(torch.Size(shape), kind) for shape, kind in _meta(q, k, v, g)]
+    declared = [(torch.Size(s), d) for s, d in _meta(q, k, v, g)]
     return (
         shapes == declared
         and torch.equal(out[0], expected)
@@ -244,10 +203,7 @@ def _check(heads: int, k_dim: int, v_dim: int, device: torch.device, dtype: torc
 
 
 def install(module_name: str, layers: list[Any]) -> str | None:
-    """Point the gated-delta rule and the causal convolution of the transformers file
-    ``module_name`` at the stand-ins, once the operation is checked on the first linear-attention
-    layer of ``layers`` (its head count, key and value widths, device and dtype). ``None`` once
-    they are in place (already, or now); otherwise why not, in one clause, and nothing changed."""
+    """Install verified opaque ``fla`` gated-delta and causal-conv stand-ins on ``module_name``."""
     global _FLA, _RULE_PARAMETERS
 
     module = importlib.import_module(module_name)
@@ -256,8 +212,7 @@ def install(module_name: str, layers: list[Any]) -> str | None:
     if hasattr(rule, "actuator_replaced") and hasattr(conv, "actuator_replaced"):
         return None
     deltanet = next(
-        (layer.linear_attn for layer in layers if getattr(layer, "linear_attn", None) is not None),
-        None,
+        (lyr.linear_attn for lyr in layers if getattr(lyr, "linear_attn", None) is not None), None
     )
     if deltanet is None:
         return "the model has no linear-attention layer to check the gated-delta operation on"
@@ -279,16 +234,10 @@ def install(module_name: str, layers: list[Any]) -> str | None:
                 deltanet.num_v_heads, deltanet.head_k_dim, deltanet.head_v_dim, weight.device, dtype
             ):
                 _FLA = False
-        except Exception:  # noqa: BLE001 - any failure leaves the layers uncompiled, with the reason
+        except Exception:
             _FLA = False
     if not _FLA:
-        return (
-            "its Gated DeltaNet layers run flash-linear-attention's chunked rule, and that rule "
-            "could not be wrapped as one operation here (fla missing, not importable, or not equal "
-            "bit for bit to its own function), while transformers' own rule loops over chunks a "
-            "number of times that changes with the row's length (transformers 5.15.1 "
-            "models/qwen3_5/modeling_qwen3_5.py:249-255, :310), so no one graph serves it"
-        )
+        return "fla gated-delta rule could not be wrapped as a verified opaque compile op"
     module.torch_chunk_gated_delta_rule = _rule_for(rule)
     module.causal_conv1d_fn = _conv_for(conv)
     return None

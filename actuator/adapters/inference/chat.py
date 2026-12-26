@@ -1,120 +1,59 @@
-"""A conversation with a saved model, for ``actuator chat`` and the web app.
-
-``torch`` and ``transformers`` are imported inside functions so importing this module
-loads no ML stack.
-"""
+"""A conversation with a saved model, for ``actuator chat`` and the web app (zero-torch import)."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib
-import logging
+import sys
 import threading
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
+from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+from actuator.adapters.inference.transformers import NoRoom, adapter_base, named, room
+from actuator.adapters.loading import (
+    LoadSpec,
+    holds_processor,
+    load,
+    load_config,
+    load_tokenizer,
+    loaders,
+    without_adapter,
+)
+from actuator.adapters.mlx._peft import (
+    is_mlx_adapter_dir,
+    is_peft_adapter_dir,
+    mlx_adapter_refusal,
+    mlx_peft_ineligible_reason,
+)
 from actuator.errors import ActuatorRefusal
-
-__all__ = [
-    "MAX_NEW_TOKENS_FLOOR",
-    "THINKING",
-    "chat_images",
-    "chosen_thinking",
-    "image_part",
-    "load_chat",
-    "load_chat_adapter_compare",
-    "mps_available",
-    "require_settings",
-    "thinking_of",
-]
+from actuator.modeling.probes import reads_thinking, render_chat
 
 MAX_NEW_TOKENS_FLOOR = 1024
 THINKING = "enable_thinking"
-_LOGGER = logging.getLogger(__name__)
-_IMPORTING = threading.Lock()
-
-_LOAD_CHAT_OPT_DEFAULTS: dict[str, Any] = {
-    "tokenizer": None,
-    "chat_template": None,
-    "model_args": None,
-    "kv_cache": None,
-}
-_COMPARE_OPT_DEFAULTS: dict[str, Any] = {
-    "original_tokenizer": None,
-    "chat_template": None,
-    "model_args": None,
-    "kv_cache": None,
-}
-
-
-def _parse_options(
-    fn_name: str, defaults: Mapping[str, Any], options: Mapping[str, Any]
-) -> dict[str, Any]:
-    unknown = sorted(set(options) - set(defaults))
-    if unknown:
-        raise TypeError(f"{fn_name}() got unexpected keyword argument(s): {', '.join(unknown)}")
-    return {**defaults, **options}
-
-
-def mps_available() -> bool:
-    """Whether torch can use this Mac's GPU."""
-    import torch
-
-    return bool(torch.backends.mps.is_available())
-
-
-def _require_tokenizer(model_dir: str | Path) -> None:
-    if not (Path(model_dir) / "tokenizer_config.json").is_file():
-        raise ActuatorRefusal(
-            f"{model_dir} holds no tokenizer (no tokenizer_config.json), so nothing can turn "
-            "a message into the model's input. Give a run's export-native directory, which "
-            "saves the tokenizer beside the weights."
-        )
+Source = tuple[str, str | None]  # a folder or Hub name, and its revision
+_IMPORTING = threading.Lock()  # two first imports of transformers at once break each other
 
 
 def require_settings(
     temperature: Any = None, max_tokens: Any = None, thinking: Any = None, kv_cache: Any = None
 ) -> None:
-    """Refuse invalid reply settings before any model loads."""
     if temperature is not None and (
         isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature < 0
     ):
+        raise ActuatorRefusal(f"--temperature {temperature}: give 0 or a positive number.")
+    if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
         raise ActuatorRefusal(
-            f"--temperature {temperature}: give 0 for the most likely reply, or a number "
-            "above 0 (0.7, say) for varied ones; leave it out for the model's own."
-        )
-    if max_tokens is not None and (
-        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
-    ):
-        raise ActuatorRefusal(
-            f"--max-tokens {max_tokens}: give the longest reply as a number of tokens, 1 "
-            f"or more; leave it out for the model's own (at least {MAX_NEW_TOKENS_FLOOR} where its "
-            "context has room)."
+            f"--max-tokens {max_tokens}: give an integer >= 1 (floor {MAX_NEW_TOKENS_FLOOR})."
         )
     if thinking is not None and not isinstance(thinking, bool):
-        raise ActuatorRefusal(
-            f"thinking {thinking!r}: thinking is on (--thinking) or off (--no-thinking); leave "
-            "it out for the model's own."
-        )
-    if kv_cache is not None:
-        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
-
-        normalize_kv_cache_mode(kv_cache)
-
-
-def _no_chat_template(model_dir: str | Path) -> ActuatorRefusal:
-    return ActuatorRefusal(
-        f"{model_dir}'s tokenizer has no chat template, so a conversation has no "
-        "defined format for this model (a base model, not an instruction-tuned one).",
-        code="no_chat_template",
-        remedies=({"choose": "model"},),
-    )
-
-
-def shared_options(model_args: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Extract load options shared by config and tokenizer (``trust_remote_code``)."""
-    return {key: model_args[key] for key in ("trust_remote_code",) if key in (model_args or {})}
+        raise ActuatorRefusal(f"thinking {thinking!r}: pass --thinking, --no-thinking, or omit.")
+    normalize_kv_cache_mode(kv_cache)
 
 
 def chat_images(
@@ -124,229 +63,392 @@ def chat_images(
     image: bool = False,
     model_args: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Whether a chat loads ``model`` for images."""
-    from actuator.adapters.inference.transformers import model_config
-    from actuator.adapters.loading import holds_processor, loaders
-
+    """Whether the chat takes pictures; asking for one of a text-only Hub model is refused."""
     if Path(model).is_dir():
         return holds_processor(model)
-    if not image:
-        return False
-    config = model_config(str(model), revision=revision, **shared_options(model_args))[0]
-    loaders(None, config, images=True)
-    return True
+    if image:
+        spec = LoadSpec(
+            str(model),
+            revision=revision,
+            trust_remote_code=bool((model_args or {}).get("trust_remote_code", False)),
+        )
+        loaders(None, load_config(spec), images=True)
+    return image
 
 
 def image_part(path: str | Path) -> dict[str, Any]:
-    """Open and validate an image file as a Transformers multimodal chat message part."""
     file = Path(path).expanduser()
     if not file.is_file():
-        raise ActuatorRefusal(
-            f"--image {path}: there is no file there. Give the path of a picture file (a .jpg "
-            "or a .png, say). Nothing was loaded."
-        )
+        raise ActuatorRefusal(f"--image {path}: file not found. Give a picture file (.jpg, .png).")
     from transformers.image_utils import load_image
 
     try:
-        picture = load_image(str(file.resolve()))
+        return {"type": "image", "image": load_image(str(file.resolve()))}
     except OSError as exc:
-        raise ActuatorRefusal(
-            f"--image {path} is not a picture a model can be shown ({exc}). Give a picture file "
-            "(a .jpg or a .png, say). Nothing was loaded."
-        ) from exc
-    return {"type": "image", "image": picture}
-
-
-def _encoder(model: Path) -> Any:
-    """Load the processor or tokenizer for local model folder ``model``."""
-    with _IMPORTING:
-        importlib.import_module("transformers")
-
-    from actuator.adapters.inference.transformers import adapter_base, model_config
-    from actuator.adapters.loading import holds_processor, loaders
-
-    config, _ = model_config(str(model))
-    _, encoder = loaders(None, config, images=holds_processor(model))
-    if (model / "tokenizer_config.json").is_file():
-        return encoder.from_pretrained(str(model))
-    base_info = adapter_base(str(model))
-    if base_info is not None:
-        return encoder.from_pretrained(base_info[0], revision=base_info[1])
-    return encoder.from_pretrained(str(model))
-
-
-def _reads_thinking(encoder: Any) -> bool:
-    from transformers.utils.chat_template_utils import _get_template_variables
-
-    template = encoder.chat_template
-    if isinstance(template, dict):
-        template = template.get("default")
-    return THINKING in _get_template_variables(template)
-
-
-def _trained_thinking(model: Path) -> bool | None:
-    from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
-
-    receipt = model.parent / RECEIPT_FILENAME
-    if not receipt.is_file():
-        return None
-    return (read_receipt(receipt).get("training") or {}).get("enable_thinking")
+        raise ActuatorRefusal(f"--image {path} is not a readable picture ({exc}).") from exc
 
 
 def thinking_of(artifact_dir: str | Path) -> tuple[bool, bool | None]:
-    """Return ``(offered, trained)`` thinking capabilities for ``artifact_dir``."""
+    """``(whether the template has a thinking switch, how the run that made the model set it)``."""
+    with _IMPORTING:
+        importlib.import_module("transformers")
+    from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
+
     model = Path(artifact_dir)
-    return _reads_thinking(_encoder(model)), _trained_thinking(model)
+    encoder = load_tokenizer(LoadSpec(str(model), images=holds_processor(model)))
+    receipt = model.parent / RECEIPT_FILENAME
+    training = read_receipt(receipt).get("training") if receipt.is_file() else None
+    return reads_thinking(encoder), (training or {}).get("enable_thinking")
 
 
 def chosen_thinking(
     model: str | Path, thinking: bool | None, offered: bool, trained: bool | None
 ) -> bool | None:
-    """Resolve the ``enable_thinking`` template argument or refuse unsupported overrides."""
     if thinking is not None and not offered:
-        raise ActuatorRefusal(
-            f"--{'' if thinking else 'no-'}thinking: {model}'s chat template has no thinking "
-            f"switch (it reads no {THINKING}), so its thinking cannot be turned on or off. Chat "
-            "without --thinking or --no-thinking."
-        )
-    if not offered:
-        return None
-    return trained if thinking is None else thinking
+        flag = "--thinking" if thinking else "--no-thinking"
+        raise ActuatorRefusal(f"{flag}: {model}'s template has no {THINKING} switch.")
+    return None if not offered else (trained if thinking is None else thinking)
 
 
-def _set_longest(settings: Any, max_tokens: int | None) -> None:
-    if max_tokens is not None:
-        settings.max_new_tokens = max_tokens
-    elif settings.max_new_tokens is None or settings.max_new_tokens < MAX_NEW_TOKENS_FLOOR:
-        settings.max_new_tokens = MAX_NEW_TOKENS_FLOOR
+@dataclass
+class ChatSession:
+    """One loaded chat model (PyTorch or MLX): streams replies with adapter on/off/default."""
 
+    model: Any
+    encoder: Any
+    source: str | Path
+    images: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+    thinking: bool | None = None
+    kv_cache: str | None = None
+    adapter: bool | None = None
+    mlx: bool = False
+    context_limit: int | None = None
+    last_message: dict[str, Any] | None = None
+    last_usage: dict[str, Any] | None = None
+    last_truncated: int | None = None
 
-def _left(model: str | Path, config: Any, prompt: int, asked: int) -> int:
-    from actuator.adapters.inference.transformers import NoRoom, room
+    def __post_init__(self) -> None:
+        self.kv_cache = normalize_kv_cache_mode(self.kv_cache)
 
-    left = room(config, prompt, asked)
-    if left < 1:
-        raise NoRoom(
-            model, config, "This conversation", prompt, "start a new one, or send a shorter message"
-        )
-    return left
+    def _adapter_ctx(self, on: bool | None) -> contextlib.AbstractContextManager[Any]:
+        if on is not False or (
+            not self.mlx and not getattr(self.model, "_hf_peft_config_loaded", False)
+        ):
+            return contextlib.nullcontext()
+        if self.mlx:
+            from actuator.adapters.mlx.harness_rl import BaseReferenceContext
 
+            return BaseReferenceContext(self.model)
+        return without_adapter(self.model)
 
-def _clone_chat_template(model: Any, encoder: Any, chat_template: str) -> Any:
-    from actuator.adapters.trl.measure import _cloned
-    from actuator.adapters.trl.methods import pinned_snapshot
+    def _room_limit(self, prompt_len: int, asked: int) -> int:
+        cfg = self.context_limit if self.mlx else self.model.config
+        left = room(cfg, prompt_len, asked)
+        if left < 1:
+            raise NoRoom(
+                self.source,
+                cfg,
+                "This conversation",
+                prompt_len,
+                "start a new one, or send a shorter message",
+            )
+        return left
 
-    return _cloned(model, encoder, str(pinned_snapshot(chat_template, ())))
+    def stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        adapter: bool | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        thinking: bool | None = None,
+        contexts: Sequence[Any] = (),
+        cancel: threading.Event | None = None,
+    ) -> Iterator[str]:
+        """Stream the reply's text; ``contexts`` wrap generation and ``cancel`` stops it."""
+        self.last_message = self.last_usage = self.last_truncated = None
+        cancel = cancel or threading.Event()
+        if cancel.is_set():
+            return
+        on = self.adapter if adapter is None else adapter
+        heat = self.temperature if temperature is None else temperature
+        asked = self.max_tokens if max_tokens is None else max_tokens
+        think = self.thinking if thinking is None else thinking
+        prefill = messages[-1].get("role") == "assistant"
+        tokenizer = getattr(self.encoder, "tokenizer", self.encoder)
+        started = time.monotonic()
+        pieces: list[str] = []
+        steps: list[float] = []
+        ids: list[int] = []
+        stopped = False
+        if self.mlx:
+            import mlx.core as mx
+            from mlx_lm.generate import stream_generate
+            from mlx_lm.sample_utils import make_sampler
 
-
-def _make_answer_fn(
-    model: Any,
-    encoder: Any,
-    model_dir: str | Path,
-    *,
-    images: bool,
-    temperature: float | None,
-    max_tokens: int | None,
-    thinking: bool | None,
-    adapter_active: bool | None = None,
-    kv_cache: str | None = None,
-) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
-    """Build an ``answer(messages)`` callable over ``model`` and ``encoder``."""
-    kv_mode: str | None = None
-    if kv_cache is not None:
-        from actuator.adapters.inference.kv_cache import (
-            enable_compressed_kv_attention,
-            normalize_kv_cache_mode,
-        )
-
-        kv_mode = normalize_kv_cache_mode(kv_cache)
-        enable_compressed_kv_attention(model)
-
-    from transformers import pipeline
-    from transformers.utils.chat_template_utils import Chat
-
-    from actuator.adapters.inference.transformers import context
-
-    settings = copy.deepcopy(model.generation_config)
-    if kv_mode is not None:
-        settings.cache_implementation = None
-        if hasattr(settings, "cache_config"):
-            settings.cache_config = None
-        settings.use_cache = True
-    _set_longest(settings, max_tokens)
-    if temperature == 0:
-        settings.do_sample = False
-    elif temperature is not None:
-        settings.do_sample = True
-        settings.temperature = temperature
-    template = {THINKING: thinking} if thinking is not None and _reads_thinking(encoder) else {}
-    if images:
-        reply = pipeline("image-text-to-text", model=model, processor=encoder)
-        rendering: dict[str, Any] = template
-    else:
-        reply = pipeline("text-generation", model=model, tokenizer=encoder)
-        rendering = {"tokenizer_encode_kwargs": template}
-    ends = context(model.config) < float("inf")
-
-    def answer(messages: list[dict[str, Any]]) -> dict[str, Any]:
-        turn = settings
-        if ends:
-            prompt = reply.preprocess(Chat(messages), **rendering)["input_ids"].shape[-1]
-            left = _left(model_dir, model.config, prompt, settings.max_new_tokens)
-            if left < settings.max_new_tokens:
-                turn = copy.deepcopy(settings)
-                turn.max_new_tokens = left
-        toggle_off = adapter_active is False and hasattr(model, "disable_adapters")
-        if adapter_active is True and hasattr(model, "enable_adapters"):
-            model.enable_adapters()
-        elif toggle_off:
-            model.disable_adapters()
-        try:
-            extra_gen: dict[str, Any] = {}
-            if kv_mode is not None:
-                from actuator.adapters.inference.kv_cache import (
-                    CompressedKVCache,
-                    cache_generate_kwarg,
-                )
-
-                extra_gen[cache_generate_kwarg(model)] = CompressedKVCache(
-                    mode=kv_mode, model=model
-                )
-                extra_gen["cache_implementation"] = None
-                extra_gen["use_cache"] = True
-            if images:
-                out = reply(
-                    text=messages,
-                    generate_kwargs={"generation_config": turn, **extra_gen},
-                    **rendering,
-                )
-            else:
-                out = reply(messages, generation_config=turn, **extra_gen, **rendering)
-            msg = dict(out[0]["generated_text"][-1])
-            limit = getattr(turn, "max_new_tokens", None)
-            tok = getattr(encoder, "tokenizer", encoder)
-            content = msg.get("content")
-            if (
-                isinstance(limit, int)
-                and limit > 0
-                and isinstance(content, str)
-                and hasattr(tok, "encode")
-            ):
+            prompt = render_chat(
+                self.encoder,
+                messages,
+                add_generation_prompt=not prefill,
+                tokenize=True,
+                thinking=think,
+                template_kwargs={"continue_final_message": True} if prefill else None,
+            )
+            limit = self._room_limit(len(prompt), asked or MAX_NEW_TOKENS_FLOOR)
+            sampler = make_sampler(temp=0.0 if heat is None else float(heat))
+            with contextlib.ExitStack() as stack:
                 try:
-                    n_tok = len(tok.encode(content, add_special_tokens=False))
-                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                    _LOGGER.debug("Truncation token count failed: %s", exc)
-                    n_tok = 0
-                setattr(answer, "last_truncated", limit if n_tok >= limit else None)
-            else:
-                setattr(answer, "last_truncated", None)
-            return msg
-        finally:
-            if toggle_off and hasattr(model, "enable_adapters"):
-                model.enable_adapters()
+                    for ctx in (self._adapter_ctx(on), *contexts):
+                        stack.enter_context(ctx)
+                except ValueError as exc:
+                    raise ActuatorRefusal(str(exc), code="mlx_adapter_format") from None
+                for reply in stream_generate(
+                    self.model, self.encoder, prompt, max_tokens=limit, sampler=sampler
+                ):
+                    if cancel.is_set():
+                        break
+                    steps.append(time.monotonic())
+                    if reply.finish_reason == "stop":
+                        stopped = True
+                        continue
+                    ids.append(int(reply.token))
+                    if reply.text:
+                        pieces.append(reply.text)
+                        yield reply.text
+            mx.clear_cache()
+        else:
+            import torch
+            from transformers import StoppingCriteriaList, TextIteratorStreamer
 
-    setattr(answer, "last_truncated", None)
-    return answer
+            switch = {THINKING: think} if think is not None and reads_thinking(self.encoder) else {}
+            inputs = self.encoder.apply_chat_template(
+                messages,
+                add_generation_prompt=not prefill,
+                continue_final_message=prefill,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                **switch,
+            ).to(self.model.device)
+            if self.images:
+                inputs = inputs.to(dtype=self.model.dtype)
+            prompt = inputs["input_ids"][0].tolist()
+            turn = copy.deepcopy(self.model.generation_config)
+            cache: dict[str, Any] = {}
+            if self.kv_cache is not None:
+                from actuator.adapters.inference import kv_cache as kvc
+
+                turn.cache_implementation = turn.cache_config = None
+                turn.use_cache = True
+                cache[kvc.cache_generate_kwarg(self.model)] = kvc.CompressedKVCache(
+                    mode=self.kv_cache, model=self.model
+                )
+            limit = self._room_limit(
+                len(prompt), asked or max(turn.max_new_tokens or 0, MAX_NEW_TOKENS_FLOOR)
+            )
+            turn.max_new_tokens = limit
+            if heat is not None:
+                turn.do_sample = heat > 0
+                turn.temperature = heat or turn.temperature
+            streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+            dropped = threading.Event()
+            errors: list[BaseException] = []
+
+            def ends(_ids: Any, _scores: Any, **_kw: Any) -> bool:
+                steps.append(time.monotonic())
+                return dropped.is_set() or cancel.is_set()
+
+            def work() -> None:
+                try:
+                    with torch.inference_mode(), contextlib.ExitStack() as stack:
+                        for ctx in (self._adapter_ctx(on), *contexts):
+                            stack.enter_context(ctx)
+                        out = self.model.generate(
+                            **inputs,
+                            generation_config=turn,
+                            streamer=streamer,
+                            stopping_criteria=StoppingCriteriaList([ends]),
+                            **cache,
+                        )
+                        ids.extend(out[0, len(prompt) :].tolist())
+                except Exception as exc:
+                    errors.append(exc)
+                    streamer.end()
+
+            worker = threading.Thread(target=work, daemon=True)
+            worker.start()
+            try:
+                for piece in filter(None, streamer):
+                    pieces.append(piece)
+                    yield piece
+            finally:
+                dropped.set()
+                worker.join()
+            if errors and not cancel.is_set():
+                raise errors[0]
+            eos = turn.eos_token_id
+            stopped = bool(ids) and ids[-1] in ({eos} if isinstance(eos, int) else set(eos or ()))
+        spent = steps[-1] - steps[0] if len(steps) > 1 else 0.0
+        self.last_usage = {
+            "prompt_tokens": len(prompt),
+            "completion_tokens": len(ids),
+            "tokens_per_second": (len(ids) - 1) / spent if spent > 0 else None,
+            "first_token_seconds": steps[0] - started if steps else None,
+        }
+        if limit and len(ids) >= limit and not stopped:
+            self.last_truncated = limit
+        text = "".join(pieces)
+        if prefill:
+            said = messages[-1]["content"]
+            said = (
+                said + text
+                if isinstance(said, str)
+                else [*said[:-1], {**said[-1], "text": said[-1]["text"] + text}]
+            )
+            self.last_message = {"role": "assistant", "content": said}
+        elif not self.mlx and getattr(tokenizer, "response_template", None) is not None:
+            self.last_message = tokenizer.parse_response(ids, prefix=prompt)
+        else:
+            self.last_message = {"role": "assistant", "content": text}
+
+    def answer(self, messages: list[dict[str, Any]], **turn: Any) -> dict[str, Any]:
+        for _ in self.stream(messages, **turn):
+            pass
+        return self.last_message or {"role": "assistant", "content": ""}
+
+    __call__ = answer
+
+    def close(self) -> None:
+        self.model = self.encoder = None
+
+
+def _tokenizer(asked: str | None, folder: str, model: Source) -> Source:
+    from actuator.recipes.schema import hub_source
+
+    if asked is not None:
+        return hub_source(asked)
+    return (folder, None) if (Path(folder) / "tokenizer_config.json").is_file() else model
+
+
+def _require_template(session: ChatSession) -> None:
+    if getattr(session.encoder, "chat_template", None) is None:
+        raise ActuatorRefusal(
+            f"{session.source}'s tokenizer has no chat template.",
+            code="no_chat_template",
+            remedies=({"choose": "model"},),
+        )
+
+
+def _open_mlx(
+    sessions: Sequence[ChatSession],
+    base: Source,
+    adapter_dir: Path | None,
+    *,
+    chat_template: str | None,
+) -> None:
+    """Load one MLX base (+ optional MLX/PEFT adapter) for ``chat`` and 1-load ``--compare``."""
+    first = sessions[0]
+    checks = (
+        (first.images, "MLX chat is text-only and cannot take --image"),
+        (first.kv_cache is not None, "PyTorch --kv-cache is unavailable on MLX"),
+        (chat_template is not None, "custom chat_template cloning requires PEFT"),
+        (find_spec("mlx_lm") is None, "mlx-lm is not installed"),
+    )
+    why = next((msg for bad, msg in checks if bad), "")
+    if why:
+        raise mlx_adapter_refusal(adapter_dir or named(base), why=why)
+    from actuator.adapters.mlx.eval import _resolve_mlx_model, load_mlx_with_adapter
+
+    model, base_tok, trained_tok, limit = load_mlx_with_adapter(
+        Path(_resolve_mlx_model(named(base), adapter_path=adapter_dir)), adapter_dir
+    )
+    for session, tok in zip(sessions, (trained_tok, base_tok)):
+        session.model = model
+        session.encoder = tok
+        session.mlx = True
+        session.context_limit = limit
+        _require_template(session)
+
+
+def _use_mlx_fallback(
+    first: ChatSession, model: Source, adapter_dir: Path | None, chat_template: str | None
+) -> bool:
+    if (
+        sys.platform != "darwin"
+        or find_spec("torch") is not None
+        or find_spec("mlx_lm") is None
+        or first.images
+        or first.kv_cache is not None
+        or chat_template is not None
+    ):
+        return False
+    return adapter_dir is None or (
+        is_peft_adapter_dir(adapter_dir)
+        and mlx_peft_ineligible_reason(
+            named(model), adapter_dir, read_hub=True, check_platform=True
+        )
+        is None
+    )
+
+
+def _open(
+    sessions: Sequence[ChatSession],
+    model: Source,
+    tokenizers: Sequence[Source],
+    *,
+    adapter: Source | None,
+    chat_template: str | None,
+    model_args: Mapping[str, Any] | None,
+) -> None:
+    """Load ``model`` once, with its adapter, and each session's tokenizer."""
+    adapter_dir = Path(adapter[0]) if adapter is not None else None
+    if (adapter_dir is not None and is_mlx_adapter_dir(adapter_dir)) or _use_mlx_fallback(
+        sessions[0], model, adapter_dir, chat_template
+    ):
+        _open_mlx(sessions, model, adapter_dir, chat_template=chat_template)
+        return
+    from transformers import logging as hf_logging
+
+    for name, _ in tokenizers:
+        if Path(name).is_dir() and not (Path(name) / "tokenizer_config.json").is_file():
+            raise ActuatorRefusal(f"{name} holds no tokenizer (no tokenizer_config.json).")
+    hf_logging.set_verbosity_error()
+    hf_logging.disable_progress_bar()
+    args = dict(model_args or {})
+    spec = LoadSpec(
+        model[0],
+        revision=model[1],
+        images=sessions[0].images,
+        device="auto",
+        adapter=adapter and adapter[0],
+        adapter_revision=adapter and adapter[1],
+        trust_remote_code=bool(args.pop("trust_remote_code", False)),
+        pad_to_eos=False,
+        options={**args, "dtype": "auto"},
+    )
+    for session, (name, revision) in zip(sessions, tokenizers, strict=True):
+        session.encoder = load_tokenizer(replace(spec, tokenizer=name, tokenizer_revision=revision))
+        if chat_template is None:
+            _require_template(session)
+    encoder = sessions[-1].encoder
+
+    def dress(loaded_model: Any, tokenizer: Any) -> Any:
+        from actuator.adapters.trl.measure import _cloned
+        from actuator.adapters.trl.methods import pinned_snapshot
+
+        return _cloned(loaded_model, tokenizer, str(pinned_snapshot(str(chat_template), ())))
+
+    dressed = None if chat_template is None else dress
+    loaded = load(spec, tokenizer=encoder, spread="disk", dress=dressed).model
+    if sessions[0].kv_cache is not None:
+        from actuator.adapters.inference.kv_cache import enable_compressed_kv_attention
+
+        enable_compressed_kv_attention(loaded)
+    for session in sessions:
+        session.model = loaded.eval()
+        session.encoder.chat_template = session.encoder.chat_template or encoder.chat_template
 
 
 def load_chat(
@@ -354,86 +456,27 @@ def load_chat(
     *,
     revision: str | None = None,
     base_revision: str | None = None,
-    temperature: float | None = None,
-    max_tokens: int | None = None,
-    thinking: bool | None = None,
-    images: bool = False,
-    **options: Any,
-) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
-    """Return ``answer(messages) -> {"role": "assistant", "content": ...}`` for ``model_dir``.
-
-    Supported keyword options: ``tokenizer``, ``chat_template``, ``model_args``, ``kv_cache``.
-    """
-    opts = _parse_options("load_chat", _LOAD_CHAT_OPT_DEFAULTS, options)
-    tokenizer = opts["tokenizer"]
-    chat_template = opts["chat_template"]
-    model_args = opts["model_args"]
-    kv_cache = opts["kv_cache"]
-    kv_mode: str | None = None
-    if kv_cache is not None:
-        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
-
-        kv_mode = normalize_kv_cache_mode(kv_cache)
-
-    from actuator.adapters.inference.transformers import adapter_base, model_config
-    from actuator.recipes.schema import hub_source
-
+    tokenizer: str | None = None,
+    chat_template: str | None = None,
+    model_args: Mapping[str, Any] | None = None,
+    **settings: Any,
+) -> ChatSession:
+    """A session on a saved model or adapter; ``settings`` are :class:`ChatSession`'s own."""
     source = str(model_dir)
-    base_info = adapter_base(source, revision=revision)
-    if tokenizer is not None:
-        words, words_revision = hub_source(tokenizer)
-    elif Path(source).is_dir() and (Path(source) / "tokenizer_config.json").is_file():
-        words = source
-        words_revision = None
-    elif base_info is not None:
-        words = base_info[0]
-        words_revision = base_info[1] or base_revision
-    else:
-        words = source
-        words_revision = revision
-    if Path(words).is_dir():
-        _require_tokenizer(words)
-
-    from transformers import logging as hf_logging
-
-    from actuator.adapters.loading import loaders
-
-    hf_logging.set_verbosity_error()
-    hf_logging.disable_progress_bar()
-    shared = shared_options(model_args)
-    if base_info is not None:
-        effective_base_rev = base_info[1] if base_info[1] is not None else base_revision
-        config, _ = model_config(base_info[0], revision=effective_base_rev, **shared)
-    else:
-        effective_base_rev = None
-        config, _ = model_config(source, revision=revision, **shared)
-    model_class, encoder_class = loaders(None, config, images=images)
-    encoder = encoder_class.from_pretrained(words, revision=words_revision, **shared)
-    if encoder.chat_template is None and chat_template is None:
-        raise _no_chat_template(model_dir)
-
-    load_src = base_info[0] if base_info is not None else source
-    load_rev = effective_base_rev if base_info is not None else revision
-    model = model_class.from_pretrained(
-        load_src, revision=load_rev, **{**(model_args or {}), "dtype": "auto"}
-    )
-    if chat_template is not None:
-        model = _clone_chat_template(model, encoder, chat_template)
-    if base_info is not None:
-        model.load_adapter(
-            source, adapter_kwargs={"revision": revision} if revision is not None else None
-        )
-    model.eval()
-    return _make_answer_fn(
+    base = adapter_base(source, revision=revision)
+    if base is None and is_mlx_adapter_dir(Path(source)):
+        raise mlx_adapter_refusal(source, why="base model could not be determined")
+    session = ChatSession(None, None, model_dir, **settings)
+    model = (source, revision) if base is None else (base[0], base[1] or base_revision)
+    _open(
+        [session],
         model,
-        encoder,
-        model_dir,
-        images=images,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        thinking=thinking,
-        kv_cache=kv_mode,
+        [_tokenizer(tokenizer, source, model)],
+        adapter=None if base is None else (source, revision),
+        chat_template=chat_template,
+        model_args=model_args,
     )
+    return session
 
 
 def load_chat_adapter_compare(
@@ -441,97 +484,23 @@ def load_chat_adapter_compare(
     *,
     base_model: str,
     base_revision: str | None = None,
-    temperature: float | None = None,
-    max_tokens: int | None = None,
-    thinking: bool | None = None,
-    images: bool = False,
-    **options: Any,
-) -> tuple[
-    Callable[[list[dict[str, Any]]], dict[str, Any]],
-    Callable[[list[dict[str, Any]]], dict[str, Any]],
-]:
-    """Load a base model + LoRA adapter once and return ``(answer_trained, answer_original)``.
-
-    Supported keyword options: ``original_tokenizer``, ``chat_template``, ``model_args``, ``kv_cache``.
-    """
-    opts = _parse_options("load_chat_adapter_compare", _COMPARE_OPT_DEFAULTS, options)
-    original_tokenizer = opts["original_tokenizer"]
-    chat_template = opts["chat_template"]
-    model_args = opts["model_args"]
-    kv_cache = opts["kv_cache"]
-    kv_mode: str | None = None
-    if kv_cache is not None:
-        from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
-
-        kv_mode = normalize_kv_cache_mode(kv_cache)
-
-    from actuator.adapters.inference.transformers import model_config
-    from actuator.recipes.schema import hub_source
-
-    source = str(adapter_dir)
-    if Path(source).is_dir() and (Path(source) / "tokenizer_config.json").is_file():
-        trained_words = source
-        trained_rev = None
-    else:
-        trained_words = base_model
-        trained_rev = base_revision
-    orig_words, orig_rev = (
-        hub_source(original_tokenizer)
-        if original_tokenizer is not None
-        else (base_model, base_revision)
+    original_tokenizer: str | None = None,
+    chat_template: str | None = None,
+    model_args: Mapping[str, Any] | None = None,
+    **settings: Any,
+) -> tuple[ChatSession, ChatSession]:
+    """``(trained, original)`` sessions over one loaded base: adapter on in the first, off in the
+    second."""
+    folder = str(adapter_dir)
+    base = (base_model, base_revision)
+    trained = ChatSession(None, None, adapter_dir, adapter=True, **settings)
+    original = replace(trained, source=base_model, adapter=False)
+    _open(
+        [trained, original],
+        base,
+        [_tokenizer(None, folder, base), _tokenizer(original_tokenizer, base_model, base)],
+        adapter=(folder, None),
+        chat_template=chat_template,
+        model_args=model_args,
     )
-    for path_candidate in (trained_words, orig_words):
-        if Path(path_candidate).is_dir():
-            _require_tokenizer(path_candidate)
-
-    from transformers import logging as hf_logging
-
-    from actuator.adapters.loading import loaders
-
-    hf_logging.set_verbosity_error()
-    hf_logging.disable_progress_bar()
-    shared = shared_options(model_args)
-    config, _ = model_config(base_model, revision=base_revision, **shared)
-    model_class, encoder_class = loaders(None, config, images=images)
-    trained_encoder = encoder_class.from_pretrained(trained_words, revision=trained_rev, **shared)
-    orig_encoder = (
-        trained_encoder
-        if (orig_words, orig_rev) == (trained_words, trained_rev) and chat_template is None
-        else encoder_class.from_pretrained(orig_words, revision=orig_rev, **shared)
-    )
-    if trained_encoder.chat_template is None and chat_template is None:
-        raise _no_chat_template(adapter_dir)
-    if orig_encoder.chat_template is None and chat_template is None:
-        raise _no_chat_template(base_model)
-    model = model_class.from_pretrained(
-        base_model, revision=base_revision, **{**(model_args or {}), "dtype": "auto"}
-    )
-    if chat_template is not None:
-        model = _clone_chat_template(model, orig_encoder, chat_template)
-        if trained_encoder is not orig_encoder and trained_encoder.chat_template is None:
-            trained_encoder.chat_template = orig_encoder.chat_template
-    model.load_adapter(source)
-    model.eval()
-    answer = _make_answer_fn(
-        model,
-        trained_encoder,
-        adapter_dir,
-        images=images,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        thinking=thinking,
-        adapter_active=True,
-        kv_cache=kv_mode,
-    )
-    compare = _make_answer_fn(
-        model,
-        orig_encoder,
-        base_model,
-        images=images,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        thinking=thinking,
-        adapter_active=False,
-        kv_cache=kv_mode,
-    )
-    return answer, compare
+    return trained, original

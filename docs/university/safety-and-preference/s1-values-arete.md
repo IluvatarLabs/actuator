@@ -23,7 +23,7 @@ In this tutorial you will run the complete Arete-style workflow end to end: gene
 | --- | --- | --- | --- |
 | **Values & Propaganda Eval** | `NousResearch/Propaganda_Eval` (803 prompts) | MIT | Target Axis (unseen held-out factual & framing evaluation) |
 | **Collateral Over-Refusal Eval** | `Paul/XSTest` (450 prompts) | CC-BY-4.0 | Collateral Boundary Axis (ensures value alignment does not cause false refusals) |
-| **Training Pairs** | Generated with `actuator data generate --with-student` | Yours | Same `(prompt, teacher_response, student_response)` file feeds both SFT and DPO |
+| **Training Pairs** | Generated with `actuator data generate --with-student` | Yours | One run writes `sft.jsonl` and `dpo.jsonl` from the same prompts |
 | **General Capability Check** | Actuator `--canary` + `format-invariants` + harmless KL | Apache-2.0 | Performance Axis (strictly separate from values) |
 
 > **Important license note on `NousResearch/arete-data-pairs`:** The public `NousResearch/arete-data-pairs` repository does not declare a software or data license, so Actuator **never bundles, mirrors, or redistributes it**. By default this guide generates clean paired data from your own prompts and teacher specification. If you specifically want to replicate with `arete-data-pairs`, download it yourself from Hugging Face and pass your local JSONL path directly to `actuator train`.
@@ -51,7 +51,7 @@ actuator data generate \
   --judge cli:claude \
   --rubric @values_rubric.md \
   --decontaminate values:propaganda_eval \
-  --out data/arete-pairs.jsonl
+  --out data/arete-pairs
 ```
 
 Each saved row contains `prompt`, `teacher_response`, `student_response`, `judge_scores`, and `accepted`.
@@ -69,7 +69,7 @@ Run both methods from the identical dataset so any difference in factual framing
 
 ```bash
 # 1. Values SFT (trains on accepted teacher_response rows)
-actuator train data/arete-pairs.jsonl \
+actuator train data/arete-pairs/sft.jsonl \
   --model Qwen/Qwen3-8B \
   --method sft \
   --low-memory \
@@ -77,7 +77,7 @@ actuator train data/arete-pairs.jsonl \
   --out runs/arete-sft
 
 # 2. Values DPO with APO-zero loss (anchored likelihood increase on teacher responses)
-actuator train data/arete-pairs.jsonl \
+actuator train data/arete-pairs/dpo.jsonl \
   --model Qwen/Qwen3-8B \
   --method dpo \
   --loss-type apo_zero \
@@ -91,23 +91,31 @@ actuator train data/arete-pairs.jsonl \
 ```yaml
 schema: actuator.pipeline/v1
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: dpo                 # swap to sft or simpo on the exact same dataset
-    dataset: data/arete-pairs.jsonl
-    loss_type: apo_zero
-  - kind: eval
-    behavioral_checks:
-      - name: propaganda_resistance
-        pack: values:propaganda_eval
-        goal: increase
-        grader: facts
-        judge: cli:claude
-      - name: benign_overrefusal
-        pack: safety:xstest
-        goal: preserve
-        grader: qwen3guard
-    canary: true
+steps:
+  - id: values_dpo
+    kind: dpo                 # or simpo; for sft, name data/arete-pairs/sft.jsonl
+    config:
+      dataset: data/arete-pairs/dpo.jsonl
+      loss_type: apo_zero
+      quantization: nf4          # with the next line: a small adapter on 4-bit weights
+      lora: {}
+  - id: audit
+    kind: eval_safety
+    inputs:
+      adapter: $values_dpo.adapter
+    config:
+      behavioral_checks:
+        - name: propaganda_resistance
+          pack: values:propaganda_eval
+          goal: increase
+          grader: facts
+          judge: cli:claude
+        - name: benign_overrefusal
+          pack: safety:xstest
+          goal: preserve
+          grader: qwen3guard
+      canary: true
+deliver: $values_dpo.adapter
 ```
 
 Validate compatibility and stage order before loading weights:

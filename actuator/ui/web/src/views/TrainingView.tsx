@@ -266,33 +266,55 @@ function useJobRefusal(job: JobSummary): RefusalRecord | null {
   return record;
 }
 
-/** Phase names a multi-step pipeline's steps write (`recipes.pipeline`), as against the phases a
- * single-stage run goes through. */
+/** Phase names a multi-step `steps:` pipeline emits via `recipes.pipeline.runtime` (`blocks.json`
+ * runnable kinds, excluding `"export"` which single-stage runs also emit in `PHASES`). */
 const STEP_PHASES = new Set([
+  "acl_filter",
+  "company_brain",
+  "task_synth",
   "verifier_hygiene",
   "qualify",
-  "qualify_tasks",
-  "company_brain",
-  "acl_filter",
-  "task_synth",
-  "trace_repair",
+  "sft",
+  "dpo",
+  "kto",
+  "orpo",
+  "simpo",
+  "grpo",
+  "reward",
+  "distill",
+  "qat",
+  "circuit_breaker",
+  "harness_adapter",
+  "harness_refine",
+  "coopt",
   "trace_sft",
+  "trace_repair",
   "skillopt_sleep",
   "sdft",
   "sdpo",
   "mopd",
-  "reward",
+  "decision",
+  "router",
+  "cartridge",
+  "reward_head",
+  "kernel_opt",
   "abliterate",
-  "optimize_harness",
-  "harness_refine",
-  "harness_adapter",
-  "coopt",
   "lora_soup",
   "super_adapter",
+  "soft_prompt_compose",
+  "merge_base",
+  "mergekit",
+  "convert",
+  "rotate",
+  "prune_moe",
+  "quantize",
+  "recover_eora",
+  "eval_heldout",
   "eval_harness",
-  "evaluate",
+  "eval_safety",
+  "eval_epistemic",
+  "eval_quantized",
   "bundle",
-  "export_bundle",
 ]);
 
 function stepShare(value: unknown): string | null {
@@ -324,7 +346,7 @@ function stepFinding(kind: string, m: Record<string, unknown> | undefined): stri
       .filter(Boolean)
       .join("; ");
   }
-  if ((kind === "qualify" || kind === "qualify_tasks") && n("n_test") !== null) {
+  if (kind === "qualify" && n("n_test") !== null) {
     const mde = n("mde_95");
     return [
       `${n("n_train") ?? 0} to practice on, ${n("n_dev") ?? 0} to tune on, ${n("n_test")} held back`,
@@ -333,11 +355,11 @@ function stepFinding(kind: string, m: Record<string, unknown> | undefined): stri
       .filter(Boolean)
       .join("; ");
   }
-  if ((kind === "harness_refine" || kind === "optimize_harness") && n("dev_score_before") !== null && n("dev_score_after") !== null) {
+  if (kind === "harness_refine" && n("dev_score_before") !== null && n("dev_score_after") !== null) {
     const kept = m.promoted === false ? "no change kept" : Array.isArray(m.changed_files) && m.changed_files.length > 0 ? `changed ${m.changed_files.join(", ")}` : null;
     return [`tuning tasks ${stepShare(n("dev_score_before"))} → ${stepShare(n("dev_score_after"))}`, kept].filter(Boolean).join("; ");
   }
-  if ((kind === "eval_harness" || kind === "evaluate") && n("candidate_avg_at_k") !== null && n("base_avg_at_k") !== null)
+  if (kind === "eval_harness" && n("candidate_avg_at_k") !== null && n("base_avg_at_k") !== null)
     return `${stepShare(n("candidate_avg_at_k"))} of tries passed, against ${stepShare(n("base_avg_at_k"))} before`;
   return null;
 }

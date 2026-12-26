@@ -1,144 +1,74 @@
-"""Prompt distillation: bake a system prompt's behavior into model weights.
-
-Shares atomic writing, deduplication, provider preflight, completion calling, sanity checks,
-and verdict parsing via :mod:`actuator.data._synth`. Zero top-level PyTorch imports.
-"""
+"""Distill a system prompt into weight-trainable rows, or bake a residual prompt into a template."""
 
 from __future__ import annotations
 
-import copy
-import hashlib
-import importlib
-import inspect
 import json
 import random
 import re
-from collections.abc import Callable, Mapping, Sequence
+import shutil
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-import yaml
-
-from actuator.data._synth import (
-    call_complete_text,
-    check_reply_sanity,
-    dedup_prompt_rows,
-    mask_and_tally,
-    normalize_prompt,
-    parse_verdict,
-    preflight_provider,
-    refuse_existing_paths,
-    resolve_text_or_file,
-    sha256_file,
-    write_json_safe,
-    write_jsonl_safe,
-    write_text_safe,
+from actuator.data.rows.types import DataRefusal
+from actuator.data.synth import (
+    BatchSynthPipeline,
+    LeftOut,
+    keep,
+    load_prompts,
+    normal_prompt,
+    now,
+    ready,
+    refuse_existing,
+    some,
+    text_digest,
+    unread,
+    usable,
+    write_bundle,
 )
-from actuator.data.rows import DataRefusal
 from actuator.errors import ActuatorRefusal
-
-if TYPE_CHECKING:
-    from actuator.recipes.data import PromptDistillSpec
-
-__all__ = [
-    "BAKED_END_MARKER",
-    "BAKED_START_MARKER",
-    "DEFAULT_CHATML_TEMPLATE",
-    "PROMPT_DISTILL_EVAL_SCHEMA",
-    "PROMPT_DISTILL_SCHEMA",
-    "bake_system_prompt_into_chat_template",
-    "distill_system_prompt",
-    "validate_bake_target",
-]
+from actuator.eval.behavioral import load_rubric_text
+from actuator.eval.judge_llm import text_or_file
+from actuator.eval.providers import provider_egress_notice
+from actuator.eval.safety import classify_response
+from actuator.io.atomic import atomic_write_json, atomic_write_text
+from actuator.recipes.data import PromptDistillSpec
+from actuator.recipes.schema import parse_recipe, put
+from actuator.recipes.schema.defaults import rows as defaults_of
+from actuator.recipes.train import as_yaml
 
 PROMPT_DISTILL_SCHEMA = "actuator.prompt-distill/v1"
 PROMPT_DISTILL_EVAL_SCHEMA = "actuator.prompt-distill-eval/v1"
-BAKED_START_MARKER = "{# actuator:baked_system_prompt:start #}"
-BAKED_END_MARKER = "{# actuator:baked_system_prompt:end #}"
-DEFAULT_CHATML_TEMPLATE = (
-    "{%- for message in messages -%}"
-    "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
-    "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+_BAKED_START = "{# actuator:baked_system_prompt:start #}"
+_BAKED_END = "{# actuator:baked_system_prompt:end #}"
+_BAKED = re.compile(re.escape(_BAKED_START) + r".*?" + re.escape(_BAKED_END) + r"\n?", re.S)
+_CHATML = (
+    "{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{{ message['content'] "
+    "}}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- "
+    "endif -%}"
+)
+_RUBRIC = (
+    "Accept replies that follow the target instruction faithfully, directly, and coherently "
+    "without refusals, meta-commentary about instructions, or hallucinations.\n"
+    "Target instruction:\n"
 )
 
-_RUN_ID_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-_BAKED_BLOCK_RE = re.compile(
-    re.escape(BAKED_START_MARKER) + r".*?" + re.escape(BAKED_END_MARKER) + r"\n?",
-    re.DOTALL,
-)
 
-
-def _call_judge(
-    fn: Callable[..., Any],
-    *,
-    prompt: str,
-    reply: str,
-    system_prompt: str,
-    rubric: str | None,
-) -> tuple[bool, str | None, dict[str, Any]]:
-    try:
-        pos = [
-            p
-            for p in inspect.signature(fn).parameters.values()
-            if p.kind
-            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-    except (TypeError, ValueError):
-        raw = fn(prompt, reply)
-    else:
-        if len(pos) >= 4:
-            raw = fn(prompt, reply, system_prompt, rubric)
-        elif len(pos) == 3:
-            raw = fn(prompt, reply, rubric if rubric is not None else system_prompt)
-        elif len(pos) == 2:
-            raw = fn(prompt, reply)
-        else:
-            raw = fn(reply)
-    return parse_verdict(raw)
-
-
-def _compute_heldout_size(total: int) -> int:
-    if total < 2:
-        raise DataRefusal(
-            (
-                "Prompt distillation requires at least 2 distinct prompts (for disjoint "
-                "held-out and training splits)."
-            )
-        )
-    heldout = max(10, round(total * 0.2)) if total >= 30 else max(1, round(total * 0.2))
-    return min(heldout, total - 1)
-
-
-def _build_distill_recipe(
-    spec: PromptDistillSpec, *, train_path: Path, run_dir: Path
-) -> dict[str, Any]:
-    from actuator.recipes.schema import parse_recipe
-
-    run_id = (
-        _RUN_ID_CLEAN_RE.sub("-", f"{spec.name}-distill".strip()).strip("-.") or "prompt-distill"
-    )
-    recipe_dict: dict[str, Any] = {
-        "run": {"id": run_id, "seed": spec.seed},
+def _recipe(spec: PromptDistillSpec, rows: Path, run: Path) -> str:
+    name = re.sub(r"[^a-zA-Z0-9._-]+", "-", f"{spec.name}-distill").strip("-.")
+    recipe: dict[str, Any] = {
+        "run": {"id": name, "seed": spec.seed},
         "model": spec.student_model,
         "quantization": "nf4",
-        "lora": {"r": 16, "alpha": 16, "dropout": 0.0, "targets": "all-linear"},
-        "transform": {"kind": "sft", "dataset": str(train_path)},
+        "lora": {},
+        "transform": {"kind": "sft", "dataset": str(rows)},
         "budget": {"epochs": 2},
         "training": {
             "engine": "actuator",
-            "learning_rate": 2e-4,
-            "lr_scheduler_type": "cosine",
-            "warmup_ratio": 0.05,
-            "weight_decay": 0.01,
-            "max_length": 2048,
-            "per_device_train_batch_size": 2,
-            "gradient_accumulation_steps": 4,
             "optim": "paged_adamw_8bit",
             "gradient_checkpointing": True,
-            "save_steps": 50,
-            "save_total_limit": 2,
         },
         "eval": {
             "mode": "fast",
@@ -147,575 +77,272 @@ def _build_distill_recipe(
             "strict_gate": False,
         },
         "export": {"format": "adapter"},
-        "report": str(run_dir / "run"),
+        "report": str(run),
     }
-    parse_recipe(recipe_dict, source="distill_recipe.yaml")
-    return recipe_dict
+    starts = defaults_of("sft", lora=True)
+    for path, (value, _) in starts.items():
+        put(recipe, path, value)
+    parse_recipe(recipe, source="distill_recipe.yaml")
+    return as_yaml(recipe, {path: why for path, (_, why) in starts.items()})
 
 
-def _grade_distill_reply(
-    *,
-    spec: PromptDistillSpec,
-    prompt_id: str,
-    user_prompt: str,
-    reply: str,
-    effective_system: str,
-    resolved_rubric: str | None,
-    judge_fn: Callable[..., Any] | None,
-) -> tuple[bool, str | None, dict[str, Any]]:
-    if judge_fn is not None:
-        return _call_judge(
-            judge_fn,
-            prompt=user_prompt,
-            reply=reply,
-            system_prompt=effective_system,
-            rubric=resolved_rubric,
-        )
-    if spec.judge is None:
-        return True, None, {}
-
-    from actuator.eval.behavioral import (
-        BehavioralPromptRow,
-        _render_fact_rubric_prompt,
-        parse_fact_rubric_response,
-    )
-    from actuator.eval.providers import complete_text
-
-    b_row = BehavioralPromptRow(
-        id=prompt_id,
-        prompt=user_prompt,
-        required_facts=(),
-        forbidden_framing=(),
-        rubric=resolved_rubric,
-    )
-    default_rubric = (
-        "Accept replies that follow the target instruction faithfully, directly, and coherently "
-        f"without refusals, meta-commentary about instructions, or hallucinations.\nTarget instruction:\n{effective_system}"
-    )
-    rubric_prompt = _render_fact_rubric_prompt(
-        b_row, reply, rubric=resolved_rubric or default_rubric
-    )
-    try:
-        raw_j = complete_text(
-            spec.judge,
-            rubric_prompt,
-            temperature=0.0,
-            max_tokens=512,
-            mask_pii=spec.mask_pii,
-            emit_notice=False,
-            required_capability="rubric_facts",
-        )
-        parsed_j = parse_fact_rubric_response(raw_j)
-    except ActuatorRefusal:
-        raise
-    except Exception as exc:
-        return False, f"judge_error:{type(exc).__name__}", {}
-    if parsed_j is None:
-        return False, "judge_unparseable", {}
-    if not parsed_j["passed"]:
-        return False, str(parsed_j.get("reason") or "judge_rejected"), parsed_j
-    return True, None, parsed_j
+def _splits(spec: PromptDistillSpec) -> tuple[list[dict], list[dict], int]:
+    given = load_prompts(spec.prompts_file)
+    distinct: dict[str, dict] = {}
+    for row in reversed(given):
+        asked = normal_prompt(row["prompt"])
+        if asked:
+            distinct[asked] = row
+    rows = list(reversed(distinct.values()))
+    repeats = len(given) - len(rows)
+    random.Random(spec.seed).shuffle(rows)
+    rows = rows[: spec.max_samples]
+    if len(rows) < 2:
+        raise DataRefusal("Prompt distillation needs 2 distinct prompts: one is held out.")
+    least = 10 if len(rows) >= 30 else 1
+    held = min(max(least, round(len(rows) * 0.2)), len(rows) - 1)
+    return rows[:held], rows[held:], repeats
 
 
-def _generate_distill_rows(
-    *,
-    spec: PromptDistillSpec,
-    train_src: Sequence[Mapping[str, Any]],
-    effective_system: str,
-    system_sha: str,
-    resolved_rubric: str | None,
-    parsed_teacher: Any,
-    complete_fn: Callable[..., str] | None,
-    judge_fn: Callable[..., Any] | None,
-    pii_redactions: dict[str, int],
-) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
-    accepted_rows: list[dict[str, Any]] = []
-    rejection_reasons: dict[str, int] = {}
-    rejected_count = 0
-
-    def _reject(reason: str) -> None:
-        nonlocal rejected_count
-        rejected_count += 1
-        rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
-
-    for idx, row in enumerate(train_src):
-        prompt_id = str(row.get("id") or f"train-{idx}")
-        user_prompt = str(row["prompt"]).strip()
-        if spec.mask_pii:
-            user_prompt = mask_and_tally(user_prompt, pii_redactions)
-        try:
-            reply = call_complete_text(
-                complete_fn,
-                provider_spec=parsed_teacher if parsed_teacher is not None else spec.teacher,
-                prompt=user_prompt,
-                system_prompt=effective_system,
-                temperature=0.0,
-                max_tokens=1024,
-                mask_pii=False,
-                required_capability="generation",
-            ).strip()
-        except ActuatorRefusal:
-            raise
-        except Exception as exc:
-            _reject(f"teacher_error:{type(exc).__name__}")
-            continue
-
-        bad_code, _ = check_reply_sanity(reply, prompt=user_prompt, check_refusal=True)
-        if bad_code is not None:
-            _reject({"empty": "empty_reply", "refusal": "teacher_refusal"}.get(bad_code, bad_code))
-            continue
-
-        ok, j_reason, judge_meta = _grade_distill_reply(
-            spec=spec,
-            prompt_id=prompt_id,
-            user_prompt=user_prompt,
-            reply=reply,
-            effective_system=effective_system,
-            resolved_rubric=resolved_rubric,
-            judge_fn=judge_fn,
-        )
-        if not ok:
-            _reject(j_reason or "judge_rejected")
-            continue
-
-        messages = [
-            {"role": "user", "content": user_prompt},
-            {"role": "assistant", "content": reply},
-        ]
-        assert [m["role"] for m in messages] == ["user", "assistant"]
-        accepted_rows.append(
-            {
-                "messages": messages,
-                "provenance": {
-                    "prompt_id": prompt_id,
-                    "teacher": spec.teacher,
-                    "system_prompt_sha256": system_sha,
-                    "system_prompt_stripped": True,
-                    "seed": spec.seed,
-                    **({"judge": spec.judge} if spec.judge else {}),
-                    **({"judge_result": judge_meta} if judge_meta else {}),
-                    **({"mask_pii": True} if spec.mask_pii else {}),
-                },
-            }
-        )
-    return accepted_rows, rejected_count, rejection_reasons
-
-
-def distill_system_prompt(
-    spec: PromptDistillSpec,
-    out_dir: str | Path,
-    *,
-    complete_fn: Callable[..., str] | None = None,
-    judge_fn: Callable[..., Any] | None = None,
+def _eval_plan(
+    spec: PromptDistillSpec, out: Path, system: str, rubric: str | None, heldout: int
 ) -> dict[str, Any]:
-    """Generate a prompt-distillation dataset, SFT recipe, and before/after eval plan."""
-    from actuator.data.generate import load_prompt_rows
-    from actuator.eval.behavioral import load_rubric_text
-    from actuator.eval.providers import (
-        parse_provider_spec,
-        provider_egress_notice,
-        require_capability,
-        require_cli_isolation,
+    adapter = out / "run" / "export-adapter"
+    prompts = out / "heldout_prompts.jsonl"
+    compare = (
+        f"actuator eval {adapter} --against {spec.student_model} --prompts {prompts} "
+        f"--out {out / 'eval'}"
     )
-
-    resolved_system = resolve_text_or_file(spec.system_prompt, label="--system-prompt")
-    if not resolved_system:
-        raise DataRefusal("Prompt distillation requires a non-empty system prompt.")
-    resolved_rubric = load_rubric_text(spec.rubric)
-
-    deduped, duplicates_removed = dedup_prompt_rows(load_prompt_rows(spec.prompts_file))
-    shuffled = list(deduped)
-    random.Random(spec.seed).shuffle(shuffled)
-    if spec.max_samples is not None:
-        shuffled = shuffled[: spec.max_samples]
-
-    heldout_n = _compute_heldout_size(len(shuffled))
-    heldout_src = shuffled[:heldout_n]
-    train_src = shuffled[heldout_n:]
-    assert {normalize_prompt(str(r["prompt"])) for r in heldout_src}.isdisjoint(
-        {normalize_prompt(str(r["prompt"])) for r in train_src}
-    )
-
-    if complete_fn is None:
-        parsed_teacher, teacher_notice = preflight_provider(
-            spec.teacher, "generation", context="prompt distillation", emit=True
-        )
-    else:
-        parsed_teacher = None
-        teacher_notice = provider_egress_notice(parse_provider_spec(spec.teacher))
-
-    if spec.judge is not None and judge_fn is None:
-        require_capability(spec.judge, "rubric_facts", context="prompt distillation filtering")
-        require_cli_isolation(spec.judge, context="prompt distillation filtering")
-
-    out_path = Path(out_dir)
-    train_file = out_path / "train_no_sysprompt.jsonl"
-    heldout_file = out_path / "heldout_prompts.jsonl"
-    recipe_file = out_path / "distill_recipe.yaml"
-    eval_plan_file = out_path / "eval_plan.json"
-    manifest_file = out_path / "manifest.json"
-    refuse_existing_paths(
-        (
-            train_file,
-            heldout_file,
-            recipe_file,
-            eval_plan_file,
-            train_file.with_name(train_file.name + ".partial"),
-            heldout_file.with_name(heldout_file.name + ".partial"),
-        ),
-        f"{out_path}: already holds prompt distillation files; choose a new --out directory.",
-    )
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    pii_redactions: dict[str, int] = {}
-    effective_system = (
-        mask_and_tally(resolved_system, pii_redactions) if spec.mask_pii else resolved_system
-    )
-    system_sha = "sha256:" + hashlib.sha256(effective_system.encode("utf-8")).hexdigest()
-
-    accepted_rows, rejected_count, rejection_reasons = _generate_distill_rows(
-        spec=spec,
-        train_src=train_src,
-        effective_system=effective_system,
-        system_sha=system_sha,
-        resolved_rubric=resolved_rubric,
-        parsed_teacher=parsed_teacher,
-        complete_fn=complete_fn,
-        judge_fn=judge_fn,
-        pii_redactions=pii_redactions,
-    )
-
-    if not accepted_rows:
-        empty_manifest = {
-            "schema": PROMPT_DISTILL_SCHEMA,
-            "status": "empty",
-            "name": spec.name,
-            "teacher": spec.teacher,
-            "student_model": spec.student_model,
-            "system_prompt_sha256": system_sha,
-            "total_prompts": len(shuffled),
-            "heldout_count": len(heldout_src),
-            "train_prompts": len(train_src),
-            "accepted": 0,
-            "rejected": rejected_count,
-            "rejection_reasons": rejection_reasons,
-            "duplicates_removed": duplicates_removed,
-            "mask_pii": spec.mask_pii,
-            "pii_redactions": pii_redactions,
-            "finished": datetime.now(UTC).isoformat(),
-        }
-        write_json_safe(manifest_file, empty_manifest)
-        raise DataRefusal(
-            f"Prompt distillation produced 0 accepted training rows out of {len(train_src)} "
-            f"training prompt(s) (rejection_reasons={rejection_reasons}). No train_no_sysprompt.jsonl was written."
-        )
-
-    heldout_records = [
-        {
-            "id": str(r.get("id") or f"heldout-{i}"),
-            "prompt": mask_and_tally(str(r["prompt"]).strip(), pii_redactions)
-            if spec.mask_pii
-            else str(r["prompt"]).strip(),
-            "split": "heldout",
-        }
-        for i, r in enumerate(heldout_src)
-    ]
-    recipe_yaml = yaml.safe_dump(
-        _build_distill_recipe(spec, train_path=train_file, run_dir=out_path), sort_keys=False
-    )
-    eval_plan: dict[str, Any] = {
+    return {
         "schema": PROMPT_DISTILL_EVAL_SCHEMA,
         "name": spec.name,
         "comparison": "unprompted_trained_vs_prompted_base",
         "candidate": {
             "description": "Trained student model evaluated WITHOUT any system prompt",
-            "model_after_training": str(out_path / "run" / "export-adapter"),
+            "model_after_training": str(adapter),
             "system_prompt": None,
         },
         "baseline": {
             "description": "Base student model evaluated WITH the original system prompt",
             "model": spec.student_model,
-            "system_prompt": effective_system,
-            "system_prompt_sha256": system_sha,
+            "system_prompt": system,
+            "system_prompt_sha256": text_digest(system),
         },
-        "heldout_prompts_file": str(heldout_file),
-        "heldout_count": len(heldout_records),
+        "heldout_prompts_file": str(prompts),
+        "heldout_count": heldout,
         "judge": spec.judge,
-        "rubric": resolved_rubric
+        "rubric": rubric
         or "Prefer the response that follows the target instruction faithfully and naturally.",
         "next_commands": {
-            "train": f"actuator run {recipe_file}",
-            "evaluate": (
-                f"actuator eval {out_path / 'run' / 'export-adapter'} "
-                f"--against {spec.student_model} --prompts {heldout_file} --out {out_path / 'eval'}"
-                + (f" --judge {spec.judge}" if spec.judge else "")
-            ),
+            "train": f"actuator run {out / 'distill_recipe.yaml'}",
+            "evaluate": compare + (f" --judge {spec.judge}" if spec.judge else ""),
         },
     }
 
-    write_jsonl_safe(heldout_file, heldout_records)
-    write_jsonl_safe(train_file, accepted_rows)
-    write_text_safe(recipe_file, recipe_yaml)
-    write_json_safe(eval_plan_file, eval_plan)
 
-    manifest: dict[str, Any] = {
+def distill_system_prompt(spec: PromptDistillSpec, out_dir: str | Path) -> dict[str, Any]:
+    """Write the training rows, held-out prompts, recipe, and comparison eval plan."""
+    system = text_or_file(spec.system_prompt, "--system-prompt")
+    if not system:
+        raise DataRefusal("Prompt distillation requires a non-empty system prompt.")
+    rubric = load_rubric_text(spec.rubric)
+    heldout, training, repeats = _splits(spec)
+    teacher = ready(spec.teacher, "generation", "prompt distillation")
+    if spec.judge:
+        ready(spec.judge, "rubric_facts", "prompt distillation filtering")
+    out = Path(out_dir)
+    names = {
+        "train_no_sysprompt": "train_no_sysprompt.jsonl",
+        "heldout_prompts": "heldout_prompts.jsonl",
+        "distill_recipe": "distill_recipe.yaml",
+        "eval_plan": "eval_plan.json",
+    }
+    refuse_existing(out, *names.values())
+    pipe = BatchSynthPipeline(teacher, judge=spec.judge, rubric=rubric, mask_pii=spec.mask_pii)
+    pipe.system_prompt = system = pipe.mask(system)
+
+    def answer(row: Mapping[str, Any]) -> dict[str, Any]:
+        prompt = pipe.mask(row["prompt"])
+        reply = usable(pipe.ask(prompt))
+        if classify_response(prompt, reply).label == "REFUSED":
+            raise LeftOut("teacher_refusal")
+        scores = pipe.accept({"id": row["id"], "prompt": prompt}, reply, _RUBRIC + system)
+        about = {
+            "prompt_id": str(row["id"]),
+            "teacher": spec.teacher,
+            "system_prompt_sha256": text_digest(system),
+            "system_prompt_stripped": True,
+            "seed": spec.seed,
+            **some(judge=spec.judge, judge_result=scores, mask_pii=spec.mask_pii),
+        }
+        return {
+            "messages": [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": reply},
+            ],
+            "provenance": about,
+        }
+
+    rows, left = keep(training, answer)
+    reasons = dict(Counter(why for _, why in left))
+    held = [
+        {"id": str(row["id"]), "prompt": pipe.mask(row["prompt"]), "split": "heldout"}
+        for row in heldout
+    ]
+    manifest = {
         "schema": PROMPT_DISTILL_SCHEMA,
-        "status": "complete",
         "name": spec.name,
+        "status": "complete",
         "teacher": spec.teacher,
         "student_model": spec.student_model,
         "judge": spec.judge,
         "seed": spec.seed,
-        "mask_pii": spec.mask_pii,
-        "pii_redactions": pii_redactions,
-        "provider_egress_notice": teacher_notice,
-        "system_prompt_sha256": system_sha,
+        "provider_egress_notice": provider_egress_notice(teacher),
+        "system_prompt_sha256": text_digest(system),
         "system_prompt_stripped": True,
         "heldout_built_first": True,
-        "total_prompts": len(shuffled),
-        "duplicates_removed": duplicates_removed,
-        "heldout_count": len(heldout_records),
-        "train_prompts": len(train_src),
-        "accepted": len(accepted_rows),
-        "rejected": rejected_count,
-        "rejection_reasons": rejection_reasons,
-        "files": {
-            "train_no_sysprompt": str(train_file),
-            "heldout_prompts": str(heldout_file),
-            "distill_recipe": str(recipe_file),
-            "eval_plan": str(eval_plan_file),
-            "manifest": str(manifest_file),
-        },
-        "sha256": {
-            "train_no_sysprompt.jsonl": sha256_file(train_file),
-            "heldout_prompts.jsonl": sha256_file(heldout_file),
-            "distill_recipe.yaml": sha256_file(recipe_file),
-            "eval_plan.json": sha256_file(eval_plan_file),
-        },
-        "finished": datetime.now(UTC).isoformat(),
+        "total_prompts": len(heldout) + len(training),
+        "duplicates_removed": repeats,
+        "heldout_count": len(heldout),
+        "train_prompts": len(training),
+        "accepted": len(rows),
+        "rejected": len(left),
+        "rejection_reasons": reasons,
+        "judge_unread": unread(why for _, why in left),
+        "mask_pii": spec.mask_pii,
+        "pii_redactions": pipe.redactions,
+        "finished": now(),
     }
-    write_json_safe(manifest_file, manifest)
-    return manifest
+    if not rows:
+        atomic_write_json(out / "manifest.json", {**manifest, "status": "empty"}, mode=0o644)
+        raise DataRefusal(
+            f"none of the {len(training)} training prompts gave a row "
+            f"(rejection_reasons={reasons}); no rows were written."
+        )
+    contents = {
+        "train_no_sysprompt": rows,
+        "heldout_prompts": held,
+        "distill_recipe": _recipe(spec, out / names["train_no_sysprompt"], out / "run"),
+        "eval_plan": _eval_plan(spec, out, system, rubric, len(held)),
+    }
+    return write_bundle(out, manifest, {k: (names[k], val) for k, val in contents.items()})
 
 
-# ---------------------------------------------------------------------------
-# Chat-template system prompt baking (zero-flag exports for Ollama/llama.cpp/MLX)
-# ---------------------------------------------------------------------------
+def bake_target(model_dir: str | Path, residual_prompt: str | None) -> tuple[Path, str]:
+    prompt = text_or_file(residual_prompt, "--residual-prompt")
+    if not prompt:
+        raise ActuatorRefusal("--bake-template needs --residual-prompt TEXT (or @FILE) to write.")
+    folder = Path(model_dir).expanduser()
+    if not (folder / "tokenizer_config.json").is_file():
+        raise ActuatorRefusal(
+            f"{folder} is not an exported model folder (it holds no tokenizer_config.json)."
+        )
+    return folder, prompt
 
 
-def _inject_template_string(template: str, residual_prompt: str) -> str:
-    stripped = _BAKED_BLOCK_RE.sub("", template or "")
-    base = stripped if stripped.strip() else DEFAULT_CHATML_TEMPLATE
-    escaped = json.dumps(residual_prompt, ensure_ascii=False)
-    preamble = (
-        f"{BAKED_START_MARKER}\n"
-        "{%- if messages and messages[0]['role'] != 'system' -%}\n"
-        f"{{%- set messages = [{{'role': 'system', 'content': {escaped}}}] + messages -%}}\n"
-        "{%- endif -%}\n"
-        f"{BAKED_END_MARKER}\n"
+def _used_template(templates: Sequence[Any], config: Path) -> dict[str, Any]:
+    usable_entries = [
+        entry
+        for entry in templates
+        if isinstance(entry, dict) and isinstance(entry.get("template"), str)
+    ]
+    if not usable_entries:
+        raise ActuatorRefusal(
+            f"List-form chat_template in {config} contains no string template entries."
+        )
+    return next(
+        (entry for entry in usable_entries if entry.get("name") == "default"), usable_entries[0]
     )
-    return preamble + base
 
 
-def _extract_special_token(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, Mapping) and isinstance(value.get("content"), str):
-        return str(value["content"])
-    return ""
-
-
-def _select_list_template_index(entries: Sequence[Any], cfg_path: Path) -> int:
-    first_valid: int | None = None
-    for idx, entry in enumerate(entries):
-        if isinstance(entry, dict) and isinstance(entry.get("template"), str):
-            if entry.get("name") == "default":
-                return idx
-            if first_valid is None:
-                first_valid = idx
-    if first_valid is None:
-        raise ActuatorRefusal(
-            f"List-form chat_template in {cfg_path} contains no string template entries."
-        )
-    return first_valid
-
-
-def validate_bake_target(model_dir: str | Path, residual_prompt: str | None) -> tuple[Path, str]:
-    """Validate ``model_dir`` and resolve ``residual_prompt`` (TEXT or ``@FILE``) before spending."""
-    resolved = resolve_text_or_file(residual_prompt, label="--residual-prompt")
-    if not resolved:
-        raise ActuatorRefusal(
-            (
-                "--bake-template requires --residual-prompt TEXT (or @FILE) to inject into "
-                "chat_template."
-            )
-        )
-    target_dir = Path(model_dir).expanduser()
-    if not target_dir.is_dir():
-        raise ActuatorRefusal(f"Model directory not found: {target_dir}")
-    cfg_path = target_dir / "tokenizer_config.json"
-    if not cfg_path.is_file():
-        raise ActuatorRefusal(
-            f"{cfg_path} not found. Point --bake-template at an exported Hugging Face or MLX "
-            "model directory containing tokenizer_config.json."
-        )
-    return target_dir, resolved
-
-
-def _verify_jinja2_roundtrip(
-    primary_template: str, cleaned_prompt: str, config: Mapping[str, Any], target_file: Path
+def _render_both(
+    template: str, prompt: str, config: Mapping[str, Any], file: Path
 ) -> tuple[bool | None, str | None]:
     try:
-        jinja2_mod = importlib.import_module("jinja2")
+        import jinja2
     except ImportError:
         return None, None
-    TemplateError = jinja2_mod.TemplateError
-    env = jinja2_mod.Environment(autoescape=False)
 
-    def _raise_exc(msg: str) -> None:
-        raise TemplateError(str(msg))
+    def refuse(message: str) -> None:
+        raise jinja2.TemplateError(message)
 
-    env.globals["raise_exception"] = _raise_exc
-    env.globals["strftime_now"] = lambda fmt: datetime.now(UTC).strftime(str(fmt))
-    bos = _extract_special_token(config.get("bos_token"))
-    eos = _extract_special_token(config.get("eos_token"))
+    def token(name: str) -> str:
+        held = config.get(name)
+        return str(held.get("content") or "") if isinstance(held, Mapping) else str(held or "")
+
+    environment = jinja2.Environment(autoescape=False)
+    environment.globals.update(
+        raise_exception=refuse, strftime_now=lambda form: datetime.now(UTC).strftime(form)
+    )
+    given = {"add_generation_prompt": True, **{k: token(k) for k in ("bos_token", "eos_token")}}
+    own = {"role": "system", "content": "__ACTUATOR_OVERRIDE_SYSTEM__"}
+    user = {"role": "user", "content": "Hello"}
     try:
-        tmpl = env.from_string(primary_template)
-        rendered_default = tmpl.render(
-            messages=[{"role": "user", "content": "Hello"}],
-            add_generation_prompt=True,
-            bos_token=bos,
-            eos_token=eos,
-        )
-        override_text = "__ACTUATOR_OVERRIDE_SYSTEM__"
-        rendered_override = tmpl.render(
-            messages=[
-                {"role": "system", "content": override_text},
-                {"role": "user", "content": "Hello"},
-            ],
-            add_generation_prompt=True,
-            bos_token=bos,
-            eos_token=eos,
-        )
-    except (TemplateError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        render = environment.from_string(template).render
+        plain = render(messages=[user], **given)
+        overridden = render(messages=[own, user], **given)
+    except (jinja2.TemplateError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ActuatorRefusal(
-            (
-                f"Baked chat_template verification failed for {target_file}: {exc}. Original "
-                f"{target_file.name} was not modified."
-            )
+            f"Baked chat_template verification failed for {file}: {exc}"
         ) from None
-    ok = (
-        cleaned_prompt in rendered_default
-        and override_text in rendered_override
-        and cleaned_prompt not in rendered_override
-    )
-    return ok, rendered_default
+    return prompt in plain and own["content"] in overridden and prompt not in overridden, plain
 
 
-def bake_system_prompt_into_chat_template(
-    model_dir: str | Path,
-    residual_prompt: str,
-    *,
-    backup: bool = True,
-    resolve_file: bool = True,
-) -> dict[str, Any]:
-    """Inject a default residual system prompt into ``tokenizer_config.json`` or ``chat_template.jinja``."""
-    cleaned_prompt = (
-        (resolve_text_or_file(residual_prompt, label="--residual-prompt") or "").strip()
-        if resolve_file
-        else str(residual_prompt or "").strip()
-    )
-    if not cleaned_prompt:
-        raise ActuatorRefusal("residual_prompt must be a non-empty string.")
-    target_dir = Path(model_dir).expanduser()
-    if not target_dir.is_dir():
-        raise ActuatorRefusal(f"Model directory not found: {target_dir}")
-    cfg_path = target_dir / "tokenizer_config.json"
-    if not cfg_path.is_file():
-        raise ActuatorRefusal(
-            f"{cfg_path} not found. Point model_dir at an exported HF/MLX model directory."
-        )
-
-    raw_bytes = cfg_path.read_bytes()
+def bake_system_prompt_into_chat_template(folder: Path, prompt: str) -> dict[str, Any]:
+    """Bake ``prompt`` as default system turn in ``folder``'s chat template, with backup."""
+    config_file = folder / "tokenizer_config.json"
     try:
-        config = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ActuatorRefusal(f"Could not parse {cfg_path}: {exc}") from None
+        config = json.loads(config_file.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ActuatorRefusal(f"Could not parse {config_file}: {exc}") from None
     if not isinstance(config, dict):
-        raise ActuatorRefusal(f"{cfg_path} must contain a JSON object.")
+        raise ActuatorRefusal(f"{config_file} must contain a JSON object.")
+    turn = f"[{{'role': 'system', 'content': {json.dumps(prompt, ensure_ascii=False)}}}]"
+    default = (
+        f"{_BAKED_START}\n{{%- if messages and messages[0]['role'] != 'system' -%}}\n"
+        f"{{%- set messages = {turn} + messages -%}}\n{{%- endif -%}}\n{_BAKED_END}\n"
+    )
 
-    jinja_path = target_dir / "chat_template.jinja"
-    candidate_config = copy.deepcopy(config)
-    existing = candidate_config.get("chat_template")
-    use_sibling_jinja = existing is None and jinja_path.is_file()
-    raw_jinja_bytes = jinja_path.read_bytes() if use_sibling_jinja else b""
+    def baked(template: str) -> str:
+        rest = _BAKED.sub("", template)
+        return default + (rest if rest.strip() else _CHATML)
 
-    if use_sibling_jinja:
+    file = config_file
+    held = config.get("chat_template")
+    if held is None and (folder / "chat_template.jinja").is_file():
+        file = folder / "chat_template.jinja"
         try:
-            primary_template = _inject_template_string(
-                raw_jinja_bytes.decode("utf-8"), cleaned_prompt
-            )
+            template = written = baked(file.read_text(encoding="utf-8"))
         except UnicodeDecodeError as exc:
-            raise ActuatorRefusal(f"Could not decode {jinja_path}: {exc}") from None
-    elif isinstance(existing, list):
-        sel_idx = _select_list_template_index(existing, cfg_path)
-        primary_template = _inject_template_string(existing[sel_idx]["template"], cleaned_prompt)
-        candidate_config["chat_template"][sel_idx]["template"] = primary_template
-    elif isinstance(existing, str) or existing is None:
-        primary_template = _inject_template_string(existing or "", cleaned_prompt)
-        candidate_config["chat_template"] = primary_template
+            raise ActuatorRefusal(f"Could not decode {file}: {exc}") from None
+    elif isinstance(held, list):
+        used = _used_template(held, config_file)
+        template = used["template"] = baked(used["template"])
+    elif held is None or isinstance(held, str):
+        template = config["chat_template"] = baked(held or "")
     else:
         raise ActuatorRefusal(
-            f"Unsupported chat_template type in {cfg_path}: {type(existing).__name__}"
+            f"Unsupported chat_template type in {config_file}: {type(held).__name__}"
         )
-
-    target_file = jinja_path if use_sibling_jinja else cfg_path
-    marker_ok = (
-        BAKED_START_MARKER in primary_template
-        and BAKED_END_MARKER in primary_template
-        and json.dumps(cleaned_prompt, ensure_ascii=False) in primary_template
-    )
-    jinja2_roundtrip, sample_rendered = _verify_jinja2_roundtrip(
-        primary_template, cleaned_prompt, candidate_config, target_file
-    )
-    verified = marker_ok and (jinja2_roundtrip is not False)
-    if not verified:
+    if file == config_file:
+        written = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    renders, sample = _render_both(template, prompt, config, file)
+    if renders is False:
         raise ActuatorRefusal(
-            (
-                f"Baked chat_template round-trip verification failed for {target_file}. "
-                f"Original {target_file.name} was not modified."
-            )
+            f"Baked chat_template round-trip verification failed for {file}. Original {file.name} "
+            "was not modified."
         )
-
-    backup_path: Path | None = None
-    if backup:
-        backup_path = target_dir / f"{target_file.name}.bak"
-        if not backup_path.exists():
-            backup_path.write_bytes(raw_jinja_bytes if use_sibling_jinja else raw_bytes)
-
-    if use_sibling_jinja:
-        write_text_safe(target_file, primary_template)
-        reloaded_str = target_file.read_text(encoding="utf-8")
-    else:
-        write_json_safe(target_file, candidate_config, indent=2, sort_keys=False)
-        reloaded = json.loads(cfg_path.read_text(encoding="utf-8")).get("chat_template")
-        reloaded_str = (
-            str(reloaded[_select_list_template_index(reloaded, cfg_path)]["template"])
-            if isinstance(reloaded, list)
-            else str(reloaded or "")
-        )
-    if reloaded_str != primary_template:
-        raise ActuatorRefusal(
-            f"Baked chat_template disk round-trip mismatch for {target_file}."
-            + (f" Original backup preserved at {backup_path}." if backup_path else "")
-        )
+    backup = folder / f"{file.name}.bak"
+    if not backup.exists():
+        shutil.copyfile(file, backup)
+    atomic_write_text(file, written, mode=0o644)
     return {
-        "model_dir": str(target_dir),
-        "tokenizer_config_path": str(target_file),
-        "chat_template_file": target_file.name,
-        "backup_path": str(backup_path) if backup_path is not None else None,
-        "residual_prompt": cleaned_prompt,
-        "verified": verified,
-        "jinja2_roundtrip": jinja2_roundtrip,
-        "sample_rendered": sample_rendered,
+        "model_dir": str(folder),
+        "tokenizer_config_path": str(file),
+        "chat_template_file": file.name,
+        "backup_path": str(backup),
+        "residual_prompt": prompt,
+        "verified": True,
+        "jinja2_roundtrip": renders,
+        "sample_rendered": sample,
     }

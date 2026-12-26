@@ -12,7 +12,7 @@ import {
 import { readRun, runName } from "../run";
 import { showValue } from "../settings";
 import { errorText, formatBytes, formatNumber, formatWhen, lastPart, modelShort, stripPaths, took } from "../strings";
-import type { CompatIssue, JobDocuments, JobSummary, PipelinePlan, PipelineStepSummary, Place, QuantizedDocument, QuantizedEntry, RefusalRecord, ValidateResponse } from "../types";
+import type { CompatFinding, JobDocuments, JobSummary, PipelinePlan, PipelineStepSummary, Place, QuantizedDocument, QuantizedEntry, RefusalRecord, ValidateResponse } from "../types";
 import { DownloadButton } from "./Download";
 import { agentVerdictSummary, longContextSummary } from "./ExportQuality";
 import { IconAlert, IconCheck, IconChevronRight, IconCompare, IconX } from "./Icons";
@@ -440,17 +440,17 @@ export function ShrinkSetup({ job }: { job: JobSummary }) {
   );
 }
 
-const issueText = (issue: CompatIssue) => stripPaths(issueWords(issue));
+const issueText = (issue: CompatFinding) => stripPaths(issueWords(issue));
 
 export function CheckResult({
   result, refusal, error, checking, actions, quiet = false, waiting,
 }: {
   result: ValidateResponse | null; refusal: RefusalRecord | null; error: unknown; checking: boolean;
-  actions: (issue: CompatIssue) => { label: string; run: () => void } | null; quiet?: boolean; waiting?: string;
+  actions: (issue: CompatFinding) => { label: string; run: () => void } | null; quiet?: boolean; waiting?: string;
 }) {
   const { everySetting } = useApp();
   if (refusal) {
-    const issues = ((refusal.facts?.issues as CompatIssue[] | undefined) ?? []).filter((i) => i.state === "incompatible");
+    const issues = ((refusal.facts?.issues as CompatFinding[] | undefined) ?? []).filter((i) => i.state === "incompatible");
     const unique = issues.map(actions).filter((a): a is { label: string; run: () => void } => a !== null).filter((a, i, arr) => arr.findIndex((b) => b.label === a.label) === i);
     return (
       <Refusal record={issues.length > 0 ? { ...refusal, plain: "", message: "" } : refusal} where={{ failed: "These steps can't run" }}>
@@ -459,7 +459,7 @@ export function CheckResult({
             {issues.map((i) => (
               <li key={`${i.block}-${i.code}`}>
                 {issueText(i)}
-                {everySetting && <span className="muted mono issue-raw"> {i.code}: {stripPaths(stripMarks(i.message))} {stripPaths(stripMarks(i.remedy))}</span>}
+                {everySetting && <span className="muted mono issue-raw"> {i.code}: {stripPaths(stripMarks(i.message))} {stripPaths(stripMarks(i.remedy ?? ""))}</span>}
               </li>
             ))}
           </ul>

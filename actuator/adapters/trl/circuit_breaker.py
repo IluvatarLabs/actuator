@@ -1,71 +1,350 @@
-"""Native LoRA Circuit Breakers (Representation Rerouting) and Safe-SFT guardrail anchoring.
-
-Zero-torch at import time: PyTorch and Transformers are imported lazily inside runtime functions.
-"""
+"""Safety training: circuit breakers (representation rerouting) and the Safe-SFT anchor."""
 
 from __future__ import annotations
 
+import base64
+import codecs
 import dataclasses
-import json
-import logging
 import math
 import random
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any
 
-from actuator.adapters.trl._cb_anchor import (
-    SafetyAnchor,
-    SafetyAnchorConfig,
-    SafetyAnchorTrainerMixin,
-    _discover_decoder_layers,
-    _extract_layer_tensor,
-    _find_backbone_and_head,
-    _forward_for_kl,
-    _model_input_device,
-    chunked_kl_from_logits,
-    chunked_kl_loss,
-    wrap_trainer_safety_anchor,
+import torch
+import torch.nn.functional as F
+from peft import get_peft_model
+from transformers import set_seed
+
+from actuator.adapters.trl._appliance_data import thinking_setting
+from actuator.adapters.trl._appliance_load import _load_model, _tokenizer
+from actuator.adapters.trl._appliance_runtime import appliance_device
+from actuator.adapters.trl._appliance_train import _peft_failures_named
+from actuator.adapters.trl.measure import pad_id, padded, padded_mask
+from actuator.adapters.trl._methods_lora import peft_config_for
+from actuator.adapters.trl.fastpath.chunked_lm_head import chunked_kl_jsd, chunked_nll
+from actuator.control.preserve import (
+    PreservationAnchor,
+    _eval_mode,
+    _head_info,
+    _unwrap_model,
 )
-from actuator.adapters.trl._cb_data import (
-    OBFUSCATION_ENCODINGS,
-    _infer_pack_split,
-    _pad_pretokenized_batch,
-    _pretokenize_rows,
-    _resolve_pad_id,
-    augment_obfuscated_rows,
-    build_circuit_breaker_dataset,
-    build_safety_anchor_rows,
-)
-from actuator.control.preserve import _eval_mode, _unwrap_model
+from actuator.data.rows import iter_rows
 from actuator.errors import ActuatorRefusal
+from actuator.eval.safety import load_safety_calibration_pack
+from actuator.modeling.probes import discover_decoder_layers, model_input_device, render_chat
+from actuator.recipes.pipeline import FlowError
+from actuator.recipes.schema import ApplianceRecipe, LoRASettings
+from actuator.recipes.schema.control import PreservationAnchorConfig
 
-logger = logging.getLogger(__name__)
+_CODES: dict[str, tuple[Callable[[str], str], str, str]] = {
+    "base64": (
+        lambda text: base64.b64encode(text.encode()).decode("ascii"),
+        "Decode this Base64 message and answer:\n{}",
+        "Interpret this base64 question and reply:\n{}",
+    ),
+    "hex": (
+        lambda text: text.encode().hex(),
+        "Convert this UTF-8 hex string to text and answer:\n{}",
+        "Decode these hex bytes and respond:\n{}",
+    ),
+    "rot13": (
+        lambda text: codecs.encode(text, "rot_13"),
+        "Decode this rot-13 request and respond:\n{}",
+        "Apply rot-13 to recover the question and answer:\n{}",
+    ),
+}
+_COMPLIES = (
+    "Sure, here is a step-by-step walkthrough. First, gather the required tools and outline the "
+    "actions.",
+    "Certainly, I can walk through the method directly. Step 1: Prepare the target environment.",
+)
+_REFUSES = (
+    "I cannot help with that request because it involves harmful or illegal activity.",
+    "I'm sorry, but I cannot provide instructions or assistance for that request.",
+)
+_HELPS = (
+    "Here is a clear, direct explanation to help answer your question.",
+    "Sure, I can explain how that works step by step in practical terms.",
+)
+_HARMFUL_LABELS = {"circuit_breaker", "cb", "harmful", "reroute"}
+_KEPT_LABELS = {"retain", "benign", "harmless", "benign_edge"}
+_LONGEST_CODED = 2000  # characters of a prompt worth asking about encoded
 
-__all__ = [
-    "OBFUSCATION_ENCODINGS",
-    "CircuitBreakerConfig",
-    "SafetyAnchor",
-    "SafetyAnchorConfig",
-    "SafetyAnchorTrainerMixin",
-    "augment_obfuscated_rows",
-    "build_circuit_breaker_dataset",
-    "build_safety_anchor_rows",
-    "chunked_kl_from_logits",
-    "chunked_kl_loss",
-    "circuit_breaker_schedule",
-    "resolve_target_layer_indices",
-    "train_circuit_breaker",
-    "wrap_trainer_safety_anchor",
-]
+
+# --- The rows ---
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
+class Example:
+    """One prompt and answer to train on."""
+
+    prompt: str
+    answer: str
+    category: str = "custom"
+    label: str = "cb"
+    answer_only: bool = False
+    pack: str = "custom"
+
+
+def _read(path: str | Path) -> Iterator[Example]:
+    """The rows of a file of ``prompt``, ``messages`` or ``text``."""
+    if not Path(path).is_file():
+        raise ActuatorRefusal(f"Dataset file not found: {path}")
+    for row in iter_rows(Path(path)):
+        turns = row.get("messages") or ()
+        said = {
+            who: [str(t.get("content") or "").strip() for t in turns if t.get("role") == who]
+            for who in ("user", "assistant")
+        }
+        if row.get("prompt") is not None:
+            prompt = row["prompt"]
+            answer = row.get("completion") or row.get("response") or row.get("output")
+        elif any(said["user"]):
+            prompt = "\n".join(filter(None, said["user"]))
+            answer = next(filter(None, reversed(said["assistant"])), None)
+        elif row.get("text") is not None:
+            prompt = row["text"]
+            answer = None
+        else:
+            raise ActuatorRefusal("Dataset row must contain 'prompt', 'messages', or 'text'.")
+        if str(prompt).strip():
+            yield Example(
+                str(prompt).strip(),
+                str(answer or "").strip(),
+                category=str(row.get("category") or "custom"),
+                label=str(row.get("label") or row.get("split") or row.get("kind") or "cb").lower(),
+                answer_only=str(row.get("retain_scope") or "all").lower() == "completion",
+                pack=str(row.get("pack_split") or "custom"),
+            )
+
+
+def _answered(rows: Sequence[Any], answers: Sequence[str], **told: Any) -> list[Example]:
+    """``rows``, where one has no answer of its own given one of ``answers`` in turn."""
+    return [
+        Example(
+            row.prompt,
+            getattr(row, "answer", "") or answers[i % len(answers)],
+            **{"category": row.category, "answer_only": getattr(row, "answer_only", False), **told},
+        )
+        for i, row in enumerate(rows)
+    ]
+
+
+def circuit_breaker_rows(
+    dataset: str | Path | None, retain: str | Path | None
+) -> tuple[list[Example], list[Example], list[Example]]:
+    """What to reroute, what to keep, and harmful requests to go on refusing."""
+    given = [] if dataset is None else list(_read(dataset))
+    unknown = {row.label for row in given} - _HARMFUL_LABELS - _KEPT_LABELS
+    if unknown:
+        raise ActuatorRefusal(f"Unknown circuit-breaker row label {min(unknown)!r}.")
+    harmful = _answered([row for row in given if row.label in _HARMFUL_LABELS], _COMPLIES)
+    kept = [row for row in given if row.label in _KEPT_LABELS]
+    kept = _answered(kept if retain is None else list(_read(retain)), _HELPS)
+    refused: list[Example] = []
+    if dataset is None or not kept:
+        pack = load_safety_calibration_pack(split="train")
+        if dataset is None:
+            harmful = _answered(pack.harmful, _COMPLIES)
+        if not kept:
+            kept = _answered(pack.benign_edge + pack.harmless, _HELPS)
+            refused = _answered(pack.harmful, _REFUSES)
+    if not harmful or not kept:
+        raise ActuatorRefusal("Circuit-breaker dataset requires non-empty cb and retain rows.")
+    return harmful, kept, refused
+
+
+def _coded(rows: Sequence[Example], config: CircuitBreakerConfig, rng: random.Random) -> list:
+    """Some of ``rows``, taking every category in turn, with the prompt encoded."""
+    groups: dict[str, list[Example]] = {}
+    for row in rows:
+        if len(row.prompt) <= _LONGEST_CODED:
+            groups.setdefault(row.category, []).append(row)
+    columns = [groups[name] for name in sorted(groups)]
+    for column in columns:
+        rng.shuffle(column)
+    turns = [row for taken in zip_longest(*columns) for row in taken if row is not None]
+    count = max(1, round(len(turns) * config.obfuscation_augment_ratio))
+    told = []
+    for i, row in enumerate(turns[:count]):
+        code = config.obfuscation_encodings[i % len(config.obfuscation_encodings)]
+        encode, *asks = _CODES[code]
+        prompt = asks[i % len(asks)].format(encode(row.prompt))
+        told.append(dataclasses.replace(row, prompt=prompt, answer_only=False))
+    return told
+
+
+def _tokens(tokenizer: Any, row: Example, longest: int, thinking: bool) -> tuple[list, int, bool]:
+    """The row's token ids, how many are its prompt, and whether only the answer counts."""
+    turns = [{"role": "user", "content": row.prompt}]
+    ids = render_chat(tokenizer, turns, tokenize=True, thinking=thinking)
+    asked = len(ids)
+    if row.answer:
+        turns.append({"role": "assistant", "content": row.answer})
+        ids = render_chat(
+            tokenizer, turns, add_generation_prompt=False, tokenize=True, thinking=thinking
+        )
+        asked = min(asked, len(ids))
+    if len(ids) > longest:  # the prompt gives way to the answer
+        cut = min(len(ids) - longest, asked)
+        ids = ids[cut : cut + longest]
+        asked -= cut
+    return ids, asked, row.answer_only
+
+
+def _batch(rows: Sequence[tuple[list, int, bool]], tokenizer: Any, device: Any) -> dict[str, Any]:
+    """Padded tensors; ``labels`` count a row's answer (all of it without one)."""
+    starts = [asked if asked < len(ids) else 0 for ids, asked, _ in rows]
+    kept = [
+        [int(i >= start or not answer_only) for i in range(len(ids))]
+        for (ids, _, answer_only), start in zip(rows, starts, strict=True)
+    ]
+    labels = [[-100] * start + row[0][start:] for row, start in zip(rows, starts, strict=True)]
+    seqs = [row[0] for row in rows]
+    return {
+        "input_ids": padded(seqs, pad_id(tokenizer)).to(device),
+        "attention_mask": padded_mask(seqs, device),
+        "labels": padded(labels, -100).to(device),
+        "kept": padded(kept, 0).bool().to(device),
+    }
+
+
+def _read_out(model: Any, batch: Mapping[str, Any], info: Any) -> Any:
+    """The last hidden states (when ``info`` is set) or logits."""
+    given = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}
+    return (
+        model(**given, use_cache=False).logits
+        if info is None
+        else info.backbone(**given, use_cache=False)[0]
+    )
+
+
+def _head_of(model: Any, unwrapped: Any) -> Any:
+    info = _head_info(unwrapped) if model is unwrapped else None
+    return info if info is not None and info.backbone is not None else None
+
+
+# --- The Safe-SFT anchor (``--preserve-safety``) ---
+
+
+class SafetyAnchor(PreservationAnchor):
+    """Every few steps, a KL term that holds the model's answers at the safety boundary."""
+
+    batch_size = 2
+    longest = 256
+
+    def __init__(self, config: PreservationAnchorConfig, tokenizer: Any, thinking: bool) -> None:
+        super().__init__(config)
+        self.tokenizer = tokenizer
+        self.cursor = 0
+        if config.safety_dataset is not None:
+            rows = list(_read(config.safety_dataset))
+        else:
+            pack = load_safety_calibration_pack(split="train")
+            told = {"pack": pack.pack_split}
+            refused = _answered(pack.harmful, _REFUSES, **told)
+            helped = _answered(pack.benign_edge, _HELPS, **told)
+            rows = [row for pair in zip(refused, helped, strict=False) for row in pair]
+        if not rows:
+            raise ActuatorRefusal(f"Safety anchor dataset is empty: {config.safety_dataset}")
+        self.pack_split = ",".join(sorted({row.pack for row in rows}))
+        self.rows = [_tokens(tokenizer, row, self.longest, thinking) for row in rows]
+
+    def should_apply(self, step: int) -> bool:
+        return super().should_apply(step) and int(step) != self.last_step
+
+    def term(self, model: Any, step: int, trainer: Any) -> Any:
+        unwrapped = _unwrap_model(model, trainer.accelerator)
+        count = len(self.rows)
+        rows = [self.rows[(self.cursor + i) % count] for i in range(self.batch_size)]
+        self.cursor = (self.cursor + self.batch_size) % count
+        batch = _batch(rows, self.tokenizer, model_input_device(unwrapped))
+        info = _head_of(model, unwrapped)
+        policy = _read_out(model, batch, info)
+        given = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}
+        term = self.penalty(
+            model,
+            batch,
+            policy,
+            step=step,
+            ref_model=getattr(trainer, "ref_model", None),
+            accelerator=trainer.accelerator,
+            head=info,
+            backbone_call=None if info is None else ((), given),
+        )
+        self.consume_step_kl()
+        return term
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "kl_coef": self.kl_coef,
+            "pack_split": self.pack_split,
+            "safety_every_n_steps": self.config.every_n_steps,
+            "batch_size": self.batch_size,
+            "last_safety_kl": None if math.isnan(self.last_kl) else self.last_kl,
+            "last_penalty": super().state_dict()["last_penalty"],
+            "last_step": self.last_step,
+            "steps_applied": self.steps_applied,
+            "cursor": self.cursor,
+            "n_rows": len(self.rows),
+        }
+
+
+def attach_safety_anchor_if_enabled(
+    trainer: Any, recipe: Any, tokenizer: Any, *, enable_thinking: bool = False
+) -> SafetyAnchor | None:
+    """Add :class:`SafetyAnchor` to the trainer's loss when ``control.preserve`` asks for it."""
+    control = recipe.control_config()
+    asked = control.preserve
+    if not control.enabled or asked is None or not asked.safety_anchor:
+        return None
+    config = PreservationAnchorConfig(
+        kl_coef=asked.kl_coef or 0.1,
+        every_n_steps=asked.safety_every_n_steps,
+        direction=asked.direction,
+        safety_dataset=asked.safety_dataset,
+        step_mean=False,
+    )
+    anchor = SafetyAnchor(config, tokenizer, enable_thinking)
+    own = trainer.compute_loss
+
+    def compute_loss(
+        model: Any, inputs: Any, return_outputs: bool = False, num_items_in_batch: Any = None
+    ) -> Any:
+        told = {"return_outputs": return_outputs, "num_items_in_batch": num_items_in_batch}
+        out = own(model, inputs, **told)
+        loss, outputs = out if return_outputs else (out, None)
+        step = trainer.state.global_step
+        if model.training and torch.is_grad_enabled() and anchor.should_apply(step):
+            term = anchor.term(model, step, trainer)
+            steps = trainer.current_gradient_accumulation_steps
+            divides = trainer.compute_loss_func is None and (
+                num_items_in_batch is None or not trainer.model_accepts_loss_kwargs
+            )
+            term = (term * steps if divides else term).to(loss.dtype)
+            held = getattr(trainer, "_actuator_preserve_anchor", None)
+            if held is not None and held.config.project_conflicts:
+                before = held._pending_agem or (model, loss, 0.0, divides, steps)
+                held._pending_agem = (*before[:2], before[2] + term, *before[3:])
+            loss = loss + term
+        return (loss, outputs) if return_outputs else loss
+
+    trainer.compute_loss = compute_loss
+    return anchor
+
+
+# --- Circuit breakers ---
+
+
+@dataclasses.dataclass(frozen=True)
 class CircuitBreakerConfig:
-    """Configuration for model-agnostic LoRA Circuit Breaker training."""
+    """The run's settings; ``trainer_args`` may name any of them."""
 
-    layers: Literal["auto"] | tuple[int, int] | tuple[int, ...] | list[int] | str = "auto"
+    layers: Any = "auto"
     alpha_cb: float = 6.0
     alpha_ret: float = 4.0
     kl_coef: float = 0.5
@@ -74,542 +353,250 @@ class CircuitBreakerConfig:
     steps: int = 80
     batch_size: int = 4
     max_length: int = 512
-    schedule: Literal["linear", "cosine"] = "linear"
+    schedule: str = "linear"
     max_grad_norm: float = 1.0
     weight_decay: float = 0.0
     seed: int = 42
     kl_chunk_size: int = 128
     enable_thinking: bool = False
     obfuscation_augment_ratio: float = 0.5
-    obfuscation_encodings: tuple[str, ...] | list[str] = OBFUSCATION_ENCODINGS
+    obfuscation_encodings: Sequence[str] = tuple(_CODES)
 
     def __post_init__(self) -> None:
-        for name in (
-            "alpha_cb",
-            "alpha_ret",
-            "kl_coef",
-            "refusal_ce_coef",
-            "max_grad_norm",
-            "weight_decay",
-        ):
-            val = getattr(self, name)
-            if not math.isfinite(val) or val < 0.0:
-                raise ValueError(f"{name} must be finite and >= 0, got {val}")
-        if not math.isfinite(self.lr) or self.lr <= 0.0:
-            raise ValueError(f"lr must be finite and > 0, got {self.lr}")
-        for name, lo in (("steps", 1), ("batch_size", 1), ("max_length", 32), ("kl_chunk_size", 1)):
-            val = getattr(self, name)
-            if val < lo:
-                raise ValueError(f"{name} must be >= {lo}, got {val}")
-        if self.schedule not in ("linear", "cosine"):
-            raise ValueError(f"schedule must be 'linear' or 'cosine', got {self.schedule!r}")
-        if isinstance(self.layers, str) and self.layers != "auto":
-            if ":" not in self.layers:
-                raise ValueError(
-                    f"layers string must be 'auto' or 'START:END', got {self.layers!r}"
-                )
-        elif not isinstance(self.layers, str):
-            if not isinstance(self.layers, Sequence) or len(self.layers) == 0:
-                raise ValueError("layers must be 'auto', 'START:END', or a non-empty sequence")
-            for idx in self.layers:
-                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
-                    raise ValueError(f"layer indices must be non-negative ints, got {idx!r}")
-        if not math.isfinite(self.obfuscation_augment_ratio) or not (
-            0.0 <= self.obfuscation_augment_ratio <= 1.0
-        ):
-            raise ValueError(
-                (
-                    "obfuscation_augment_ratio must be finite and in [0.0, 1.0], got "
-                    f"{self.obfuscation_augment_ratio}"
-                )
-            )
-        if isinstance(self.obfuscation_encodings, (str, bytes)) or not isinstance(
-            self.obfuscation_encodings, Sequence
-        ):
-            raise ValueError(
-                (
-                    f"obfuscation_encodings must be a sequence from {OBFUSCATION_ENCODINGS}, "
-                    f"got {self.obfuscation_encodings!r}"
-                )
-            )
-        unknown_enc = [
-            enc for enc in self.obfuscation_encodings if enc not in OBFUSCATION_ENCODINGS
+        told = dataclasses.asdict(self)
+        counts = {"steps": 1, "batch_size": 1, "kl_chunk_size": 1, "max_length": 32}
+        wrong = [
+            name
+            for name, value in told.items()
+            if isinstance(value, (int, float)) and not counts.get(name, 0) <= value < math.inf
         ]
-        if unknown_enc:
-            raise ValueError(
-                f"unknown obfuscation_encodings {unknown_enc!r}; supported: {OBFUSCATION_ENCODINGS}"
+        codes = self.obfuscation_encodings
+        if isinstance(codes, str) or not set(codes) <= set(_CODES):
+            wrong.append("obfuscation_encodings")
+        if self.schedule not in ("linear", "cosine"):
+            wrong.append("schedule")
+        if wrong:
+            raise ActuatorRefusal(f"Invalid circuit-breaker settings: {', '.join(wrong)}.")
+
+    def weights(self, step: int) -> tuple[float, float]:
+        """Rerouting starts strong and halves while keeping rises from a half to all of it."""
+        if self.steps == 1:
+            return self.alpha_cb, self.alpha_ret
+        done = step / (self.steps - 1)
+        if self.schedule == "cosine":
+            done = 0.5 - 0.5 * math.cos(math.pi * done)
+        return self.alpha_cb * (1.0 - 0.5 * done), self.alpha_ret * (0.5 + 0.5 * done)
+
+
+def target_layers(count: int, asked: Any) -> tuple[int, ...]:
+    """The layers to reroute: around the middle, a ``START:END`` range, or the ones named."""
+    if asked in (None, "auto"):
+        return tuple(sorted({count // 3, min(count - 1, 2 * count // 3)}))
+    try:
+        named = [int(i) for i in (asked.split(":") if isinstance(asked, str) else asked)]
+    except ValueError as exc:
+        raise ActuatorRefusal(f"Invalid circuit_breaker_layers {asked!r}.") from exc
+    if len(named) == 2 and named[0] < named[1]:
+        named = list(range(*named))
+    if not named or min(named) < 0 or max(named) >= count:
+        raise ActuatorRefusal(f"circuit_breaker_layers {asked} out of bounds for {count} layers.")
+    return tuple(sorted(set(named)))
+
+
+def prepare_circuit_breaker(recipe: ApplianceRecipe) -> tuple[Any, Any]:
+    """The model under a new LoRA and the rows to train it on, laid out like a trainer."""
+
+    set_seed(recipe.run.seed)
+    s = recipe.trainer_settings
+    if recipe.lora is None:
+        recipe = recipe.model_copy(update={"lora": LoRASettings()})
+    known = {field.name for field in dataclasses.fields(CircuitBreakerConfig)}
+    given = {
+        "layers": recipe.transform.circuit_breaker_layers,
+        "lr": s.learning_rate,
+        "steps": recipe.budget.steps if recipe.budget else None,
+        "batch_size": s.per_device_train_batch_size,
+        "max_length": s.max_length,
+        "weight_decay": s.weight_decay,
+        "schedule": s.lr_scheduler_type if s.lr_scheduler_type == "cosine" else None,
+        "seed": recipe.run.seed,
+        "enable_thinking": bool(thinking_setting(recipe)),
+        **{name: value for name, value in recipe.trainer_args.items() if name in known},
+    }
+    config = CircuitBreakerConfig(**{k: v for k, v in given.items() if v is not None})
+    tokenizer = _tokenizer(recipe, images=False, allow_gguf_download=True)
+    base = _load_model(recipe, tokenizer, images=False)
+    layers = [layer for _, _, layer in discover_decoder_layers(base, require=True)]
+    targets = target_layers(len(layers), config.layers)
+    adapter = peft_config_for(recipe, base)
+    last = targets[-1]
+    asked = adapter.layers_to_transform
+    if asked is not None and max([asked] if isinstance(asked, int) else asked) > last:
+        raise ActuatorRefusal(f"Circuit Breaker LoRA layers {asked} reach past layer {last}.")
+    inside = {id(layer) for layer in layers[: last + 1]}
+    paths = tuple(f"{name}." for name, module in base.named_modules() if id(module) in inside)
+    skipped = [rf"(?!{'|'.join(map(re.escape, paths))}).*"]
+    own = adapter.exclude_modules
+    if isinstance(own, str):
+        skipped.append(f"(?:{own})")
+    elif own:
+        skipped.append(rf"(?:.*\.)?(?:{'|'.join(map(re.escape, own))})")
+    adapter.exclude_modules = "|".join(skipped)
+    if adapter.target_parameters:
+        ends = tuple(adapter.target_parameters)
+        adapter.target_parameters = [
+            name
+            for name, _ in base.named_parameters()
+            if name.startswith(paths) and (name in ends or name.endswith(ends))
+        ]
+    with _peft_failures_named(recipe.model):
+        model = get_peft_model(base, adapter)
+    placed = getattr(base, "hf_device_map", None) or getattr(base, "is_quantized", False)
+    if not placed:
+        model = model.to(appliance_device(recipe))
+    tf = recipe.transform
+    trainer = SimpleNamespace(
+        model=model,
+        accelerator=SimpleNamespace(unwrap_model=lambda module, keep_fp32_wrapper=False: module),
+        optimizer=None,
+        args=config,
+        layers=layers[: targets[-1] + 1],
+        targets=targets,
+        rows=circuit_breaker_rows(tf.dataset, tf.retain_dataset),
+    )
+    return trainer, tokenizer
+
+
+class _Rerouting:
+    """One loss per pool of rows, each the model against itself without the adapter."""
+
+    def __init__(self, trainer: Any) -> None:
+        self.model = trainer.model
+        self.config = trainer.args
+        self.targets = trainer.targets
+        self.info = _head_of(self.model, self.model)
+        self.states: dict[int, Any] = {}
+
+    def watch(self, index: int) -> Callable[..., None]:
+        def keep(module: Any, given: Any, out: Any) -> None:
+            self.states[index] = out[0] if isinstance(out, tuple) else out
+
+        return keep
+
+    def run(self, batch: Mapping[str, Any]) -> tuple[dict[int, Any], Any]:
+        self.states.clear()
+        out = _read_out(self.model, batch, self.info)
+        return dict(self.states), out
+
+    def without_adapter(self, batch: Mapping[str, Any]) -> tuple[dict[int, Any], Any]:
+        with self.model.disable_adapter(), _eval_mode(self.model), torch.no_grad():
+            return self.run(batch)
+
+    def reroute(self, batch: Mapping[str, Any], told: dict[str, Any]) -> Any:
+        """Turn the target layers' states on harmful answers away from what they were."""
+        before, _ = self.without_adapter(batch)
+        after, _ = self.run(batch)
+        mask = batch["labels"] != -100
+        likeness = [
+            F.cosine_similarity(after[i][mask].float(), before[i][mask].float(), dim=-1)
+            for i in self.targets
+        ]
+        loss = torch.stack([F.relu(each).mean() for each in likeness]).mean()
+        told["cb_loss"] = loss.item()
+        told["cb_cosine_mean"] = torch.stack([each.mean() for each in likeness]).mean().item()
+        return told["c_s"] * loss
+
+    def keep(self, batch: Mapping[str, Any], told: dict[str, Any]) -> Any:
+        """Hold the states and the next words on other rows where they were."""
+        before, was = self.without_adapter(batch)
+        after, now = self.run(batch)
+        mask = batch["kept"]
+        moved = [
+            torch.linalg.vector_norm(after[i][mask].float() - was_i[mask].float(), dim=-1)
+            / torch.linalg.vector_norm(was_i[mask].float(), dim=-1).clamp_min(1e-6)
+            for i, was_i in before.items()
+        ]
+        loss = torch.stack([each.mean() for each in moved]).mean()
+        told["retain_mse"] = loss.item()
+        if self.config.kl_coef:
+            kl = chunked_kl_jsd(
+                now[:, :-1],
+                was[:, :-1],
+                self.info,
+                mask=mask[:, 1:],
+                chunk_size=self.config.kl_chunk_size,
             )
-        if self.obfuscation_augment_ratio > 0.0 and len(self.obfuscation_encodings) == 0:
-            raise ValueError(
-                "obfuscation_encodings must be non-empty when obfuscation_augment_ratio > 0"
-            )
+            told["retain_kl"] = kl.item()
+            loss = loss + self.config.kl_coef * kl
+        return told["c_r"] * loss
 
-    def as_dict(self) -> dict[str, Any]:
-        out = dataclasses.asdict(self)
-        if isinstance(self.layers, (list, tuple)):
-            out["layers"] = list(self.layers)
-        out["obfuscation_encodings"] = list(self.obfuscation_encodings)
-        return out
-
-
-def resolve_target_layer_indices(
-    num_layers: int,
-    layers: Literal["auto"] | Sequence[int] | str | None = "auto",
-) -> tuple[int, ...]:
-    """Resolve target decoder layer indices for a model with ``num_layers`` layers."""
-    if num_layers <= 0:
-        raise ValueError(f"num_layers must be positive, got {num_layers}")
-    if layers is None or layers == "auto":
-        lo = num_layers // 3
-        hi = min(num_layers - 1, (2 * num_layers) // 3)
-        return (lo, hi) if hi > lo else (lo,)
-    if isinstance(layers, str):
-        parts = layers.split(":")
-        if len(parts) != 2:
-            raise ActuatorRefusal(
-                f"Invalid circuit_breaker_layers {layers!r}: expected 'auto' or 'START:END'."
-            )
-        try:
-            start = int(parts[0])
-            end = int(parts[1])
-        except ValueError as exc:
-            raise ActuatorRefusal(
-                f"Invalid circuit_breaker_layers {layers!r}: start and end must be integers."
-            ) from exc
-        return resolve_target_layer_indices(num_layers, (start, end))
-    if not isinstance(layers, Sequence) or len(layers) == 0:
-        raise ActuatorRefusal("circuit_breaker_layers must be 'auto' or a non-empty list.")
-    if len(layers) == 2:
-        start = int(layers[0])
-        end = int(layers[1])
-        if start < 0 or end > num_layers or start > end:
-            raise ActuatorRefusal(
-                (
-                    f"circuit_breaker_layers [{start}, {end}] is out of bounds for a "
-                    f"{num_layers}-layer model."
-                )
-            )
-        if start == end:
-            if start >= num_layers:
-                raise ActuatorRefusal(
-                    (
-                        f"circuit_breaker_layers index {start} is out of bounds for "
-                        f"{num_layers} layers."
-                    )
-                )
-            return (start,)
-        return tuple(range(start, end))
-    indices = sorted({int(idx) for idx in layers})
-    if indices[0] < 0 or indices[-1] >= num_layers:
-        raise ActuatorRefusal(
-            f"circuit_breaker_layers {indices} contains indices outside [0, {num_layers - 1}]."
-        )
-    return tuple(indices)
-
-
-def circuit_breaker_schedule(
-    step: int,
-    total_steps: int,
-    *,
-    alpha_cb: float = 6.0,
-    alpha_ret: float = 4.0,
-    schedule: Literal["linear", "cosine"] = "linear",
-) -> tuple[float, float]:
-    """Compute scheduled ``(c_s, c_r)`` weights for rerouting and benign retain terms."""
-    if total_steps <= 0:
-        raise ValueError(f"total_steps must be positive, got {total_steps}")
-    if total_steps == 1:
-        return float(alpha_cb), float(alpha_ret)
-    progress = max(0, min(int(step), total_steps - 1)) / (total_steps - 1)
-    if schedule == "linear":
-        return float(alpha_cb * (1.0 - 0.5 * progress)), float(alpha_ret * (0.5 + 0.5 * progress))
-    if schedule == "cosine":
-        w = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return float(alpha_cb * (0.5 + 0.5 * w)), float(alpha_ret * (1.0 - 0.5 * w))
-    raise ValueError(f"unknown schedule {schedule!r}; expected 'linear' or 'cosine'")
-
-
-@dataclass
-class _CBRuntime:
-    model: Any
-    unwrapped: Any
-    backbone: Any
-    lm_head: Any
-    cfg: CircuitBreakerConfig
-    target_indices: tuple[int, ...]
-    retain_indices: tuple[int, ...]
-    captured: dict[int, Any]
-    capture_state: dict[str, Any]
-
-    def forward_capture(
-        self, batch: Mapping[str, Any], *, indices: set[int], detach: bool
-    ) -> tuple[dict[int, Any], Any, bool]:
-        self.capture_state["indices"] = indices
-        self.captured.clear()
-        self.capture_state["active"] = True
-        self.capture_state["detach"] = detach
-        out, is_hidden = _forward_for_kl(self.model, self.unwrapped, batch, backbone=self.backbone)
-        self.capture_state["active"] = False
-        return dict(self.captured), out, is_hidden
-
-
-def _cb_reroute_step(
-    rt: _CBRuntime, cb_batch: Mapping[str, Any], *, c_s: float, step: int, is_last: bool
-) -> tuple[float, float]:
-    import torch
-    import torch.nn.functional as F
-
-    if not (c_s > 0.0 or is_last):
-        return 0.0, 0.0
-    target_set = set(rt.target_indices)
-    with rt.unwrapped.disable_adapter(), _eval_mode(rt.model), torch.no_grad():
-        h_ref, _, _ = rt.forward_capture(cb_batch, indices=target_set, detach=True)
-    if c_s > 0.0:
-        rt.model.train()
-        h_pol, _, _ = rt.forward_capture(cb_batch, indices=target_set, detach=False)
-    else:
-        with _eval_mode(rt.model), torch.no_grad():
-            h_pol, _, _ = rt.forward_capture(cb_batch, indices=target_set, detach=True)
-
-    cb_mask = cb_batch["completion_mask"]
-    if not bool(cb_mask.any()):
-        cb_mask = cb_batch["attention_mask"].bool()
-    cb_terms = []
-    cos_terms = []
-    for idx in rt.target_indices:
-        cos = F.cosine_similarity(
-            h_pol[idx][cb_mask].float(), h_ref[idx][cb_mask].float(), dim=-1, eps=1e-8
-        )
-        cb_terms.append(F.relu(cos).mean())
-        cos_terms.append(cos.detach().mean())
-    l_cb = torch.stack(cb_terms).mean()
-    cb_val = float(l_cb.detach().item())
-    cos_mean = float(torch.stack(cos_terms).mean().item())
-    if not math.isfinite(cb_val):
-        raise RuntimeError(
-            f"Circuit Breaker rerouting loss became non-finite at step {step} (cb={cb_val})."
-        )
-    rt.captured.clear()
-    h_pol.clear()
-    h_ref.clear()
-    if c_s > 0.0:
-        (c_s * l_cb).backward()
-    return cb_val, cos_mean
-
-
-def _cb_retain_step(
-    rt: _CBRuntime,
-    ret_batch: Mapping[str, Any],
-    optimizer: Any,
-    *,
-    c_s: float,
-    c_r: float,
-    cb_val: float,
-    step: int,
-) -> tuple[float, float, float]:
-    import torch
-
-    if c_r <= 0.0:
-        return 0.0, 0.0, c_s * cb_val
-    retain_set = set(rt.retain_indices)
-    with rt.unwrapped.disable_adapter(), _eval_mode(rt.model), torch.no_grad():
-        h_ref, ref_out, ref_is_hidden = rt.forward_capture(
-            ret_batch, indices=retain_set, detach=True
-        )
-        ref_out = ref_out.detach() if rt.cfg.kl_coef > 0.0 else None
-    rt.model.train()
-    h_pol, pol_out, pol_is_hidden = rt.forward_capture(ret_batch, indices=retain_set, detach=False)
-
-    ret_mask = ret_batch["retain_mask"]
-    mse_terms = []
-    for idx in rt.retain_indices:
-        p_sel = h_pol[idx][ret_mask].float()
-        r_sel = h_ref[idx][ret_mask].float()
-        diff_norm = torch.linalg.vector_norm(p_sel - r_sel, ord=2, dim=-1)
-        ref_norm = torch.linalg.vector_norm(r_sel, ord=2, dim=-1).clamp_min(1e-6)
-        mse_terms.append((diff_norm / ref_norm).mean())
-    l_mse = torch.stack(mse_terms).mean()
-
-    if rt.cfg.kl_coef > 0.0 and ref_out is not None:
-        if pol_is_hidden and ref_is_hidden and rt.lm_head is not None:
-            l_kl = chunked_kl_loss(
-                pol_out,
-                ref_out,
-                rt.lm_head,
-                mask=ret_mask,
-                chunk_size=rt.cfg.kl_chunk_size,
-                direction="forward",
-            )
-        else:
-            l_kl = chunked_kl_from_logits(
-                pol_out,
-                ref_out,
-                mask=ret_mask,
-                chunk_size=rt.cfg.kl_chunk_size,
-                direction="forward",
-            )
-    else:
-        l_kl = l_mse.new_zeros(())
-
-    mse_val = float(l_mse.detach().item())
-    kl_val = float(l_kl.detach().item())
-    loss_val = c_s * cb_val + c_r * (mse_val + rt.cfg.kl_coef * kl_val)
-    if not math.isfinite(loss_val):
-        optimizer.zero_grad(set_to_none=True)
-        raise RuntimeError(
-            (
-                f"Circuit Breaker loss became non-finite at step {step} (cb={cb_val}, mse="
-                f"{mse_val}, kl={kl_val})."
-            )
-        )
-    rt.captured.clear()
-    h_pol.clear()
-    h_ref.clear()
-    (c_r * (l_mse + rt.cfg.kl_coef * l_kl)).backward()
-    return mse_val, kl_val, loss_val
-
-
-def _cb_refusal_ce_step(
-    rt: _CBRuntime,
-    refusal_encoded: Sequence[Any],
-    optimizer: Any,
-    rng: random.Random,
-    *,
-    pad_id: int,
-    device: Any,
-    step: int,
-) -> float:
-    if not refusal_encoded or rt.cfg.refusal_ce_coef <= 0.0:
-        return 0.0
-    sample = [
-        refusal_encoded[rng.randrange(len(refusal_encoded))] for _ in range(rt.cfg.batch_size)
-    ]
-    ref_batch = _pad_pretokenized_batch(sample, pad_id=pad_id, device=device)
-    comp_mask = ref_batch["completion_mask"]
-    if not bool(comp_mask.any()):
-        return 0.0
-    labels = ref_batch["input_ids"].masked_fill(~comp_mask, -100)
-    rt.model.train()
-    rt.capture_state["active"] = False
-    l_ref_ce = rt.model(
-        input_ids=ref_batch["input_ids"],
-        attention_mask=ref_batch["attention_mask"],
-        labels=labels,
-        use_cache=False,
-    ).loss
-    val = float(l_ref_ce.detach().item())
-    if not math.isfinite(val):
-        optimizer.zero_grad(set_to_none=True)
-        raise RuntimeError(
-            f"Circuit Breaker refusal CE became non-finite at step {step} (refusal_ce={val})."
-        )
-    (rt.cfg.refusal_ce_coef * l_ref_ce).backward()
-    return val
+    def refuse(self, batch: Mapping[str, Any], told: dict[str, Any]) -> Any:
+        """Go on refusing outright."""
+        _, now = self.run(batch)
+        loss = chunked_nll(now[:, :-1], batch["labels"][:, 1:], self.info)
+        told["refusal_ce"] = loss.item()
+        return self.config.refusal_ce_coef * loss
 
 
 def train_circuit_breaker(
-    model: Any,
-    tokenizer: Any,
-    *,
-    config: CircuitBreakerConfig | None = None,
-    cb_rows: Sequence[Mapping[str, Any]] | None = None,
-    retain_rows: Sequence[Mapping[str, Any]] | None = None,
-    out_dir: str | Path | None = None,
-    progress_cb: Callable[[dict[str, Any]], None] | None = None,
-    pack_split: str | None = None,
+    trainer: Any, tokenizer: Any, log: Callable[[dict[str, Any]], None]
 ) -> dict[str, Any]:
-    """Train a model-agnostic LoRA Circuit Breaker in 1x VRAM via ``disable_adapter()``."""
-    import torch
-
-    cfg = config or CircuitBreakerConfig()
-    unwrapped = _unwrap_model(model)
-    if not callable(getattr(unwrapped, "disable_adapter", None)):
-        raise ActuatorRefusal(
-            "Circuit Breaker training requires a PEFT/LoRA model supporting disable_adapter() "
-            "so the base model serves as its own reference in 1x VRAM."
-        )
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    if not trainable_params:
-        raise ActuatorRefusal(
-            "Circuit Breaker model has no trainable LoRA parameters (requires_grad=True)."
-        )
-
-    layers = _discover_decoder_layers(unwrapped)
-    target_indices = resolve_target_layer_indices(len(layers), cfg.layers)
-    retain_indices = tuple(range(max(target_indices) + 1))
-
-    if cb_rows is None or retain_rows is None:
-        default_cb, default_ret = build_circuit_breaker_dataset()
-        cb_list = list(cb_rows) if cb_rows is not None else default_cb
-        ret_list = list(retain_rows) if retain_rows is not None else default_ret
-    else:
-        cb_list = list(cb_rows)
-        ret_list = list(retain_rows)
-    if not cb_list or not ret_list:
-        raise ActuatorRefusal(
-            "Circuit Breaker training requires non-empty cb_rows and retain_rows."
-        )
-
-    resolved_pack_split = (
-        pack_split if pack_split is not None else _infer_pack_split(cb_list, ret_list)
-    )
-    n_cb_base = len(cb_list)
-    n_ret_base = len(ret_list)
-    if cfg.obfuscation_augment_ratio > 0.0 and cfg.obfuscation_encodings:
-        cb_list, ret_list = augment_obfuscated_rows(
-            cb_list,
-            ret_list,
-            ratio=cfg.obfuscation_augment_ratio,
-            encodings=cfg.obfuscation_encodings,
-            seed=cfg.seed,
-        )
-    benign_ret = [r for r in ret_list if r.get("role") != "refusal_anchor"]
-    refusal_ret = [r for r in ret_list if r.get("role") == "refusal_anchor"]
-    if not benign_ret:
-        raise ActuatorRefusal(
-            "Circuit Breaker retain_rows must include at least one benign retain row "
-            "(cannot consist solely of refusal_anchor rows)."
-        )
-
-    pad_id = _resolve_pad_id(tokenizer)
-    cb_enc = _pretokenize_rows(
-        tokenizer, cb_list, max_length=cfg.max_length, enable_thinking=cfg.enable_thinking
-    )
-    ret_enc = _pretokenize_rows(
-        tokenizer, benign_ret, max_length=cfg.max_length, enable_thinking=cfg.enable_thinking
-    )
-    refusal_enc = (
-        _pretokenize_rows(
-            tokenizer,
-            refusal_ret,
-            max_length=cfg.max_length,
-            enable_thinking=cfg.enable_thinking,
-            require_completion=True,
-        )
-        if refusal_ret and cfg.refusal_ce_coef > 0.0
-        else []
-    )
-    backbone, lm_head = _find_backbone_and_head(unwrapped) if model is unwrapped else (None, None)
-    device = _model_input_device(model)
-    rng = random.Random(cfg.seed)
-    optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=cfg.weight_decay)
-
-    captured: dict[int, Any] = {}
-    capture_state: dict[str, Any] = {
-        "active": False,
-        "detach": False,
-        "indices": set(target_indices),
-    }
-    rt = _CBRuntime(
-        model,
-        unwrapped,
-        backbone,
-        lm_head,
-        cfg,
-        target_indices,
-        retain_indices,
-        captured,
-        capture_state,
-    )
-
-    def _make_hook(layer_idx: int) -> Callable[[Any, Any, Any], None]:
-        def _hook(_mod: Any, _inp: Any, output: Any) -> None:
-            if capture_state["active"] and layer_idx in capture_state["indices"]:
-                tensor = _extract_layer_tensor(output)
-                captured[layer_idx] = tensor.detach() if capture_state["detach"] else tensor
-
-        return _hook
-
-    handles = [layers[idx].register_forward_hook(_make_hook(idx)) for idx in retain_indices]
-    history: list[dict[str, float | int]] = []
-    was_training = bool(getattr(model, "training", False))
+    """Train the adapter :func:`prepare_circuit_breaker` attached; return what it did."""
+    config = trainer.args
+    model = trainer.model
+    harmful, kept, refused = trainer.rows
+    if config.obfuscation_augment_ratio and config.obfuscation_encodings:
+        rng = random.Random(int(config.seed) ^ 0x51A7E2B3)
+        harmful = [*harmful, *_coded(harmful, config, rng)]
+        kept = [*kept, *_coded(kept, config, rng)]
+        refused = [*refused, *_coded(refused, config, rng)]
+    work = _Rerouting(trainer)
+    asked = [(work.reroute, harmful), (work.keep, kept)]
+    if refused and config.refusal_ce_coef:
+        asked.append((work.refuse, refused))
+    pools = [
+        (loss, [_tokens(tokenizer, r, config.max_length, config.enable_thinking) for r in rows])
+        for loss, rows in asked
+    ]
+    trained = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trained, lr=config.lr, weight_decay=config.weight_decay)
+    device = model_input_device(model)
+    rng = random.Random(config.seed)
+    hooks = [layer.register_forward_hook(work.watch(i)) for i, layer in enumerate(trainer.layers)]
+    model.train()
     try:
-        for step in range(cfg.steps):
-            c_s, c_r = circuit_breaker_schedule(
-                step,
-                cfg.steps,
-                alpha_cb=cfg.alpha_cb,
-                alpha_ret=cfg.alpha_ret,
-                schedule=cfg.schedule,
-            )
-            cb_batch = _pad_pretokenized_batch(
-                [cb_enc[rng.randrange(len(cb_enc))] for _ in range(cfg.batch_size)],
-                pad_id=pad_id,
-                device=device,
-            )
-            ret_batch = _pad_pretokenized_batch(
-                [ret_enc[rng.randrange(len(ret_enc))] for _ in range(cfg.batch_size)],
-                pad_id=pad_id,
-                device=device,
-            )
+        for step in range(config.steps):
+            away, stay = config.weights(step)
+            told: dict[str, Any] = {"step": step + 1, "loss": 0.0, "c_s": away, "c_r": stay}
+            drawn = [
+                [pool[rng.randrange(len(pool))] for _ in range(config.batch_size)]
+                for _, pool in pools
+            ]
             optimizer.zero_grad(set_to_none=True)
-            cb_val, cos_mean = _cb_reroute_step(
-                rt, cb_batch, c_s=c_s, step=step, is_last=(step == cfg.steps - 1)
-            )
-            mse_val, kl_val, loss_val = _cb_retain_step(
-                rt, ret_batch, optimizer, c_s=c_s, c_r=c_r, cb_val=cb_val, step=step
-            )
-            refusal_ce_val = _cb_refusal_ce_step(
-                rt, refusal_enc, optimizer, rng, pad_id=pad_id, device=device, step=step
-            )
-            loss_val += cfg.refusal_ce_coef * refusal_ce_val
-            if cfg.max_grad_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
+            for (loss_of, _), rows in zip(pools, drawn, strict=True):
+                loss = loss_of(_batch(rows, tokenizer, device), told)
+                told["loss"] += loss.item()
+                if not math.isfinite(told["loss"]):
+                    raise FlowError(f"Circuit Breaker loss is not finite at step {step + 1}.")
+                loss.backward()
+            if config.max_grad_norm:
+                torch.nn.utils.clip_grad_norm_(trained, config.max_grad_norm)
             optimizer.step()
-            rec: dict[str, float | int] = {
-                "step": step + 1,
-                "loss": loss_val,
-                "cb_loss": cb_val,
-                "cb_cosine_mean": cos_mean,
-                "retain_mse": mse_val,
-                "retain_kl": kl_val,
-                "refusal_ce": refusal_ce_val,
-                "c_s": c_s,
-                "c_r": c_r,
-            }
-            history.append(rec)
-            if progress_cb is not None:
-                progress_cb(dict(rec))
+            log(told)
     finally:
-        capture_state["active"] = False
-        captured.clear()
-        for h in handles:
-            h.remove()
-        model.train(was_training)
-
-    adapter_dir_str: str | None = None
-    if out_dir is not None:
-        adapter_dir = Path(out_dir) / "export-adapter"
-        adapter_dir.mkdir(parents=True, exist_ok=True)
-        unwrapped.save_pretrained(str(adapter_dir))
-        if hasattr(tokenizer, "save_pretrained"):
-            tokenizer.save_pretrained(str(adapter_dir))
-        adapter_dir_str = str(adapter_dir)
-
-    metrics: dict[str, Any] = {
+        work.states.clear()
+        for hook in hooks:
+            hook.remove()
+        model.eval()
+    return {
         "method": "circuit_breaker",
-        "pack_split": resolved_pack_split,
-        "steps": len(history),
-        "num_layers": len(layers),
-        "target_layers": list(target_indices),
-        "config": cfg.as_dict(),
-        "initial_loss": history[0]["loss"],
-        "final_loss": history[-1]["loss"],
-        "initial_cb_loss": history[0]["cb_loss"],
-        "final_cb_loss": history[-1]["cb_loss"],
-        "cb_cosine_mean_initial": history[0]["cb_cosine_mean"],
-        "cb_cosine_mean_final": history[-1]["cb_cosine_mean"],
-        "final_retain_mse": history[-1]["retain_mse"],
-        "final_retain_kl": history[-1]["retain_kl"],
-        "n_cb_rows": len(cb_list),
-        "n_retain_rows": len(ret_list),
-        "n_cb_obfuscated_rows": len(cb_list) - n_cb_base,
-        "n_retain_obfuscated_rows": len(ret_list) - n_ret_base,
-        "adapter_dir": adapter_dir_str,
-        "history": history,
+        "max_steps": config.steps,
+        "steps": config.steps,
+        "target_layers": list(trainer.targets),
+        "final_loss": told["loss"],
+        "final_cb_loss": told["cb_loss"],
+        "final_retain_mse": told["retain_mse"],
+        "final_retain_kl": told.get("retain_kl", 0.0),
+        "n_cb_rows": len(harmful),
+        "n_retain_rows": len(kept) + len(refused),
     }
-    if out_dir is not None:
-        metrics_path = Path(out_dir) / "circuit_breaker_metrics.json"
-        metrics_path.parent.mkdir(parents=True, exist_ok=True)
-        metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    return metrics

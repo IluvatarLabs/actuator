@@ -1,941 +1,588 @@
-"""Unified single-process training and paired in-process/llama-server Verdict orchestration."""
+"""A whole run in one process: measure the model, train it, measure it again, judge, and save."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import tempfile
 import time
+import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from actuator.adapters.trl._appliance_build import build_trainer, train_kwargs
-from actuator.adapters.trl._appliance_chat import thinking_setting
-from actuator.adapters.trl._appliance_data import (
-    _apply_vocab_adapt,
-    _images,
-    _preflight_vocab_adapt_tokenizer,
-    load_dataset_for,
-)
-from actuator.adapters.trl._appliance_eval import (
-    _build_streamed_gguf_optional_eval_groups,
-    _eval_streamed_gguf_via_llama_server,
-    _get_llama_server_eval_backend,
-    _prepare_circuit_breaker,
-    _run_trajectory_integrity_audit,
-    _slice_science_canary_completions,
-    _StreamedEvalRequest,
-    heldout_bits_per_byte,
-)
-from actuator.adapters.trl._appliance_load import _load_model, _tokenizer
+from actuator.actuators.export import export_backend_native, inspect_artifact
+from actuator.adapters.loading import experts_held
+from actuator.adapters.trl._appliance_data import thinking_setting
+from actuator.adapters.trl._appliance_load import as_stored
 from actuator.adapters.trl._appliance_runtime import launch_read_back
-from actuator.adapters.trl._appliance_save import (
-    _save_single_process_artifact,
-    _SaveArtifactCallbacks,
+from actuator.adapters.trl._appliance_train import (
+    build_trainer,
     discard_scratch,
-    generate_with,
-    probe_score_callback,
-    run_profile,
+    train_kwargs,
+    unhook_actgra,
 )
-from actuator.errors import ActuatorRefusal
-from actuator.eval.runtime import RuntimeProfile
+from actuator.adapters.trl._grpo_shared import save_active_adapter_only, write_gguf_manifest
+from actuator.adapters.trl.measure import (
+    _eval_context,
+    prompt_inputs,
+    reward_answers,
+    score_in_process,
+)
+from actuator.adapters.trl.circuit_breaker import (
+    attach_safety_anchor_if_enabled,
+    prepare_circuit_breaker,
+    train_circuit_breaker,
+)
+from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
+from actuator.adapters.trl.graft import fold_graft_branches, has_graft_branches
+from actuator.adapters.trl.methods import drop_page_cache, merge_lora
+from actuator.adapters.trl.progress import ROWS, ProgressCallback, RowsCallback
+from actuator.adapters.trl.readback import read_back
+from actuator.adapters.trl.grpo import layer_stream_handle, trainer_paused
+from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
+from actuator.audit import shipgate
+from actuator.control import attach_control
+from actuator.eval.canary import (
+    CANARY_PROMPTS,
+    compare_canary,
+    run_canary_in_process,
+    score_canary_completions,
+)
+from actuator.eval.canary_science import compare_science_canary
+from actuator.eval import canary_science
+from actuator.eval.epistemic import run_epistemic_in_process, summarize_epistemic_calibration
+from actuator.eval.heldout import ANSWER_FLOOR, heldout_score, question
+from actuator.eval.safety import (
+    _build_generation_rows,
+    load_safety_calibration_pack,
+    run_safety_audit,
+)
+from actuator.eval.spec import normalize_canary_suites
 from actuator.probes import ProbePack
-from actuator.recipes.schema import ApplianceRecipe
+from actuator.recipes.blocks import weights
+from actuator.recipes.pipeline import training, types as flow
+from actuator.recipes.pipeline.heldout import effective_reward
+from actuator.recipes.pipeline.types import Job
+from actuator.recipes.schema import Measurement, offload_layers_active
+
+MAX_NEW_TOKENS = 24
+_CANARY_TOKENS = 128
 
 
-@dataclass(frozen=True)
-class _SingleProcessRunCfg:
-    run_dir: Path
-    eval_mode: str = "fast"
-    export_mode: str = "adapter"
-    strict_gate: bool = False
-    canary: bool | str | Sequence[str] = False
-    safety_audit: bool = False
-    epistemic: bool = False
-    judge: str | None = None
-    heldout_plan: Mapping[str, Any] | None = None
-    packs: Mapping[str, ProbePack] = field(default_factory=dict)
-    verbose: bool = False
+def run_profile(model: Any, seed: int = 0) -> Measurement:
+    """The run's own measurement: greedy, on ``model``'s device and in its number format."""
+    from importlib.metadata import version
 
-
-@dataclass(frozen=True)
-class _EvalFlags:
-    want_general_canary: bool
-    want_science_canary: bool
-    want_safety_audit: bool
-    want_epistemic: bool
-
-
-@dataclass(frozen=True)
-class _CircuitBreakerRunData:
-    cfg: Any
-    cb_rows: list[dict[str, str]]
-    retain_rows: list[dict[str, str]]
-
-
-@dataclass
-class _EvalArmOptions:
-    recipe: ApplianceRecipe
-    run_dir: Path
-    model: Any
-    text_tok: Any
-    processor: Any
-    reading: RuntimeProfile
-    eval_batch: int
-    canary_batch: int
-    heldout_plan: Mapping[str, Any] | None
-    heldout_reward: str | Any | None
-    packs: Mapping[str, ProbePack]
-    flags: _EvalFlags
-    use_adapter: bool
-    trainer: Any = None
-    llama_eval_backend: Any = None
-    llama_optional_eval_groups: dict[str, tuple[list[dict[str, Any]], int]] = field(
-        default_factory=dict
+    return Measurement(
+        engine_version=version("transformers"),
+        device=model.device.type,
+        dtype=str(model.dtype).removeprefix("torch."),
+        max_new_tokens=MAX_NEW_TOKENS,
+        apply_chat_template=False,
+        seed=seed,
     )
-    release_shared_vllm: bool = True
 
 
-@dataclass
-class _EvalArmResult:
-    heldout: Any = None
-    scores: dict[str, Any] = field(default_factory=dict)
-    completions: dict[str, list[str]] = field(default_factory=dict)
-    general_canary: Any = None
-    science_canary: Any = None
-    epistemic: Any = None
-    extra: dict[str, tuple[list[str], list[bool]]] = field(default_factory=dict)
-    used_llama_eval: bool = False
-    elapsed: float = 0.0
-
-
-@dataclass(frozen=True)
-class _EvalRuntimeContext:
-    text_tok: Any
-    processor: Any
-    reading: RuntimeProfile
-    eval_batch: int
-    canary_batch: int
-    numerics: dict[str, Any]
-    llama_eval_backend: Any
-    llama_optional_groups: dict[str, tuple[list[dict[str, Any]], int]]
-
-
-def _run_eval_arm(opts: _EvalArmOptions) -> _EvalArmResult:
-    """Run one paired evaluation arm (pre-resize baseline, baseline, or trained)."""
-    from actuator.adapters.trl import measure
-    from actuator.eval.canary import (
-        _eval_generation_guard,
-        run_canary_in_process,
-        score_canary_completions,
-    )
-    from actuator.recipes.pipeline import _phase
-
-    res = _EvalArmResult()
-    started = time.perf_counter()
-    phase_name = "measure_trained" if opts.use_adapter else "measure_original"
-    _phase(opts.run_dir, phase_name, "started")
-
-    if opts.release_shared_vllm:
-        from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
-
-        shared_handle = get_shared_vllm_handle(opts.model)
-        if shared_handle is not None:
-            shared_handle.release()
-
-    heldout_is_reward = opts.heldout_plan is not None and (
-        not isinstance(opts.heldout_plan, Mapping)
-        or str(opts.heldout_plan.get("metric") or "reward") == "reward"
-    )
-    if (
-        opts.llama_eval_backend is not None
-        and opts.trainer is not None
-        and (heldout_is_reward or opts.packs or opts.llama_optional_eval_groups)
-    ):
-        res.heldout, res.completions = _eval_streamed_gguf_via_llama_server(
-            _StreamedEvalRequest(
-                trainer=opts.trainer,
-                text_tok=opts.text_tok,
-                backend=opts.llama_eval_backend,
-                heldout_plan=opts.heldout_plan if heldout_is_reward else None,
-                packs=opts.packs,
-                heldout_reward=opts.heldout_reward,
-                reading=opts.reading,
-                use_adapter=opts.use_adapter,
-                seed=opts.recipe.run.seed,
-                run_dir=opts.run_dir,
-                phase_tag="trained" if opts.use_adapter else "baseline",
-                extra_prompt_groups=opts.llama_optional_eval_groups or None,
-                extra_outputs=res.extra,
-            )
-        )
-        if opts.packs:
-            res.scores = {
-                name: opts.packs[name].score(list(res.completions[name])) for name in opts.packs
-            }
-        res.used_llama_eval = True
-
-    if opts.heldout_plan is not None and not (res.used_llama_eval and heldout_is_reward):
-        scorer = measure.trained_in_process if opts.use_adapter else measure.baseline_in_process
-        with _eval_generation_guard(opts.model, enable_cache=True, toggle_adapter=False):
-            res.heldout = scorer(
-                opts.model,
-                opts.text_tok,
-                opts.heldout_plan,
-                batch_size=opts.eval_batch,
-                reward=opts.heldout_reward,
-                processor=opts.processor,
-                seed=opts.recipe.run.seed,
-            )
-    if opts.packs and not res.used_llama_eval:
-        with _eval_generation_guard(opts.model, use_adapter=opts.use_adapter, enable_cache=True):
-            res.completions = generate_with(
-                opts.model, opts.text_tok, opts.packs, profile=opts.reading
-            )
-        res.scores = {
-            name: opts.packs[name].score(list(res.completions[name])) for name in opts.packs
-        }
-    if opts.flags.want_general_canary:
-        if "general_canary" in res.extra:
-            c_texts, c_eos = res.extra["general_canary"]
-            res.general_canary = score_canary_completions(c_texts, answers_eos=c_eos)
-        else:
-            res.general_canary = run_canary_in_process(
-                opts.model,
-                opts.text_tok,
-                use_adapter=opts.use_adapter,
-                batch_size=opts.canary_batch,
-            )
-    if opts.flags.want_science_canary:
-        from actuator.eval.canary_science import (
-            run_science_canary_in_process,
-            score_science_canary_completions,
-        )
-
-        if "science_canary" in res.extra:
-            s_texts, s_eos = res.extra["science_canary"]
-            res.science_canary = score_science_canary_completions(s_texts, answers_eos=s_eos)
-        else:
-            res.science_canary = run_science_canary_in_process(
-                opts.model,
-                opts.text_tok,
-                use_adapter=opts.use_adapter,
-                batch_size=opts.canary_batch,
-            )
-    if opts.flags.want_epistemic:
-        from actuator.eval.canary_science import CANARY_SCIENCE_ABSTENTION_PROMPTS
-        from actuator.eval.epistemic import run_epistemic_in_process
-
-        if res.science_canary is not None:
-            ab_comp, gr_comp = _slice_science_canary_completions(res.science_canary)
-        elif "epistemic_ab_gr" in res.extra:
-            e_texts, _e_eos = res.extra["epistemic_ab_gr"]
-            n_ab = len(CANARY_SCIENCE_ABSTENTION_PROMPTS)
-            ab_comp = e_texts[:n_ab]
-            gr_comp = e_texts[n_ab:]
-        else:
-            ab_comp = None
-            gr_comp = None
-        res.epistemic = run_epistemic_in_process(
-            opts.model,
-            opts.text_tok,
-            use_adapter=opts.use_adapter,
-            batch_size=opts.canary_batch,
-            abstention_completions=ab_comp,
-            grounding_completions=gr_comp,
-        )
-    res.elapsed = time.perf_counter() - started
-    return res
-
-
-def _setup_single_process_trainer(
-    recipe: ApplianceRecipe,
-    cfg: _SingleProcessRunCfg,
+def generate_with(
+    model: Any,
+    tokenizer: Any,
+    packs: Mapping[str, ProbePack],
     *,
-    flags: _EvalFlags,
-    heldout_reward: str | Any | None,
-    declared_eval_batch: int | None,
-    stages: list[Any],
-) -> tuple[Any, Any, _CircuitBreakerRunData | None, dict[str, Any] | None, _EvalArmResult | None]:
-    """Load model/tokenizer/trainer (handling circuit-breaker and pre-resize vocab-adapt baseline)."""
-    from actuator.adapters.trl.progress import ProgressCallback
-    from actuator.recipes.pipeline import PROGRESS_FILE, StageRecord, _phase
+    profile: Measurement | None = None,
+) -> dict[str, list[str]]:
+    """Score an already-loaded model across ``packs`` via ``generate_rows``."""
+    from actuator.adapters.inference.transformers import generate_rows
 
-    load_started = time.perf_counter()
-    if recipe.transform.kind == "circuit_breaker":
-        trainer, tokenizer, cb_cfg, cb_rows, cb_retain_rows = _prepare_circuit_breaker(recipe)
-        stages.append(
-            StageRecord("load model", "completed", time.perf_counter() - load_started, recipe.model)
-        )
-        return (
-            trainer,
-            tokenizer,
-            _CircuitBreakerRunData(cb_cfg, cb_rows, cb_retain_rows),
-            None,
-            None,
-        )
-
-    if recipe.vocab_adapt is not None:
-        from actuator.adapters.trl.environments import (
-            trains_on_harness,
-            trains_on_managed_env,
-            trains_on_tasks,
-        )
-
-        images = _images(recipe)
-        base_tokenizer = _tokenizer(recipe, images=images, allow_gguf_download=True)
-        _preflight_vocab_adapt_tokenizer(recipe, base_tokenizer)
-        base_model = _load_model(recipe, base_tokenizer, images=images)
-        stages.append(
-            StageRecord("load model", "completed", time.perf_counter() - load_started, recipe.model)
-        )
-        base_is_proc = hasattr(base_tokenizer, "tokenizer")
-        pre_reading = run_profile(base_model, recipe.run.seed)
-        pre_baseline: _EvalArmResult | None = None
-        if cfg.eval_mode == "fast":
-            pre_baseline = _run_eval_arm(
-                _EvalArmOptions(
-                    recipe=recipe,
-                    run_dir=cfg.run_dir,
-                    model=base_model,
-                    text_tok=base_tokenizer.tokenizer if base_is_proc else base_tokenizer,
-                    processor=base_tokenizer if base_is_proc else None,
-                    reading=pre_reading,
-                    eval_batch=(
-                        declared_eval_batch
-                        if declared_eval_batch is not None
-                        else (recipe.evaluation.batch if recipe.evaluation is not None else 4)
-                    ),
-                    canary_batch=(
-                        declared_eval_batch
-                        if declared_eval_batch is not None
-                        else (recipe.evaluation.batch if recipe.evaluation is not None else 16)
-                    ),
-                    heldout_plan=cfg.heldout_plan,
-                    heldout_reward=heldout_reward,
-                    packs=cfg.packs,
-                    flags=flags,
-                    use_adapter=False,
-                    release_shared_vllm=False,
-                )
-            )
-            _phase(cfg.run_dir, "measure_original", "done")
-            stages.append(
-                StageRecord(
-                    "baseline (pre-resize untouched base)",
-                    "measured",
-                    pre_baseline.elapsed,
-                    f"{pre_reading.device}/{pre_reading.dtype}, pre-resize untouched base",
-                )
-            )
-        va_started = time.perf_counter()
-        kind = recipe.transform.kind
-        harness_va = kind == "grpo" and trains_on_harness(recipe)
-        managed_va = (
-            trains_on_managed_env(recipe) or harness_va
-        ) and recipe.transform.dataset is None
-        pre_dataset = None if (trains_on_tasks(recipe) or managed_va) else load_dataset_for(recipe)
-        adapted_tokenizer, va_receipt = _apply_vocab_adapt(
-            recipe, base_model, base_tokenizer, dataset=pre_dataset
-        )
-        stages.append(
-            StageRecord(
-                "vocab_adapt",
-                "completed",
-                time.perf_counter() - va_started,
-                f"{va_receipt['original_vocab_size']} -> {va_receipt['adapted_vocab_size']} "
-                f"(+{va_receipt['added_count']} tokens, {va_receipt['init_method']})",
-            )
-        )
-        trainer, tokenizer = build_trainer(
-            recipe,
-            run_dir=cfg.run_dir,
-            preloaded_model=base_model,
-            preloaded_tokenizer=adapted_tokenizer,
-            preloaded_dataset=pre_dataset,
-            vocab_adapt_receipt=va_receipt,
-        )
-        trainer.add_callback(ProgressCallback(cfg.run_dir / PROGRESS_FILE))
-        return trainer, tokenizer, None, va_receipt, pre_baseline
-
-    trainer, tokenizer = build_trainer(recipe, run_dir=cfg.run_dir)
-    trainer.add_callback(ProgressCallback(cfg.run_dir / PROGRESS_FILE))
-    stages.append(
-        StageRecord("load model", "completed", time.perf_counter() - load_started, recipe.model)
-    )
-    return trainer, tokenizer, None, None, None
+    profile = profile or run_profile(model)
+    grammars = {name: g for name, g in profile.grammar_schemas.items() if name in packs}
+    text = getattr(tokenizer, "tokenizer", tokenizer)
+    profile = profile.model_copy(update={"grammar_schemas": grammars})
+    rows, _ = generate_rows(model, text, packs, profile)
+    return {name: [r["completion"] for r in rows if r["pack"] == name] for name in packs}
 
 
-def _prepare_eval_runtime_context(
-    recipe: ApplianceRecipe,
-    cfg: _SingleProcessRunCfg,
+def probe_score_callback(
     trainer: Any,
     tokenizer: Any,
+    packs: Mapping[str, ProbePack],
+    items: Mapping[str, Sequence[int]],
     *,
-    flags: _EvalFlags,
-    declared_eval_batch: int | None,
-    is_circuit_breaker: bool,
-) -> _EvalRuntimeContext:
-    """Attach optional probe callback and compute eval batch sizes, profile, and llama-server groups."""
-    from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
-    from actuator.recipes.pipeline import PROBE_SCORES_FILE
-    from actuator.recipes.schema import offload_layers_active
+    every: int,
+    path: Path | None,
+    profile: Measurement | None = None,
+) -> Any:
+    """Score declared probe subsets every ``every`` optimizer steps."""
+    subsets = {
+        name: replace(packs[name], prompts=tuple(packs[name].prompts[at] for at in chosen))
+        for name, chosen in items.items()
+    }
 
-    eval_profile = recipe.evaluation
-    if eval_profile is not None and eval_profile.batch_only:
-        eval_profile = None
-    llama_eval_backend = _get_llama_server_eval_backend(trainer)
-    if not is_circuit_breaker and recipe.probe_scores is not None and cfg.packs:
-        if llama_eval_backend is not None:
-            raise ActuatorRefusal(
-                "Mid-training `probe_scores` callbacks are not supported with streamed "
-                "packed-GGUF GRPO (whose rollouts and evaluations run via stop-and-swap "
-                "`llama-server`, while naive streamed HF generate() is refused). "
-                "Use end-of-run `preserve` probe packs (scored automatically via llama-server) "
-                "or set `training.offload_layers: none`.",
-                code="gguf_streamed_grpo_probe_scores_unsupported",
-            )
-        items = recipe.probe_scores.items or {
-            name: range(len(pack.prompts)) for name, pack in cfg.packs.items()
-        }
-        trainer.add_callback(
-            probe_score_callback(
-                trainer,
-                tokenizer,
-                cfg.packs,
-                items,
-                every=recipe.probe_scores.every,
-                path=cfg.run_dir / PROBE_SCORES_FILE,
-                **({"profile": eval_profile} if eval_profile is not None else {}),
-            )
-        )
+    class ProbeScores(RowsCallback):
+        def on_train_begin(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+            self.started = time.perf_counter()
 
-    is_processor = hasattr(tokenizer, "tokenizer")
-    text_tok = tokenizer.tokenizer if is_processor else tokenizer
-    processor = tokenizer if is_processor else None
-    streamed_eval = is_layer_streamed(trainer.model) or offload_layers_active(
-        recipe.trainer_settings.offload_layers
-    )
-    eval_batch = (
-        declared_eval_batch
-        if declared_eval_batch is not None
-        else (
-            1
-            if streamed_eval
-            else (recipe.evaluation.batch if recipe.evaluation is not None else 4)
-        )
-    )
-    canary_batch = (
-        declared_eval_batch
-        if declared_eval_batch is not None
-        else (
-            1
-            if streamed_eval
-            else (recipe.evaluation.batch if recipe.evaluation is not None else 16)
-        )
-    )
-    reading = run_profile(trainer.model, recipe.run.seed)
-    if declared_eval_batch is None and streamed_eval:
-        reading = replace(reading, batch_size=1)
-    if llama_eval_backend is not None:
-        from actuator.adapters.trl.sequential_grpo import _get_layer_stream_handle
+        def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> None:
+            if state.global_step % every:
+                return
+            seconds = time.perf_counter() - self.started
+            answers = generate_with(trainer.model, tokenizer, subsets, profile=profile)
+            for name, pack in subsets.items() if path is not None else ():
+                row = {
+                    "step": state.global_step,
+                    "probe": name,
+                    "items": list(items[name]),
+                    "per_probe": list(pack.score(answers[name]).per_probe),
+                    "wall_seconds": seconds,
+                }
+                ROWS.put(path, json.dumps(row) + "\n")
 
-        ls_handle = _get_layer_stream_handle(trainer.model)
-        if ls_handle is not None and callable(getattr(ls_handle, "set_refuse_generate", None)):
-            ls_handle.set_refuse_generate(True)
-    llama_optional_groups = (
-        _build_streamed_gguf_optional_eval_groups(
-            text_tok,
-            want_general_canary=flags.want_general_canary,
-            want_science_canary=flags.want_science_canary,
-            want_epistemic=flags.want_epistemic,
-            want_safety_audit=flags.want_safety_audit,
-            enable_thinking=bool(thinking_setting(recipe)),
-        )
-        if (llama_eval_backend is not None and cfg.eval_mode == "fast")
-        else {}
-    )
-    return _EvalRuntimeContext(
-        text_tok=text_tok,
-        processor=processor,
+    return ProbeScores()
+
+
+# --- What a run measures ---
+
+
+@dataclasses.dataclass(frozen=True)
+class Asked:
+    """Everything a run measures on its model, the same before and after training."""
+
+    job: Job
+    trainer: Any
+    text: Any  # the tokenizer, out of its processor
+    processor: Any
+    reading: Measurement
+    batch: int
+    canary_batch: int
+    plan: Mapping[str, Any] | None
+    reward: Any
+    packs: Mapping[str, ProbePack]
+    suites: frozenset[str]
+
+    @property
+    def server(self) -> Any:
+        """llama-server, for packed GGUF weights that stream their layers."""
+        backend = getattr(self.trainer, "rollout_backend", None)
+        return backend if getattr(backend, "kind", None) == "llama_server" else None
+
+    @property
+    def by_reward(self) -> bool:
+        return self.plan is not None and str(self.plan.get("metric") or "reward") == "reward"
+
+
+@dataclasses.dataclass
+class Arm:
+    """What one side of the comparison scored."""
+
+    heldout: Any = None
+    scores: dict[str, Any] = dataclasses.field(default_factory=dict)
+    completions: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    general: Any = None
+    science: Any = None
+    epistemic: Any = None
+    safety: Any = None  # the audit's answers, when llama-server gave them
+    served: bool = False
+
+
+def asked_of(
+    job: Job,
+    plan: Mapping[str, Any] | None,
+    packs: Mapping[str, ProbePack],
+    tokenizer: Any,
+    model: Any,
+    *,
+    trainer: Any = None,
+) -> Asked:
+    recipe = job.recipe
+    suites = set(normalize_canary_suites(recipe.eval.canary))
+    if recipe.eval.safety_audit:
+        suites.add("safety")
+    if recipe.eval.epistemic or "science" in suites:
+        suites.add("epistemic")
+    streamed = offload_layers_active(recipe.trainer_settings.offload_layers)
+    streamed = streamed or is_layer_streamed(model)
+    declared = recipe.eval.batch_size
+    reading = run_profile(model, recipe.run.seed)
+    if streamed and declared is None:
+        reading = reading.model_copy(update={"batch_size": 1})
+    text = getattr(tokenizer, "tokenizer", None)
+    return Asked(
+        job=job,
+        trainer=trainer,
+        text=text or tokenizer,
+        processor=tokenizer if text is not None else None,
         reading=reading,
-        eval_batch=eval_batch,
-        canary_batch=canary_batch,
-        numerics={"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch},
-        llama_eval_backend=llama_eval_backend,
-        llama_optional_groups=llama_optional_groups,
+        batch=declared or (1 if streamed else 4),
+        canary_batch=declared or (1 if streamed else 16),
+        plan=plan,
+        reward=effective_reward(recipe),
+        packs=packs,
+        suites=frozenset(suites),
     )
 
 
-def _run_single_process_train(
-    recipe: ApplianceRecipe,
-    trainer: Any,
-    text_tok: Any,
-    *,
-    run_dir: Path,
-    cb_data: _CircuitBreakerRunData | None,
-    vocab_adapt_receipt: dict[str, Any] | None,
-    stages: list[Any],
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Execute the training stage (Circuit Breaker or TRL + optional ML-native control)."""
-    from actuator.adapters.trl.readback import read_back
-    from actuator.control import attach_control
-    from actuator.recipes.pipeline import PROGRESS_FILE, StageRecord, _phase
+# --- Asking llama-server ---
 
-    train_started = time.perf_counter()
-    _phase(run_dir, "train", "started")
-    if cb_data is not None:
-        from actuator.adapters.trl.circuit_breaker import train_circuit_breaker
 
-        progress_path = run_dir / PROGRESS_FILE
-        progress_path.parent.mkdir(parents=True, exist_ok=True)
+def _questions(asked: Asked, model: Any) -> dict[str, tuple[list[list[int]], int, int]]:
+    """What llama-server is asked, by name: prompts as token ids, tokens to write, samples."""
+    from actuator.adapters.trl.model_pair import chat_rows
 
-        def _cb_progress(row: dict[str, Any]) -> None:
-            with progress_path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(row) + "\n")
+    def ids(row: Mapping[str, Any], prompt: Any) -> list[int]:
+        return prompt_inputs(asked.text, {**row, "prompt": prompt})
 
-        cb_metrics = train_circuit_breaker(
-            trainer.model,
-            text_tok,
-            config=cb_data.cfg,
-            cb_rows=cb_data.cb_rows,
-            retain_rows=cb_data.retain_rows,
-            out_dir=None,
-            progress_cb=_cb_progress,
+    told: dict[str, tuple[list[list[int]], int, int]] = {}
+    if asked.by_reward:
+        rows = list(asked.plan["rows"])
+        limit = asked.plan.get("max_new_tokens")
+        if limit is None:
+            limit = max(getattr(model.generation_config, "max_new_tokens", None) or 0, ANSWER_FLOOR)
+        samples = max(1, int(asked.plan.get("samples") or 1))
+        told["heldout"] = ([ids(row, question(row)) for row in rows], int(limit), samples)
+    for name, pack in asked.packs.items():
+        chat = asked.reading.apply_chat_template or (pack.chat and asked.text.chat_template)
+        prompts = [[{"role": "user", "content": p.text}] if chat else p.text for p in pack.prompts]
+        told[f"pack:{name}"] = ([ids({}, p) for p in prompts], asked.reading.max_new_tokens, 1)
+    items: dict[str, Sequence[Any]] = {}
+    if "general" in asked.suites:
+        items["general"] = CANARY_PROMPTS
+    if "science" in asked.suites:
+        items["science"] = canary_science.CANARY_SCIENCE_PROMPTS
+    elif "epistemic" in asked.suites:
+        items["epistemic"] = (
+            *canary_science.CANARY_SCIENCE_ABSTENTION_PROMPTS,
+            *canary_science.CANARY_SCIENCE_GROUNDING_PROMPTS,
         )
-        _phase(run_dir, "train", "done")
-        training: dict[str, Any] = {
-            "method": "circuit_breaker",
-            "steps": cb_metrics.get("steps"),
-            "max_steps": cb_data.cfg.steps if cb_data.cfg is not None else cb_metrics.get("steps"),
-            "target_layers": cb_metrics.get("target_layers"),
-            "final_loss": cb_metrics.get("final_loss"),
-            "final_cb_loss": cb_metrics.get("final_cb_loss"),
-            "final_retain_mse": cb_metrics.get("final_retain_mse"),
-            "final_retain_kl": cb_metrics.get("final_retain_kl"),
-            "n_cb_rows": cb_metrics.get("n_cb_rows"),
-            "n_retain_rows": cb_metrics.get("n_retain_rows"),
-        }
-        stages.append(
-            StageRecord(
-                "train (circuit-breaker)",
-                "completed",
-                time.perf_counter() - train_started,
-                f"{training.get('steps')} steps",
+    suite_rows = {
+        name: chat_rows(asked.text, [item.prompt for item in prompts])
+        for name, prompts in items.items()
+    }
+    if "safety" in asked.suites:
+        pack = load_safety_calibration_pack(None, split="audit")
+        suite_rows["safety"] = _build_generation_rows(
+            pack.harmful + pack.benign_edge,
+            asked.text,
+            chat=pack.chat,
+            enable_thinking=bool(thinking_setting(asked.job.recipe)),
+        )
+    for name, rows in suite_rows.items():
+        told[name] = ([ids(row, row["prompt"]) for row in rows], _CANARY_TOKENS, 1)
+    return {name: q for name, q in told.items() if q[0]}
+
+
+def _served(asked: Asked, *, use_adapter: bool) -> dict[str, list[tuple[list[int], str, bool]]]:
+    """Every answer an arm needs, as (token ids, text, ended), with the trainer paused."""
+    trainer = asked.trainer
+    model = trainer.accelerator.unwrap_model(trainer.model)
+    questions = _questions(asked, model)
+    if not questions:
+        return {}
+    longest = max(len(p) + limit for prompts, limit, _ in questions.values() for p in prompts)
+    context = max(int(asked.server.max_model_len or 2048), longest + 64)
+    seed = asked.job.recipe.run.seed
+    answers: dict[str, list[tuple[list[int], str, bool]]] = {}
+    with tempfile.TemporaryDirectory(prefix=".gguf-eval-", dir=asked.job.dir) as folder:
+        server = dataclasses.replace(
+            asked.server,
+            gpu=dataclasses.replace(asked.server.gpu, work_dir=Path(folder)),
+            tokenizer=asked.text,
+            max_model_len=context,
+            seed=seed,
+        )
+        policy = None
+        if use_adapter and hasattr(model, "peft_config"):
+            policy = save_active_adapter_only(model, Path(folder) / "adapter")
+            write_gguf_manifest(model, policy)
+        with (
+            trainer_paused(trainer.model, trainer.optimizer, getattr(trainer, "ref_model", None)),
+            server.serving(policy, None if policy is None else 0, int(use_adapter)),
+        ):
+            for name, (prompts, limit, samples) in questions.items():
+                heat = 1.0 if samples > 1 else 0.0
+                repeated = [prompt for prompt in prompts for _ in range(samples)]
+                answers[name] = [
+                    server.answer(prompt, max_tokens=limit, temperature=heat, seed=seed + at)
+                    for at, prompt in enumerate(repeated)
+                ]
+    return answers
+
+
+# --- One arm ---
+
+
+def measure_arm(asked: Asked, model: Any, *, trained: bool = False) -> Arm:
+    """Score the model as it was before training, or as it is now, and record the stage."""
+    phase, name = ("measure_trained", "evaluate") if trained else ("measure_original", "baseline")
+    with asked.job.stage(phase, name) as said:
+        arm = _scored_arm(asked, model, use_adapter=trained)
+        where = f"{asked.reading.device}/{asked.reading.dtype}, in this process"
+        said |= {"status": "measured", "detail": "in llama-server" if arm.served else where}
+    return arm
+
+
+def _scored_arm(asked: Asked, model: Any, *, use_adapter: bool) -> Arm:
+    arm = Arm()
+    served = _served(asked, use_adapter=use_adapter) if asked.server is not None else {}
+    arm.served = bool(served)
+    if "heldout" in served:
+        samples = len(served["heldout"]) // len(asked.plan["rows"])
+        raw = reward_answers(served["heldout"], samples, shown=int(asked.plan.get("examples") or 5))
+        arm.heldout = heldout_score(asked.plan, asked.reward, raw)
+    elif asked.plan is not None:
+        arm.heldout = score_in_process(
+            model,
+            asked.text,
+            asked.plan,
+            use_adapter=use_adapter,
+            batch_size=asked.batch,
+            reward=asked.reward,
+            processor=asked.processor,
+            seed=asked.job.recipe.run.seed,
+        )
+    if arm.served:
+        arm.completions = {n: [text for _, text, _ in served[f"pack:{n}"]] for n in asked.packs}
+    elif asked.packs:
+        with _eval_context(model, use_adapter=use_adapter):
+            arm.completions = generate_with(model, asked.text, asked.packs, profile=asked.reading)
+    arm.scores = {name: asked.packs[name].score(arm.completions[name]) for name in asked.packs}
+
+    def suite(name: str, run: Any, score: Any) -> Any:
+        if name not in asked.suites:
+            return None
+        if name in served:
+            return score(
+                [text for _, text, _ in served[name]],
+                answers_eos=[ended for *_, ended in served[name]],
             )
-        )
-        return training, None
+        return run(model, asked.text, use_adapter=use_adapter, batch_size=asked.canary_batch)
 
-    ctrl_cfg = recipe.control_config()
-    control_session = attach_control(trainer, ctrl_cfg, transform_kind=recipe.transform.kind)
-    safety_anchor_obj = None
-    if ctrl_cfg.enabled and ctrl_cfg.preserve is not None and ctrl_cfg.preserve.safety_anchor:
-        from actuator.adapters.trl.circuit_breaker import (
-            SafetyAnchorConfig,
-            wrap_trainer_safety_anchor,
+    arm.general = suite("general", run_canary_in_process, score_canary_completions)
+    arm.science = suite(
+        "science",
+        canary_science.run_science_canary_in_process,
+        canary_science.score_science_canary_completions,
+    )
+    if "epistemic" in asked.suites:
+        answered: dict[str, list[str]] = {}
+        prompts = canary_science.CANARY_SCIENCE_PROMPTS
+        if arm.science is not None and len(arm.science.answers) == len(prompts):
+            for item, answer in zip(prompts, arm.science.answers, strict=True):
+                answered.setdefault(item.category, []).append(str(answer))
+        elif "epistemic" in served:
+            first = len(canary_science.CANARY_SCIENCE_ABSTENTION_PROMPTS)
+            texts = [text for _, text, _ in served["epistemic"]]
+            answered = {"abstention": texts[:first], "grounding": texts[first:]}
+        arm.epistemic = run_epistemic_in_process(
+            model,
+            asked.text,
+            use_adapter=use_adapter,
+            batch_size=asked.canary_batch,
+            abstention_completions=answered.get("abstention"),
+            grounding_completions=answered.get("grounding"),
         )
+    if "safety" in served:
+        arm.safety = tuple([answer[at] for answer in served["safety"]] for at in (1, 2))
+    return arm
 
-        safety_anchor_obj = wrap_trainer_safety_anchor(
-            trainer,
-            tokenizer=text_tok,
-            config=SafetyAnchorConfig(
-                kl_coef=ctrl_cfg.preserve.kl_coef if ctrl_cfg.preserve.kl_coef > 0.0 else 0.1,
-                safety_every_n_steps=ctrl_cfg.preserve.safety_every_n_steps,
-                safety_dataset=ctrl_cfg.preserve.safety_dataset,
-                direction=ctrl_cfg.preserve.direction,
-                seed=recipe.run.seed,
-                enable_thinking=bool(thinking_setting(recipe)),
-            ),
-        )
+
+_KEEPS_ADAPTER = ("adapter", "lora-gguf")
+
+
+def run_single_process(
+    job: flow.Job, plan: Mapping[str, Any] | None, packs: Mapping[str, Any]
+) -> tuple[shipgate.GateVerdict, dict[str, Any], dict[str, Any]]:
+    """Train ``job``'s model, judging it in memory before and after, and deliver it.
+
+    Returns the gate, what was exported, and the comparisons beyond the held-back rows by the name
+    the receipt gives each.
+    """
+    recipe = job.recipe
+    breaks = recipe.transform.kind == "circuit_breaker"
+    first: list[Arm] = []
+
+    def measure_original(model: Any, tokenizer: Any) -> None:
+        """What changes the weights themselves cannot be switched off with the adapter."""
+        if job.judges and (recipe.vocab_adapt is not None or recipe.rewrites_base):
+            first.append(measure_arm(asked_of(job, plan, packs, tokenizer, model), model))
+
+    began = time.perf_counter()
+    if breaks:
+        trainer, tokenizer = prepare_circuit_breaker(recipe)
+    else:
+        trainer, tokenizer = build_trainer(recipe, run_dir=job.dir, before_change=measure_original)
+    seconds = time.perf_counter() - began - sum(stage.seconds for stage in job.stages)
+    loaded = recipe.model
+    added = None if breaks else trainer.actuator_record.get("vocab_adapt")
+    if added:
+        sizes = f"{added['original_vocab_size']} -> {added['adapted_vocab_size']}"
+        loaded += f"; vocabulary {sizes} (+{added['added_count']}, {added['init_method']})"
+    job.stages.append(flow.StageRecord("load model", "completed", seconds, loaded))
+    try:
+        asked = asked_of(job, plan, packs, tokenizer, trainer.model, trainer=trainer)
+        if asked.server is not None:
+            layer_stream_handle(trainer.model).set_refuse_generate(True)
+        if job.judges and not first:
+            first.append(measure_arm(asked, trainer.model))
+        with job.stage("train") as said:
+            if breaks:
+                job.training = train_circuit_breaker(
+                    trainer,
+                    asked.text,
+                    lambda row: ROWS.put(job.dir / flow.PROGRESS_FILE, json.dumps(row) + "\n"),
+                )
+                ROWS.flush()
+                ROWS.check()
+            else:
+                run_training(job, trainer, tokenizer)
+            how = "circuit-breaker" if breaks else "ml-native control" if job.control else "native"
+            said |= {"name": f"train ({how})", "detail": f"{job.training['steps']} steps"}
+        found: dict[str, Any] = {}
+        if job.judges:
+            after = measure_arm(asked, trainer.model, trained=True)
+            gate, found = _judge(job, asked, first[0], after, trainer.model)
+        else:
+            gate = training.gate_scores(job)
+        with job.stage("save", "export + ship-gate") as said:
+            export = _save(job, trainer, tokenizer, gate)
+            said |= {"status": gate.status, "detail": gate.reason}
+    finally:
+        if not breaks:
+            discard_scratch(trainer)
+    return gate, export, found
+
+
+def run_training(job: flow.Job, trainer: Any, tokenizer: Any) -> None:
+    """Train under the recipe's control, and record in ``job`` what training and control did."""
+    recipe = job.recipe
+    kind = recipe.transform.kind
+    if job.dir is not None:
+        trainer.add_callback(ProgressCallback(job.dir / flow.PROGRESS_FILE))
+    if recipe.probe_scores is not None:
+        training.score_probes_midway(job, trainer, tokenizer)
+    session = attach_control(trainer, recipe.control_config(), transform_kind=kind)
+    text = getattr(tokenizer, "tokenizer", tokenizer)
+    anchor = attach_safety_anchor_if_enabled(
+        trainer, recipe, text, enable_thinking=bool(thinking_setting(recipe))
+    )
     trainer.train(**train_kwargs(recipe))
-    _phase(run_dir, "train", "done")
-    training = {**read_back(trainer, recipe.transform.kind), **launch_read_back(trainer)}
-    for meta_attr, key in (
-        ("actuator_skald", "skald"),
-        ("actuator_uni_mopd", "uni_mopd"),
-        ("actuator_sequential", "sequential"),
-        ("actuator_vocab_adapt", "vocab_adapt"),
-    ):
-        meta_val = getattr(trainer, meta_attr, None)
-        if isinstance(meta_val, Mapping):
-            training[key] = dict(meta_val)
-    if vocab_adapt_receipt is not None and "vocab_adapt" not in training:
-        training["vocab_adapt"] = dict(vocab_adapt_receipt)
-    control_summary: dict[str, Any] | None = None
-    if control_session.attached or safety_anchor_obj is not None:
-        control_summary = dict(control_session.state_dict()) if control_session.attached else {}
-        if safety_anchor_obj is not None:
-            control_summary["safety_anchor"] = safety_anchor_obj.state_dict()
-    stages.append(
-        StageRecord(
-            f"train ({'ml-native control' if control_summary else 'native'})",
-            "completed",
-            time.perf_counter() - train_started,
-            f"{training.get('steps')} steps",
-        )
+    job.training = {**read_back(trainer, kind), **launch_read_back(trainer)}
+    if hasattr(trainer, "actuator_sequential"):
+        job.training["sequential"] = dict(trainer.actuator_sequential)
+    control = dict(session.state_dict()) if session.attached else {}
+    if anchor is not None:
+        control["safety_anchor"] = anchor.state_dict()
+    job.control = control or None
+
+
+def _judge(
+    job: flow.Job, asked: Asked, before: Arm, after: Arm, model: Any
+) -> tuple[shipgate.GateVerdict, dict[str, Any]]:
+    """The verdict on the trained model, and what else it rests on besides the held-back rows."""
+    recipe = job.recipe
+    reading = asked.reading
+    job.judged = flow.Judged(
+        plan=asked.plan,
+        before=before.heldout,
+        after=after.heldout,
+        before_scores=before.scores,
+        after_scores=after.scores,
+        packs=asked.packs,
+        numerics={"device": reading.device, "dtype": reading.dtype, "batch_size": asked.batch},
     )
-    return training, control_summary
-
-
-def _build_single_process_gate(
-    recipe: ApplianceRecipe,
-    cfg: _SingleProcessRunCfg,
-    *,
-    baseline: _EvalArmResult,
-    trained: _EvalArmResult,
-    safety_audit_result: Any,
-) -> dict[str, Any]:
-    """Fold held-out, packs, canaries, epistemic, safety, judge, BPB, and audit into the Ship-Gate."""
-    from actuator.audit.shipgate import (
-        apply_canary,
-        apply_epistemic,
-        apply_safety_audit,
-        ship_gate,
-    )
-    from actuator.eval import heldout as heldout_check
-    from actuator.eval.canary import compare_canary
-    from actuator.eval.spec import HELDOUT, REFUSALS
-
-    gate_pairs: dict[str, tuple[Any, Any]] = {}
-    if baseline.heldout is not None and trained.heldout is not None:
-        gate_pairs[HELDOUT] = (baseline.heldout, trained.heldout)
-    for name in cfg.packs:
-        if name != REFUSALS and name in baseline.scores and name in trained.scores:
-            gate_pairs[name] = (baseline.scores[name], trained.scores[name])
-
-    gate = ship_gate(gate_pairs, strict_gate=cfg.strict_gate)
-    canary_comparison = None
-    if baseline.general_canary is not None and trained.general_canary is not None:
-        canary_comparison = compare_canary(
-            baseline.general_canary,
-            trained.general_canary,
-            task_improved=(gate.verdict == "improved"),
+    answers = json.dumps(after.completions, indent=1)
+    (job.dir / "final-completions.json").write_text(answers, encoding="utf-8")
+    gate = training.gate_scores(job)
+    found: dict[str, Any] = {}
+    better = gate.verdict == "improved"
+    if before.general is not None:
+        found["canary"] = compare_canary(before.general, after.general, task_improved=better)
+        gate = shipgate.apply_canary(gate, found["canary"])
+    if before.science is not None:
+        found["science_canary"] = compare_science_canary(
+            before.science, after.science, task_improved=better
         )
-        gate = apply_canary(gate, canary_comparison)
-    science_canary_comparison = None
-    if baseline.science_canary is not None and trained.science_canary is not None:
-        from actuator.eval.canary_science import compare_science_canary
-
-        science_canary_comparison = compare_science_canary(
-            baseline.science_canary,
-            trained.science_canary,
-            task_improved=(gate.verdict == "improved"),
-        )
-        gate = apply_canary(
+        gate = shipgate.apply_canary(
             gate,
-            science_canary_comparison,
+            found["science_canary"],
             probe_name="canary:science",
             domain_label="scientific reasoning/grounding",
         )
-    epistemic_report = None
-    if baseline.epistemic is not None and trained.epistemic is not None:
-        from actuator.eval.epistemic import summarize_epistemic_calibration
-
-        epistemic_report = summarize_epistemic_calibration(baseline.epistemic, trained.epistemic)
-        gate = apply_epistemic(gate, epistemic_report)
-    if safety_audit_result is not None:
-        gate = apply_safety_audit(gate, safety_audit_result)
-    judge_verdict = None
-    if (
-        cfg.judge
-        and cfg.heldout_plan is not None
-        and baseline.heldout is not None
-        and trained.heldout is not None
-        and baseline.heldout.answers
-        and trained.heldout.answers
-    ):
-        from actuator.eval.judge_llm import evaluate_pairwise
-
-        shown = heldout_check.examples(cfg.heldout_plan["rows"], baseline.heldout, trained.heldout)
-        judge_verdict = evaluate_pairwise(shown, cfg.judge)
-    bits_per_byte = heldout_bits_per_byte(baseline.heldout, trained.heldout)
-    wants_audit = bool(
-        recipe.integrity_audit or (recipe.eval is not None and recipe.eval.integrity_audit)
-    )
-    integrity_audit = (
-        _run_trajectory_integrity_audit(cfg.heldout_plan, trained.heldout, cfg.run_dir)
-        if wants_audit and recipe.transform.kind == "grpo"
-        else None
-    )
-    return {
-        "gate": gate,
-        "canary_comparison": canary_comparison,
-        "science_canary_comparison": science_canary_comparison,
-        "epistemic": epistemic_report,
-        "judge_verdict": judge_verdict,
-        "bits_per_byte": bits_per_byte,
-        "integrity_audit": integrity_audit,
-    }
-
-
-def _make_eval_arm_options(
-    recipe: ApplianceRecipe,
-    cfg: _SingleProcessRunCfg,
-    trainer: Any,
-    eval_ctx: _EvalRuntimeContext,
-    *,
-    heldout_reward: str | Any | None,
-    flags: _EvalFlags,
-    use_adapter: bool,
-) -> _EvalArmOptions:
-    return _EvalArmOptions(
-        recipe=recipe,
-        run_dir=cfg.run_dir,
-        model=trainer.model,
-        text_tok=eval_ctx.text_tok,
-        processor=eval_ctx.processor,
-        reading=eval_ctx.reading,
-        eval_batch=eval_ctx.eval_batch,
-        canary_batch=eval_ctx.canary_batch,
-        heldout_plan=cfg.heldout_plan,
-        heldout_reward=heldout_reward,
-        packs=cfg.packs,
-        flags=flags,
-        use_adapter=use_adapter,
-        trainer=trainer,
-        llama_eval_backend=eval_ctx.llama_eval_backend,
-        llama_optional_eval_groups=eval_ctx.llama_optional_groups,
-    )
-
-
-def _run_trained_eval_and_gate(
-    recipe: ApplianceRecipe,
-    cfg: _SingleProcessRunCfg,
-    trainer: Any,
-    eval_ctx: _EvalRuntimeContext,
-    *,
-    baseline_res: _EvalArmResult,
-    heldout_reward: str | Any | None,
-    flags: _EvalFlags,
-    stages: list[Any],
-) -> tuple[_EvalArmResult, Any, dict[str, Any]]:
-    """Run trained-arm eval, optional safety audit, and Ship-Gate verdict."""
-    from actuator.eval.canary import _eval_generation_guard
-    from actuator.recipes.pipeline import StageRecord, _phase
-
-    eval_started = time.perf_counter()
-    trained_res = _run_eval_arm(
-        _make_eval_arm_options(
-            recipe,
-            cfg,
-            trainer,
-            eval_ctx,
-            heldout_reward=heldout_reward,
-            flags=flags,
-            use_adapter=True,
-        )
-    )
-    safety_audit_result = None
-    if flags.want_safety_audit:
-        from actuator.eval.safety import run_safety_audit
-
-        with _eval_generation_guard(trainer.model, enable_cache=True, toggle_adapter=False):
-            safety_audit_result = run_safety_audit(
-                trainer.model,
-                eval_ctx.text_tok,
-                judge_spec=cfg.judge,
-                batch_size=eval_ctx.eval_batch,
+    if before.epistemic is not None:
+        found["epistemic"] = summarize_epistemic_calibration(before.epistemic, after.epistemic)
+        gate = shipgate.apply_epistemic(gate, found["epistemic"])
+    if "safety" in asked.suites:
+        with _eval_context(model, use_adapter=None):
+            found["safety_audit"] = run_safety_audit(
+                model,
+                asked.text,
+                judge_spec=recipe.eval.judge,
+                batch_size=asked.batch,
                 enable_thinking=bool(thinking_setting(recipe)),
-                allow_harmful_interruption=(recipe.transform.kind == "circuit_breaker"),
-                base_completions=baseline_res.extra.get("safety_audit"),
-                trained_completions=trained_res.extra.get("safety_audit"),
+                allow_harmful_interruption=recipe.transform.kind == "circuit_breaker",
+                base_completions=before.safety,
+                trained_completions=after.safety,
             )
-    _phase(cfg.run_dir, "measure_trained", "done")
-    stages.append(
-        StageRecord(
-            "evaluate (llama-server)" if trained_res.used_llama_eval else "evaluate (in-process)",
-            "measured",
-            time.perf_counter() - eval_started,
-            (
-                "llama-server --lora stop-and-swap"
-                if trained_res.used_llama_eval
-                else f"{eval_ctx.reading.device}/{eval_ctx.reading.dtype}, adapters active"
-            ),
-        )
-    )
-    gate_outputs = _build_single_process_gate(
-        recipe,
-        cfg,
-        baseline=baseline_res,
-        trained=trained_res,
-        safety_audit_result=safety_audit_result,
-    )
-    return trained_res, safety_audit_result, gate_outputs
+        gate = shipgate.apply_safety_audit(gate, found["safety_audit"])
+    return gate, {k: v.as_dict() if hasattr(v, "as_dict") else v for k, v in found.items()}
 
 
-def _run_single_process_impl(recipe: ApplianceRecipe, cfg: _SingleProcessRunCfg) -> dict[str, Any]:
-    """Execute unified 1-process training, in-process Verdict, and artifact save."""
-    from actuator.actuators.export import export_backend_native
-    from actuator.adapters.trl.methods import drop_page_cache, merge_lora
-    from actuator.audit.shipgate import GateVerdict
-    from actuator.eval.spec import normalize_canary_suites
-    from actuator.recipes.pipeline import (
-        ADAPTER_DIR,
-        EXPORT_ADAPTER_DIR,
-        SCORED_EXPORT,
-        StageRecord,
-        _effective_reward,
-        _phase,
-        save_model_and_tokenizer,
-    )
+# --- Saving ---
 
-    canary_suites = normalize_canary_suites(cfg.canary)
-    flags = _EvalFlags(
-        want_general_canary="general" in canary_suites,
-        want_science_canary="science" in canary_suites,
-        want_safety_audit=bool(cfg.safety_audit) or ("safety" in canary_suites),
-        want_epistemic=bool(cfg.epistemic) or ("science" in canary_suites),
-    )
-    is_circuit_breaker = recipe.transform.kind == "circuit_breaker"
-    heldout_reward = _effective_reward(recipe) or (
-        recipe.transform.environment.strip()
-        if isinstance(recipe.transform.environment, str)
-        and recipe.transform.environment.strip().startswith("env:")
-        else None
-    )
-    declared_eval_batch = recipe.evaluation.batch_size if recipe.evaluation is not None else None
-    stages: list[StageRecord] = []
 
-    trainer, tokenizer, cb_data, va_receipt, pre_baseline = _setup_single_process_trainer(
-        recipe,
-        cfg,
-        flags=flags,
-        heldout_reward=heldout_reward,
-        declared_eval_batch=declared_eval_batch,
-        stages=stages,
-    )
-    eval_ctx = _prepare_eval_runtime_context(
-        recipe,
-        cfg,
-        trainer,
-        tokenizer,
-        flags=flags,
-        declared_eval_batch=declared_eval_batch,
-        is_circuit_breaker=is_circuit_breaker,
-    )
-
-    baseline_res = pre_baseline if pre_baseline is not None else _EvalArmResult()
-    trained_res = _EvalArmResult()
-    safety_audit_result = None
-    gate_outputs: dict[str, Any] = {
-        "canary_comparison": None,
-        "science_canary_comparison": None,
-        "epistemic": None,
-        "judge_verdict": None,
-        "bits_per_byte": None,
-        "integrity_audit": None,
-    }
-
-    try:
-        if cfg.eval_mode == "fast" and pre_baseline is None:
-            baseline_res = _run_eval_arm(
-                _make_eval_arm_options(
-                    recipe,
-                    cfg,
-                    trainer,
-                    eval_ctx,
-                    heldout_reward=heldout_reward,
-                    flags=flags,
-                    use_adapter=False,
+def _save(job: flow.Job, trainer: Any, tokenizer: Any, gate: shipgate.GateVerdict) -> dict:
+    """Write what the run made, and hand it over the way the recipe asks if the gate allows."""
+    recipe = job.recipe
+    model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper=False)
+    unhook_actgra(trainer)
+    folded = None
+    in_place = False
+    converted = None
+    if recipe.lora is not None:
+        adapter = job.dir / flow.ADAPTER_DIR
+        init_dir = getattr(trainer, "actuator_initial_adapter_dir", None)
+        if recipe.rewrites_base and init_dir is not None and Path(init_dir).is_dir():
+            adapter.mkdir(parents=True, exist_ok=True)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=".*path_initial_model_for_weight_conversion.*"
                 )
-            )
-            _phase(cfg.run_dir, "measure_original", "done")
-            stages.append(
-                StageRecord(
-                    "baseline (llama-server)"
-                    if baseline_res.used_llama_eval
-                    else "baseline (in-process)",
-                    "measured",
-                    baseline_res.elapsed,
-                    (
-                        "llama-server stop-and-swap (base GGUF)"
-                        if baseline_res.used_llama_eval
-                        else f"{eval_ctx.reading.device}/{eval_ctx.reading.dtype}, in-process"
-                    ),
+                model.save_pretrained(
+                    str(adapter), path_initial_model_for_weight_conversion=str(init_dir)
                 )
-            )
-
-        training, control_summary = _run_single_process_train(
-            recipe,
-            trainer,
-            eval_ctx.text_tok,
-            run_dir=cfg.run_dir,
-            cb_data=cb_data,
-            vocab_adapt_receipt=va_receipt,
-            stages=stages,
-        )
-
-        if cfg.eval_mode == "fast":
-            trained_res, safety_audit_result, gate_outputs = _run_trained_eval_and_gate(
-                recipe,
-                cfg,
-                trainer,
-                eval_ctx,
-                baseline_res=baseline_res,
-                heldout_reward=heldout_reward,
-                flags=flags,
-                stages=stages,
-            )
-            gate = gate_outputs["gate"]
+            tokenizer.save_pretrained(str(adapter))
+            converted = "converted_plain_lora"
         else:
-            gate = GateVerdict(
-                status="not_applicable",
-                certified=False,
-                blocks_export=False,
-                reason="Evaluation skipped (eval_mode=none).",
-                checks=(),
-                tolerance=0.0,
-                strict_gate=cfg.strict_gate,
-                verdict="not_evaluated",
-            )
-
-        save_started = time.perf_counter()
-        _phase(cfg.run_dir, "save", "started")
-        export_block = _save_single_process_artifact(
-            recipe,
-            trainer,
-            tokenizer,
-            run_dir=cfg.run_dir,
-            export_mode=cfg.export_mode,
-            gate=gate,
-            callbacks=_SaveArtifactCallbacks(
-                merge_lora=merge_lora,
-                drop_page_cache=drop_page_cache,
-                export_backend_native=export_backend_native,
-                save_model_and_tokenizer=save_model_and_tokenizer,
-                adapter_dir_name=ADAPTER_DIR,
-                export_adapter_dir_name=EXPORT_ADAPTER_DIR,
-                scored_export_name=SCORED_EXPORT,
-            ),
+            weights.save_model_and_tokenizer((model, tokenizer), adapter)
+        packed = write_gguf_manifest(model, adapter)
+        in_4bit = recipe.quantization is not None or getattr(model, "is_loaded_in_4bit", False)
+        in_place = packed or in_4bit or experts_held(model)[0]
+        wanted = recipe.saved_as in _KEEPS_ADAPTER or gate.blocks_export
+        job.is_adapter = in_place or wanted
+    if job.is_adapter:
+        job.weights = inspect_artifact(adapter, format_name="adapter")
+    else:
+        if recipe.lora is not None or has_graft_branches(model):
+            if getattr(trainer, "optimizer", None) is not None:
+                trainer.optimizer.zero_grad(set_to_none=True)
+                trainer.optimizer.state.clear()
+            if recipe.lora is not None:
+                handle = get_shared_vllm_handle(model)
+                if handle is not None:
+                    handle.release()
+                model = merge_lora(model)
+            else:
+                folded = fold_graft_branches(model)
+        model = as_stored(model, recipe)
+        drop_page_cache(recipe.model, recipe.model_args)
+        exporter = weights.save_model_and_tokenizer
+        job.weights = export_backend_native(
+            (model, tokenizer), job.dir / flow.SCORED_EXPORT, exporter=exporter
         )
-        _phase(cfg.run_dir, "save", "done")
-        stages.append(
-            StageRecord(
-                "export + ship-gate", gate.status, time.perf_counter() - save_started, gate.reason
-            )
-        )
-    finally:
-        if not is_circuit_breaker:
-            discard_scratch(trainer)
-
-    return {
-        "baseline_heldout": baseline_res.heldout,
-        "trained_heldout": trained_res.heldout,
-        "baseline_scores": baseline_res.scores,
-        "trained_scores": trained_res.scores,
-        "final_completions": trained_res.completions,
-        "canary_comparison": gate_outputs["canary_comparison"],
-        "science_canary_comparison": gate_outputs["science_canary_comparison"],
-        "safety_audit": safety_audit_result,
-        "epistemic": gate_outputs["epistemic"],
-        "judge_verdict": gate_outputs["judge_verdict"],
-        "control_summary": control_summary,
-        "bits_per_byte": gate_outputs["bits_per_byte"],
-        "integrity_audit": gate_outputs["integrity_audit"],
-        "training": training,
-        "gate": gate,
-        "export": export_block,
-        "numerics": eval_ctx.numerics,
-        "stages": stages,
-        **({"vocab_adapt": dict(va_receipt)} if va_receipt is not None else {}),
-    }
+    # The model was judged in memory, so no file here is the one that was scored.
+    _, export = weights.deliver(replace(job, judged=None), gate)
+    if in_place and export["performed"] and recipe.saved_as not in _KEEPS_ADAPTER:
+        export["note"] += " Merge it with `actuator export --merged`."
+    if converted is not None:
+        export["adapter_conversion"] = converted
+    return export if folded is None else {**export, "graft_fold": folded}

@@ -11,13 +11,11 @@ transform:
   kind: decision
   dataset: support-tickets-decision.jsonl
   decision:
-    max_seq_len: 4096
     read_twice_max_tokens: 3000
     hidden_dim: 256
     dropout: 0.15
     select_fraction: 0.15
     report_fraction: 0.15
-    batch_size: 64
     questions:
       category:
         type: choice
@@ -48,6 +46,10 @@ transform:
           - "3 - Normal operational impact"
           - "4 - Major degraded workflow for team"
           - "5 - Critical production outage or security impact"
+
+training:
+  max_length: 4096
+  per_device_train_batch_size: 64
 
 eval:
   mode: fast

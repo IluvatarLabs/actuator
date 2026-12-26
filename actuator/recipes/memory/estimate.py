@@ -1,112 +1,149 @@
-"""Core memory estimation math: weights, activations, 3-tier offload, GRAFT, ActGRA, harness."""
+"""What a run takes in memory: weights, adapters, optimizer, gradients and activations."""
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from typing import Any
+import re
+import textwrap
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Any, NamedTuple
 
-from actuator.recipes.memory.lora_targets import _adapted
-from actuator.recipes.memory.types import (
-    _BYTES,
-    _GGUF_META,
-    _PAIRED,
-    DISTILL_BYTES,
-    FULL_LOGITS,
-    FUSE_SHARD,
-    GIB,
-    LOSS_CHUNK,
-    METHOD_LOGITS,
-    MLX_OVERHEAD,
-    MPS_LEFT,
-    MXFP4_BYTES,
-    NF4_BYTES,
-    OVERHEAD,
-    SELF_DISTILL_BYTES,
-    Estimate,
-    HarnessMemoryEstimate,
-    Settings,
-    Share,
-    Unavailable,
-    _check_stored_quantization,
-    _Count,
-    _counted,
-    _extract_shape,
-    _has_counted,
-    _held4,
-    _layout_leaves,
-    _liger_loss,
-    _mlx_stored_bits,
-    _mlx_stored_bytes_per_param,
-    _mlx_will_fuse,
-    _parted,
-    _per_4bit,
-    _saved,
-    _Shape,
-    _shape,
-    _text_config,
-    as_loaded,
-    least_batch,
-    share,
+from actuator.recipes.gguf_header import _GGUF_META
+from actuator.recipes.memory.layout import (
+    COUNTED,
+    DTYPE_BYTES,
+    Layout,
+    layout,
 )
-from actuator.recipes.optimizers import is_actgra_optimizer
+from actuator.recipes.memory.lora_targets import (
+    MLP_NAMES,
+    experts_adapted,
+    is_shared_backbone_targets,
+    lora_targets,
+)
+from actuator.recipes.memory.settings import PAIRED, Load
 from actuator.recipes.schema import offload_layers_active
+from actuator.recipes.schema.fields import AFFINE_BITS
+from actuator.recipes.traits import Unavailable, stored_as
 
-_TWO_LAYER_MLP_MODEL_TYPES = frozenset(
-    {
-        "gpt2",
-        "gpt_neo",
-        "gpt_neox",
-        "gptj",
-        "opt",
-        "bloom",
-        "falcon",
-        "phi",
-        "mpt",
-        "codegen",
-        "santacoder",
-    }
-)
-_HARNESS_MEM_OPTIONS = frozenset(
-    {
-        "graph_overhead_bytes",
-        "trainer_settings",
-        "trainer_gpu_bytes",
-        "concurrent_trainers_on_gpu",
-        "max_concurrent_containers",
-        "container_memory_mb",
-        "host_ram_reserve_bytes",
-        "host_ram_bytes",
-    }
-)
+GIB = 1024**3
+NF4_BYTES = (4 + 8 / 64 + 32 / (64 * 256)) / 8
+MXFP4_BYTES = 17 / 32
+OVERHEAD = GIB
+MLX_OVERHEAD = int(1.1 * GIB)
+FUSE_SHARD = 5 * GIB
+MPS_LEFT = 0.27
+LOSS_CHUNK = 256
+FSDP2_UNEXPLAINED = int(2.07 * GIB)
+# Bytes for each score the loss of a method is worked out from. SimPO's were measured with TRL 1.14 on
+# Qwen3-0.6B; ORPO's go through the same function, with the loss of the chosen answers beside it.
+_LOGIT_BYTES = {
+    "sft": 10,
+    "simpo": 23,
+    "orpo": 25,
+    "distill": 40,
+    "self_distill": 20,
+    "sdpo": 20,
+}
+_LOGIT_BYTES_ON_A_MAC = {"orpo": 10}
+_PLAIN_MLPS = ("fc1", "c_fc", "dense_h_to_4h")
+_GATED_MLPS = ("gate_proj", "w1", "w3")
 
 
-def _base(
-    shape: _Shape,
+@dataclass(frozen=True)
+class Estimate:
+    """The bytes a run takes on one device, term by term.
+
+    ``scoring`` is the peak of measuring the model and ``after`` the one of loading or saving it, both
+    outside training. Of what several GPUs share, ``shards`` is divided among them and ``each`` stands
+    on every one.
+    """
+
+    dtype: str
+    weights: int
+    frozen: int
+    optimizer: int
+    gradients: int
+    activations: int | None
+    overhead: int
+    scoring: int
+    after: int
+    shards: int
+    each: int
+    host_ram: int = 0
+    ssd_mmap: int = 0
+    resident_layers: int = 0
+    offloaded_layers: int = 0
+
+    @property
+    def floor(self) -> int:
+        return self.weights + self.frozen + self.optimizer + self.gradients + self.overhead
+
+    @property
+    def training(self) -> int:
+        """What training takes, or at least takes where the activations are not known."""
+        return self.floor + (self.activations or 0)
+
+    @property
+    def peak(self) -> int:
+        return max(self.training, self.scoring, self.after)
+
+
+class Share(NamedTuple):
+    """One GPU's part of a run. ``counted`` says whether the activations are in ``need``."""
+
+    route: str
+    need: int
+    floor: int
+    processes: int
+    counted: bool
+
+    @property
+    def where(self) -> str:
+        if self.route == "one":
+            return "on the GPU"
+        how = "DDP" if self.route == "ddp" else "FSDP2"
+        return f"on each of the {self.processes} GPUs ({how})"
+
+    @property
+    def size(self) -> str:
+        return f"{'about' if self.counted else 'at least'} {self.need / GIB:.1f} GiB"
+
+
+def share(e: Estimate, gpus: int, card: int | None, *, offload: bool = False) -> Share:
+    """One GPU's part of ``e``: all of it, or its FSDP2 shards when the whole does not fit."""
+    counted = e.activations is not None
+    if gpus <= 1:
+        return Share("one", max(e.training, e.after), max(e.floor, e.after), 1, counted)
+    if not offload and (card is None or e.training <= card):
+        return Share("ddp", e.training, e.floor, gpus, counted)
+    fixed = (0 if offload else e.shards // gpus) + e.each + FSDP2_UNEXPLAINED
+    return Share("fsdp2", fixed + (e.activations or 0), fixed, gpus, counted)
+
+
+# The model
+
+
+def _weight_bytes(
+    model: Layout,
     width: int,
     quantization: str | None,
     *,
-    sharded: bool = False,
-    packed_mxfp4: bool = False,
     experts_4bit: bool | None = None,
+    sharded: bool = False,
+    packed: bool = False,
 ) -> int:
-    experts_held = (experts_4bit is True) or (experts_4bit is None and quantization is not None)
-    if quantization is None:
-        held = 0 if (not experts_held or shape.stored4 or sharded) else shape.expert_params
-        return (
-            int(held * NF4_BYTES + (shape.parameters - held) * width)
-            if held
-            else shape.parameters * width
-        )
-    if shape.mxfp4:
-        held = 0 if (shape.stored4 or sharded or not experts_held) else shape.expert_params
-        per = MXFP4_BYTES if packed_mxfp4 else _per_4bit(quantization)
-        return int(held * per + (shape.parameters - held) * width)
-    held = shape.dense_linear + (
-        0 if (shape.stored4 or sharded or not experts_held) else shape.expert_params
-    )
-    return int(held * _per_4bit(quantization) + (shape.parameters - held) * width)
+    """The linear layers at 4 bits when quantized, the routed experts as told, the rest whole."""
+    held = 0 if quantization is None or model.mxfp4 else model.counts["linear"]
+    experts = quantization is not None if experts_4bit is None else experts_4bit
+    if experts and not model.stored4 and not sharded:
+        held += model.counts["expert"]
+    per = NF4_BYTES
+    bits = AFFINE_BITS.get(quantization)
+    if bits:  # and a scale and a shift for every 64 weights
+        per = (bits + 2 * 16 / 64) / 8
+    per = MXFP4_BYTES if packed else per
+    return int(held * per + (model.parameters - held) * width)
 
 
 def weights(
@@ -115,732 +152,385 @@ def weights(
     quantization: str | None = None,
     dtype: str | None = None,
     sharded: bool = False,
-    experts_in_4bit: bool | None = None,
+    head: bool = True,
 ) -> int:
-    """Bytes of model weights as loaded in ``dtype`` and optional 4-bit ``quantization``."""
-    gguf_meta = config.get(_GGUF_META)
-    if isinstance(gguf_meta, Mapping):
-        return int(gguf_meta.get("total_bytes", 0))
-    if _has_counted(config):
-        c = _counted(config)
-        width = _BYTES[dtype or c.dtype]
-        if quantization is None and experts_in_4bit is not True:
-            return c.parameters * width
-        held = _held4(c, quantization, sharded=sharded, experts_4bit=experts_in_4bit)
-        return int(held * _per_4bit(quantization) + (c.parameters - held) * width)
-    shape = _shape(config)
-    return _base(
-        shape,
-        _BYTES[dtype or shape.dtype],
-        quantization,
-        sharded=sharded,
-        experts_4bit=experts_in_4bit,
-    )
+    """The bytes the checkpoint loads as; ``head=False`` leaves an output head out."""
+    packed = config.get(_GGUF_META)
+    if isinstance(packed, Mapping):
+        return int(packed.get("total_bytes", 0))
+    model = layout(config)
+    if not head and COUNTED not in config:
+        model = replace(model, parts=tuple(p for p in model.parts if p.name != "lm_head"))
+    width = DTYPE_BYTES[dtype or model.dtype]
+    return _weight_bytes(model, width, quantization, sharded=sharded)
 
 
 def checkpoint_dtype(config: Mapping[str, Any]) -> str:
-    """Stored checkpoint precision as read by :func:`weights`."""
-    return _counted(config).dtype if _has_counted(config) else _shape(config).dtype
+    return layout(config).dtype
 
 
-def _activation_terms(
-    shape: _Shape, s: Settings, width: int, *, quantized: bool
-) -> tuple[int, int, int]:
-    tokens = s.batch * (2 if s.kind in _PAIRED else 1) * s.length
-    h = shape.hidden
-    ple = shape.per_layer_input_hidden
-    q = shape.heads * max(shape.head_dim, shape.global_head_dim)
-    active_i = shape.active_intermediate
-    layer = (2 * h + 10 * q + 2 * h + 8 * active_i + 12 * h + 4 * ple) * width // 2
-    adapted_in = sum(a for a, _ in shape.attn_modules().values()) + (
-        sum(a for a, _ in shape.mlp_modules().values()) if not shape.is_moe else 2 * h + active_i
+def _base(run: Load, width: int) -> tuple[int, int]:
+    """The bytes of the frozen or trained weights, whole on one GPU and as FSDP2 loads them."""
+    model = run.model
+    stored = stored_as(run.config)
+    in_mlx = stored.method == "mlx"
+    if not run.lora and (run.gguf or in_mlx or model.stored4):
+        raise Unavailable("a checkpoint stored quantized trains LoRA adapters only (add lora: {})")
+    if run.gguf:
+        whole = int(run.gguf.get("total_bytes", 0))
+        return whole, whole
+    if in_mlx:
+        held = model.counts["linear"] + model.counts["expert"]
+        each = stored.bits / 8 + 4 / stored.group
+        whole = int(held * each + (model.parameters - held) * width)
+        return whole, whole
+    how = {"experts_4bit": run.s.experts_in_4bit if run.lora else False}
+    whole = _weight_bytes(model, width, run.quantization, **how, packed=_packs_experts(run))
+    return whole, _weight_bytes(model, width, run.quantization, **how, sharded=True)
+
+
+def _packs_experts(run: Load) -> bool:
+    """Whether MXFP4 experts stay as they are stored under Actuator's own engine."""
+    packs = run.model.mxfp4 and run.quantization == "nf4" and run.s.engine == "actuator"
+    return packs and run.s.experts_in_4bit is not False
+
+
+# What trains
+
+
+def _adapter_features(run: Load) -> int:
+    """The summed input and output widths of every module the adapter trains."""
+    model = run.model
+    lora = run.recipe.lora
+    linear = [p for p in model.parts if p.kind == "linear"]
+    if any(p.sides is None for p in linear):
+        raise Unavailable(
+            "the checkpoint stores its linear layers packed in bitsandbytes' 4 bits, which hides "
+            "the shapes the adapter's size is counted from"
+        )
+    taken = lora_targets(
+        {p.name for p in linear},
+        lora.targets,
+        model.model_type,
+        model.architectures,
+        router=run.kind == "grpo" and run.s.moe_router != "train",
     )
-    if s.lora and not quantized and width == 2 and s.engine != "mlx":
-        layer += 4 * adapted_in
-    if s.lora and s.lora_merge_aware == "bf16" and s.engine != "mlx":
-        layer += adapted_in * width
+    total = sum(p.features for p in linear if p.name in taken)
+    in_4bit = run.s.experts_in_4bit
+    in_4bit = bool(run.quantization or run.gguf) if in_4bit is None else in_4bit
+    held = in_4bit and not (model.stored4 or run.gguf)
+    held = held and (not _packs_experts(run) or run.s.use_vllm)
+    adapts = experts_adapted(lora.targets, lora.dropout, run.recipe.lora_args)
+    if held or not adapts or is_shared_backbone_targets(lora.targets):
+        return total
+    wanted = MLP_NAMES if lora.targets == "all-linear" else MLP_NAMES & set(lora.targets)
+    into = {"down_proj": {"down_proj"}, "gate_up_proj": MLP_NAMES - {"down_proj"}}
+    for leaf, features in model.expert_features.items():
+        if leaf in MLP_NAMES and wanted & into.get(leaf, {leaf, "gate_up_proj"}):
+            total += features
+    return total
+
+
+def _saved_whole(run: Load) -> tuple[int, int]:
+    """The parameters that train whole beside an adapter, and those untied from the embedding."""
+    if not run.kept_whole:
+        return 0, 0
+    ends = "|".join(map(re.escape, run.kept_whole))
+    modules = run.model.modules
+    kept = {n: k for n, k in modules.items() if re.search(rf"(?:{ends})(?:\.|$)", n)}
+    if run.kind == "reward":
+        kept = {n: k for n, k in kept.items() if not n.endswith("lm_head")}
+    unties = run.model.counts["tied"] and run.kind != "reward" and not run.gguf
+    unties = unties and run.model.embedding in kept.values()
+    return sum(kept.values()), run.model.embedding if unties else 0
+
+
+def _graft_parameters(run: Load) -> int:
+    leaves = {name.rpartition(".")[2] for name in run.model.modules}
+    plain = leaves & {*_PLAIN_MLPS} and not leaves & {*_GATED_MLPS}
+    return 2 * (2 if plain else 3) * run.model.layers * run.model.hidden * run.branch
+
+
+def _actgra(run: Load) -> tuple[int, int]:
+    """ActGRA's gradients and state: a rank-r projection of each linear layer's update."""
+    rank = run.s.actgra_rank or 128
+    norms = (2 * run.model.layers + 1) * run.model.hidden
+    gradients = norms * 4
+    state = norms * 12
+    linear = 0
+    for part in run.model.parts:
+        if part.kind in ("linear", "expert") and part.sides:
+            wide, out = part.sides
+            r = min(rank, wide, out)
+            linear += part.count
+            gradients += part.times * out * r * 4
+            state += part.times * (out * r * 2 + out * 4 + wide * r * 2)
+    return gradients, state + int(linear * (1.0 if run.s.actgra_remainder_bits == 8 else 0.5))
+
+
+def _activations(run: Load, width: int) -> tuple[int, int, int]:
+    """Activation bytes at the peak, and its two contenders: one layer's work and the loss."""
+    model = run.model
+    flow = model.flow
+    torch = not run.mlx
+    quantized = bool(run.quantization or run.gguf)
+    merges = run.lora and run.s.lora_merge_aware == "bf16" and torch
+    tokens = run.batch * (2 if run.kind in PAIRED else 1) * run.s.max_length
+    layer = 16 * model.hidden + 10 * flow.heads + 8 * flow.active + 4 * flow.per_layer_input
+    layer = layer * width // 2
+    layer += 4 * flow.adapted_in if run.lora and not quantized and width == 2 and torch else 0
+    layer += flow.adapted_in * width if merges else 0
     working = layer * tokens
-    if quantized and s.engine != "mlx":
-        working += shape.max_linear_numel() * width
-    if s.lora and s.lora_merge_aware == "bf16" and s.engine != "mlx":
-        working += shape.max_linear_numel() * (width + 4)
-    if s.kind == "reward" or _liger_loss(s):
+    working += model.largest * width if quantized and torch else 0
+    working += model.largest * (width + 4) if merges else 0
+    if run.kind == "reward" or run.streams_loss:
         loss = 0
-    elif s.kind == "mopd" or (s.kind == "distill" and s.on_policy):
-        loss = 5 * LOSS_CHUNK * shape.vocab * 4
-    elif s.kind == "distill":
-        loss = DISTILL_BYTES * tokens * shape.vocab
-    elif s.kind in ("self_distill", "sdpo"):
-        loss = SELF_DISTILL_BYTES * tokens * shape.vocab
-    elif s.kind != "sft":
-        loss = int(METHOD_LOGITS.get(s.kind, FULL_LOGITS) * tokens * shape.vocab * 4)
-    elif s.engine == "mlx":
-        loss = min(tokens, LOSS_CHUNK) * shape.vocab * max(width, 2) * 2
+    elif run.kind == "sft" and run.mlx:
+        loss = min(tokens, LOSS_CHUNK) * model.vocab * max(width, 2) * 2
+    elif run.takes_loss_in_parts:
+        loss = 5 * LOSS_CHUNK * model.vocab * 4
     else:
-        loss = 5 * LOSS_CHUNK * shape.vocab * 4
-    ckpt = (
-        bool(s.gradient_checkpointing)
-        if s.engine == "mlx"
-        else (s.gradient_checkpointing is not False)
-    )
-    if s.activation_offloading:
-        alive = 0
-        during = working
-    elif ckpt:
-        alive = shape.layers * tokens * (h + ple) * width
-        during = working
-    else:
-        alive = shape.layers * layer * tokens
-        during = 0
-    return alive + max(during, loss), during, loss
+        known = _LOGIT_BYTES_ON_A_MAC if run.mlx else _LOGIT_BYTES
+        loss = known.get(run.kind, 8) * tokens * model.vocab
+    streams = offload_layers_active(run.s.offload_layers) and not (run.branch or run.actgra)
+    if run.s.activation_offloading or streams:
+        return max(working, loss), working, loss
+    if run.checkpoints:
+        alive = model.layers * tokens * (model.hidden + flow.per_layer_input) * width
+        return alive + max(working, loss), working, loss
+    return model.layers * layer * tokens + loss, 0, loss
 
 
-def _apply_3tier_budget(
-    *,
-    base_gpu: int,
-    n_layers: int,
-    non_layer_bytes: int,
-    layer_sizes: Sequence[int],
-    frozen_table_bytes: int,
-    s: Settings,
-    fixed_other_gpu: int,
-) -> tuple[int, int, int, int, int]:
+# Where it stands
+
+
+@dataclass
+class _Placed:
+    gpu: int
+    ram: int = 0
+    ssd: int = 0
+    resident: int = 0
+    streamed: int = 0
+
+
+def _place(run: Load, fixed: int, layers: list[int], other: int) -> _Placed:
+    """Put the frozen tables and the layers that do not fit the GPU in host memory, then disk."""
     from actuator.recipes import hardware
 
-    host_total = hardware.host_memory()
-    gpu_cap = hardware.vram_limit_gib(s.vram_limit_gb)
-    if gpu_cap is None:
-        cards = hardware.training_cards(hardware.detect(), 1, vram_limit_gb=s.vram_limit_gb)
-        gpu_cap = cards[0] if cards else None
-    gpu_budget = int(gpu_cap * GIB) if gpu_cap is not None else None
-    host_ram = 0
-    ssd_mmap = 0
-    gpu_frozen = frozen_table_bytes
-    if frozen_table_bytes > 0:
-        mode = s.engram_offload or ("auto" if s.gguf_source else "gpu")
-        if mode == "ram":
-            host_ram = frozen_table_bytes
-            gpu_frozen = 0
-        elif mode == "ssd":
-            ssd_mmap = frozen_table_bytes
-            gpu_frozen = 0
-        elif mode == "auto":
-            if gpu_budget is not None and frozen_table_bytes <= int(gpu_budget * 0.05):
-                gpu_frozen = frozen_table_bytes
-            elif host_total is not None and frozen_table_bytes <= int(host_total * 0.50):
-                host_ram = frozen_table_bytes
-                gpu_frozen = 0
-            else:
-                ssd_mmap = frozen_table_bytes
-                gpu_frozen = 0
-    if not offload_layers_active(s.offload_layers) or n_layers <= 0 or not layer_sizes:
-        total_gpu = (
-            non_layer_bytes + sum(layer_sizes) + gpu_frozen
-            if layer_sizes
-            else max(0, base_gpu - (frozen_table_bytes - gpu_frozen))
-        )
-        return total_gpu, host_ram, ssd_mmap, n_layers, 0
-    max_layer = max(layer_sizes)
-    all_layers = sum(layer_sizes)
-    fixed_cost = non_layer_bytes + gpu_frozen + fixed_other_gpu
-    if isinstance(s.offload_layers, int) and not isinstance(s.offload_layers, bool):
-        n_offloaded = min(max(0, s.offload_layers), n_layers)
-        n_resident = n_layers - n_offloaded
-    elif gpu_budget is None:
-        n_resident = 0
-        n_offloaded = n_layers
-    elif fixed_cost + all_layers <= int(gpu_budget * 0.90):
-        n_resident = n_layers
-        n_offloaded = 0
-    else:
-        avail = max(0, int(gpu_budget * 0.90) - fixed_cost - 2 * max_layer)
-        used = 0
-        n_resident = 0
-        for sz in layer_sizes:
-            if used + sz > avail:
-                break
-            used += sz
-            n_resident += 1
-        n_offloaded = n_layers - n_resident
-    resident_bytes = sum(layer_sizes[:n_resident])
-    pool_bytes = (2 * max_layer) if n_offloaded > 0 else 0
-    offloaded_bytes = sum(layer_sizes[n_resident:])
-    if offloaded_bytes > 0:
-        tier2 = (
-            min(offloaded_bytes, max(0, int(host_total * 0.75) - host_ram))
-            if host_total is not None
-            else offloaded_bytes
-        )
-        host_ram += tier2
-        ssd_mmap += offloaded_bytes - tier2
-    return (
-        non_layer_bytes + gpu_frozen + resident_bytes + pool_bytes,
-        host_ram,
-        ssd_mmap,
-        n_resident,
-        n_offloaded,
-    )
+    tables = int(run.gguf.get("frozen_table_bytes", 0))
+    streams = offload_layers_active(run.s.offload_layers)
+    held = _Placed(fixed + sum(layers) + tables, resident=len(layers))
+    if not streams and not tables:
+        return held
+    host = hardware.host_memory()
+    card = next(iter(hardware.cards(hardware.detect(), 1, limit_gb=run.s.vram_limit_gb)), None)
+    where = run.s.engram_offload or ("auto" if run.gguf else "gpu")
+    if where == "auto":
+        small = card is not None and tables <= int(card * 0.05)
+        where = "gpu" if small else "ssd" if host is None or tables > host // 2 else "ram"
+    if tables and where in ("ram", "ssd"):
+        setattr(held, where, tables)
+        held.gpu -= tables
+    if not streams:
+        return held
+    fixed = held.gpu - sum(layers)
+    beside = 2 * max(layers)
+    if not isinstance(run.s.offload_layers, str):
+        held.resident = max(0, len(layers) - run.s.offload_layers)
+    elif card is None:
+        held.resident = 0
+    elif held.gpu + other > int(card * 0.90):
+        left = int(card * 0.90) - fixed - other - beside
+        fits = [sum(layers[: n + 1]) <= left for n in range(len(layers))]
+        held.resident = sum(fits)
+    held.streamed = len(layers) - held.resident
+    if held.streamed:
+        away = sum(layers[held.resident :])
+        ram = away if host is None else min(away, max(0, int(host * 0.75) - held.ram))
+        held.ram += ram
+        held.ssd += away - ram
+        held.gpu = fixed + sum(layers[: held.resident]) + beside
+    return held
 
 
-def _graft_branch_params(
-    layers: int,
-    hidden: int,
-    branch_width: int,
-    *,
-    config: Mapping[str, Any] | None = None,
-    leaves: Sequence[tuple[str, int]] | None = None,
-) -> int:
-    if branch_width <= 0:
-        return 0
-    projs = 3
-    if leaves:
-        leaf_names = {name.rpartition(".")[2] for name, _ in leaves}
-        if not (leaf_names & {"gate_proj", "w1", "w3"}) and (
-            leaf_names & {"fc1", "c_fc", "dense_h_to_4h"}
-        ):
-            projs = 2
-    elif config is not None:
-        text = _text_config(config)
-        if (
-            str(text.get("model_type") or config.get("model_type") or "").strip().lower()
-            in _TWO_LAYER_MLP_MODEL_TYPES
-        ):
-            projs = 2
-    return 2 * projs * layers * hidden * branch_width
-
-
-def _actgra_memory_terms(shape: _Shape | None, c: _Count | None, s: Settings) -> tuple[int, int]:
-    rank = max(1, int(s.actgra_rank))
-    rem_bytes = 0.5 if int(s.actgra_remainder_bits) == 4 else 1.0
-    if shape is not None:
-        grad_proj = opt_proj = 0
-        groups: list[tuple[int, Sequence[tuple[int, int]]]] = [
-            (shape.layers, list(shape.attn_modules().values()))
-        ]
-        if shape.dense_layers > 0:
-            groups.append((shape.dense_layers, list(shape.mlp_modules().values())))
-        if shape.is_moe and shape.shared_experts > 0 and shape.moe_layers > 0:
-            groups.append(
-                (
-                    shape.moe_layers * shape.shared_experts,
-                    list(shape.mlp_modules(shape.moe_i).values()),
-                )
-            )
-        for mult, mods in groups:
-            for in_f, out_f in mods:
-                r = min(rank, in_f, out_f)
-                grad_proj += mult * out_f * r * 4
-                opt_proj += mult * (out_f * r * 2 + out_f * 4 + in_f * r * 2)
-        norm_1d = (2 * shape.layers + 1) * shape.hidden
-        return grad_proj + norm_1d * 4, int(
-            shape.dense_linear * rem_bytes
-        ) + opt_proj + norm_1d * 12
-    if c is not None:
-        sum_in_out = sum(feat for _, feat in (c.adapted or ())) or (
-            c.layers * 14 * c.hidden if (c.layers > 0 and c.hidden > 0) else 0
-        )
-        est_out = sum_in_out // 2
-        norm_1d = (2 * c.layers + 1) * c.hidden
-        return est_out * rank * 4 + norm_1d * 4, int(
-            c.quantizable * rem_bytes
-        ) + sum_in_out * rank * 2 + est_out * 4 + norm_1d * 12
-    return 0, 0
-
-
-def _outside(s: Settings, *, base: int, whole: int, largest: int, width: int) -> tuple[int, int]:
-    if s.engine == "mlx":
-        after = whole + (min(whole, FUSE_SHARD) if _mlx_will_fuse(s) else 0) + MLX_OVERHEAD
-        if s.strict_eval:
-            ratio = _BYTES["float32"] / width
-            loaded = int(whole * ratio)
-            after = max(after, loaded + int(largest * ratio) + OVERHEAD + int(loaded * MPS_LEFT))
+def _outside(run: Load, *, base: int, whole: int, largest: int, width: int) -> tuple[int, int]:
+    """The run's fixed overhead, and the peak of loading or scoring outside training on a Mac."""
+    if run.mlx:
+        after = whole + (min(whole, FUSE_SHARD) if run.fuses else 0) + MLX_OVERHEAD
+        if run.scores_strictly:
+            wider = DTYPE_BYTES["float32"] / width
+            loaded = int(whole * wider)
+            scored = loaded + int(largest * wider) + OVERHEAD + int(loaded * MPS_LEFT)
+            after = max(after, scored)
         return MLX_OVERHEAD, after
-    if s.device == "mps":
+    if (run.s.device or run.device) == "mps":
         overhead = OVERHEAD + int(base * MPS_LEFT)
         return overhead, base + largest + overhead
     return OVERHEAD, 0
 
 
-def outside(s: Settings) -> str:
-    """Plain-English subject phrase describing ``Estimate.after``."""
-    if s.engine == "mlx":
-        scored = (
-            "in 32 bits for the strict check, each read on the CPU and moved to this Mac's GPU,"
-            if s.strict_eval
-            else "in 16 bits,"
-        )
-        if _mlx_will_fuse(s):
-            return (
-                "fusing the trained adapter into a 16-bit copy of the model, the result it "
-                f"saves, and scoring both models {scored}"
-            )
-        return (
-            f"scoring the original model and the PEFT adapter {scored}"
-            if s.lora
-            else f"scoring the original and the trained model {scored}"
-        )
-    return "loading the model, which is read on the CPU and moved to this Mac's GPU,"
+def _layers(run: Load, base: int, width: int) -> tuple[int, list[int]]:
+    """The bytes that belong to no layer, and those of each layer."""
+    model = run.model
+    if run.gguf:
+        sizes = run.gguf.get("layer_bytes") or {}
+        layers = [int(sizes.get(i, 0)) for i in range(model.layers)]
+        return int(run.gguf.get("non_layer_bytes", 0)), layers
+    ends = model.embedding * width * (1 if model.counts["tied"] else 2)
+    layers = [(base - min(base, ends)) // model.layers] * model.layers
+    return base - sum(layers), layers
 
 
-def _est_mode(
-    s: Settings,
-    *,
-    default_dtype: str,
-    stored4: bool,
-    mxfp4: bool,
-    gguf_packed: bool = False,
-    mlx_stored: bool = False,
-) -> tuple[str, int, bool, bool | None, str | None, bool, bool, bool, int]:
-    is_graft = (not s.lora) and s.graft_branch_width > 0
-    is_actgra = (not s.lora) and is_actgra_optimizer(s.optim)
-    dtype = "bfloat16" if (is_actgra and s.dtype is None) else (s.dtype or default_dtype)
-    width = _BYTES[dtype]
-    experts_4bit = s.experts_in_4bit if s.lora else False
-    base4 = (s.quantization or ("nf4" if stored4 else None)) if s.lora else None
-    quantized = base4 is not None or gguf_packed or mlx_stored
-    packed = mxfp4 and base4 == "nf4" and s.engine == "actuator" and experts_4bit is not False
-    linear4 = (base4 is not None and (stored4 or not mxfp4)) or gguf_packed
-    experts_held4 = (experts_4bit is True) or (experts_4bit is None and quantized)
-    unadapted = experts_held4 and not stored4 and not gguf_packed and (not packed or s.vllm)
-    tw = (
-        (4 if s.lora else width)
-        if s.engine == "mlx"
-        else (
-            (2 if linear4 else 4)
-            if s.lora
-            else ((4 if dtype == "float16" else width) if is_graft else width)
-        )
-    )
-    return dtype, width, is_graft, experts_4bit, base4, linear4, packed, unadapted, tw
+def estimate(run: Load) -> Estimate:
+    """What a run holds on one device, term by term."""
+    model = run.model
+    width = DTYPE_BYTES[run.dtype]
+    base, sharded = _base(run, width)
+    saved, untied = _saved_whole(run)
+    unpacked = (run.quantization is not None and not model.mxfp4) or run.gguf
+    if run.lora:
+        trained = run.recipe.lora.r * _adapter_features(run)
+        each = 4 if run.mlx or not unpacked else 2
+    else:
+        trained = _graft_parameters(run) if run.branch else model.parameters
+        each = 4 if run.branch and run.dtype == "float16" and not run.mlx else width
+    beside = trained if run.lora or run.branch else 0
+    extra = beside * each + saved * width
+    if run.actgra:
+        gradients, optimizer = _actgra(run)
+    else:
+        gradients = trained * each * (2 if run.branch else 1) + saved * width
+        optimizer = trained * 8 if run.branch else 2 * gradients
+        if "8bit" in run.optim and not run.mlx and not run.branch:
+            optimizer = 2 * (trained + saved)
+    whole = base if run.gguf else model.parameters * width
+    largest = max(model.modules.values()) * width
+    overhead, after = _outside(run, base=base, whole=whole, largest=largest, width=width)
+    fixed, layers = _layers(run, base, width)
+    known = model.flow is not None
+    activations, working, loss = _activations(run, width) if known else (0, 0, 0)
+    placed = _place(run, fixed, layers, extra + gradients + optimizer + activations + overhead)
 
-
-def _grad_opt_act(
-    s: Settings,
-    *,
-    shape: _Shape | None,
-    c: _Count | None,
-    trainable: int,
-    trained_width: int,
-    saved: int,
-    width: int,
-    quantized: bool,
-) -> tuple[int, int, int | None, int, int]:
-    is_graft = (not s.lora) and s.graft_branch_width > 0
-    is_actgra = (not s.lora) and is_actgra_optimizer(s.optim)
-    eight = (s.engine != "mlx") and s.optim is not None and "8bit" in s.optim
-    activations, during, loss = (
-        _activation_terms(shape, s, width, quantized=quantized)
-        if shape is not None
-        else (None, 0, 0)
-    )
-    if is_graft:
-        return 2 * trainable * trained_width, trainable * 8, activations, during, loss
-    if is_actgra:
-        gradients, optimizer = _actgra_memory_terms(shape, c, s)
-        return gradients, optimizer, activations, during, loss
-    gradients = trainable * trained_width + saved * width
-    optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
-        2 if eight else 2 * width
-    )
-    if offload_layers_active(s.offload_layers) and activations is not None:
-        activations = max(during, loss)
-    return gradients, optimizer, activations, during, loss
-
-
-def _build_estimate(
-    s: Settings,
-    dtype: str,
-    gpu_base: int,
-    extra_weights: int,
-    goa: tuple[int, int, int | None, int, int],
-    unit_head: tuple[int, int],
-    scoring: tuple[int, int, int, int],
-    meta: tuple[int, int, int, int, int, int],
-) -> Estimate:
-    gradients, optimizer, activations, during, loss = goa
-    unit, head = unit_head
-    overhead, after, strict_scoring, fast_scoring = scoring
-    experts, saved, host_ram, ssd_mmap, resident_layers, offloaded_layers = meta
-    gathered_floor = max(2 * unit, head + unit)
-    gathered = (
-        max(during + 2 * unit, loss + head + unit) - max(during, loss)
-        if activations is not None
-        else gathered_floor
-    )
+    # What FSDP2 gathers on every GPU: two layers at work, or the head beside one.
+    rest = model.parameters - model.counts["linear"] - model.counts["expert"]
+    unit = max(layers) if run.gguf else (sharded - rest * width) // model.layers
+    unit += beside * each // model.layers
+    head = model.embedding * width
+    gathered = max(working + 2 * unit, loss + head + unit) - max(working, loss)
+    reference = placed.gpu if run.keeps_reference else 0
+    scored_first = run.kind == "dpo" and not run.lora and not run.keeps_reference
+    strict = (placed.gpu if run.gguf else (model.parameters + untied) * width) + overhead
+    others = run.teachers + reference
     return Estimate(
-        dtype=dtype,
-        weights=gpu_base + extra_weights,
+        dtype=run.dtype,
+        weights=placed.gpu + extra,
+        frozen=others + run.reward_models,
         optimizer=optimizer,
         gradients=gradients,
-        activations=activations,
+        activations=activations if known else None,
         overhead=overhead,
-        scoring=strict_scoring if s.strict_eval else fast_scoring,
-        frozen=s.teacher + s.reward_model + (gpu_base if s.reference else 0),
-        local=s.reward_model,
-        gathered=gathered,
-        gathered_floor=gathered_floor,
-        experts=experts,
-        saved=saved,
-        strict_scoring=strict_scoring,
+        scoring=strict if run.scores_strictly else (whole if run.mlx else placed.gpu) + overhead,
         after=after,
-        host_ram_bytes=host_ram,
-        ssd_mmap_bytes=ssd_mmap,
-        offloaded_layers=offloaded_layers,
-        resident_layers=resident_layers,
+        shards=placed.gpu
+        + extra
+        + max(sharded - base, 0)
+        + others
+        + (placed.gpu if scored_first else 0)
+        + optimizer
+        + gradients,
+        each=run.reward_models + overhead + gathered,
+        host_ram=placed.ram,
+        ssd_mmap=placed.ssd,
+        resident_layers=placed.resident,
+        offloaded_layers=placed.streamed,
     )
 
 
-def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
-    """Estimate memory terms in bytes for ``config`` under ``s``."""
-    _check_stored_quantization(config, engine=s.engine)
-    if _has_counted(config):
-        return _counted_estimate(_counted(config), s, config=config)
-    shape = _shape(config, engine=s.engine)
-    gguf_meta = config.get(_GGUF_META) if isinstance(config.get(_GGUF_META), Mapping) else None
-    use_gguf_packed = gguf_meta is not None and s.gguf_packed is not False
-    is_mlx = s.engine == "mlx"
-    mlx_stored = _mlx_stored_bits(config) if is_mlx else None
-    if (shape.stored4 or use_gguf_packed or mlx_stored is not None) and not s.lora:
-        raise Unavailable(
-            "a packed GGUF checkpoint trains LoRA adapters only (add lora: {})"
-            if use_gguf_packed
-            else (
-                "the checkpoint is stored in MLX quantized format, where only a LoRA adapter trains"
-            )
-            if mlx_stored is not None
-            else "the checkpoint is stored in 4 bits, where only a LoRA adapter trains"
-        )
-    dtype, width, is_graft, experts_4bit, base4, linear4, packed, unadapted, tw = _est_mode(
-        s,
-        default_dtype=shape.dtype,
-        stored4=shape.stored4,
-        mxfp4=shape.mxfp4,
-        gguf_packed=use_gguf_packed,
-        mlx_stored=mlx_stored is not None,
-    )
-    adapters = s.lora_r * shape.adapter_features(s, experts_held4=unadapted) if s.lora else 0
-    graft_params = (
-        _graft_branch_params(shape.layers, shape.hidden, s.graft_branch_width, config=config)
-        if is_graft
-        else 0
-    )
-    trainable = adapters if s.lora else (graft_params if is_graft else shape.parameters)
-    if use_gguf_packed and gguf_meta is not None:
-        base = base_sharded = int(gguf_meta.get("total_bytes", 0))
-    elif mlx_stored is not None:
-        held = shape.dense_linear + shape.expert_params
-        base = base_sharded = int(
-            held * _mlx_stored_bytes_per_param(*mlx_stored) + (shape.parameters - held) * width
-        )
+# In words
+
+
+def outside(run: Load) -> str:
+    """What holds the memory counted outside the training loop, in words."""
+    if not run.mlx:
+        return "loading the model, which is read on the CPU and moved to this Mac's GPU"
+    bits = 32 if run.scores_strictly else 16
+    if run.fuses:
+        return f"merging the adapter into a 16-bit copy and scoring both models in {bits} bits"
+    return f"scoring the model before and after training in {bits} bits"
+
+
+def _terms(run: Load, e: Estimate) -> list[tuple[int, str]]:
+    unit = "answer" if run.writes_answers else "example"
+    beside = {"teacher": run.teachers, "reward model": run.reward_models}
+    beside["original model"] = run.keeps_reference
+    trains = "the model and its adapter" if run.lora else "the model"
+    kept = f"the frozen {' and '.join(name for name, on in beside.items() if on)}"
+    rows = [
+        (e.weights, trains),
+        (e.frozen, kept),
+        (e.optimizer, "the optimizer"),
+        (e.gradients, "gradients"),
+        (e.activations or 0, f"activations, every {unit} at {run.s.max_length} tokens"),
+        (e.overhead, "the runtime"),
+    ]
+    aside = {"main memory": e.host_ram, "the disk": e.ssd_mmap}
+    rows += [(size, f"in {where}, streamed to the GPU") for where, size in aside.items()]
+    outer = max(e.scoring, e.after)
+    said = outside(run) if run.mlx or e.after else "scoring the saved 16-bit model"
+    rows += [(outer, f"at another time: {said}")] if outer > e.training else []
+    return [(size, words) for size, words in rows if size]
+
+
+def summary(found: Any) -> dict[str, Any]:
+    """The peak, what it is made of and what would lower it; or why there is no estimate.
+
+    ``found`` is what :func:`~actuator.recipes.hardware.fit` says of the run.
+    """
+    run = found.run
+    e = found.estimate
+    if e is None:
+        why = f"no estimate here: {found.unknown}"
+        return {"peak_gib": None, "basis": why, "terms": [], "toggles": []}
+    levers = found.levers()
+    ways = [(k, v, {k: v}) for sets in levers.values() for k, v in sets.items()]
+    toggles = [way for at, way in enumerate(ways) if way not in ways[:at]]
+    low = levers.get("low-memory", {})
+    if len(low) > 1:
+        toggles.append(("recipe", "low-memory", low))
+    peaks = [(k, v, estimate(run.having(sets)).peak) for k, v, sets in toggles]
+    unknown = "" if e.activations is not None else ", without its activations, which are not known"
+    return {
+        "peak_gib": round(e.peak / GIB, 1),
+        "basis": f"{run.basis} in {e.dtype}{unknown}",
+        "terms": [{"gib": round(size / GIB, 1), "what": what} for size, what in _terms(run, e)],
+        "toggles": [
+            {"key": key, "value": value, "peak_gib": round(peak / GIB, 1)}
+            for key, value, peak in peaks
+            if peak < e.peak
+        ],
+        "host_ram_bytes": e.host_ram,
+        "ssd_mmap_bytes": e.ssd_mmap,
+        "resident_layers": e.resident_layers,
+        "offloaded_layers": e.offloaded_layers,
+    }
+
+
+def describe(found: Any) -> str:
+    """The estimate as the comment that ``actuator train --dry-run`` prints over a recipe."""
+    told = summary(found)
+    if told["peak_gib"] is None:
+        said = [f"Memory: {told['basis']}. The run proceeds as written."]
     else:
-        base = _base(
-            shape, width, base4, sharded=False, packed_mxfp4=packed, experts_4bit=experts_4bit
-        )
-        base_sharded = _base(
-            shape, width, base4, sharded=True, packed_mxfp4=False, experts_4bit=experts_4bit
-        )
-    reward = s.kind == "reward"
-    leaves = _layout_leaves(shape, reward)
-    saved = _saved(leaves, s.modules_to_save) if s.lora else 0
-    goa = _grad_opt_act(
-        s,
-        shape=shape,
-        c=None,
-        trainable=trainable,
-        trained_width=tw,
-        saved=saved,
-        width=width,
-        quantized=(base4 is not None or use_gguf_packed or mlx_stored is not None),
-    )
-    whole = base if use_gguf_packed else shape.parameters * width
-    overhead, after = _outside(
-        s, base=base, whole=whole, largest=max(n for _, n in leaves) * width, width=width
-    )
-    if use_gguf_packed and gguf_meta is not None:
-        raw_lm = gguf_meta.get("layer_bytes") or {}
-        layer_sizes = [int(raw_lm.get(i, 0)) for i in range(shape.layers)]
-        non_layer = int(gguf_meta.get("non_layer_bytes", 0))
-        frozen_tbl = int(gguf_meta.get("frozen_table_bytes", 0))
-    else:
-        non_layer = min(base, shape.vocab * shape.hidden * width * (1 if shape.tied else 2))
-        layer_sizes = [max(0, (base - non_layer) // max(1, shape.layers))] * shape.layers
-        frozen_tbl = 0
-    extra_w = (adapters + graft_params) * tw + saved * width
-    gpu_base, host_ram, ssd_mmap, res_l, off_l = _apply_3tier_budget(
-        base_gpu=base,
-        n_layers=shape.layers,
-        non_layer_bytes=non_layer,
-        layer_sizes=layer_sizes,
-        frozen_table_bytes=frozen_tbl,
-        s=s,
-        fixed_other_gpu=extra_w + goa[0] + goa[1] + (goa[2] or 0) + overhead,
-    )
-    unit_linear = (
-        max(layer_sizes, default=0)
-        if use_gguf_packed
-        else int(shape.dense_linear / shape.layers * (_per_4bit(base4) if linear4 else width))
-        + int(shape.expert_params / shape.layers * width)
-    )
-    unit = unit_linear + (adapters + graft_params) // max(1, shape.layers) * tw
-    head = shape.vocab * shape.hidden * width
-    parted = (
-        _parted(leaves, s.modules_to_save, head // width)
-        if (shape.tied and not reward and not use_gguf_packed)
-        else 0
-    )
-    strict_scoring = (
-        gpu_base if use_gguf_packed else (shape.parameters + parted) * width
-    ) + overhead
-    return _build_estimate(
-        s,
-        dtype,
-        gpu_base,
-        extra_w,
-        goa,
-        (unit, head),
-        (overhead, after, strict_scoring, (whole if is_mlx else gpu_base) + overhead),
-        (max(base_sharded - base, 0), saved, host_ram, ssd_mmap, res_l, off_l),
-    )
-
-
-def _counted_estimate(
-    c: _Count, s: Settings, *, config: Mapping[str, Any] | None = None
-) -> Estimate:
-    if c.stored4 and not s.lora:
-        raise Unavailable("the checkpoint is stored in 4 bits, where only a LoRA adapter trains")
-    if s.lora and c.adapted is None:
-        raise Unavailable(
-            "the checkpoint stores its linear layers packed in bitsandbytes' 4 "
-            "bits, which hides the shapes the adapter's size is counted from"
-        )
-    dtype, width, is_graft, experts_4bit, base4, _lin4, packed, unadapted, tw = _est_mode(
-        s, default_dtype=c.dtype, stored4=c.stored4, mxfp4=c.mxfp4
-    )
-    adapters = s.lora_r * _adapted(c, s, unadapted) if s.lora else 0
-    graft_params = (
-        _graft_branch_params(
-            c.layers, c.hidden, s.graft_branch_width, config=config, leaves=c.leaves
-        )
-        if is_graft
-        else 0
-    )
-    trainable = adapters if s.lora else (graft_params if is_graft else c.parameters)
-    per = _per_4bit(base4)
-    held = _held4(c, base4, sharded=False, experts_4bit=experts_4bit)
-    sharded = _held4(c, base4, sharded=True, experts_4bit=experts_4bit)
-    base = int(held * (MXFP4_BYTES if packed else per) + (c.parameters - held) * width)
-    reward = s.kind == "reward"
-    leaves = [(name, n) for name, n in c.leaves if not (reward and name.endswith("lm_head"))]
-    saved = _saved(leaves, s.modules_to_save) if s.lora else 0
-    extra_w = (adapters + graft_params) * tw + saved * width
-    gpu_base = base
-    host_ram = 0
-    ssd_mmap = 0
-    res_l = c.layers
-    off_l = 0
-    if offload_layers_active(s.offload_layers) and c.layers > 0:
-        embed_b = min(base, c.vocab * c.hidden * width * (1 if c.tied else 2))
-        gpu_base, host_ram, ssd_mmap, res_l, off_l = _apply_3tier_budget(
-            base_gpu=base,
-            n_layers=c.layers,
-            non_layer_bytes=embed_b,
-            layer_sizes=[max(0, (base - embed_b) // c.layers)] * c.layers,
-            frozen_table_bytes=0,
-            s=s,
-            fixed_other_gpu=extra_w + OVERHEAD,
-        )
-    whole = c.parameters * width
-    overhead, after = _outside(
-        s,
-        base=base,
-        whole=whole,
-        largest=max((n for _, n in leaves), default=0) * width,
-        width=width,
-    )
-    shape = _extract_shape(config) if config is not None else None
-    goa = _grad_opt_act(
-        s,
-        shape=shape,
-        c=c,
-        trainable=trainable,
-        trained_width=tw,
-        saved=saved,
-        width=width,
-        quantized=base4 is not None,
-    )
-    unit = (
-        int((sharded * per + (c.quantizable - sharded) * width) / c.layers)
-        + (adapters + graft_params) // c.layers * tw
-    )
-    head = c.vocab * c.hidden * width
-    parted = _parted(leaves, s.modules_to_save, c.vocab * c.hidden) if c.tied and not reward else 0
-    strict_scoring = (c.parameters + parted) * width + overhead
-    return _build_estimate(
-        s,
-        dtype,
-        gpu_base,
-        extra_w,
-        goa,
-        (unit, head),
-        (overhead, after, strict_scoring, (whole if s.engine == "mlx" else gpu_base) + overhead),
-        (int((held - sharded) * (width - per)), saved, host_ram, ssd_mmap, res_l, off_l),
-    )
-
-
-def fit_batch(
-    config: Mapping[str, Any],
-    s: Settings,
-    processes: int,
-    card: int | None,
-    room: int,
-    *,
-    offload: bool = False,
-) -> tuple[Settings, Estimate, Share] | None:
-    """Largest divisor of ``s.batch`` down to :func:`least_batch` whose share fits ``room`` bytes."""
-    for batch in range(s.batch, least_batch(s.kind) - 1, -1):
-        if s.batch % batch:
-            continue
-        fitted = replace(s, batch=batch)
-        e = estimate(config, fitted)
-        each = share(e, processes, card, offload=offload)
-        if each.need is None:
-            return None
-        if each.need <= room:
-            return fitted, e, each
-    return None
-
-
-def _recommended_1gpu_24g_context_ceiling(total_params: int) -> int:
-    params_b = total_params / 1e9
-    return next(
-        (
-            c
-            for lim, c in ((2.5, 32768), (5.5, 24576), (10.0, 16384), (16.0, 8192))
-            if params_b <= lim
-        ),
-        4096,
-    )
-
-
-def estimate_harness_memory(
-    config: Mapping[str, Any],
-    *,
-    seq_len: int = 16384,
-    lora_r: int = 16,
-    max_loras: int = 2,
-    min_concurrent_seqs: int = 2,
-    quantization: str | None = None,
-    dtype: str | None = None,
-    **options: Any,
-) -> HarnessMemoryEstimate:
-    """Estimate rollout vLLM GPU, trainer GPU, and container host-RAM budgets for harness RL."""
-    unknown = set(options) - _HARNESS_MEM_OPTIONS
-    if unknown:
-        raise TypeError(
-            (
-                "estimate_harness_memory() got unexpected keyword argument(s): "
-                f"{', '.join(sorted(unknown))}"
-            )
-        )
-    graph_oh = int(options.get("graph_overhead_bytes", int(1.5 * GIB)))
-    trainer_settings: Settings | None = options.get("trainer_settings")
-    trainer_gpu_bytes: int | None = options.get("trainer_gpu_bytes")
-    conc_tr = int(options.get("concurrent_trainers_on_gpu", 1))
-    max_ctrs = int(options.get("max_concurrent_containers", 4))
-    ctr_mb = int(options.get("container_memory_mb", 4096))
-    host_res = max(0, int(options.get("host_ram_reserve_bytes", 4 * GIB)))
-    avail_host: int | None = options.get("host_ram_bytes")
-
-    for name, val, lo in (
-        ("seq_len", seq_len, 1),
-        ("lora_r", lora_r, 1),
-        ("max_loras", max_loras, 0),
-        ("min_concurrent_seqs", min_concurrent_seqs, 1),
-        ("concurrent_trainers_on_gpu", conc_tr, 1),
-    ):
-        if val < lo:
-            raise ValueError(f"{name} must be >= {lo}, got {val}")
-
-    _check_stored_quantization(config)
-    shape = _extract_shape(config)
-    if shape is None and not _has_counted(config):
-        raise Unavailable(
-            "the config lacks standard transformer dimensions "
-            "(vocab_size, hidden_size, num_hidden_layers, num_attention_heads) or a readable dtype"
-        )
-    resolved_dtype = dtype or (shape.dtype if shape is not None else _counted(config).dtype)
-    if resolved_dtype not in _BYTES:
-        raise Unavailable(f"unsupported dtype {resolved_dtype!r} for harness memory estimation")
-    width = _BYTES[resolved_dtype]
-    base_w = weights(config, quantization=quantization, dtype=resolved_dtype)
-    probe = Settings(
-        lora=True,
-        dtype=resolved_dtype,
-        batch=1,
-        length=seq_len,
-        lora_r=lora_r,
-        quantization=quantization,
-        kind="grpo",
-        on_policy=True,
-        device="cuda",
-    )
-    if shape is not None:
-        adapter_params = lora_r * shape.adapter_features(probe)
-        kv_tok = 2 * shape.layers * shape.kv_heads * shape.head_dim * width
-        total_params = _counted(config).parameters if _has_counted(config) else shape.parameters
-    else:
-        counted = _counted(config)
-        adapter_params = lora_r * _adapted(counted, probe, False)
-        kv_tok = 2 * counted.layers * counted.hidden * width
-        total_params = counted.parameters
-    lora_b = adapter_params * width
-    lora_pool = math.ceil(max_loras * lora_b * 1.25)
-    kv_cache = int(min_concurrent_seqs) * int(seq_len) * int(kv_tok)
-    ts = trainer_settings or Settings(
-        lora=True,
-        dtype=resolved_dtype,
-        batch=1,
-        length=seq_len,
-        lora_r=lora_r,
-        quantization=quantization,
-        gradient_checkpointing=True,
-        optim="paged_adamw_8bit" if quantization == "nf4" else "adamw_torch_fused",
-        use_liger_kernel=True,
-        kind="grpo",
-        on_policy=True,
-        device="cuda",
-    )
-    tr_single = estimate(config, as_loaded(config, ts)).peak
-    per_slot = (int(trainer_gpu_bytes) // conc_tr) if trainer_gpu_bytes is not None else None
-    ceiling = _recommended_1gpu_24g_context_ceiling(total_params)
-    ctr_ram = max(0, max_ctrs) * max(0, ctr_mb) * (1024**2)
-    total_host = ctr_ram + host_res
-    if avail_host is None:
-        from actuator.recipes import hardware
-
-        avail_host = hardware.host_memory()
-    return HarnessMemoryEstimate(
-        dtype=resolved_dtype,
-        base_weights_bytes=base_w,
-        lora_bytes=lora_b,
-        lora_pool_bytes=lora_pool,
-        graph_overhead_bytes=graph_oh,
-        kv_bytes_per_tok=int(kv_tok),
-        kv_cache_bytes=kv_cache,
-        vllm_total_bytes=base_w + lora_pool + graph_oh + kv_cache,
-        trainer_single_bytes=tr_single,
-        trainer_total_bytes=tr_single * conc_tr,
-        concurrent_trainers_on_gpu=conc_tr,
-        trainer_gpu_budget_per_trainer_bytes=per_slot,
-        trainer_fits=(tr_single <= per_slot) if per_slot is not None else None,
-        seq_len=int(seq_len),
-        recommended_max_seq_len_1gpu_24g=ceiling,
-        exceeds_1gpu_24g_ceiling=seq_len > ceiling,
-        container_host_ram_bytes=ctr_ram,
-        host_ram_reserve_bytes=host_res,
-        total_host_ram_needed_bytes=total_host,
-        max_concurrent_containers=max(0, max_ctrs),
-        container_memory_mb=max(0, ctr_mb),
-        host_ram_available_bytes=avail_host,
-        host_ram_fits=(total_host <= avail_host) if avail_host is not None else None,
-    )
+        least = "at least" if "not known" in told["basis"] else "about"
+        said = [
+            f"Memory (an estimate, not a measurement): {least} {told['peak_gib']} GiB at its peak"
+        ]
+        said[0] += f", for {told['basis']}."
+        said += [f"  {row['gib']:5.1f} GiB  {row['what']}" for row in told["terms"]]
+        said += ["What would lower the peak:"] if told["toggles"] else []
+        for row in told["toggles"]:
+            asked = f"{row['key']}: {str(row['value']).lower()}"
+            asked = f"all of these (--{row['value']})" if row["key"] == "recipe" else asked
+            said.append(f"  {row['peak_gib']:5.1f} GiB  {asked}")
+    lines = [line for text in said for line in textwrap.wrap(text, 96, drop_whitespace=False)]
+    return "\n".join(f"# {line}" for line in lines) + "\n\n"

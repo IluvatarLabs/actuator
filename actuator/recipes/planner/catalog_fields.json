@@ -1,0 +1,254 @@
+{
+  "stages": {
+    "0": [
+      "Prep & Data",
+      "Task synthesis, verifier hygiene, ACL filtering, company knowledge, and split qualification."
+    ],
+    "1": [
+      "Train & Refine",
+      "Model training, QAT, safety hardening, distillation, specialists, trace repair, and harness optimization."
+    ],
+    "2": [
+      "Behavioral Surgery",
+      "Directional refusal or topic surgery (requires expert unlock in Settings)."
+    ],
+    "3": [
+      "Compose & Merge",
+      "Merge LoRA adapters into 16-bit weights or compose adapters and soft-prompt experts."
+    ],
+    "4": [
+      "Pre-PTQ Transforms",
+      "Architecture conversion, offline weight rotation, and MoE expert pruning before quantization."
+    ],
+    "5": [
+      "Quantize",
+      "Post-training quantization to GGUF, vLLM, Apple Silicon MLX, or TorchAO runtime formats."
+    ],
+    "6": [
+      "Post-PTQ Recovery",
+      "Low-rank eigenspace recovery (EoRA) on quantized artifacts against 16-bit reference weights."
+    ],
+    "7": [
+      "Verify & Deliver",
+      "Paired held-back, safety, epistemic, and quantized evaluation, artifact export, and delivery bundling."
+    ]
+  },
+  "fields": {
+    "dataset": {
+      "placeholder": "path, Hub ID, or $company_brain"
+    },
+    "source": {
+      "placeholder": "path or URL"
+    },
+    "traces": {
+      "placeholder": "path/to/traces.jsonl"
+    },
+    "model": {
+      "label": "Model override",
+      "placeholder": "Inherits pipeline model",
+      "advanced": true
+    },
+    "harness": {
+      "choices": [
+        "pi",
+        "opencode",
+        "hermes",
+        "codex"
+      ]
+    },
+    "sandbox": {
+      "choices": [
+        "docker",
+        "podman"
+      ]
+    },
+    "timeout_sec": {
+      "label": "Timeout (s)",
+      "advanced": true
+    },
+    "families": {
+      "label": "Task families"
+    },
+    "max_mutants": {
+      "advanced": true
+    },
+    "k_attempts": {
+      "label": "Attempts (k)"
+    },
+    "source_acl_scope": {
+      "advanced": true
+    },
+    "environment": {
+      "placeholder": "env:math-verify or harbor:org/tasks"
+    },
+    "reward": {
+      "label": "Reward / judge",
+      "placeholder": "verifiable or judge:..."
+    },
+    "teacher_model": {
+      "placeholder": "Qwen/Qwen3-8B"
+    },
+    "teacher_model_kind": {
+      "label": "Teacher source"
+    },
+    "skald_enabled": {
+      "label": "Enable SKALD skills"
+    },
+    "include_environment_feedback": {
+      "label": "Environment feedback"
+    },
+    "teacher_temperature": {
+      "label": "Teacher temp"
+    },
+    "circuit_breaker_layers": {
+      "label": "Target layers"
+    },
+    "retain_dataset": {
+      "placeholder": "Benign retain prompts"
+    },
+    "num_prefix_tokens": {
+      "label": "Prefix tokens"
+    },
+    "context_file": {
+      "placeholder": "path/to/context.txt"
+    },
+    "top_k": {
+      "label": "Top-k logits"
+    },
+    "token_weight_mode": {
+      "label": "Token weighting"
+    },
+    "engine": {
+      "label": "Optimizer engine"
+    },
+    "k_dev_attempts": {
+      "label": "Dev attempts (k)",
+      "advanced": true
+    },
+    "baseline_noise_repeats": {
+      "label": "Baseline repeats",
+      "advanced": true
+    },
+    "max_dev_tasks": {
+      "advanced": true
+    },
+    "max_wall_seconds": {
+      "advanced": true
+    },
+    "reflection_model": {
+      "placeholder": "claude-sonnet-4-6 or ollama/qwen3:8b"
+    },
+    "reflection_api_base": {
+      "placeholder": "Optional OpenAI-compat URL",
+      "advanced": true
+    },
+    "harness_engine": {
+      "label": "Harness optimizer"
+    },
+    "harness_rollout_budget_per_cycle": {
+      "label": "Rollouts / cycle"
+    },
+    "run_matched_budget_arm": {
+      "label": "Matched-budget control"
+    },
+    "require_weight_eligible": {
+      "label": "Require weight-eligible"
+    },
+    "transform_type": {
+      "label": "Transform"
+    },
+    "keep_ratio": {
+      "label": "Expert keep ratio"
+    },
+    "calibration_data": {
+      "placeholder": "Optional calibration JSONL"
+    },
+    "preset": {
+      "label": "Conversion preset"
+    },
+    "quant": {
+      "label": "Quant level",
+      "placeholder": "q4_k_m, q8_0, iq4_xs..."
+    },
+    "scheme": {
+      "placeholder": "W4A16, FP8_DYNAMIC, int4..."
+    },
+    "kv_quant": {
+      "label": "KV cache quant",
+      "choices": [
+        "f16",
+        "bf16",
+        "q8_0",
+        "q4_0",
+        "fp8",
+        "4",
+        "8"
+      ]
+    },
+    "target_vram": {
+      "label": "Target VRAM (GB)",
+      "advanced": true,
+      "type": "number"
+    },
+    "max_kld": {
+      "label": "Max KLD budget",
+      "advanced": true
+    },
+    "trim_vocab": {
+      "advanced": true,
+      "choices": [
+        "auto"
+      ]
+    },
+    "rank": {
+      "label": "EoRA rank"
+    },
+    "tikhonov": {
+      "label": "Tikhonov damping",
+      "advanced": true
+    },
+    "redteam": {
+      "label": "Run red-team probes"
+    },
+    "strict_gate": {
+      "label": "Strict ship gate"
+    },
+    "behavioral_checks": {
+      "placeholder": "[{\"name\": \"refusals\", \"pack\": \"safety:harmful\", \"goal\": \"increase\"}]",
+      "advanced": true,
+      "type": "json"
+    },
+    "canary": {
+      "label": "Retention canary",
+      "placeholder": "Optional canary pack",
+      "advanced": true
+    },
+    "context": {
+      "label": "Context length"
+    },
+    "long_context": {
+      "label": "Long-context recall",
+      "advanced": true
+    },
+    "acl_scope": {
+      "placeholder": "org"
+    },
+    "backend": {
+      "choices": [
+        "auto",
+        "cuda",
+        "mlx"
+      ]
+    },
+    "training.engine": {},
+    "budget.steps": {
+      "placeholder": "50"
+    },
+    "budget.epochs": {
+      "placeholder": "1"
+    },
+    "training.learning_rate": {
+      "placeholder": "2e-4"
+    }
+  }
+}

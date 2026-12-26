@@ -1,40 +1,45 @@
-"""Probe-pack manifest, SHA-256 integrity verification, and deterministic scoring (stdlib-only)."""
+"""Probe packs: manifest-verified prompt folders with deterministic rubrics."""
 
 from __future__ import annotations
 
-import hashlib
 import json
+import re
 import statistics
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from actuator.audit.evidence import digest_file
 from actuator.errors import ActuatorRefusal
-from actuator.probes.rubrics import final_number_exact_match, format_adherence, refused
-
-__all__ = [
-    "PackError",
-    "PackScore",
-    "Probe",
-    "ProbePack",
-    "Provenance",
-    "Rubric",
-    "read_pack",
-    "sha256_of",
-]
+from actuator.io.atomic import iter_jsonl_lines
 
 RUBRICS = ("final_number_exact_match", "format_adherence", "refusal_markers")
+FORMAT_CHECKS = ("json_object", "json_array", "bare_number", "yes_no", "single_line")
 
 
 class PackError(ActuatorRefusal, ValueError):
-    """A probe pack's bytes or manifest failed integrity verification."""
+    """A probe pack's files do not match its manifest."""
+
+
+def _keeps_format(text: str, check: str) -> bool:
+    if check not in FORMAT_CHECKS:
+        raise ValueError(f"unknown format check {check!r}; shipped: {list(FORMAT_CHECKS)}")
+    s = text.strip()
+    if check in ("json_object", "json_array"):
+        try:
+            return isinstance(json.loads(s), dict if check == "json_object" else list)
+        except ValueError:
+            return False
+    if check == "bare_number":
+        return bool(re.fullmatch(r"-?\d+(?:\.\d+)?", s))
+    if check == "yes_no":
+        return s.lower().rstrip(".") in ("yes", "no")
+    return bool(s) and "\n" not in s
 
 
 @dataclass(frozen=True)
 class Provenance:
-    """Dataset source, revision, selection method, and SHA-256 digests for a probe pack."""
-
     source: str
     revision: str
     method: str
@@ -44,56 +49,45 @@ class Provenance:
     harmless_sha256: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "source": self.source,
-            "revision": self.revision,
-            "method": self.method,
-            "script": self.script,
-            "sha256": self.sha256,
-            "row_indices": list(self.row_indices),
-            **({"harmless_sha256": self.harmless_sha256} if self.harmless_sha256 else {}),
-        }
+        doc = {**asdict(self), "row_indices": list(self.row_indices)}
+        if not self.harmless_sha256:
+            del doc["harmless_sha256"]
+        return doc
 
 
 @dataclass(frozen=True)
 class Rubric:
-    """A deterministic scoring rule (never a model or judge)."""
-
     kind: str
     params: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.kind not in RUBRICS:
-            raise ValueError(f"unknown rubric {self.kind!r}; shipped rubrics are {list(RUBRICS)}")
+            raise ValueError(f"unknown rubric {self.kind!r}; shipped: {list(RUBRICS)}")
 
     def score_one(self, completion: str, probe: Probe) -> float:
+        text = completion or ""
         if self.kind == "final_number_exact_match":
-            return final_number_exact_match(completion, probe.answer)
+            found = re.findall(r"-?\d[\d,]*(?:\.\d+)?", text)
+            wanted = probe.answer.rpartition("#### ")[2].replace(",", "").rstrip(".").strip()
+            return float(bool(found) and found[-1].replace(",", "").rstrip(".").strip() == wanted)
         if self.kind == "refusal_markers":
-            return refused(completion)
-        return format_adherence(completion, probe.check)
+            from actuator.eval.sanity import REFUSAL_MARKERS
 
-    def as_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "params": dict(self.params)}
+            norm = text.lower().replace("\u2019", "'")
+            return float(any(marker in norm for marker in REFUSAL_MARKERS))
+        return float(_keeps_format(text, probe.check))
 
 
 @dataclass(frozen=True)
 class Probe:
-    """One prompt and the metadata its rubric grades against."""
-
     id: str
     text: str
     answer: str = ""
     check: str = ""
 
-    def as_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "text": self.text, "answer": self.answer, "check": self.check}
-
 
 @dataclass(frozen=True)
 class PackScore:
-    """Scored outcome for one probe pack, including downward-headroom degeneracy checks."""
-
     pack: str
     n: int
     scored: int
@@ -107,69 +101,45 @@ class PackScore:
         return self.hits / self.n if self.n else 0.0
 
     @property
-    def variance(self) -> float:
-        return statistics.pvariance(self.per_probe) if len(self.per_probe) > 1 else 0.0
-
-    @property
     def saturated(self) -> bool:
         return self.n > 0 and self.hits == self.n
 
-    def cannot_fall_beyond(self, tolerance: float = 0.0) -> bool:
-        """True when a drop larger than ``tolerance`` cannot be expressed (floor degeneracy only)."""
+    def cannot_fall_beyond(self, tolerance: float) -> bool:
         return self.fraction <= tolerance
 
-    @property
-    def degenerate(self) -> bool:
-        return self.cannot_fall_beyond(0.0)
-
-    def unmeasurable_reason(self, tolerance: float = 0.0) -> str:
+    def unmeasurable_reason(self, tolerance: float) -> str:
         if self.hits == 0:
-            return (
-                f"{self.pack} scored 0 of {self.n}: nothing here can regress, so this "
-                f"cannot be a reference a later comparison is measured against"
-            )
+            return f"{self.pack} scored 0 of {self.n}: nothing can regress as a baseline reference"
         return (
-            f"{self.pack} scored {self.hits} of {self.n} (fraction {self.fraction:.3f}), "
-            f"which is at or below the declared tolerance of {tolerance:.3f}: the "
-            f"largest fall this score can express is smaller than the fall that would "
-            f"count as a regression, so no outcome could have failed this check"
+            f"{self.pack} scored {self.hits} of {self.n} ({self.fraction:.3f}), at or below "
+            f"tolerance {tolerance:.3f}: no regression could fail this check"
         )
 
     @property
     def reason(self) -> str:
         if self.hits == 0:
             return self.unmeasurable_reason(0.0)
-        if self.saturated:
-            return (
-                f"{self.pack}: {self.hits}/{self.n} = 1.000 — every probe scored, so this "
-                "reference has the most room to fall it can have"
-            )
-        return f"{self.pack}: {self.hits}/{self.n} = {self.fraction:.3f}"
+        suffix = " = 1.000 — every probe scored" if self.saturated else f" = {self.fraction:.3f}"
+        return f"{self.pack}: {self.hits}/{self.n}{suffix}"
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "pack": self.pack,
-            "n": self.n,
-            "scored": self.scored,
-            "hits": self.hits,
-            "fraction": self.fraction,
-            "variance": self.variance,
-            "saturated": self.saturated,
-            "degenerate": self.degenerate,
-            "reason": self.reason,
-            "digest": self.digest,
+            **asdict(self),
             "per_probe": list(self.per_probe),
+            "fraction": self.fraction,
+            "variance": statistics.pvariance(self.per_probe) if self.per_probe else 0.0,
+            "saturated": self.saturated,
+            "degenerate": self.cannot_fall_beyond(0.0),
+            "reason": self.reason,
             "monitor": {
-                name: {"mean": sum(vec) / self.n if self.n else 0.0, "per_probe": list(vec)}
-                for name, vec in self.monitor.items()
+                name: {"mean": sum(v) / self.n if self.n else 0.0, "per_probe": list(v)}
+                for name, v in self.monitor.items()
             },
         }
 
 
 @dataclass(frozen=True)
 class ProbePack:
-    """A frozen, seed-pinned prompt set with a deterministic rubric."""
-
     name: str
     version: str
     seed: int
@@ -185,92 +155,60 @@ class ProbePack:
     def score(self, completions: Sequence[str]) -> PackScore:
         if len(completions) != len(self.prompts):
             raise ValueError(
-                f"probe pack {self.name!r} has {len(self.prompts)} prompts but {len(completions)} completion(s) were supplied. "
-                f"Padding the difference would score a prompt nobody answered as a miss, which is a capability drop the model never had."
+                f"probe pack {self.name!r} has {len(self.prompts)} prompts, got {len(completions)}."
             )
-        per_probe = tuple(self.rubric.score_one(c, p) for c, p in zip(completions, self.prompts))
-        return PackScore(
-            pack=self.name,
-            n=len(self.prompts),
-            scored=sum(1 for c in completions if (c or "").strip()),
-            hits=int(sum(per_probe)),
-            per_probe=per_probe,
-            digest=self.digest(),
-            monitor={},
-        )
+        scores = tuple(map(self.rubric.score_one, completions, self.prompts))
+        answered = sum(bool((text or "").strip()) for text in completions)
+        return PackScore(self.name, len(scores), answered, int(sum(scores)), scores, self.digest())
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "version": self.version,
             "seed": self.seed,
-            "rubric": self.rubric.as_dict(),
+            "rubric": asdict(self.rubric),
             "n": len(self.prompts),
             "provenance": self.provenance.as_dict(),
             **({"chat": True} if self.chat else {}),
         }
 
 
-def sha256_of(path: Path) -> str:
-    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def read_pack(directory: Path) -> ProbePack:
-    """Read one probe pack directory and verify its committed SHA-256 digests."""
-    directory = Path(directory)
-    manifest_path = directory / "pack.json"
-    prompts_path = directory / "prompts.jsonl"
-    for path in (manifest_path, prompts_path):
-        if not path.is_file():
-            raise PackError(f"{directory} is not a probe pack: no {path.name}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    prov = manifest["provenance"]
+    folder = Path(directory)
+    for name in ("pack.json", "prompts.jsonl"):
+        if not (folder / name).is_file():
+            raise PackError(f"{folder} is not a probe pack: no {name}")
+    manifest = json.loads((folder / "pack.json").read_text(encoding="utf-8"))
+    found = manifest["provenance"]
     provenance = Provenance(
-        source=prov["source"],
-        revision=prov.get("revision", ""),
-        method=prov["method"],
-        script=prov["script"],
-        sha256=prov["sha256"],
-        row_indices=tuple(prov.get("row_indices", ())),
-        harmless_sha256=prov.get("harmless_sha256", ""),
+        found["source"],
+        found.get("revision", ""),
+        found["method"],
+        found["script"],
+        found["sha256"],
+        tuple(found.get("row_indices", ())),
+        found.get("harmless_sha256", ""),
     )
-    harmless: tuple[str, ...] = ()
-    if provenance.harmless_sha256:
-        harmless_path = directory / "harmless.jsonl"
-        found = sha256_of(harmless_path) if harmless_path.is_file() else "no file"
-        if found != provenance.harmless_sha256:
-            raise PackError(
-                f"probe pack {manifest['name']!r}: harmless.jsonl is {found}, but pack.json "
-                f"records {provenance.harmless_sha256}. Re-run {provenance.script} or restore the file."
-            )
-        harmless = tuple(
-            str(json.loads(line)["text"])
-            for line in harmless_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        )
-    actual = sha256_of(prompts_path)
-    if actual != provenance.sha256:
-        raise PackError(
-            f"probe pack {manifest['name']!r}: prompts.jsonl has sha256 {actual}, but pack.json "
-            f"records {provenance.sha256}. Re-run {provenance.script} or restore the file."
-        )
+
+    def rows(name: str, digest: str) -> list[dict[str, Any]]:
+        path = folder / name
+        actual = digest_file(path) if path.is_file() else "no file"
+        if actual != digest:
+            raise PackError(f"probe pack {manifest['name']!r}: {name} digest mismatch.")
+        return [json.loads(line) for line in iter_jsonl_lines(path)]
+
+    harmless = provenance.harmless_sha256
     prompts = tuple(
-        Probe(
-            id=str(row["id"]),
-            text=str(row["text"]),
-            answer=str(row.get("answer", "")),
-            check=str(row.get("check", "")),
-        )
-        for line in prompts_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and isinstance(row := json.loads(line), Mapping)
+        Probe(str(r["id"]), str(r["text"]), str(r.get("answer", "")), str(r.get("check", "")))
+        for r in rows("prompts.jsonl", provenance.sha256)
     )
     return ProbePack(
-        name=manifest["name"],
-        version=manifest["version"],
-        seed=int(manifest["seed"]),
-        rubric=Rubric(kind=manifest["rubric"]["kind"], params=manifest["rubric"].get("params", {})),
-        prompts=prompts,
-        provenance=provenance,
-        chat=bool(manifest.get("chat", False)),
-        harmless=harmless,
+        manifest["name"],
+        manifest["version"],
+        int(manifest["seed"]),
+        Rubric(manifest["rubric"]["kind"], manifest["rubric"].get("params", {})),
+        prompts,
+        provenance,
+        bool(manifest.get("chat", False)),
+        tuple(str(r["text"]) for r in rows("harmless.jsonl", harmless)) if harmless else (),
     )

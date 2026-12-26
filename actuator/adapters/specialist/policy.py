@@ -1,61 +1,57 @@
-"""Pure-stdlib policy, calibration, metrics, split, Ship-Gate, and bundle-integrity primitives
-for Actuator specialist workflows (``decision`` and ``router``).
+"""The engine all four specialists share: sealed bundles, the model a bundle belongs to, leak-free
+folds, ship-gate rows, a frozen backbone's hidden states, and the small head trained on them.
 
-Zero third-party imports (zero ``torch``, zero ``numpy``) so runtime handles, CLI dry-runs,
-and receipt/manifest verification stay fast and dependency-free.
-"""
+PyTorch loads only inside the functions that need it, so opening and checking a bundle does not."""
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import json
 import math
 import random
-from collections.abc import Mapping, Sequence
+import re
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Any
 
-from actuator.adapters.specialist._metrics import (
-    TEMP_GRID,
-    _sigmoid,
-    auroc,
-    bootstrap_quality_drop_ci,
-    calibration_bins_10,
-    decision_question_metrics,
-    expected_calibration_error,
-    fit_temperature,
-    per_class_report,
-    quadratic_weighted_kappa,
-    recommended_noul_threshold,
-)
+from actuator.data.rows.splitting import Name, linked
 from actuator.errors import ActuatorRefusal
-from actuator.io.atomic import atomic_write_bytes
-
-PolicyKind: TypeAlias = Literal["utility", "threshold"]
-RouterRow: TypeAlias = tuple[Mapping[str, float], Mapping[str, float]] | Mapping[str, Any]
+from actuator.io.atomic import atomic_write_json
+from actuator.io.safe_tree import open_sealed, seal_tree
+from actuator.modeling.probes import primary_layer_stack, render_chat
+from actuator.recipes.schema import ApplianceRecipe, hub_source
 
 BUNDLE_MANIFEST_SCHEMA = "actuator.specialist-bundle/v1"
 BUNDLE_MANIFEST_FILENAME = "bundle_manifest.json"
-MIN_ROUTER_COMPLETE_GROUPS = 10
-
-_NEVER = math.inf
-_UNSET: Any = object()
-_CHUNK_BYTES = 1024 * 1024
+BUNDLE_FILES = {
+    "decision": ("decision_config.json", "decision_head.safetensors"),
+    "router": ("router_config.json", "router_head.safetensors"),
+    "reward_head": ("reward_head_config.json", "reward_head.safetensors"),
+    "cartridge": ("cartridge_config.json", "cartridge.safetensors"),
+}
+LAYER_NORM_EPS = 1e-5
+_TEMPERATURES = sorted({1.0, *(0.05 * 400 ** (i / 120) for i in range(121))})
+_COMMIT = re.compile(r"[0-9a-fA-F]{40}")
+_CONTEXT_KEYS = ("max_position_embeddings", "n_positions", "seq_length", "max_seq_len")
 
 
 class SpecialistError(ActuatorRefusal):
-    """Base typed error for specialist bundle loading, contract checks, and verification."""
+    """Base refusal for specialist bundle loading, contract checks, and verification."""
 
 
 class IntegrityError(SpecialistError):
-    """Raised when a specialist bundle fails SHA-256 or manifest integrity verification."""
+    """A specialist bundle failed SHA-256 or manifest verification."""
 
     def __init__(self, message: str, *, facts: Mapping[str, Any] | None = None) -> None:
         super().__init__(message, code="specialist_bundle_integrity_error", facts=facts)
 
 
 class ContractMismatch(SpecialistError):
-    """Raised when caller schema, candidates, fallback, or tokenizer contract drifts from a bundle."""
+    """The caller's schema, candidates, fallback, or model differ from the bundle's."""
 
     def __init__(
         self,
@@ -64,1111 +60,782 @@ class ContractMismatch(SpecialistError):
         errors: Sequence[str] = (),
         facts: Mapping[str, Any] | None = None,
     ) -> None:
+        self.errors = tuple(map(str, errors))
         merged = dict(facts or {})
-        if errors:
-            merged.setdefault("errors", list(errors))
+        if self.errors:
+            merged.setdefault("errors", list(self.errors))
         super().__init__(message, code="specialist_contract_mismatch", facts=merged or None)
-        self.errors = tuple(str(e) for e in errors)
 
 
-def _validate_finite(value: Any, name: str, *, positive: bool) -> float:
-    kind = "positive" if positive else "non-negative"
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a {kind} finite number.")
-    out = float(value)
-    if not math.isfinite(out) or (out <= 0.0 if positive else out < 0.0):
-        raise ValueError(f"{name} must be a {kind} finite number.")
-    return out
+def clean_str(v: Any) -> str | None:
+    return v.strip() if isinstance(v, str) and v.strip() else None
 
 
-def _validate_positive_finite(value: Any, name: str) -> float:
-    return _validate_finite(value, name, positive=True)
+def is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-def _validate_non_negative_finite(value: Any, name: str) -> float:
-    return _validate_finite(value, name, positive=False)
+def positive_int(v: Any) -> int | None:
+    return int(v) if is_number(v) and v > 0 and float(v).is_integer() else None
 
 
-def _normalize_costs(costs: Mapping[str, float]) -> dict[str, float]:
-    return {str(k): _validate_non_negative_finite(v, f"pricing[{k!r}]") for k, v in costs.items()}
+def sigmoid(x: float) -> float:
+    return 1 / (1 + math.exp(-x)) if x >= 0 else math.exp(x) / (1 + math.exp(x))
 
 
-# ---------------------------------------------------------------------------
-# Router policy, exact upper-envelope lambda sweep, threshold fallback & Pareto
-# ---------------------------------------------------------------------------
+def canonical_json(v: Any) -> str:
+    return json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-def _unpack_rows(rows: Sequence[RouterRow]) -> list[tuple[dict[str, float], dict[str, float]]]:
-    out: list[tuple[dict[str, float], dict[str, float]]] = []
-    for row in rows:
-        if isinstance(row, Mapping):
-            probs_raw = row.get("probs")
-            scores_raw = row.get("scores")
-            if not isinstance(probs_raw, Mapping) or not isinstance(scores_raw, Mapping):
-                raise ValueError("Mapping row must contain 'probs' and 'scores' mappings.")
-        else:
-            probs_raw, scores_raw = row
-        out.append(
-            (
-                {str(k): float(v) for k, v in probs_raw.items()},
-                {str(k): float(v) for k, v in scores_raw.items()},
-            )
-        )
-    return out
+def sha256_json(v: Any) -> str:
+    return hashlib.sha256(canonical_json(v).encode()).hexdigest()
 
 
-def _validate_prob(value: Any, model: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-    ):
-        raise ValueError(f"Probability for {model!r} must be a finite number, got {value!r}.")
-    return float(value)
+def is_chat(v: Any) -> bool:
+    turns = isinstance(v, (list, tuple)) and bool(v)
+    return turns and all(isinstance(m, Mapping) and "role" in m for m in v)
 
 
-def _route_threshold(
-    probs: Mapping[str, float], order: Sequence[str], fallback: str, threshold: float
-) -> str:
-    if isinstance(threshold, bool) or math.isnan(float(threshold)) or float(threshold) == -math.inf:
-        raise ValueError(
-            f"threshold must be a finite number (or +inf for never offload), got {threshold!r}."
-        )
-    for model in order:
-        if _validate_prob(probs[model], model) >= threshold:
-            return model
-    return fallback
+def flatten_text(v: Any) -> str:
+    """Plain text of a string, chat turns (``ROLE: text`` lines), or any JSON value."""
+    if is_chat(v):
+        said = [f"{str(m['role'] or 'user').upper()}: {flatten_text(m.get('content'))}" for m in v]
+        return "\n".join(said)
+    if isinstance(v, (list, tuple)):
+        return "\n".join(filter(None, map(flatten_text, v)))
+    if isinstance(v, Mapping):
+        return json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+    return "" if v is None else str(v).strip()
 
 
-def _route_utility(
-    probs: Mapping[str, float],
-    order: Sequence[str],
-    fallback: str,
-    costs: Mapping[str, float],
-    lam: float | None,
-) -> str:
-    if lam is None:
-        return fallback
-    pool = [*order, fallback]
-    validated = {m: _validate_prob(probs[m], m) for m in pool}
-    order_idx = {m: i for i, m in enumerate(order)}
-    return max(
-        pool,
-        key=lambda m: (
-            validated[m] - lam * costs[m],
-            -costs[m],
-            1 if m == fallback else 0,
-            -order_idx.get(m, len(order)),
-        ),
-    )
+def prompt_key(v: Any) -> str:
+    """The text two rows share when they ask the same thing."""
+    return " ".join(v.split()) if isinstance(v, str) else canonical_json(v)
 
 
-def _prompt_upper_envelope(
-    probs: Mapping[str, float],
-    pool: Sequence[str],
-    costs: Mapping[str, float],
-    fallback: str,
-    order_idx: Mapping[str, int],
-) -> list[tuple[str, float]]:
-    """Exact upper envelope of linear utility functions ``f_m(lambda) = p_m - lambda * cost_m``."""
-    best_at_cost: dict[float, str] = {}
-    for m in pool:
-        c = costs[m]
-        prev = best_at_cost.get(c)
-        key_m = (probs[m], 1 if m == fallback else 0, -order_idx.get(m, len(pool)))
-        if prev is None or key_m > (
-            probs[prev],
-            1 if prev == fallback else 0,
-            -order_idx.get(prev, len(pool)),
-        ):
-            best_at_cost[c] = m
-    stack: list[tuple[str, float]] = []
-    for m in (best_at_cost[c] for c in sorted(best_at_cost, reverse=True)):
-        while stack:
-            prev_m, prev_start = stack[-1]
-            x = (probs[prev_m] - probs[m]) / (costs[prev_m] - costs[m])
-            if x <= 0.0 or x <= prev_start:
-                stack.pop()
-            else:
-                break
-        start = (
-            0.0
-            if not stack
-            else (probs[stack[-1][0]] - probs[m]) / (costs[stack[-1][0]] - costs[m])
-        )
-        stack.append((m, start))
-    return stack
+def mean(values: Iterable[float], default: float | None = 0.0) -> Any:
+    items = list(values)
+    return sum(items) / len(items) if items else default
 
 
-def _utility_sweep_points(
-    rows: list[tuple[dict[str, float], dict[str, float]]],
-    order: Sequence[str],
-    fallback: str,
-    costs: Mapping[str, float],
-    candidates: Sequence[str],
-) -> list[dict[str, Any]]:
-    """Sweep every exact breakpoint interval induced by prompt upper envelopes."""
-    pool = [*order, fallback]
-    order_idx = {m: i for i, m in enumerate(order)}
-    n = len(rows)
-    fb_cost = costs[fallback]
-    fb_q_sum = sum(scores[fallback] for _, scores in rows)
-    fb_q = fb_q_sum / n
-    points: list[dict[str, Any]] = [
-        {
-            "policy": "utility",
-            "lambda": None,
-            "threshold": None,
-            "quality": fb_q,
-            "routed_quality": fb_q,
-            "fallback_quality": fb_q,
-            "quality_drop": 0.0,
-            "offload_rate": 0.0,
-            "cost_savings_pct": 0.0 if fb_cost > 0.0 else None,
-            "routed_shares": {m: (1.0 if m == fallback else 0.0) for m in candidates},
-        }
-    ]
-    current: list[str] = []
-    events: list[tuple[float, int, str]] = []
-    for idx, (probs, _) in enumerate(rows):
-        env = _prompt_upper_envelope(probs, pool, costs, fallback, order_idx)
-        current.append(env[0][0])
-        events.extend((bp, idx, m) for m, bp in env[1:] if math.isfinite(bp) and bp > 0.0)
-    events.sort(key=lambda e: e[0])
-    bps = sorted({e[0] for e in events})
-    lambdas = [
-        0.0,
-        *(
-            mid
-            for i in range(len(bps) - 1)
-            if bps[i] < (mid := 0.5 * (bps[i] + bps[i + 1])) < bps[i + 1]
-        ),
-    ]
-    if bps:
-        lambdas.append(bps[-1] * 1.01 + 1e-9)
+def _spare(groups: Sequence[str]) -> int:
+    """How many rows are outside the largest group."""
+    return len(groups) - max(Counter(groups).values(), default=0)
 
-    routed_q_sum = sum(rows[i][1][current[i]] for i in range(n))
-    cost_sum = sum(costs[current[i]] for i in range(n))
-    offloaded = sum(1 for m in current if m != fallback)
-    counts = {m: 0 for m in candidates}
-    for m in current:
-        counts[m] = counts.get(m, 0) + 1
 
-    ev_idx = 0
-    for lam in lambdas:
-        while ev_idx < len(events) and events[ev_idx][0] < lam:
-            _, row_i, new_m = events[ev_idx]
-            old_m = current[row_i]
-            if old_m != new_m:
-                scores = rows[row_i][1]
-                routed_q_sum += scores[new_m] - scores[old_m]
-                cost_sum += costs[new_m] - costs[old_m]
-                offloaded += int(new_m != fallback) - int(old_m != fallback)
-                counts[old_m] -= 1
-                counts[new_m] = counts.get(new_m, 0) + 1
-                current[row_i] = new_m
-            ev_idx += 1
-        mean_q, mean_c, drop = (
-            (fb_q, fb_cost, 0.0)
-            if offloaded == 0
-            else (routed_q_sum / n, cost_sum / n, (fb_q_sum - routed_q_sum) / n)
-        )
-        points.append(
-            {
-                "policy": "utility",
-                "lambda": lam,
-                "threshold": None,
-                "quality": mean_q,
-                "routed_quality": mean_q,
-                "fallback_quality": fb_q,
-                "quality_drop": drop,
-                "offload_rate": offloaded / n,
-                "cost_savings_pct": (1.0 - mean_c / fb_cost) if fb_cost > 0.0 else None,
-                "routed_shares": {m: counts[m] / n for m in candidates},
-            }
-        )
-    return points
-
-
-def _pareto_frontier(
-    points: list[dict[str, Any]], *, use_cost: bool, max_points: int | None = None
-) -> list[dict[str, Any]]:
-    """Deduplicated non-dominated Pareto curve trading quality drop against savings/offload."""
-    if not points:
-        return []
-
-    def value_of(pt: dict[str, Any]) -> float:
-        return (
-            float(pt["cost_savings_pct"])
-            if (use_cost and pt["cost_savings_pct"] is not None)
-            else float(pt["offload_rate"])
-        )
-
-    ordered = sorted(
-        points,
-        key=lambda pt: (
-            round(float(pt["quality_drop"]), 12),
-            -round(value_of(pt), 12),
-            0 if (pt["lambda"] is None and pt["threshold"] is None) else 1,
-            float(pt["lambda"]) if pt["lambda"] is not None else -1.0,
-            -(float(pt["threshold"]) if pt["threshold"] is not None else math.inf),
-        ),
-    )
-    frontier: list[dict[str, Any]] = []
-    best_val = -math.inf
-    for pt in ordered:
-        val = value_of(pt)
-        if not frontier or val > best_val + 1e-12:
-            if (
-                frontier
-                and abs(float(pt["quality_drop"]) - float(frontier[-1]["quality_drop"])) <= 1e-12
-            ):
-                frontier[-1] = pt
-            else:
-                frontier.append(pt)
-            best_val = val
-
-    if max_points is not None and len(frontier) > max_points:
-        if max_points <= 1:
-            return frontier[:max_points]
-        idxs = sorted(
-            {round(i * (len(frontier) - 1) / (max_points - 1)) for i in range(max_points)}
-        )
-        frontier = [frontier[i] for i in idxs]
-    return frontier
-
-
-class RouterPolicy:
-    """Zero-dependency routing policy loaded from a router bundle's ``router_config.json``."""
-
-    def __init__(
-        self,
-        *,
-        candidates: Sequence[str],
-        route_order: Sequence[str],
-        fallback_model: str,
-        policy: PolicyKind = "threshold",
-        lambda_: float | None = None,
-        threshold: float | None = None,
-        temperature: float = 1.0,
-        temperatures: Mapping[str, float] | None = None,
-        pricing: Mapping[str, float] | None = None,
-        max_quality_drop: float | None = None,
-        calibrated: bool = False,
-        config: Mapping[str, Any] | None = None,
-    ) -> None:
-        cands = tuple(str(m) for m in candidates)
-        if len(cands) < 2 or len(set(cands)) != len(cands):
-            raise ValueError("candidates must contain at least 2 unique model identifiers.")
-        fb = str(fallback_model)
-        if fb not in cands:
-            raise ValueError(f"fallback_model {fb!r} must be in candidates {list(cands)!r}.")
-        if policy not in ("utility", "threshold"):
-            raise ValueError(
-                f"Unsupported router policy {policy!r}; expected 'utility' or 'threshold'."
-            )
-        temp = _validate_positive_finite(temperature, "temperature")
-        per_temp = {m: temp for m in cands}
-        if temperatures is not None:
-            for m, t in temperatures.items():
-                per_temp[str(m)] = _validate_positive_finite(t, f"temperatures[{m!r}]")
-        lam_val = _validate_non_negative_finite(lambda_, "lambda") if lambda_ is not None else None
-        th_val: float | None = None
-        if threshold is not None:
-            if (
-                isinstance(threshold, bool)
-                or not isinstance(threshold, (int, float))
-                or not math.isfinite(float(threshold))
-            ):
-                raise ValueError("threshold must be a finite number or None.")
-            th_val = float(threshold)
-        self.candidates: tuple[str, ...] = cands
-        self.route_order: tuple[str, ...] = tuple(str(m) for m in route_order)
-        self.fallback_model: str = fb
-        self.policy: PolicyKind = policy
-        self.lambda_: float | None = lam_val
-        self.threshold: float | None = th_val
-        self.temperature: float = temp
-        self.temperatures: dict[str, float] = per_temp
-        self.pricing: dict[str, float] | None = (
-            _normalize_costs(pricing) if pricing is not None else None
-        )
-        self.max_quality_drop: float | None = (
-            float(max_quality_drop) if max_quality_drop is not None else None
-        )
-        self.calibrated: bool = bool(calibrated)
-        self.config: dict[str, Any] = dict(config) if config is not None else {}
-
-    @classmethod
-    def from_config(cls, config_or_path: Mapping[str, Any] | str | Path) -> RouterPolicy:
-        if isinstance(config_or_path, (str, Path)):
-            path = Path(config_or_path)
-            path = (path / "router_config.json") if path.is_dir() else path
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, Mapping):
-                raise ValueError(f"{path} must contain a JSON object.")
-            cfg: Mapping[str, Any] = raw
-        elif isinstance(config_or_path, Mapping):
-            cfg = config_or_path
-        else:
-            raise TypeError("config_or_path must be a mapping, str, or Path.")
-
-        cands_raw = cfg.get("candidates")
-        if (
-            not isinstance(cands_raw, Sequence)
-            or isinstance(cands_raw, (str, bytes))
-            or len(cands_raw) < 2
-        ):
-            raise ValueError("router_config must include a 'candidates' list with >= 2 models.")
-        candidates = [str(m) for m in cands_raw]
-        fb_raw = cfg.get("fallback_model")
-        if not isinstance(fb_raw, str) or not fb_raw:
-            raise ValueError("router_config must include 'fallback_model'.")
-        order_raw = cfg.get("route_order")
-        if order_raw is None:
-            route_order = [m for m in candidates if m != fb_raw]
-        elif isinstance(order_raw, Sequence) and not isinstance(order_raw, (str, bytes)):
-            route_order = [str(m) for m in order_raw]
-        else:
-            raise ValueError("'route_order' must be a list of candidate names.")
-        policy_raw = cfg.get("policy", "threshold")
-        if policy_raw not in ("utility", "threshold"):
-            raise ValueError(
-                f"Unsupported router policy {policy_raw!r}; expected 'utility' or 'threshold'."
-            )
-        pricing = cfg.get("pricing")
-        if pricing is not None and not isinstance(pricing, Mapping):
-            raise ValueError("'pricing' must be a mapping or null.")
-        temps = cfg.get("temperatures")
-        if temps is not None and not isinstance(temps, Mapping):
-            raise ValueError("'temperatures' must be a mapping.")
-        return cls(
-            candidates=candidates,
-            route_order=route_order,
-            fallback_model=fb_raw,
-            policy="utility" if policy_raw == "utility" else "threshold",
-            lambda_=cfg.get("lambda"),
-            threshold=cfg.get("threshold"),
-            temperature=cfg.get("temperature", 1.0),
-            temperatures=temps,
-            pricing=pricing,
-            max_quality_drop=cfg.get("max_quality_drop"),
-            calibrated=bool(cfg.get("calibrated", False)),
-            config=cfg,
-        )
-
-    def _effective_costs(self, costs: Mapping[str, float] | None) -> dict[str, float] | None:
-        return _normalize_costs(costs) if costs is not None else self.pricing
-
-    def _require_complete_costs(self, costs: Mapping[str, float] | None) -> dict[str, float]:
-        eff = self._effective_costs(costs)
-        if eff is None:
-            raise ValueError("Utility routing requires per-candidate pricing/costs.")
-        missing = [m for m in (*self.route_order, self.fallback_model) if m not in eff]
-        if missing:
-            raise ValueError(f"Missing costs for candidates: {missing}.")
-        return eff
-
-    def probabilities(self, logits: Sequence[float] | Mapping[str, float]) -> dict[str, float]:
-        """Convert raw head logits into calibrated per-candidate success probabilities."""
-        if isinstance(logits, Mapping):
-            missing = [m for m in self.candidates if m not in logits]
-            if missing:
-                raise KeyError(f"Missing logits for candidates: {missing}.")
-            return {
-                m: _sigmoid(float(logits[m]) / self.temperatures.get(m, self.temperature))
-                for m in self.candidates
-            }
-        if len(logits) != len(self.candidates):
-            raise ValueError(f"Expected {len(self.candidates)} logits, got {len(logits)}.")
-        return {
-            m: _sigmoid(float(z) / self.temperatures.get(m, self.temperature))
-            for m, z in zip(self.candidates, logits, strict=True)
-        }
-
-    def route(
-        self,
-        probs: Mapping[str, float],
-        *,
-        lambda_: float | None = _UNSET,
-        threshold: float | None = _UNSET,
-        costs: Mapping[str, float] | None = None,
-    ) -> str:
-        """Choose the target model for one prompt given calibrated probabilities."""
-        has_lam = lambda_ is not _UNSET
-        has_th = threshold is not _UNSET
-        if has_lam and has_th:
-            raise ValueError("Pass at most one of lambda_ or threshold.")
-        if has_th:
-            return (
-                self.fallback_model
-                if threshold is None
-                else _route_threshold(
-                    probs, self.route_order, self.fallback_model, float(threshold)
-                )
-            )
-        if has_lam:
-            if lambda_ is None:
-                return self.fallback_model
-            return _route_utility(
-                probs,
-                self.route_order,
-                self.fallback_model,
-                self._require_complete_costs(costs),
-                _validate_non_negative_finite(lambda_, "lambda_"),
-            )
-        return self._route_configured(probs, self.route_order, self.fallback_model, costs)
-
-    def _route_configured(
-        self,
-        probs: Mapping[str, float],
-        order: Sequence[str],
-        fallback: str,
-        costs: Mapping[str, float] | None = None,
-    ) -> str:
-        if self.policy == "utility":
-            if self.lambda_ is None:
-                return fallback
-            policy_costs = self._effective_costs(costs)
-            if policy_costs is None:
-                return fallback
-            missing = [m for m in (*order, fallback) if m not in policy_costs]
-            if missing:
-                raise ValueError(f"Missing costs for candidates: {missing}.")
-            return _route_utility(probs, order, fallback, policy_costs, self.lambda_)
-        return (
-            fallback
-            if self.threshold is None
-            else _route_threshold(probs, order, fallback, self.threshold)
-        )
-
-    def decide(
-        self, logits: Sequence[float] | Mapping[str, float], *, allowed: Sequence[str] | None = None
-    ) -> dict[str, Any]:
-        """Apply the configured policy to raw head logits, optionally restricted to ``allowed``."""
-        probs = self.probabilities(logits)
-        names = list(self.candidates) if allowed is None else [str(m) for m in allowed]
-        if not names:
-            raise ValueError("allowed must name at least one candidate.")
-        if len(set(names)) != len(names):
-            raise ValueError("allowed must not repeat a candidate.")
-        unknown = [m for m in names if m not in probs]
-        if unknown:
-            raise ValueError(
-                f"Unknown candidates {unknown}; this router was trained on {list(self.candidates)}."
-            )
-        offered = set(names)
-        if offered == set(self.candidates):
-            choice = self.route(probs)
-        elif len(names) == 1:
-            choice = names[0]
-        else:
-            if self.fallback_model in offered:
-                fallback = self.fallback_model
-            else:
-                price = self.pricing or {}
-                index = {m: i for i, m in enumerate(self.candidates)}
-                fallback = max(names, key=lambda m: (probs[m], -price.get(m, 0.0), -index[m]))
-            order = [m for m in self.route_order if m in offered and m != fallback]
-            choice = self._route_configured(probs, order, fallback)
-        return {
-            "choice": choice,
-            "confidence": probs[choice],
-            "probabilities": {m: probs[m] for m in names},
-        }
-
-    def evaluate(
-        self,
-        rows: Sequence[RouterRow],
-        *,
-        lambda_: float | None = _UNSET,
-        threshold: float | None = _UNSET,
-        costs: Mapping[str, float] | None = None,
-    ) -> dict[str, Any]:
-        """Evaluate routing metrics across complete-score rows of ``(probs, scores)``."""
-        unpacked = _unpack_rows(rows)
-        if not unpacked:
-            return {
-                "quality": None,
-                "routed_quality": None,
-                "fallback_quality": None,
-                "oracle_quality": None,
-                "quality_drop": None,
-                "offload_rate": None,
-                "cost_savings_pct": None,
-                "routed_shares": {m: 0.0 for m in self.candidates},
-            }
-        eff_costs = self._effective_costs(costs)
-        pool = (*self.route_order, self.fallback_model)
-        has_all_costs = eff_costs is not None and all(m in eff_costs for m in pool)
-        routed_q = fallback_q = oracle_q = deltas = routed_cost = 0.0
-        offloaded = 0
-        counts = {m: 0 for m in self.candidates}
-        for probs, scores in unpacked:
-            chosen = self.route(probs, lambda_=lambda_, threshold=threshold, costs=eff_costs)
-            routed_q += scores[chosen]
-            fallback_q += scores[self.fallback_model]
-            oracle_q += max(scores[m] for m in pool)
-            deltas += scores[self.fallback_model] - scores[chosen]
-            offloaded += int(chosen != self.fallback_model)
-            counts[chosen] = counts.get(chosen, 0) + 1
-            if has_all_costs and eff_costs is not None:
-                routed_cost += eff_costs[chosen]
-        n = len(unpacked)
-        savings = (
-            (1.0 - (routed_cost / n) / eff_costs[self.fallback_model])
-            if (has_all_costs and eff_costs is not None and eff_costs[self.fallback_model] > 0.0)
-            else None
-        )
-        return {
-            "quality": routed_q / n,
-            "routed_quality": routed_q / n,
-            "fallback_quality": fallback_q / n,
-            "oracle_quality": oracle_q / n,
-            "quality_drop": deltas / n,
-            "offload_rate": offloaded / n,
-            "cost_savings_pct": savings,
-            "routed_shares": {m: counts[m] / n for m in self.candidates},
-        }
-
-    def sweep(
-        self,
-        rows: Sequence[RouterRow],
-        *,
-        costs: Mapping[str, float] | None = None,
-        max_quality_drop: float | None = None,
-        max_points: int | None = None,
-    ) -> list[dict[str, Any]]:
-        """Compute the deduplicated non-dominated Pareto curve across exact breakpoints or thresholds."""
-        unpacked = _unpack_rows(rows)
-        if not unpacked:
-            return []
-        eff_costs = self._effective_costs(costs)
-        if self.policy == "utility":
-            raw_points = _utility_sweep_points(
-                unpacked,
-                self.route_order,
-                self.fallback_model,
-                self._require_complete_costs(eff_costs),
-                self.candidates,
-            )
-            use_cost = True
-        else:
-            thresholds = sorted(
-                {p[m] for p, _ in unpacked for m in self.route_order} | {_NEVER}, reverse=True
-            )
-            raw_points = [
-                {
-                    "policy": "threshold",
-                    "lambda": None,
-                    "threshold": None if th == _NEVER else th,
-                    **self.evaluate(unpacked, threshold=th, costs=eff_costs),
-                }
-                for th in thresholds
-            ]
-            use_cost = eff_costs is not None and all(
-                m in eff_costs for m in (*self.route_order, self.fallback_model)
-            )
-        frontier = _pareto_frontier(raw_points, use_cost=use_cost, max_points=max_points)
-        if max_quality_drop is not None:
-            frontier = [
-                pt for pt in frontier if float(pt["quality_drop"]) <= max_quality_drop + 1e-12
-            ]
-        return frontier
-
-    def choose_lambda(
-        self,
-        rows: Sequence[RouterRow],
-        *,
-        max_quality_drop: float,
-        costs: Mapping[str, float] | None = None,
-    ) -> float | None:
-        """Select the exact utility ``lambda`` maximizing ``cost_savings_pct`` within ``max_quality_drop``."""
-        unpacked = _unpack_rows(rows)
-        complete_costs = self._require_complete_costs(costs)
-        if not unpacked or complete_costs[self.fallback_model] <= 0.0:
-            return None
-        best_lam: float | None = None
-        best_sav = 0.0
-        best_drop = 0.0
-        for pt in _utility_sweep_points(
-            unpacked, self.route_order, self.fallback_model, complete_costs, self.candidates
-        ):
-            lam = pt["lambda"]
-            drop = float(pt["quality_drop"])
-            sav_raw = pt["cost_savings_pct"]
-            if (
-                lam is None
-                or drop > max_quality_drop + 1e-12
-                or sav_raw is None
-                or float(sav_raw) <= 1e-12
-            ):
-                continue
-            sav = float(sav_raw)
-            better_sav = best_lam is None or sav > best_sav + 1e-12
-            tie_better = (
-                best_lam is not None
-                and abs(sav - best_sav) <= 1e-12
-                and (
-                    drop < best_drop - 1e-12
-                    or (abs(drop - best_drop) <= 1e-12 and float(lam) < best_lam)
-                )
-            )
-            if better_sav or tie_better:
-                best_lam = float(lam)
-                best_sav = sav
-                best_drop = drop
-        return best_lam
-
-    def choose_threshold(
-        self,
-        rows: Sequence[RouterRow],
-        *,
-        max_quality_drop: float,
-        costs: Mapping[str, float] | None = None,
-    ) -> float | None:
-        """Degrade cleanly when pricing is absent: pick threshold maximizing offload within ``max_quality_drop``."""
-        unpacked = _unpack_rows(rows)
-        if not unpacked or not self.route_order:
-            return None
-        eff_costs = self._effective_costs(costs)
-        best_th: float | None = None
-        best_off = 0.0
-        best_drop = 0.0
-        for th in sorted({p[m] for p, _ in unpacked for m in self.route_order}, reverse=True):
-            res = self.evaluate(unpacked, threshold=th, costs=eff_costs)
-            drop = float(res["quality_drop"])
-            offload = float(res["offload_rate"])
-            if drop > max_quality_drop + 1e-12 or offload <= 1e-12:
-                continue
-            better_off = best_th is None or offload > best_off + 1e-12
-            tie_better = (
-                best_th is not None
-                and abs(offload - best_off) <= 1e-12
-                and (
-                    drop < best_drop - 1e-12
-                    or (abs(drop - best_drop) <= 1e-12 and float(th) > best_th)
-                )
-            )
-            if better_off or tie_better:
-                best_th = float(th)
-                best_off = offload
-                best_drop = drop
-        return best_th
-
-
-# ---------------------------------------------------------------------------
-# Specialist Router Ship-Gate Enforcement
-# ---------------------------------------------------------------------------
-
-
-def evaluate_router_ship_gate(
-    *,
-    complete_groups: int,
-    quality_drop: float | None,
-    quality_drop_ci_high: float | None,
-    max_quality_drop: float,
-    cost_savings_pct: float | None,
-    offload_rate: float | None,
-    policy: str,
-    strict_gate: bool = False,
-    ci_tolerance: float = 0.01,
-) -> dict[str, Any]:
-    """Evaluate honest Ship-Gate Verdict for a trained router on untouched ``report_fold``."""
-    if complete_groups < MIN_ROUTER_COMPLETE_GROUPS or quality_drop is None:
-        return {
-            "status": "blocked" if strict_gate else "indeterminate",
-            "verdict": "inconclusive",
-            "certified": False,
-            "blocks_export": bool(strict_gate),
-            "reason": (
-                f"Router evaluation has {complete_groups} complete counterfactual group(s) on "
-                f"untouched report_fold, below the {MIN_ROUTER_COMPLETE_GROUPS}-group minimum "
-                "required for certification. Marked inconclusive."
-            ),
-            "ci_breached": False,
-        }
-    q_drop = float(quality_drop)
-    ci_breached = (
-        quality_drop_ci_high is not None
-        and float(quality_drop_ci_high) > max_quality_drop + ci_tolerance + 1e-12
-    )
-    if q_drop > max_quality_drop + 1e-12:
-        return {
-            "status": "blocked" if strict_gate else "regressed",
-            "verdict": "regressed",
-            "certified": False,
-            "blocks_export": bool(strict_gate),
-            "reason": (
-                f"Router regressed on untouched report_fold ({complete_groups} complete groups): "
-                f"quality_drop={q_drop:.4f} exceeded max_quality_drop={max_quality_drop:.4f}."
-            ),
-            "ci_breached": ci_breached,
-        }
-    has_savings = (
-        cost_savings_pct is not None and float(cost_savings_pct) > 1e-12
-        if policy == "utility"
-        else (offload_rate is not None and float(offload_rate) > 1e-12)
-        or (cost_savings_pct is not None and float(cost_savings_pct) > 1e-12)
-    )
-    if not has_savings:
-        ci_note = (
-            (
-                f" (95% CI upper bound {float(quality_drop_ci_high):.4f} exceeds "
-                f"{max_quality_drop + ci_tolerance:.4f})"
-            )
-            if ci_breached and quality_drop_ci_high is not None
-            else ""
-        )
-        return {
-            "status": "blocked" if strict_gate else "indeterminate",
-            "verdict": "inconclusive",
-            "certified": False,
-            "blocks_export": bool(strict_gate),
-            "reason": (
-                f"Router kept fallback quality (quality_drop={q_drop:.4f} <= {max_quality_drop:.4f}) "
-                f"on {complete_groups} complete groups, but achieved no positive "
-                f"{'cost savings' if policy == 'utility' else 'offload rate'}{ci_note}. Marked inconclusive."
-            ),
-            "ci_breached": ci_breached,
-        }
-    benefit_str = (
-        f"cost_savings_pct={float(cost_savings_pct):.4f}"
-        if cost_savings_pct is not None
-        else f"offload_rate={float(offload_rate or 0.0):.4f}"
-    )
-    ci_note = (
-        (
-            f"; note: 95% bootstrap CI upper bound {float(quality_drop_ci_high):.4f} exceeds "
-            f"{max_quality_drop + ci_tolerance:.4f}"
-        )
-        if ci_breached and quality_drop_ci_high is not None
-        else ""
-    )
-    return {
-        "status": "certified",
-        "verdict": "improved",
-        "certified": True,
-        "blocks_export": False,
-        "reason": (
-            f"Router certified on {complete_groups} untouched complete counterfactual groups: "
-            f"quality_drop={q_drop:.4f} <= {max_quality_drop:.4f} with {benefit_str}{ci_note}."
-        ),
-        "ci_breached": ci_breached,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Leakage-free grouped 3-way splits (train / select_fold / report_fold)
-# ---------------------------------------------------------------------------
-
-
-def normalize_prompt_key(value: Any) -> str:
-    """Deterministic group key for a prompt/state so duplicate prompts stay in one fold."""
-    if isinstance(value, str):
-        return " ".join(value.split())
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-
-
-def group_split_indices(
-    group_keys: Sequence[str],
-    *,
-    seed: int = 42,
-    select_fraction: float = 0.15,
-    report_fraction: float = 0.15,
-    eligible_for_eval: Sequence[bool] | None = None,
-) -> dict[str, list[int]]:
-    """Deterministically assign every row to ``train``, ``select``, or ``report`` by group key."""
-    n = len(group_keys)
-    if n == 0:
-        return {"train": [], "select": [], "report": []}
-    if eligible_for_eval is not None and len(eligible_for_eval) != n:
-        raise ValueError("eligible_for_eval must match group_keys length.")
-    groups: dict[str, list[int]] = {}
-    group_eval_ok: dict[str, bool] = {}
-    for idx, raw_key in enumerate(group_keys):
-        key = str(raw_key)
-        groups.setdefault(key, []).append(idx)
-        is_ok = True if eligible_for_eval is None else bool(eligible_for_eval[idx])
-        group_eval_ok[key] = is_ok if key not in group_eval_ok else (group_eval_ok[key] and is_ok)
-
-    eval_keys = sorted(k for k, ok in group_eval_ok.items() if ok)
-    train_only_keys = sorted(k for k, ok in group_eval_ok.items() if not ok)
-    random.Random(seed).shuffle(eval_keys)
-
-    n_eval = len(eval_keys)
-    avail = max(0, n_eval - (1 if (not train_only_keys and n_eval > 0) else 0))
-    n_report = min(avail, round(n_eval * report_fraction))
-    if report_fraction > 0.0 and n_report == 0 and avail >= 1:
-        n_report = 1
-    rem = avail - n_report
-    n_select = min(rem, round(n_eval * select_fraction))
-    if select_fraction > 0.0 and n_select == 0 and rem >= 1:
-        n_select = 1
-
-    report_keys = set(eval_keys[:n_report])
-    select_keys = set(eval_keys[n_report : n_report + n_select])
-    train_idx = []
-    select_idx = []
-    report_idx = []
-    for k, idxs in groups.items():
-        (report_idx if k in report_keys else select_idx if k in select_keys else train_idx).extend(
-            idxs
-        )
-    return {"train": sorted(train_idx), "select": sorted(select_idx), "report": sorted(report_idx)}
-
-
-# ---------------------------------------------------------------------------
-# Bundle Manifest Integrity & Fingerprinting
-# ---------------------------------------------------------------------------
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(_CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def sha256_json(value: Any) -> str:
-    payload = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(payload).hexdigest()
-
-
-def router_fingerprint(candidates: Sequence[str], fallback_model: str) -> str:
-    """Canonical SHA-256 contract fingerprint for a router's candidate set and fallback."""
-    return sha256_json(
-        {"candidates": sorted(str(c) for c in candidates), "fallback": str(fallback_model)}
-    )
-
-
-def decision_fingerprint(questions: Mapping[str, Mapping[str, Any]]) -> str:
-    """Canonical SHA-256 contract fingerprint for a decision bundle's questions."""
-    return sha256_json(
-        {
-            str(name): {
-                "type": str(spec.get("type", "")),
-                "options": [str(o) for o in (spec.get("options") or ())],
-                "instructions": spec.get("instructions"),
-                "criteria": spec.get("criteria"),
-            }
-            for name, spec in sorted(questions.items())
-        }
-    )
-
-
-def _safe_rel_path(bundle_dir: Path, rel_name: Any) -> Path:
-    if (
-        not isinstance(rel_name, str)
-        or not rel_name
-        or rel_name.startswith("/")
-        or "\\" in rel_name
-        or "\x00" in rel_name
-        or Path(rel_name).is_absolute()
-        or ":" in rel_name.split("/")[0]
-        or any(seg in ("", ".", "..") for seg in rel_name.split("/"))
-    ):
-        raise IntegrityError(f"Unsafe file path {rel_name!r} in specialist bundle manifest.")
-    root = bundle_dir.resolve()
-    cur = root
-    for seg in rel_name.split("/"):
-        cur = cur / seg
-        if cur.is_symlink():
-            raise IntegrityError(f"Refusing symlink {rel_name!r} in specialist bundle.")
-    resolved = cur.resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError:
-        raise IntegrityError(
-            f"Bundle file {rel_name!r} resolves outside bundle directory {root}."
-        ) from None
-    return resolved
+# Bundles
 
 
 def write_bundle_manifest(
     bundle_dir: Path,
+    kind: str,
     *,
-    kind: Literal["decision", "router", "cartridge", "reward_head"],
-    config_filename: str,
-    head_filename: str,
-    eval_report_filename: str | None,
-    split_manifest_sha256: str,
-    base_model: str,
-    base_model_revision: str | None = None,
-    tokenizer_fingerprint: str | None = None,
-    acl_scope: str | None = None,
+    eval_report_filename: str | None = "eval_report.json",
     extra: Mapping[str, Any] | None = None,
+    **facts: Any,
 ) -> tuple[Path, str]:
-    """Write SHA-256 ``bundle_manifest.json`` binding every specialist bundle artifact."""
-    bundle_dir = Path(bundle_dir)
-    declared = [config_filename, head_filename] + (
-        [eval_report_filename] if eval_report_filename is not None else []
-    )
-    files_sha: dict[str, str] = {}
-    for name in sorted(set(declared)):
-        target = _safe_rel_path(bundle_dir, name)
-        if not target.is_file():
-            raise IntegrityError(
-                f"Cannot build bundle manifest: missing file {name!r} in {bundle_dir}."
-            )
-        files_sha[name] = sha256_file(target)
-
-    manifest: dict[str, Any] = {
+    """Seal a bundle: record each file's SHA-256. Returns the manifest's path and own SHA-256."""
+    config_name, weights_name = BUNDLE_FILES[kind]
+    record = {
+        **(extra or {}),
+        **facts,
         "schema": BUNDLE_MANIFEST_SCHEMA,
         "kind": kind,
-        "config_file": config_filename,
-        "head_file": head_filename,
+        "config_file": config_name,
+        "head_file": weights_name,
         "eval_report_file": eval_report_filename,
-        "files": files_sha,
-        "split_manifest_sha256": str(split_manifest_sha256),
-        "base_model": str(base_model),
-        "base_model_revision": base_model_revision,
-        "tokenizer_fingerprint": tokenizer_fingerprint,
     }
-    if acl_scope is not None and str(acl_scope).strip():
-        manifest["acl_scope"] = str(acl_scope).strip()
-    if extra:
-        for k, v in extra.items():
-            manifest.setdefault(str(k), v)
-
-    manifest_path = bundle_dir / BUNDLE_MANIFEST_FILENAME
-    encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    atomic_write_bytes(manifest_path, encoded, mode=0o644)
-    return manifest_path, hashlib.sha256(encoded).hexdigest()
+    root = Path(bundle_dir)
+    return root / BUNDLE_MANIFEST_FILENAME, seal_tree(root, record, sizes=False)
 
 
 def verify_bundle_manifest(
-    bundle_dir: str | Path, *, expected_kind: str | None = None, include_bytes: bool = False
+    bundle_dir: str | Path, *, expected_kind: str | None = None
 ) -> dict[str, Any]:
-    """Verify ``bundle_manifest.json`` and every declared file's SHA-256 before inference."""
+    """The manifest of a bundle whose every listed file is still what was sealed."""
     root = Path(bundle_dir)
-    manifest_path = root / BUNDLE_MANIFEST_FILENAME
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise IntegrityError(f"Specialist bundle at {root} is missing {BUNDLE_MANIFEST_FILENAME}.")
-    try:
-        manifest_path.resolve().relative_to(root.resolve())
-    except ValueError:
-        raise IntegrityError(
-            f"{BUNDLE_MANIFEST_FILENAME} resolves outside specialist bundle directory {root}."
-        ) from None
-    try:
-        raw_bytes = manifest_path.read_bytes()
-        manifest = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, ValueError) as exc:
-        raise IntegrityError(f"Corrupt {BUNDLE_MANIFEST_FILENAME} in {root}: {exc}") from None
+    sealed = open_sealed(root, label="specialist bundle")
+    mf = sealed.manifest
+    if mf:
+        kind = mf.get("kind")
+        if mf.get("schema") != BUNDLE_MANIFEST_SCHEMA:
+            raise IntegrityError(f"Unsupported specialist bundle manifest in {root}.")
+        if kind not in BUNDLE_FILES:
+            raise IntegrityError(f"Unknown specialist bundle kind {kind!r}.")
+        if expected_kind not in (None, kind):
+            raise ContractMismatch(
+                f"Expected {expected_kind!r} bundle, found {kind!r}.", errors=(f"kind={kind!r}",)
+            )
+    if sealed.problems:
+        raise IntegrityError(sealed.problems[0], facts={"problems": sealed.problems})
+    if not {mf.get("config_file"), mf.get("head_file")} <= set(sealed.files):
+        raise IntegrityError(f"{BUNDLE_MANIFEST_FILENAME} missing/unlisted bundle files.")
+    return {**mf, "manifest_sha256": sealed.sha256}
 
-    if not isinstance(manifest, dict):
-        raise IntegrityError(f"{BUNDLE_MANIFEST_FILENAME} in {root} must be a JSON object.")
-    if manifest.get("schema") != BUNDLE_MANIFEST_SCHEMA:
-        raise IntegrityError(
-            (
-                f"Unsupported specialist bundle manifest schema {manifest.get('schema')!r}; "
-                f"expected {BUNDLE_MANIFEST_SCHEMA!r}."
-            )
-        )
-    kind = manifest.get("kind")
-    if kind not in ("decision", "router", "cartridge", "reward_head"):
-        raise IntegrityError(f"Unknown specialist bundle kind {kind!r} in {manifest_path}.")
-    if expected_kind is not None and kind != expected_kind:
-        raise ContractMismatch(
-            f"Expected a {expected_kind!r} specialist bundle at {root}, found {kind!r}.",
-            errors=(f"bundle kind mismatch: expected {expected_kind!r}, got {kind!r}",),
-        )
-    files_map = manifest.get("files")
-    if not isinstance(files_map, Mapping) or not files_map:
-        raise IntegrityError(
-            f"{BUNDLE_MANIFEST_FILENAME} in {root} has no declared 'files' digests."
-        )
-    for req_key in ("config_file", "head_file"):
-        fname = manifest.get(req_key)
-        if not isinstance(fname, str) or not fname or fname not in files_map:
-            raise IntegrityError(
-                f"{BUNDLE_MANIFEST_FILENAME} in {root} is missing required entry {req_key!r}."
-            )
-        _safe_rel_path(root, fname)
-    eval_fname = manifest.get("eval_report_file")
-    if eval_fname is not None:
-        if not isinstance(eval_fname, str) or not eval_fname or eval_fname not in files_map:
-            raise IntegrityError(
-                (
-                    f"{BUNDLE_MANIFEST_FILENAME} in {root} declares eval_report_file="
-                    f"{eval_fname!r} not present in hashed 'files' map."
-                )
-            )
-        _safe_rel_path(root, eval_fname)
 
-    verified_files: dict[str, bytes] = {}
-    for rel_name, expected_sha in files_map.items():
-        if (
-            not isinstance(expected_sha, str)
-            or len(expected_sha) != 64
-            or any(ch not in "0123456789abcdef" for ch in expected_sha.lower())
+class Bundle:
+    """An opened bundle. ``backbone()`` loads the frozen model on the first call that needs it."""
+
+    kind = ""
+
+    def __init__(self, bundle_dir: str | Path, *, device: str = "auto", verify: bool = True):
+        import safetensors.numpy as st_np
+
+        self.bundle_dir = root = Path(bundle_dir)
+        self.device = device
+        self.manifest: dict[str, Any] = {}
+        names = BUNDLE_FILES[self.kind]
+        if verify:
+            self.manifest = verify_bundle_manifest(root, expected_kind=self.kind)
+            names = (self.manifest["config_file"], self.manifest["head_file"])
+        self.manifest_sha256 = str(self.manifest.get("manifest_sha256", ""))
+        sealed = self.manifest.get("files")
+
+        def read(name: str) -> bytes:
+            data = (root / name).read_bytes()
+            # Hashed again: a file swapped since the check above must not load.
+            if sealed and hashlib.sha256(data).hexdigest() != str(sealed[name]).lower():
+                raise IntegrityError(f"{name} changed while the bundle was being opened.")
+            return data
+
+        try:
+            self.config: dict[str, Any] = json.loads(read(names[0]))
+            self.tensors = st_np.load(read(names[1]))
+        except Exception as exc:
+            raise IntegrityError(f"Unreadable {self.kind} bundle at {root}: {exc}") from None
+        if self.config.get("format") != f"{self.kind}_bundle" or not self.config.get("base_model"):
+            self.require_contract((f"invalid {names[0]}",), f"{self.kind}_bundle")
+        self._backbone: Any = None
+
+    @property
+    def base_model(self) -> str:
+        return str(self.config["base_model"])
+
+    @property
+    def bundle_manifest_sha256(self) -> str:
+        return self.manifest_sha256
+
+    def require_contract(self, errs: Sequence[str], label: str) -> None:
+        if errs:
+            raise ContractMismatch(f"{label} contract mismatch: {'; '.join(errs)}", errors=errs)
+
+    def backbone(self) -> tuple[Any, Any]:
+        if self._backbone is None:
+            revision = clean_str(self.config.get("base_model_revision"))
+            model, tok = load_backbone(
+                self.config["base_model"],
+                self.device,
+                revision=revision,
+                layer=self.config.get("layer"),
+            )
+            # Before 0.5 no head recorded its model's weights, and a reward head took any tokenizer.
+            weighed = bool(base_model_fingerprint(self.config))
+            held_to = tok if weighed or self.kind != "reward_head" else None
+            verify_model_contract(
+                self.config, model=model, tokenizer=held_to, check_weights=weighed
+            )
+            self._backbone = model, tok
+        return self._backbone
+
+
+# Which base model a bundle belongs to
+
+
+def model_config_dict(source: Any) -> dict[str, Any]:
+    """The plain config behind a mapping, a ``config.json``, a model folder, or a loaded model."""
+    if isinstance(source, (str, Path)):
+        path = Path(source).expanduser()
+        path = path if path.name == "config.json" else path / "config.json"
+        try:
+            found = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise IntegrityError(f"Unreadable/corrupt model config at {path}: {exc}") from None
+        return {**found, "_name_or_path": str(path.parent)}
+    cfg = getattr(source, "config", source)
+    if isinstance(cfg, Mapping):
+        return dict(cfg)
+    names = ("_commit_hash", "_name_or_path")
+    base = cfg.to_dict() if callable(getattr(cfg, "to_dict", None)) else dict(vars(cfg))
+    return {**base, **{k: clean_str(getattr(cfg, k, None)) for k in names}}
+
+
+def canonical_model_arch_fields(source: Any) -> dict[str, Any]:
+    """How wide a model's embeddings are, and how long its context is."""
+    from actuator.recipes.traits import text_config
+
+    cfg = text_config(model_config_dict(source))
+    ctx = next((positive_int(cfg.get(k)) for k in _CONTEXT_KEYS if cfg.get(k)), None)
+    found = {"hidden_size": positive_int(cfg.get("hidden_size")), "max_position_embeddings": ctx}
+    return {k: v for k, v in found.items() if v is not None}
+
+
+def compute_tokenizer_fingerprint(tok: Any) -> str:
+    get_vocab = getattr(tok, "get_vocab", None)
+    vocab = (
+        sorted(get_vocab().items(), key=lambda kv: (kv[1], kv[0])) if callable(get_vocab) else []
+    )
+    facts: dict[str, Any] = {
+        "vocab_size": int(getattr(tok, "vocab_size", 0) or 0),
+        "eos_token_id": getattr(tok, "eos_token_id", None),
+        "bos_token_id": getattr(tok, "bos_token_id", None),
+    }
+    if vocab:
+        lines = "".join(f"{i}:{t}\n" for t, i in vocab)
+        facts["vocab_sha256"] = hashlib.sha256(lines.encode()).hexdigest()
+    chat_template = getattr(tok, "chat_template", None)
+    if isinstance(chat_template, str) and chat_template:
+        facts["chat_template_sha256"] = hashlib.sha256(chat_template.encode()).hexdigest()
+    return sha256_json(facts)
+
+
+def is_immutable_commit_sha(rev: str | None) -> bool:
+    return bool(_COMMIT.fullmatch(rev or ""))
+
+
+def extract_hub_snapshot_commit(source: str | Path | None) -> str | None:
+    """The commit in a ``.../snapshots/<sha>/...`` Hub cache path."""
+    parts = Path(source or "").parts
+    after = (sha for name, sha in zip(parts, parts[1:]) if name == "snapshots")
+    return next((sha.lower() for sha in after if is_immutable_commit_sha(sha)), None)
+
+
+def compute_live_model_weights_digest(model: Any, dtype: str | None = "bfloat16") -> str:
+    """SHA-256 over a loaded model's parameters: names, shapes, dtypes, and bytes. They are taken in
+    ``dtype``, since a processor and a GPU load one model in different ones; ``None`` keeps theirs.
+    """
+    import torch
+
+    digest = hashlib.sha256(b"actuator-live-weights-v1\x00")
+    for name, p in sorted(model.named_parameters()):
+        if p.is_meta:
+            raise ContractMismatch(f"Parameter {name!r} is on meta device.", errors=(name,))
+        p = p.detach().to(getattr(torch, dtype)) if dtype and p.is_floating_point() else p.detach()
+        raw = p.contiguous().reshape(-1).view(torch.uint8)
+        label = name.encode()
+        shape = ",".join(map(str, p.shape))
+        head = f"{len(label)}:{shape}:{str(p.dtype).removeprefix('torch.')}:".encode()
+        digest.update(head + label + f"\x00{raw.numel()}:".encode())
+        for chunk in raw.split(16 * 1024 * 1024):
+            digest.update(chunk.cpu().numpy().tobytes())
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def _commit(raw: Mapping[str, Any]) -> str | None:
+    return raw.get("_commit_hash") or extract_hub_snapshot_commit(raw.get("_name_or_path"))
+
+
+def base_model_facts(model: Any, tok: Any) -> dict[str, Any]:
+    """What a bundle records about its base model, so that another model is refused later."""
+    raw = model_config_dict(model)
+    source = str(raw["_name_or_path"])
+    facts = {
+        "base_model_revision": _commit(raw),
+        "base_model_source_id": str(Path(source).resolve()) if Path(source).exists() else source,
+        "base_model_live_weights_digest": compute_live_model_weights_digest(model),
+        "tokenizer_fingerprint": compute_tokenizer_fingerprint(tok),
+        **canonical_model_arch_fields(raw),
+    }
+    return {**facts, "base_model_fingerprint": base_model_fingerprint(facts)}
+
+
+def base_model_fingerprint(config: Mapping[str, Any]) -> str | None:
+    """One value for the base model a bundle records: its tokenizer, and its commit or, where no
+    commit names the weights, their digest."""
+    commit = config.get("base_model_revision")
+    weights = commit if is_immutable_commit_sha(commit) else None
+    weights = weights or config.get("base_model_live_weights_digest")
+    tokenizer = config.get("tokenizer_fingerprint")
+    return sha256_json([tokenizer, weights]) if tokenizer and weights else None
+
+
+def verify_model_contract(
+    config: Mapping[str, Any],
+    *,
+    expected_base_model: str | None = None,
+    expected_base_model_fingerprint: str | None = None,
+    model: Any = None,
+    tokenizer: Any = None,
+    check_weights: bool = True,
+) -> None:
+    """Refuse a model (loaded, or its config or folder) or tokenizer the bundle was not made on."""
+    errs = []
+    known = (config.get("base_model_fingerprint"), base_model_fingerprint(config))
+    if known == (None, None) and (config.get("mode") == "rl_expert" or config.get("composed")):
+        errs.append("rl_expert/composed bundle missing base_model_fingerprint")
+    if expected_base_model not in (None, config["base_model"]):
+        errs.append(f"base_model mismatch: expected {expected_base_model!r}")
+    if expected_base_model_fingerprint not in (None, *known):
+        errs.append("base_model_fingerprint mismatch")
+    if tokenizer is not None:
+        size = int(getattr(tokenizer, "vocab_size", 0) or 0)
+        chat_template = getattr(tokenizer, "chat_template", None)
+        old = {
+            "vocab_size": size,
+            "eos_token_id": getattr(tokenizer, "eos_token_id", None),
+            "bos_token_id": getattr(tokenizer, "bos_token_id", None),
+            "class": type(tokenizer).__name__,
+        }
+        ways = [
+            compute_tokenizer_fingerprint(tokenizer),
+            sha256_json(old),
+            sha256_json({**old, "chat_template": chat_template}),
+        ]
+        if config.get("tokenizer_fingerprint") not in ways:
+            errs.append("tokenizer_fingerprint mismatch")
+        template = config.get("chat_template_sha256")
+        if template is not None:
+            turns = [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "Summarize router contract probe."},
+            ]
+            probe = render_chat(tokenizer, turns, thinking=False)
+            doc = {"chat_template": chat_template, "probe": probe, "vocab_size": size}
+            if template != sha256_json(doc):
+                errs.append("chat_template_sha256 mismatch")
+    if model is not None:
+        raw = model_config_dict(model)
+        width = config.get("hidden_size")
+        found = canonical_model_arch_fields(raw).get("hidden_size", width)
+        if found != width:
+            errs.append(f"hidden_size mismatch: model={found}, bundle={width}")
+        ours = _commit(raw)
+        theirs = config.get("base_model_revision")
+        theirs = theirs or extract_hub_snapshot_commit(config.get("base_model_source_id"))
+        if ours and theirs and ours != theirs:
+            errs.append(f"base_model_revision mismatch: {ours!r} != {theirs!r}")
+        elif (
+            found == width
+            and check_weights
+            and not (ours == theirs and is_immutable_commit_sha(ours))
         ):
-            raise IntegrityError(f"Invalid SHA-256 digest for {rel_name!r} in {manifest_path}.")
-        target = _safe_rel_path(root, rel_name)
-        if not target.is_file():
-            raise IntegrityError(
-                f"Specialist bundle at {root} is missing declared file {rel_name!r}."
-            )
-        if include_bytes:
-            try:
-                file_bytes = target.read_bytes()
-            except OSError as exc:
-                raise IntegrityError(
-                    f"Failed to read declared bundle file {rel_name!r} in {root}: {exc}"
-                ) from None
-            actual_sha = hashlib.sha256(file_bytes).hexdigest()
-            verified_files[str(rel_name)] = file_bytes
-        else:
-            actual_sha = sha256_file(target)
-        if actual_sha != expected_sha.lower():
-            raise IntegrityError(
-                (
-                    f"SHA-256 mismatch for {rel_name!r} in {root}: expected {expected_sha}, "
-                    f"got {actual_sha}."
-                ),
-                facts={"file": str(rel_name), "expected": expected_sha, "actual": actual_sha},
-            )
-    manifest["manifest_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
-    if include_bytes:
-        manifest["verified_files"] = verified_files
-    return manifest
+            if not hasattr(model, "named_parameters"):
+                errs.append("a model without a commit can only be checked once it is loaded")
+            else:
+                rec = config.get("base_model_live_weights_digest")
+                if not any(
+                    compute_live_model_weights_digest(model, w) == rec for w in ("bfloat16", None)
+                ):
+                    errs.append("live weights digest mismatch")
+    if errs:
+        kind = str(config["format"]).removesuffix("_bundle").replace("_", " ").capitalize()
+        raise ContractMismatch(f"{kind} contract mismatch: {'; '.join(errs)}.", errors=errs)
 
 
-__all__ = [
-    "BUNDLE_MANIFEST_FILENAME",
-    "BUNDLE_MANIFEST_SCHEMA",
-    "MIN_ROUTER_COMPLETE_GROUPS",
-    "TEMP_GRID",
-    "ContractMismatch",
-    "IntegrityError",
-    "PolicyKind",
-    "RouterPolicy",
-    "RouterRow",
-    "SpecialistError",
-    "_pareto_frontier",
-    "_prompt_upper_envelope",
-    "_sigmoid",
-    "_utility_sweep_points",
-    "auroc",
-    "bootstrap_quality_drop_ci",
-    "calibration_bins_10",
-    "decision_fingerprint",
-    "decision_question_metrics",
-    "evaluate_router_ship_gate",
-    "expected_calibration_error",
-    "fit_temperature",
-    "group_split_indices",
-    "normalize_prompt_key",
-    "per_class_report",
-    "quadratic_weighted_kappa",
-    "recommended_noul_threshold",
-    "router_fingerprint",
-    "sha256_file",
-    "sha256_json",
-    "verify_bundle_manifest",
-    "write_bundle_manifest",
-]
+# Verdicts and calibration
+
+
+def gate_verdict(
+    outcome: str, reason: str, *, strict: bool = False, **fields: Any
+) -> dict[str, Any]:
+    """One ship-gate row: ``certified``, ``regressed``, ``not_applicable``, ``indeterminate``."""
+    unproven = "blocked" if strict else "indeterminate"
+    status, verdict = {
+        "certified": ("certified", "improved"),
+        "regressed": ("blocked" if strict else "regressed", "regressed"),
+        "not_applicable": ("not_applicable", "not_evaluated"),
+    }.get(outcome, (unproven, "inconclusive"))
+    return {
+        **fields,
+        "status": status,
+        "verdict": verdict,
+        "certified": outcome == "certified",
+        "blocks_export": status == "blocked",
+        "reason": reason,
+    }
+
+
+def fit_temperature(loss: Callable[[float], Any]) -> float:
+    """The calibration temperature with the lowest finite loss (ties go to the one nearest 1)."""
+    scored = [(round(float(loss(t)), 12), abs(t - 1.0), t) for t in _TEMPERATURES]
+    return min((s for s in scored if math.isfinite(s[0])), default=(0.0, 0.0, 1.0))[2]
+
+
+# The frozen backbone
+
+
+def load_backbone(
+    source: str,
+    device: str = "auto",
+    *,
+    revision: str | None = None,
+    layer: Any = None,
+    dtype: str | None = None,
+) -> Any:
+    """``(model, tokenizer)``, frozen; ``revision`` is the commit a bundle was trained on. Layers
+    after ``layer`` (``auto``: the middle one, at most 12) never reach the device."""
+    import torch
+
+    from transformers.utils import cached_file
+
+    from actuator.adapters.loading import LoadSpec, load
+
+    if not Path(source).expanduser().exists():
+        source, named = hub_source(source)
+        revision = revision or named
+        config = cached_file(
+            source, "config.json", revision=revision, _raise_exceptions_for_missing_entries=False
+        )
+        revision = extract_hub_snapshot_commit(config) or revision
+    usable = torch.accelerator.current_accelerator(check_available=True) or "cpu"
+    dev = torch.device(usable if device == "auto" else device)
+    usual = "bfloat16" if dev.type == "cuda" and torch.cuda.is_bf16_supported() else "float32"
+    loaded = load(LoadSpec(source, revision=revision, dtype=dtype or usual))
+    loaded.model.config._commit_hash = revision
+    if layer is not None:
+        found = primary_layer_stack(loaded.model)
+        if found is None:
+            msg = f"No decoder layers found on {type(loaded.model).__name__}."
+            raise ContractMismatch(msg, errors=("no decoder layers",))
+        stack = found[1]
+        keep = min(12, max(1, len(stack) // 2)) if layer == "auto" else int(layer)
+        if not 1 <= keep <= len(stack):
+            msg = f"Layer {keep} out of range [1, {len(stack)}]."
+            raise ContractMismatch(msg, errors=("layer out of range",))
+        del stack[keep:]
+    return loaded.model.to(dev).eval().requires_grad_(False), loaded.tokenizer
+
+
+def release_memory() -> None:
+    """Return a dropped model's memory; callers delete their own references first."""
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def tail_logits(model: Any, keep: int, **inputs: Any) -> Any:
+    """Logits for at least the last ``keep`` positions (all, where a model cannot take fewer)."""
+    try:
+        return model(**inputs, use_cache=False, logits_to_keep=keep).logits
+    except TypeError:
+        return model(**inputs, use_cache=False).logits
+
+
+def read_states(
+    model: Any, prompts: Iterable[Sequence[int]], *, layer: Any = None
+) -> Iterator[tuple[Any, Any]]:
+    """Per prompt, the last token's hidden state and next-token logits: the state after ``layer``
+    when given, else the one the LM head reads."""
+    import torch
+
+    seen: list[Any] = []
+    if layer is None:
+        head = model.get_output_embeddings()
+        if head is None:
+            msg = f"Backbone {type(model).__name__} exposes no lm_head."
+            raise ContractMismatch(msg, errors=("missing lm_head",))
+        hook = head.register_forward_pre_hook(lambda _m, args: seen.append(args[0]))
+    else:
+        hook = layer.register_forward_hook(
+            lambda _m, _args, out: seen.append(out[0] if isinstance(out, tuple) else out)
+        )
+    device = next(model.parameters()).device
+    try:
+        for ids in prompts:
+            with torch.inference_mode():
+                logits = tail_logits(model, 1, input_ids=torch.tensor([list(ids)], device=device))
+                state = seen.pop()[0, -1].float().cpu()
+            yield state, logits[0, -1].float()
+    finally:
+        hook.remove()
+
+
+# Heads
+
+
+def build_head(
+    width: int, outputs: int, *, hidden: int = 0, dropout: float = 0.0, init: str = ""
+) -> Any:
+    """``Linear`` from zero (``hidden=0``), or a LayerNorm MLP. ``init`` adds ``alpha * base``, a
+    zero-shot answer the MLP starts from (``residual``) or ignores (``cold``)."""
+    import torch
+    import torch.nn.functional as F
+
+    if not hidden:
+        head = torch.nn.Linear(width, outputs)
+        torch.nn.init.zeros_(head.weight)
+        torch.nn.init.zeros_(head.bias)
+        return head
+
+    class _MLP(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            warm = init == "residual"
+            if init:
+                self.alpha = torch.nn.Parameter(torch.full((1,), float(warm)), requires_grad=warm)
+            self.norm = torch.nn.LayerNorm(width, eps=LAYER_NORM_EPS)
+            self.fc1 = torch.nn.Linear(width, hidden)
+            self.drop = torch.nn.Dropout(dropout)
+            self.fc2 = torch.nn.Linear(hidden, outputs)
+            if warm:
+                torch.nn.init.zeros_(self.fc2.weight)
+                torch.nn.init.zeros_(self.fc2.bias)
+
+        def forward(self, h: Any, base: Any = None) -> Any:
+            out = self.fc2(self.drop(F.gelu(self.fc1(self.norm(h)))))
+            return out if base is None else self.alpha * base + out
+
+    return _MLP()
+
+
+def open_head(tensors: Mapping[str, Any], prefix: str = "") -> Any:
+    """The saved head, rebuilt on the CPU."""
+    import torch
+
+    state = {k[len(prefix) :]: torch.tensor(v) for k, v in tensors.items() if k.startswith(prefix)}
+    if "fc1.weight" in state:
+        hidden, width = state["fc1.weight"].shape
+        init = "cold" if "alpha" in state else ""
+        head = build_head(width, len(state["fc2.bias"]), hidden=hidden, init=init)
+    else:
+        head = build_head(state["weight"].shape[-1], 1)
+    head.load_state_dict(state)
+    return head.eval()
+
+
+def finite(scores: Any, what: str) -> Any:
+    """``scores``, unless a broken head or base model made them NaN: no answer can come of those."""
+    if not scores.isfinite().all():
+        raise ArithmeticError(f"{what} gave scores that are not finite numbers.")
+    return scores
+
+
+class Run:
+    """One specialist training run: the recipe's settings, its folds, and its bundle."""
+
+    def __init__(self, recipe: ApplianceRecipe, output_dir: Path, eval_mode: str) -> None:
+        self.kind = recipe.transform.kind
+        self.cfg = recipe.settings
+        self.model_id = recipe.model
+        self.seed = recipe.run.seed
+        self.device = self.cfg["device"] or "auto"
+        self.strict = recipe.eval.strict_gate
+        self.output_dir = Path(output_dir)
+        self.judged = eval_mode != "none"
+        self.folds: dict[str, list[int]] = {}
+        self.split_note: str | None = None
+        self.base: dict[str, Any] = {}
+        self.started = time.perf_counter()
+
+    def split(
+        self, names: Iterable[Sequence[Name]], eligible: Sequence[bool] | None = None
+    ) -> list[str]:
+        """Deal rows into train/select/report so that no two of them share a name across folds;
+        returns each row's group. Where that leaves too little to report on, sessions may be split."""
+        from actuator.cli._render import labelled
+
+        names = list(names)
+        groups = linked(names)
+        if self.judged and _spare(groups) < self.cfg.get("report_fraction", 0.0) * len(groups):
+            loose = linked([n for n in own if n[0] != "session_id"] for own in names)
+            if _spare(loose) > _spare(groups):
+                groups = loose
+                self.split_note = (
+                    "The rows come from too few separate sessions to hold whole ones back, so rows "
+                    "of one session are in both parts and the score may be too good."
+                )
+                print("\n".join(labelled("Note", [self.split_note])), flush=True)
+        self._deal(groups, eligible)
+        return groups
+
+    def _deal(self, groups: Sequence[str], eligible: Sequence[bool] | None) -> None:
+        """Whole groups into the folds. One with an ineligible row, or with most of the rows, only
+        trains."""
+        ok: dict[str, bool] = {}
+        for i, key in enumerate(groups):
+            ok[key] = ok.get(key, True) and (eligible is None or bool(eligible[i]))
+        size = Counter(groups)
+        pool = sorted(k for k, v in ok.items() if v and 2 * size[k] <= len(groups))
+        random.Random(self.seed).shuffle(pool)
+        total = len(pool)
+        room = total - (total == len(ok))
+        shares = {
+            "report": self.cfg.get("report_fraction", 0.0),
+            "select": self.cfg.get("select_fraction", 0.0),
+        }
+        fold: dict[str, str] = {}
+        for name, share in shares.items() if self.judged else ():
+            take = min(room, max(round(total * share), int(share > 0)))
+            fold.update((pool.pop(0), name) for _ in range(take))
+            room -= take
+        self.folds = {"train": [], "select": [], "report": []}
+        for i, key in enumerate(groups):
+            self.folds[fold.get(key, "train")].append(i)
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return {k: len(v) for k, v in self.folds.items()}
+
+    @contextlib.contextmanager
+    def backbone(self) -> Iterator[tuple[Any, Any]]:
+        model, tok = load_backbone(
+            self.model_id, self.device, layer=self.cfg.get("layer"), dtype=self.cfg["dtype"]
+        )
+        self.base = base_model_facts(model, tok)
+        try:
+            yield model, tok
+        finally:
+            del model
+            release_memory()
+
+    def train_head(
+        self,
+        x: Any,
+        loss: Callable[[Any, Any], Any],
+        *,
+        outputs: int,
+        lrs: Sequence[float],
+        inits: Sequence[str] = ("",),
+        base: Any = None,
+        epochs: int | None = None,
+        calibrate: Callable[[Any, Any], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Fit a head on hidden states ``x`` with AdamW over ``inits`` x ``lrs``, keep the state
+        with the lowest select-fold loss, and calibrate its temperature there.
+
+        ``loss(logits, rows)`` scores those rows. Without a select fold, the first setting trains
+        to its last epoch, uncalibrated."""
+        import torch
+
+        cfg = self.cfg
+        train = torch.tensor(self.folds["train"], device=x.device)
+        select = torch.tensor(self.folds["select"], device=x.device)
+        tuned = len(select) > 0
+        epochs = epochs or (80 if len(train) <= 200 else 50)
+        batch = cfg.get("per_device_train_batch_size") or 64
+        settings = [{"init": init, "lr": float(lr)} for init in inits for lr in lrs]
+        best: dict[str, Any] = {"select_loss": math.inf, "steps": 0, "sweep": []}
+
+        def score(head: Any, rows: Any) -> Any:
+            return loss(head(x[rows]) if base is None else head(x[rows], base[rows]), rows)
+
+        for setting in settings if tuned else settings[:1]:
+            torch.manual_seed(self.seed)
+            head = build_head(
+                x.shape[1],
+                outputs,
+                hidden=cfg.get("hidden_dim", 0),
+                dropout=cfg.get("dropout", 0.0),
+                init=setting["init"],
+            ).to(x.device)
+            live = [p for p in head.parameters() if p.requires_grad]
+            opt = torch.optim.AdamW(
+                live, lr=setting["lr"], weight_decay=cfg.get("weight_decay", 1e-2)
+            )
+            cosine = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+            order = torch.Generator().manual_seed(self.seed)
+            lowest = math.inf
+            stale = 0
+            for epoch in range(epochs + 1):
+                if epoch:
+                    head.train()
+                    for part in torch.randperm(len(train), generator=order).split(batch):
+                        opt.zero_grad(set_to_none=True)
+                        score(head, train[part.to(x.device)]).backward()
+                        torch.nn.utils.clip_grad_norm_(live, 1.0)
+                        opt.step()
+                        best["steps"] += 1
+                    cosine.step()
+                head.eval()
+                with torch.no_grad():
+                    # Without a select fold the latest epoch always counts as the best.
+                    now = float(score(head, select)) if tuned else -float(epoch)
+                    if "state" not in best or now < best["select_loss"]:
+                        state = {k: v.clone() for k, v in head.state_dict().items()}
+                        best.update(select_loss=now, state=state, best_epoch=epoch, **setting)
+                stale = 0 if now < lowest - 1e-5 else stale + 1
+                lowest = min(lowest, now)
+                if stale >= 12:
+                    break
+            best["sweep"].append(
+                {**setting, "epochs_run": epoch, "best_select_loss": lowest if tuned else None}
+            )
+        head = build_head(
+            x.shape[1], outputs, hidden=cfg.get("hidden_dim", 0), init=best["init"]
+        ).to(x.device)
+        head.load_state_dict(best.pop("state"))
+        head.eval()
+        with torch.no_grad():
+            logits = (head(x) if base is None else head(x, base)).double()
+            best["train_loss"] = float(loss(logits[train], train))
+            fit = calibrate or loss
+            best["temperature"] = (
+                fit_temperature(lambda t: fit(logits[select] / t, select)) if tuned else 1.0
+            )
+        if not tuned or math.isnan(best["select_loss"]):
+            best["select_loss"] = None
+        return {**best, "tensors": head.state_dict(), "logits": logits, "calibrated": tuned}
+
+    def finish(
+        self,
+        tensors: Mapping[str, Any],
+        *,
+        facts: Mapping[str, Any],
+        config: Mapping[str, Any],
+        report: Mapping[str, Any],
+        steps: int,
+        train_loss: float,
+        gate: dict[str, Any] | None = None,
+        heldout: tuple[str, Sequence[float], Sequence[float]] | None = None,
+    ) -> Any:
+        """Write and seal the bundle. ``facts`` (what kind of head this is) go in every file;
+        ``heldout`` is a metric with its values before and after training."""
+        import numpy as np
+        import safetensors.numpy as st_np
+
+        from actuator.adapters.specialist import SpecialistRunResult
+        from actuator.eval.heldout import HeldoutScore
+
+        out = self.output_dir
+        out.mkdir(parents=True, exist_ok=True)
+        config_name, weights_name = BUNDLE_FILES[self.kind]
+        arrays = {
+            k: np.ascontiguousarray(v.detach().float().cpu().numpy()) for k, v in tensors.items()
+        }
+        st_np.save_file(arrays, str(out / weights_name))
+        split_sha = sha256_json({"seed": self.seed, "counts": self.counts, "indices": self.folds})
+        base = {k: v for k, v in self.base.items() if v is not None}
+        told = {"kind": self.kind, "base_model": self.model_id, "split": self.counts, **facts}
+        if self.split_note:
+            told["split_note"] = self.split_note
+            gate = gate and {**gate, "reason": f"{gate['reason']} {self.split_note}"}
+        head = {"format": f"{self.kind}_bundle", "format_version": 1, "base_model": self.model_id}
+        full_report = {**told, "split_manifest_sha256": split_sha, **report}
+        if gate:
+            full_report["ship_gate"] = gate
+        for name, doc in (
+            (config_name, {**head, "head_file": weights_name, **base, **facts, **config}),
+            ("eval_report.json", full_report),
+        ):
+            atomic_write_json(out / name, doc, sort_keys=True, mode=0o644)
+        _, sha = write_bundle_manifest(
+            out,
+            self.kind,
+            base_model=self.model_id,
+            split_manifest_sha256=split_sha,
+            extra={**base, **facts},
+        )
+        metric, before, after = heldout or ("", (), ())
+        summary = {
+            **told,
+            "method": self.kind,
+            "steps_completed": steps,
+            "train_loss": train_loss,
+            "elapsed_seconds": round(time.perf_counter() - self.started, 3),
+            "bundle_manifest_sha256": sha,
+        }
+        return SpecialistRunResult(
+            kind=self.kind,
+            artifact_kind=f"{self.kind}_bundle",
+            bundle_dir=out,
+            bundle_manifest_sha256=sha,
+            steps_completed=steps,
+            train_loss=train_loss,
+            baseline_heldout=HeldoutScore(metric, tuple(before)) if before else None,
+            trained_heldout=HeldoutScore(metric, tuple(after)) if after else None,
+            eval_report=full_report,
+            training_summary=summary,
+            ship_gate_summary=gate,
+        )

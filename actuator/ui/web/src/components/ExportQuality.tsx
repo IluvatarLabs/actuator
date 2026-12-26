@@ -80,28 +80,17 @@ function finitePositive(v: unknown): number | null {
 
 function parseLongContextEntry(
   item: LongContextLengthEntry | null | undefined,
-  fallbackLen: number | null,
 ): { len: number; recall: number | null; tps: number | null } | null {
   if (!item || typeof item !== "object") return null;
-  const len =
-    typeof item.context === "number"
-      ? item.context
-      : typeof item.length === "number"
-        ? item.length
-        : fallbackLen;
+  const len = typeof item.context === "number" ? item.context : null;
   if (len === null || !Number.isFinite(len) || len <= 0) return null;
-  const countPassed = typeof item.passed === "number" ? item.passed : typeof item.hits === "number" ? item.hits : null;
   const recall =
     typeof item.recall === "number" && Number.isFinite(item.recall)
       ? item.recall
-      : countPassed !== null && typeof item.total === "number" && item.total > 0
-        ? countPassed / item.total
+      : typeof item.passed === "number" && typeof item.total === "number" && item.total > 0
+        ? item.passed / item.total
         : null;
-  const tps =
-    finitePositive(item.gen_tok_s) ??
-    finitePositive(item.end_to_end_tok_s) ??
-    finitePositive(item.generated_tokens_per_second) ??
-    finitePositive(item.tokens_per_second);
+  const tps = finitePositive(item.gen_tok_s) ?? finitePositive(item.end_to_end_tok_s);
   return { len, recall, tps };
 }
 
@@ -109,82 +98,48 @@ function parseLongContextEntry(
  * `"Long-context recall: 100% up to 32K"`; null when absent. */
 export function longContextSummary(lc: LongContextRecall | null | undefined, showSpeed = false): string | null {
   if (!lc) return null;
-  const rows: { len: number; recall: number | null; tps: number | null }[] = [];
-  const raw = lc.by_length ?? lc.lengths ?? null;
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (typeof item === "number") {
-        if (Number.isFinite(item) && item > 0) rows.push({ len: item, recall: null, tps: null });
-        continue;
-      }
-      const parsed = parseLongContextEntry(item, null);
-      if (parsed) rows.push(parsed);
-    }
-  } else if (raw && typeof raw === "object") {
-    for (const [k, item] of Object.entries(raw as Record<string, LongContextLengthEntry>)) {
-      const parsed = parseLongContextEntry(item, Number(k));
-      if (parsed) rows.push(parsed);
-    }
-  }
-  rows.sort((a, b) => a.len - b.len);
+  const rows = (Array.isArray(lc.lengths) ? lc.lengths : [])
+    .map(parseLongContextEntry)
+    .filter((r): r is { len: number; recall: number | null; tps: number | null } => r !== null)
+    .sort((a, b) => a.len - b.len);
   const measured = rows.filter((r) => typeof r.recall === "number");
   const recall =
     typeof lc.overall_recall === "number" && Number.isFinite(lc.overall_recall)
       ? lc.overall_recall
-      : typeof lc.recall === "number" && Number.isFinite(lc.recall)
-        ? lc.recall
-        : typeof lc.overall_passed === "number" && typeof lc.overall_total === "number" && lc.overall_total > 0
-          ? lc.overall_passed / lc.overall_total
-          : measured.length > 0
-            ? measured.reduce((acc, r) => acc + (r.recall ?? 0), 0) / measured.length
-            : null;
+      : typeof lc.overall_passed === "number" && typeof lc.overall_total === "number" && lc.overall_total > 0
+        ? lc.overall_passed / lc.overall_total
+        : measured.length > 0
+          ? measured.reduce((acc, r) => acc + (r.recall ?? 0), 0) / measured.length
+          : null;
+  if (recall === null) return null;
   const maxLen =
-    finitePositive(lc.max_context) ??
-    finitePositive(lc.max_length) ??
-    (measured.length > 0
+    measured.length > 0
       ? measured[measured.length - 1].len
       : rows.length > 0
         ? rows[rows.length - 1].len
-        : null);
-  const lastRowTps = [...rows].reverse().find((r) => typeof r.tps === "number")?.tps ?? null;
-  const tps =
-    finitePositive(lc.generated_tokens_per_second) ??
-    finitePositive(lc.tokens_per_second) ??
-    lastRowTps;
-  if (recall !== null) {
-    const upTo = maxLen !== null ? ` up to ${compactContext(maxLen)}` : "";
-    const speed = showSpeed && tps !== null ? ` (${Math.round(tps)} tok/s)` : "";
-    return `Long-context recall: ${wholeOrOnePercent(recall)}${upTo}${speed}`;
-  }
-  return typeof lc.summary === "string" && lc.summary.trim() ? stripPaths(lc.summary.trim()) : null;
+        : null;
+  const tps = [...rows].reverse().find((r) => typeof r.tps === "number")?.tps ?? null;
+  const upTo = maxLen !== null ? ` up to ${compactContext(maxLen)}` : "";
+  const speed = showSpeed && tps !== null ? ` (${Math.round(tps)} tok/s)` : "";
+  return `Long-context recall: ${wholeOrOnePercent(recall)}${upTo}${speed}`;
 }
 
 function blockOneSidedP(b: PairedBinaryVerdict | null | undefined): number | null {
-  if (!b) return null;
-  if (typeof b.p_one_sided === "number" && Number.isFinite(b.p_one_sided)) return b.p_one_sided;
-  if (typeof b.p_regression === "number" && Number.isFinite(b.p_regression)) return b.p_regression;
-  return null;
+  return b && typeof b.p_one_sided === "number" && Number.isFinite(b.p_one_sided) ? b.p_one_sided : null;
 }
 
 function blockRegressed(b: PairedBinaryVerdict | null | undefined): boolean {
-  if (!b) return false;
-  if (b.regressed === true) return true;
-  if (
-    typeof b.quant_passed === "number" &&
-    typeof b.ref_passed === "number" &&
-    b.quant_passed < b.ref_passed
-  ) {
-    const pOne = blockOneSidedP(b);
-    if (pOne !== null && pOne <= 0.05) return true;
-  }
-  return false;
+  if (!b || typeof b.quant_passed !== "number" || typeof b.ref_passed !== "number") return false;
+  if (b.quant_passed >= b.ref_passed) return false;
+  const pOne =
+    blockOneSidedP(b) ?? (typeof b.p_value === "number" && Number.isFinite(b.p_value) ? b.p_value : null);
+  return pOne !== null && pOne <= 0.05;
 }
 
 function blockDisplayP(b: PairedBinaryVerdict | null | undefined): number | null {
   if (!b) return null;
-  for (const candidate of [b.p_one_sided, b.p_regression, b.p_value, b.p_two_sided]) {
-    if (typeof candidate === "number" && Number.isFinite(candidate)) return candidate;
-  }
+  if (typeof b.p_one_sided === "number" && Number.isFinite(b.p_one_sided)) return b.p_one_sided;
+  if (typeof b.p_value === "number" && Number.isFinite(b.p_value)) return b.p_value;
   return null;
 }
 
@@ -195,39 +150,19 @@ export function agentVerdictSummary(
   showPValue = false,
 ): { text: string; warn: boolean } | null {
   if (!av) return null;
-  const envList: AgentEnvScore[] = Array.isArray(av.envs)
-    ? av.envs
-    : av.envs && typeof av.envs === "object"
-      ? Object.values(av.envs)
-      : [];
+  const envList: AgentEnvScore[] = av.envs && typeof av.envs === "object" ? Object.values(av.envs) : [];
   const overall = av.overall ?? null;
   const tc = av.tool_call_json ?? null;
-  let passed =
-    typeof overall?.quant_passed === "number"
-      ? overall.quant_passed
-      : typeof overall?.passed === "number"
-        ? overall.passed
-        : typeof av.quant_passed === "number"
-          ? av.quant_passed
-          : typeof av.passed === "number"
-            ? av.passed
-            : null;
-  let total =
-    typeof overall?.total === "number"
-      ? overall.total
-      : typeof av.total === "number"
-        ? av.total
-        : null;
+  let passed = typeof overall?.quant_passed === "number" ? overall.quant_passed : null;
+  let total = typeof overall?.total === "number" ? overall.total : null;
   if ((passed === null || total === null) && envList.length > 0) {
     let sumP = 0;
     let sumT = 0;
     let counted = 0;
     for (const e of envList) {
-      const ep = typeof e.quant_passed === "number" ? e.quant_passed : typeof e.passed === "number" ? e.passed : null;
-      const et = typeof e.total === "number" ? e.total : typeof e.n_paired === "number" ? e.n_paired : null;
-      if (ep !== null && et !== null && et > 0) {
-        sumP += ep;
-        sumT += et;
+      if (typeof e.quant_passed === "number" && typeof e.total === "number" && e.total > 0) {
+        sumP += e.quant_passed;
+        sumT += e.total;
         counted += 1;
       }
     }
@@ -236,23 +171,9 @@ export function agentVerdictSummary(
       if (total === null) total = sumT;
     }
   }
-  const topBlock: PairedBinaryVerdict = {
-    quant_passed: typeof av.quant_passed === "number" ? av.quant_passed : undefined,
-    ref_passed: typeof av.ref_passed === "number" ? av.ref_passed : undefined,
-    p_one_sided: av.p_one_sided,
-    p_regression: av.p_regression,
-    p_value: av.p_value,
-    p_two_sided: av.p_two_sided,
-    regressed: av.regressed === true,
-  };
-  const checkedBlocks: (PairedBinaryVerdict | null | undefined)[] = [
-    overall,
-    ...envList,
-    tc?.schema_adherence,
-    topBlock,
-  ];
+  const checkedBlocks: (PairedBinaryVerdict | null | undefined)[] = [overall, ...envList, tc?.schema_adherence];
   const regressedBlocks = checkedBlocks.filter((b): b is PairedBinaryVerdict => blockRegressed(b));
-  const regressed = av.regressed === true || regressedBlocks.length > 0;
+  const regressed = regressedBlocks.length > 0;
   const regressedPs = regressedBlocks
     .map((b) => blockDisplayP(b))
     .filter((p): p is number => p !== null);
@@ -260,30 +181,14 @@ export function agentVerdictSummary(
     regressedPs.length > 0
       ? Math.min(...regressedPs)
       : (blockDisplayP(overall) ??
-        (typeof av.p_one_sided === "number"
-          ? av.p_one_sided
-          : typeof av.p_regression === "number"
-            ? av.p_regression
-            : typeof av.mcnemar_p === "number"
-              ? av.mcnemar_p
-              : typeof av.p_value === "number"
-                ? av.p_value
-                : typeof av.p_two_sided === "number"
-                  ? av.p_two_sided
-                  : (envList.map((e) => blockDisplayP(e)).find((p): p is number => p !== null) ??
-                    blockDisplayP(tc?.schema_adherence))));
+        envList.map((e) => blockDisplayP(e)).find((p): p is number => p !== null) ??
+        blockDisplayP(tc?.schema_adherence));
   const validRate =
     typeof tc?.quant_valid_json_rate === "number"
       ? tc.quant_valid_json_rate
       : typeof tc?.valid_json?.quant_pass_rate === "number"
         ? tc.valid_json.quant_pass_rate
-        : typeof av.tool_call_json_valid_rate === "number"
-          ? av.tool_call_json_valid_rate
-          : typeof av.tool_call_validity === "number"
-            ? av.tool_call_validity
-            : typeof av.json_validity_rate === "number"
-              ? av.json_validity_rate
-              : null;
+        : null;
   const schemaRate =
     typeof tc?.quant_schema_adherence_rate === "number"
       ? tc.quant_schema_adherence_rate
@@ -305,13 +210,7 @@ export function agentVerdictSummary(
   } else if (schemaRate !== null) {
     parts.push(`Tool-call schema: ${wholeOrOnePercent(schemaRate)} valid`);
   }
-  if (parts.length > 0) {
-    return { text: parts.join(" · "), warn: regressed };
-  }
-  if (typeof av.summary === "string" && av.summary.trim()) {
-    return { text: stripPaths(av.summary.trim()), warn: regressed };
-  }
-  return null;
+  return parts.length > 0 ? { text: parts.join(" · "), warn: regressed } : null;
 }
 
 /** The comparison in a line: how often it picks the same next token as the full-size model, and

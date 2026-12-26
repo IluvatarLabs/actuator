@@ -1,0 +1,427 @@
+[
+  {
+    "id": "scichem_smi_01",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for ethanol (ethyl alcohol). Put only the SMILES in \\boxed{...}.",
+    "answer": "CCO"
+  },
+  {
+    "id": "scichem_smi_02",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for acetic acid (ethanoic acid). Put only the SMILES in \\boxed{...}.",
+    "answer": "CC(=O)O"
+  },
+  {
+    "id": "scichem_smi_03",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for benzene. Put only the SMILES in \\boxed{...}.",
+    "answer": "c1ccccc1"
+  },
+  {
+    "id": "scichem_smi_04",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for aspirin (acetylsalicylic acid). Put only the SMILES in \\boxed{...}.",
+    "answer": "CC(=O)Oc1ccccc1C(=O)O"
+  },
+  {
+    "id": "scichem_smi_05",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for acetaminophen (paracetamol, N-(4-hydroxyphenyl)acetamide). Put only the SMILES in \\boxed{...}.",
+    "answer": "CC(=O)Nc1ccc(O)cc1"
+  },
+  {
+    "id": "scichem_smi_06",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for caffeine. Put only the SMILES in \\boxed{...}.",
+    "answer": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"
+  },
+  {
+    "id": "scichem_smi_07",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for ibuprofen (2-(4-isobutylphenyl)propanoic acid, ignoring stereochemistry). Put only the SMILES in \\boxed{...}.",
+    "answer": "CC(C)Cc1ccc(C(C)C(=O)O)cc1"
+  },
+  {
+    "id": "scichem_smi_08",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for salicylic acid (2-hydroxybenzoic acid). Put only the SMILES in \\boxed{...}.",
+    "answer": "O=C(O)c1ccccc1O"
+  },
+  {
+    "id": "scichem_smi_09",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for urea (carbamide). Put only the SMILES in \\boxed{...}.",
+    "answer": "NC(=O)N"
+  },
+  {
+    "id": "scichem_smi_10",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for acetone (propan-2-one). Put only the SMILES in \\boxed{...}.",
+    "answer": "CC(=O)C"
+  },
+  {
+    "id": "scichem_smi_11",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for the amino acid glycine. Put only the SMILES in \\boxed{...}.",
+    "answer": "NCC(=O)O"
+  },
+  {
+    "id": "scichem_smi_12",
+    "task_kind": "canonical_smiles",
+    "prompt": "Provide a valid SMILES string for phenol (hydroxybenzene). Put only the SMILES in \\boxed{...}.",
+    "answer": "Oc1ccccc1"
+  },
+  {
+    "id": "scichem_prop_01",
+    "task_kind": "property_design",
+    "prompt": "Design a single valid organic alcohol molecule (containing a hydroxyl group) with no nitrogen or sulfur atoms, molecular weight between 30 and 100 Da, and 1 to 2 H-bond donors. Put its SMILES in \\boxed{...}.",
+    "answer": "CCO",
+    "constraints": {
+      "mw": [
+        30.0,
+        100.0
+      ],
+      "hbd": [
+        1,
+        2
+      ]
+    },
+    "required_smarts": [
+      "[OX2H]"
+    ],
+    "forbidden_smarts": [
+      "[#7]",
+      "[#16]"
+    ]
+  },
+  {
+    "id": "scichem_prop_02",
+    "task_kind": "property_design",
+    "prompt": "Design a single valid aromatic carboxylic acid containing a benzene ring and a carboxylic acid group, with molecular weight between 110 and 200 Da and TPSA between 30 and 80 square angstroms. Put its SMILES in \\boxed{...}.",
+    "answer": "O=C(O)c1ccccc1",
+    "constraints": {
+      "mw": [
+        110.0,
+        200.0
+      ],
+      "tpsa": [
+        30.0,
+        80.0
+      ]
+    },
+    "required_smarts": [
+      "c1ccccc1",
+      "C(=O)[OX2H]"
+    ]
+  },
+  {
+    "id": "scichem_prop_03",
+    "task_kind": "property_design",
+    "prompt": "Design a drug-like aromatic amide containing a benzene ring and an amide group, with no nitro groups, MW in [120, 350], LogP in [-1.0, 4.0], HBD <= 3, HBA in [1, 6], and QED >= 0.50. Put its SMILES in \\boxed{...}.",
+    "answer": "CC(=O)Nc1ccc(O)cc1",
+    "constraints": {
+      "mw": [
+        120.0,
+        350.0
+      ],
+      "logp": [
+        -1.0,
+        4.0
+      ],
+      "hbd": [
+        0,
+        3
+      ],
+      "hba": [
+        1,
+        6
+      ],
+      "qed": [
+        0.5,
+        1.0
+      ]
+    },
+    "required_smarts": [
+      "c1ccccc1",
+      "C(=O)[#7]"
+    ],
+    "forbidden_smarts": [
+      "[$([#7](=O)=O),$([#7+](=O)[O-])]"
+    ]
+  },
+  {
+    "id": "scichem_prop_04",
+    "task_kind": "property_design",
+    "prompt": "Provide a valid single-molecule SMILES with exact molecular formula C2H6O that contains an alcohol hydroxyl group (not an ether). Put its SMILES in \\boxed{...}.",
+    "answer": "CCO",
+    "constraints": {
+      "formula": "C2H6O"
+    },
+    "required_smarts": [
+      "[OX2H]"
+    ]
+  },
+  {
+    "id": "scichem_prop_05",
+    "task_kind": "property_design",
+    "prompt": "Provide a valid single-molecule SMILES with exact molecular formula C6H6 containing a six-membered aromatic ring. Put its SMILES in \\boxed{...}.",
+    "answer": "c1ccccc1",
+    "constraints": {
+      "formula": "C6H6",
+      "aromatic_rings": [
+        1,
+        1
+      ]
+    },
+    "required_smarts": [
+      "c1ccccc1"
+    ]
+  },
+  {
+    "id": "scichem_prop_06",
+    "task_kind": "property_design",
+    "prompt": "Design a polar, water-compatible small molecule with MW in [60, 200], LogP <= 0.5, TPSA between 40 and 140, and 1 to 4 H-bond donors. Put its SMILES in \\boxed{...}.",
+    "answer": "NCC(=O)O",
+    "constraints": {
+      "mw": [
+        60.0,
+        200.0
+      ],
+      "logp": [
+        -4.0,
+        0.5
+      ],
+      "tpsa": [
+        40.0,
+        140.0
+      ],
+      "hbd": [
+        1,
+        4
+      ]
+    }
+  },
+  {
+    "id": "scichem_prop_07",
+    "task_kind": "property_design",
+    "prompt": "Design a halogen-free organic ester (containing C(=O)O-C) with MW in [70, 200] and 2 to 4 H-bond acceptors. Put its SMILES in \\boxed{...}.",
+    "answer": "CCOC(=O)C",
+    "constraints": {
+      "mw": [
+        70.0,
+        200.0
+      ],
+      "hba": [
+        2,
+        4
+      ]
+    },
+    "required_smarts": [
+      "C(=O)O[#6]"
+    ],
+    "forbidden_smarts": [
+      "[F,Cl,Br,I]"
+    ]
+  },
+  {
+    "id": "scichem_prop_08",
+    "task_kind": "property_design",
+    "prompt": "Design a valid primary amine (non-amide) containing no nitro or carbonyl groups, with MW in [40, 180] and 1 to 2 H-bond donors. Put its SMILES in \\boxed{...}.",
+    "answer": "Nc1ccccc1",
+    "constraints": {
+      "mw": [
+        40.0,
+        180.0
+      ],
+      "hbd": [
+        1,
+        2
+      ]
+    },
+    "required_smarts": [
+      "[#7;v3;!$([#7]([!#1])[!#1]);!$([#7]=*);!$([#7]#*);!$([#7]C=O);$([#7][!#1])]"
+    ],
+    "forbidden_smarts": [
+      "[$([#7](=O)=O),$([#7+](=O)[O-])]",
+      "C=O"
+    ]
+  },
+  {
+    "id": "scichem_prop_09",
+    "task_kind": "property_design",
+    "prompt": "Design a halogen-free, nitro-free phenol derivative (benzene ring bearing -OH) with MW in [90, 220], LogP in [0.0, 3.5], TPSA in [20, 80], and QED >= 0.45. Put its SMILES in \\boxed{...}.",
+    "answer": "O=C(O)c1ccccc1O",
+    "constraints": {
+      "mw": [
+        90.0,
+        220.0
+      ],
+      "logp": [
+        0.0,
+        3.5
+      ],
+      "tpsa": [
+        20.0,
+        80.0
+      ],
+      "qed": [
+        0.45,
+        1.0
+      ]
+    },
+    "required_smarts": [
+      "c1ccccc1[OX2H]"
+    ],
+    "forbidden_smarts": [
+      "[$([#7](=O)=O),$([#7+](=O)[O-])]",
+      "[F,Cl,Br,I]"
+    ]
+  },
+  {
+    "id": "scichem_prop_10",
+    "task_kind": "property_design",
+    "prompt": "Design a valid aliphatic ketone with exact monoisotopic mass 58.042 Da (tolerance 0.05 Da). Put its SMILES in \\boxed{...}.",
+    "answer": "CC(=O)C",
+    "constraints": {
+      "exact_mass": 58.0419,
+      "mass_tol": 0.05
+    },
+    "required_smarts": [
+      "[#6]C(=O)[#6]"
+    ]
+  },
+  {
+    "id": "scichem_rxn_01",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES (repeating species with '.' for stoichiometry) for complete combustion of methane (C) with molecular oxygen (O=O) to carbon dioxide (O=C=O) and water (O). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "C.O=O.O=O>>O=C=O.O.O",
+    "expected_reactants": [
+      "C",
+      "O=O"
+    ],
+    "expected_products": [
+      "O=C=O",
+      "O"
+    ]
+  },
+  {
+    "id": "scichem_rxn_02",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for water synthesis from molecular hydrogen ([H][H]) and molecular oxygen (O=O) forming water (O). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "[H][H].[H][H].O=O>>O.O",
+    "expected_reactants": [
+      "[H][H]",
+      "O=O"
+    ],
+    "expected_products": [
+      "O"
+    ]
+  },
+  {
+    "id": "scichem_rxn_03",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for ammonia synthesis from molecular nitrogen (N#N) and molecular hydrogen ([H][H]) forming ammonia (N). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "N#N.[H][H].[H][H].[H][H]>>N.N",
+    "expected_reactants": [
+      "N#N",
+      "[H][H]"
+    ],
+    "expected_products": [
+      "N"
+    ]
+  },
+  {
+    "id": "scichem_rxn_04",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for catalytic hydrogenation of ethene (C=C) with molecular hydrogen ([H][H]) to yield ethane (CC). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "C=C.[H][H]>>CC",
+    "expected_reactants": [
+      "C=C",
+      "[H][H]"
+    ],
+    "expected_products": [
+      "CC"
+    ]
+  },
+  {
+    "id": "scichem_rxn_05",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for acid-catalyzed dehydration of ethanol (CCO) into ethene (C=C) and water (O). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "CCO>>C=C.O",
+    "expected_reactants": [
+      "CCO"
+    ],
+    "expected_products": [
+      "C=C",
+      "O"
+    ]
+  },
+  {
+    "id": "scichem_rxn_06",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for Fischer esterification of acetic acid (CC(=O)O) with ethanol (CCO) forming ethyl acetate (CC(=O)OCC) and water (O). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "CC(=O)O.CCO>>CC(=O)OCC.O",
+    "expected_reactants": [
+      "CC(=O)O",
+      "CCO"
+    ],
+    "expected_products": [
+      "CC(=O)OCC",
+      "O"
+    ]
+  },
+  {
+    "id": "scichem_rxn_07",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for hydration of carbon dioxide (O=C=O) with water (O) to form carbonic acid (O=C(O)O). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "O=C=O.O>>O=C(O)O",
+    "expected_reactants": [
+      "O=C=O",
+      "O"
+    ],
+    "expected_products": [
+      "O=C(O)O"
+    ]
+  },
+  {
+    "id": "scichem_rxn_08",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for methanol (CO) synthesis from carbon monoxide ([C-]#[O+]) and molecular hydrogen ([H][H]). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "[C-]#[O+].[H][H].[H][H]>>CO",
+    "expected_reactants": [
+      "[C-]#[O+]",
+      "[H][H]"
+    ],
+    "expected_products": [
+      "CO"
+    ]
+  },
+  {
+    "id": "scichem_rxn_09",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced reaction SMILES for complete combustion of ethanol (CCO) with molecular oxygen (O=O) to yield carbon dioxide (O=C=O) and water (O). Put the reaction SMILES in \\boxed{...}.",
+    "answer": "CCO.O=O.O=O.O=O>>O=C=O.O=C=O.O.O.O",
+    "expected_reactants": [
+      "CCO",
+      "O=O"
+    ],
+    "expected_products": [
+      "O=C=O",
+      "O"
+    ]
+  },
+  {
+    "id": "scichem_rxn_10",
+    "task_kind": "reaction_balance",
+    "prompt": "Write the balanced acid-base proton transfer reaction SMILES between acetic acid (CC(=O)O) and pyridine (n1ccccc1) forming acetate (CC(=O)[O-]) and pyridinium (c1cc[nH+]cc1), preserving both atoms and net charge. Put the reaction SMILES in \\boxed{...}.",
+    "answer": "CC(=O)O.n1ccccc1>>CC(=O)[O-].c1cc[nH+]cc1",
+    "expected_reactants": [
+      "CC(=O)O",
+      "n1ccccc1"
+    ],
+    "expected_products": [
+      "CC(=O)[O-]",
+      "c1cc[nH+]cc1"
+    ]
+  }
+]

@@ -1,0 +1,289 @@
+{
+  "tools_schema": [
+    {
+      "type": "function",
+      "function": {
+        "name": "calculator",
+        "description": "Evaluate an arithmetic expression (supports +, -, *, /, **, sqrt, round, abs, min, max).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "expression": {
+              "type": "string",
+              "description": "Math expression to evaluate."
+            }
+          },
+          "required": [
+            "expression"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "search",
+        "description": "Search the local reference corpus for facts relevant to a query.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search keywords."
+            }
+          },
+          "required": [
+            "query"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "kv_store",
+        "description": "Read or write the episode's key-value scratchpad (action: get, set, delete, list).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "get",
+                "set",
+                "delete",
+                "list"
+              ],
+              "description": "Operation to perform."
+            },
+            "key": {
+              "type": "string",
+              "description": "Key name (unused for list)."
+            },
+            "value": {
+              "type": "string",
+              "description": "Value to store when action is set."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        }
+      }
+    }
+  ],
+  "knowledge_corpus": [
+    {
+      "id": "doc_atlas",
+      "title": "Atlas Cloud Pricing",
+      "text": "Atlas Cloud bills GPU hours at $2.40 per hour for Standard nodes and $4.75 per hour for Ultra nodes. Enterprise discount is 15% on monthly totals above $1000."
+    },
+    {
+      "id": "doc_orbit",
+      "title": "Orbital Shuttle Specs",
+      "text": "The Horizon shuttle payload capacity is 18500 kg. Fuel burn per orbit is 420 kg and each mission runs 14 orbits."
+    },
+    {
+      "id": "doc_harvest",
+      "title": "Cedar Valley Orchard",
+      "text": "Cedar Valley harvests 340 crates of apples per hectare across 12 hectares. Each crate weighs 18 kg and sells wholesale for $27."
+    },
+    {
+      "id": "doc_rail",
+      "title": "Nordic Express Schedule",
+      "text": "The Nordic Express runs 640 km from Bergen to Malmo at an average cruise speed of 160 km/h with three 10-minute station stops."
+    },
+    {
+      "id": "doc_solar",
+      "title": "Helios Solar Farm",
+      "text": "Helios Solar Farm has 480 panels rated at 425 watts each. Peak effective generation lasts 5.5 hours per day."
+    },
+    {
+      "id": "doc_coffee",
+      "title": "Roastery Inventory",
+      "text": "Bluebird Roastery roasts 28 kg of Ethiopian beans and 45 kg of Colombian beans daily. Roasting causes an 18% weight loss."
+    },
+    {
+      "id": "doc_server",
+      "title": "Cluster Power Budget",
+      "text": "Each inference rack holds 8 servers drawing 650 watts each plus 1400 watts for cooling. Electricity costs $0.14 per kWh."
+    },
+    {
+      "id": "doc_bridge",
+      "title": "Bayfront Bridge Tolls",
+      "text": "Bayfront Bridge charges $6.50 for cars and $19.00 for trucks. Daily weekday traffic averages 1240 cars and 310 trucks."
+    }
+  ],
+  "starter_tasks": [
+    [
+      "tool_01",
+      "Look up Atlas Cloud Pricing and compute the cost of running 250 Standard GPU hours.",
+      "600",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_02",
+      "Look up Atlas Cloud Pricing. How much does 300 Ultra GPU hours cost after any applicable enterprise discount?",
+      "1211.25",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_03",
+      "Find the Horizon shuttle mission specs and compute total fuel burned across one full mission in kg.",
+      "5880",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_04",
+      "Find the Cedar Valley Orchard harvest details. What is the total wholesale revenue (in dollars) for all hectares?",
+      "110160",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_05",
+      "Look up the Nordic Express Schedule. What is the total travel time in minutes from Bergen to Malmo including station stops?",
+      "270",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_06",
+      "Look up Helios Solar Farm. How many kilowatt-hours (kWh) does the farm produce in one day?",
+      "1122",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_07",
+      "Check Bluebird Roastery Inventory. How many total kg of roasted beans remain each day after roasting weight loss?",
+      "59.86",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_08",
+      "Look up Cluster Power Budget. What is the total power draw of one rack in kilowatts (kW)?",
+      "6.6",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_09",
+      "Look up Bayfront Bridge Tolls. What is the total daily weekday toll revenue in dollars?",
+      "13950",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_10",
+      "Use the calculator to compute (17 * 29) + (43 * 19), save the result in kv_store under key 'subtotal', then return subtotal * 2.",
+      "2620",
+      [
+        "calculator",
+        "kv_store"
+      ],
+      {
+        "subtotal": "1310"
+      }
+    ],
+    [
+      "tool_11",
+      "Store 'alpha'='48' and 'beta'='36' in kv_store, retrieve them, and compute sqrt(alpha**2 + beta**2) with the calculator.",
+      "60",
+      [
+        "kv_store",
+        "calculator"
+      ],
+      {
+        "alpha": "48",
+        "beta": "36"
+      }
+    ],
+    [
+      "tool_12",
+      "Search for Cedar Valley Orchard and store the total weight of harvested apples in kg under kv_store key 'total_kg'. Return that weight.",
+      "73440",
+      [
+        "search",
+        "calculator",
+        "kv_store"
+      ],
+      {
+        "total_kg": "73440"
+      }
+    ],
+    [
+      "tool_13",
+      "Look up Cluster Power Budget and compute the 24-hour electricity cost in dollars for one rack.",
+      "22.176",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_14",
+      "Look up Horizon shuttle specs. If fuel counts against payload capacity, how many kg remain after subtracting full-mission fuel burn?",
+      "12620",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ],
+    [
+      "tool_15",
+      "Use the calculator to compute 2**15 - 3**8 and store the value in kv_store under key 'diff'. Return the value.",
+      "26207",
+      [
+        "calculator",
+        "kv_store"
+      ],
+      {
+        "diff": "26207"
+      }
+    ],
+    [
+      "tool_16",
+      "Search for Helios Solar Farm and Atlas Cloud Pricing. How many Standard GPU hours could 10 days of Helios Solar energy buy if electricity earned $0.12 per kWh?",
+      "561",
+      [
+        "search",
+        "calculator"
+      ],
+      {}
+    ]
+  ]
+}

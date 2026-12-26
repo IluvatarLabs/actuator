@@ -22,7 +22,7 @@ Actuator picks the execution path automatically from your GPU count or `--vllm-m
 | Setup | Command | Architecture |
 | --- | --- | --- |
 | **1 GPU (`--gpus 1`)** | `actuator train trl-lib/DeepMath-103K --reward trl:accuracy_reward` | **Single-GPU `ActuatorGRPOTrainer`** (TRL 1.19 + fused output layer). Drops zero-advantage groups, skips redundant old-policy forwards, and folds fp32 LoRA weights in chunks into colocated vLLM for bf16 LoRA. 4-bit QLoRA uses native `transformers` generation unless `vllm-bnb-plugin` is installed. Fits 4B-8B QLoRA on one 15-24 GB GPU. |
-| **2+ GPUs (`--gpus 2` or `--vllm-mode async`)** | `actuator train vf:math-python --gpus 2` | **Decoupled Async Rollout Orchestrator.** Dedicated vLLM inference GPU(s) with version-salted prefix caching (`cache_salt`), concurrent `asyncio` multi-turn rollouts, `AdvRangeGate` dynamic oversampling, and token-level trajectory stitching feeding a DDP/FSDP2 trainer. Includes clipped importance sampling, token-budget dynamic microbatching (`training.microbatch_tokens`), and optional HTTP-LoRA sync (`training.vllm_sync: adapter`). Requires bf16 or fp16 weights (not 4-bit `nf4`). |
+| **2+ GPUs (`--gpus 2` or `--vllm-mode async`)** | `actuator train vf:reverse-text --gpus 2` | **Decoupled Async Rollout Orchestrator.** Dedicated vLLM inference GPU(s) synced via versioned LoRA adapters or TRL weight sync (plus automatic version-salted `cache_salt` on the external-agent proxy), concurrent `asyncio` multi-turn rollouts, `AdvRangeGate` dynamic oversampling, and token-level trajectory stitching feeding a DDP/FSDP2 trainer. Includes clipped importance sampling, token-budget dynamic microbatching (`training.microbatch_tokens`), and optional HTTP-LoRA sync (`training.vllm_sync: adapter`). Requires bf16 or fp16 weights (not 4-bit `nf4`). |
 
 ## 2. GRPO Loss Variants, Multi-Reward Balancing & Stability
 
@@ -41,8 +41,8 @@ actuator train openai/gsm8k/main/train \
 
 ### Supported GRPO Loss Types
 
-- **Standard TRL 1.19 GRPO (`colocate`, `server`, or native generation):** Set `trainer_args.loss_type` to `grpo`, `bnpo`, `dr_grpo`, `dapo`, `cispo`, `sapo`, `luspo`, or `vespo`. For GSPO-style sequence-level importance sampling, set `trainer_args.importance_sampling_level: sequence`.
-- **Async GRPO (`training.vllm_mode: async`):** Defaults to `icepop` and accepts `icepop`, `ipo`, `ppo`, `cispo`, `dapo`, or `dr_grpo` in `trainer_args.loss_type`.
+- **Standard TRL 1.19 GRPO (`colocate`, `server`, or native generation):** Set `training.loss_type` to `grpo`, `bnpo`, `dr_grpo`, `dapo`, `cispo`, `sapo`, `luspo`, or `vespo`. For GSPO-style sequence-level importance sampling, set `trainer_args.importance_sampling_level: sequence`.
+- **Async GRPO (`training.vllm_mode: async`):** Defaults to `icepop` and accepts `icepop`, `ipo`, `ppo`, `cispo`, `dapo`, or `dr_grpo` in `training.loss_type`.
 
 ### Balancing Multiple Rewards (`per_reward`)
 
@@ -52,7 +52,7 @@ When combining rewards with different scales, pass `--reward-normalization per_r
 
 - **MoE router freeze (`training.moe_router: freeze`):** Default on MoE GRPO runs (no-op on dense models; set `train` to opt out). Pairs an FP32 MoE router GEMM guard with structural exclusion of `shared_expert_gate` and QSA indexer weights from `all-linear` LoRA targets.
 - **Merge-aware BF16 LoRA (`training.lora_merge_aware: bf16`):** Simulates BF16-merged LoRA weights during forward passes to remove rounding drift between vLLM rollouts and trainer updates. Requires 16-bit base weights, refuses 4-bit `nf4` or `training.vllm_sync: adapter`, and disables `fused_lora` on adapted layers. See [rl/grpo-moe-stable.yaml](../recipes/catalog/rl/grpo-moe-stable.yaml).
-- **Async transport and drift guards:** Version-salted `cache_salt` on `vllm_mode: async`, catastrophic-token sequence veto, rollout-vs-trainer drift telemetry (`kl_sample_train`), token-budget dynamic microbatching (`training.microbatch_tokens`), and adapter-only HTTP-LoRA sync (`training.vllm_sync: adapter`).
+- **Async transport and drift guards:** Versioned LoRA adapters and TRL weight sync on `vllm_mode: async` (with automatic version-salted `cache_salt` in the external-agent proxy), catastrophic-token sequence veto, rollout-vs-trainer drift telemetry (`kl_sample_train`), token-budget dynamic microbatching (`training.microbatch_tokens`), and adapter-only HTTP-LoRA sync (`training.vllm_sync: adapter`).
 - **Consumer-GPU optimizer guards:** Pre-run checks refuse `adam_epsilon < 1e-10` under 8-bit or 4-bit optimizers to prevent variance underflow spikes. They also refuse high effective learning rates (`lr * (alpha / r) >= 5e-5`) on small-batch 4-bit NF4 GRPO unless `--allow-high-lr` (`pre_flight.allow_high_lr: true`) is set.
 
 ## 3. On-Policy Self-Distillation (`--goal self-distill`) & Teacher Guidance
@@ -150,13 +150,17 @@ actuator train openenv:docker://registry.hf.space/openenv-coding-env:latest --mo
 
 ### Prime Intellect `verifiers` Environments (`vf:`)
 
-Load `verifiers` (`>=0.5.0,<0.6`) single-turn and multi-turn environments (`SingleAgentEnv`, `SubprocessConfig`/`DockerConfig`) with the `vf:` prefix:
+Load `verifiers` (`>=0.5.0,<0.6`) single-turn and multi-turn environments (`SingleAgentEnv`, `SubprocessConfig`/`DockerConfig`) with the `vf:` prefix. Because `verifiers 0.5+` ships only the framework (not Hub tasksets), install the taskset package first or point at a local `.py` file:
 
 ```bash
-actuator train vf:math-python --model Qwen/Qwen3-8B --gpus 2 --out runs/vf-math-python
+# Install a taskset package from the Prime Intellect Environments Hub (or: uv pip install -e <dir>)
+uv tool install prime
+prime env install primeintellect/reverse-text
+
+actuator train vf:reverse-text --model Qwen/Qwen3-8B --gpus 2 --out runs/vf-reverse-text
 ```
 
-Dropped rollouts (`trace.dropped`) map to unscored (`NaN`) instead of `0.0`. Multi-GPU `vllm_mode: async` requires 16-bit weights (`bf16`/`fp16`). See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
+Tasksets whose reward or setup hooks score inside a sandbox (such as `gsm8k`) require an `Env` with `agent.runtime` configured (for example `DockerConfig()` or `SubprocessConfig()`); load them via `vf:path/to/env.py:load_environment`. Pre-flight checks refuse uninstalled `vf:` packages or sandboxed tasksets missing `agent.runtime` before downloading weights or starting vLLM. Dropped rollouts (`trace.dropped`) map to unscored (`NaN`) instead of `0.0`. Multi-GPU `vllm_mode: async` requires 16-bit weights (`bf16`/`fp16`). See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
 
 ### Harbor Docker Container Sandboxes (`harbor:`)
 
@@ -289,12 +293,13 @@ Enable optional RL controls in YAML to stabilize long GRPO runs and bound policy
 ```yaml
 control:
   safety:
-    nan_guard: true                 # halts / recovers on non-finite loss or grad spikes
+    interlock: true                 # halts / recovers on non-finite loss or grad spikes
     zclip: true                     # adaptive ZClip gradient clipping
   adaptive_kl:
     target: 0.05                    # keeps live KL divergence near target via multiplicative beta control
     factor: 1.25
-    bounds: [0.005, 0.3]
+    min_value: 0.005
+    max_value: 0.3
 ```
 
 Zero-advantage row dropping is built into `ActuatorGRPOTrainer`, and `AdvRangeGate` dynamic oversampling is built into `AsyncAgenticGRPOTrainer`, so neither needs a `control:` block.

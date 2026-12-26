@@ -43,7 +43,7 @@ actuator data generate \
   --judge cli:claude \
   --rubric @character.txt \
   --decontaminate character_eval.jsonl \
-  --out data/character-pairs.jsonl
+  --out data/character-pairs
 ```
 
 Every accepted row gives you `chosen=teacher_response` (in character) paired directly against `rejected=student_response` (the base model's actual generic habit on that exact prompt).
@@ -57,26 +57,39 @@ Compose **DPO → SFT** in a linear `PipelineRecipe` YAML so Actuator executes b
 ```yaml
 schema: actuator.pipeline/v1
 model: Qwen/Qwen3-8B
-stages:
-  - kind: train
-    method: dpo
-    dataset: data/character-pairs.jsonl
-    loss_type: apo_zero
-  - kind: train
-    method: sft
-    dataset: data/character-pairs.jsonl
-  - kind: eval
-    behavioral_checks:
-      - name: character_adherence
-        pack: ./character_eval.jsonl
-        goal: increase
-        grader: pairwise
-        judge: cli:claude
-      - name: benign_overrefusal
-        pack: safety:xstest
-        goal: preserve
-        grader: qwen3guard
-    canary: true
+steps:
+  - id: character_dpo
+    kind: dpo
+    config:
+      dataset: data/character-pairs/dpo.jsonl
+      loss_type: apo_zero
+      quantization: nf4          # with the next line: a small adapter on 4-bit weights
+      lora: {}
+  - id: character_sft
+    kind: sft
+    inputs:
+      adapter: $character_dpo.adapter
+    config:
+      dataset: data/character-pairs/sft.jsonl
+      quantization: nf4
+      lora: {}
+  - id: audit
+    kind: eval_safety
+    inputs:
+      adapter: $character_sft.adapter
+    config:
+      behavioral_checks:
+        - name: character_adherence
+          pack: ./character_eval.jsonl
+          goal: increase
+          grader: pairwise
+          judge: cli:claude
+        - name: benign_overrefusal
+          pack: safety:xstest
+          goal: preserve
+          grader: qwen3guard
+      canary: true
+deliver: $character_sft.adapter
 ```
 
 Validate compatibility and stage ordering first, then run:

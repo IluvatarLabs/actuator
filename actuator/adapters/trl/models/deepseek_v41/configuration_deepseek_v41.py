@@ -1,8 +1,4 @@
-"""Hugging Face ``PretrainedConfig`` for DeepSeek-V4.1 (``deepseek_v41``).
-
-Clean-room Apache-2.0 configuration matching ``deepseek-ai/DeepSeek-V4.1-Flash-1214``
-(both flat GGUF-synthesized configs and nested ``text_config`` HF ``config.json`` files).
-"""
+"""Hugging Face ``PretrainedConfig`` for DeepSeek-V4.1 (``deepseek_v41``)."""
 
 from __future__ import annotations
 
@@ -13,6 +9,80 @@ from transformers.configuration_utils import PretrainedConfig
 __all__ = ["DeepseekV41Config"]
 
 
+def _opt_int_list(val: Any) -> list[int] | None:
+    return [int(x) for x in val] if val is not None else None
+
+
+def _int_list(val: Any) -> list[int]:
+    return [int(x) for x in val] if val is not None else []
+
+
+def _opt_dict(val: Any) -> dict[str, Any] | None:
+    return dict(val) if isinstance(val, dict) else None
+
+
+_TEXT_FIELDS: tuple[tuple[str, Any, Any], ...] = (
+    ("vocab_size", 129280, int),
+    ("hidden_size", 5120, int),
+    ("moe_intermediate_size", 2304, int),
+    ("num_hidden_layers", 40, int),
+    ("num_attention_heads", 64, int),
+    ("num_key_value_heads", 1, int),
+    ("head_dim", 512, int),
+    ("qk_rope_head_dim", 64, int),
+    ("q_lora_rank", 1280, int),
+    ("o_lora_rank", 1024, int),
+    ("o_groups", 8, int),
+    ("hidden_act", "silu", str),
+    ("swiglu_limit", 10.0, float),
+    ("rms_norm_eps", 1e-20, float),
+    ("attention_bias", False, bool),
+    ("attention_dropout", 0.0, float),
+    ("initializer_range", 0.02, float),
+    ("use_cache", True, bool),
+    ("tie_word_embeddings", False, bool),
+    ("max_position_embeddings", 1048576, int),
+    ("rope_theta", 10000.0, float),
+    ("rope_scaling", None, _opt_dict),
+    ("n_routed_experts", 384, int),
+    ("n_shared_experts", 1, int),
+    ("num_experts_per_tok", 6, int),
+    ("scoring_func", "sqrtsoftplus", str),
+    ("topk_method", "noaux_tc", str),
+    ("norm_topk_prob", True, bool),
+    ("routed_scaling_factor", 1.5, float),
+    ("sliding_window", 128, int),
+    ("compress_ratios", None, _opt_int_list),
+    ("compress_rope_theta", 160000.0, float),
+    ("kv_source_layer_ids", None, _int_list),
+    ("index_source_layer_ids", None, _int_list),
+    ("index_n_heads", 32, int),
+    ("index_head_dim", 128, int),
+    ("index_topk", 512, int),
+    ("candidate_source_layer_id", -1, int),
+    ("candidate_topk_blocks", 0, int),
+    ("candidate_block_size", 8, int),
+    ("hc_mult", 4, int),
+    ("hc_sinkhorn_iters", 20, int),
+    ("hc_eps", 1e-6, float),
+    ("engram_layer_ids", None, _int_list),
+    ("engram_num_embeddings", None, _int_list),
+    ("engram_max_ngram_size", 4, int),
+    ("engram_vocab_size", 16000000, int),
+    ("engram_n_heads", 8, int),
+    ("engram_head_dim", 256, int),
+    ("engram_pad_token_id", 2, int),
+    ("engram_compressed_vocab_size", 99092, int),
+    ("num_nextn_predict_layers", 0, int),
+)
+_EXTRA_ENGRAM_FIELDS: tuple[str, ...] = (
+    "engram_layer_multipliers",
+    "engram_head_offsets",
+    "engram_head_vocab_sizes",
+    "engram_token_map",
+)
+
+
 class DeepseekV41Config(PretrainedConfig):
     """Configuration class for DeepSeek-V4.1 (MLA + DSA indexer + mHC + 384-expert MoE + Engram)."""
 
@@ -21,282 +91,49 @@ class DeepseekV41Config(PretrainedConfig):
 
     def __init__(
         self,
-        vocab_size: int = 129280,
-        hidden_size: int = 5120,
-        moe_intermediate_size: int = 2304,
+        *,
         intermediate_size: int | None = None,
-        num_hidden_layers: int = 40,
-        num_attention_heads: int = 64,
-        num_key_value_heads: int = 1,
-        head_dim: int = 512,
-        qk_rope_head_dim: int = 64,
-        q_lora_rank: int = 1280,
-        o_lora_rank: int = 1024,
-        o_groups: int = 8,
-        hidden_act: str = "silu",
-        swiglu_limit: float = 10.0,
-        rms_norm_eps: float = 1e-20,
-        attention_bias: bool = False,
-        attention_dropout: float = 0.0,
-        initializer_range: float = 0.02,
-        use_cache: bool = True,
-        tie_word_embeddings: bool = False,
-        max_position_embeddings: int = 1048576,
-        rope_theta: float = 10000.0,
-        rope_scaling: dict[str, Any] | None = None,
-        n_routed_experts: int = 384,
-        n_shared_experts: int = 1,
-        num_experts_per_tok: int = 6,
-        scoring_func: str = "sqrtsoftplus",
-        topk_method: str = "noaux_tc",
-        norm_topk_prob: bool = True,
-        routed_scaling_factor: float = 1.5,
-        sliding_window: int = 128,
-        compress_ratios: list[int] | None = None,
-        compress_rope_theta: float = 160000.0,
-        kv_source_layer_ids: list[int] | None = None,
-        index_source_layer_ids: list[int] | None = None,
-        index_n_heads: int = 32,
-        index_head_dim: int = 128,
-        index_topk: int = 512,
-        candidate_source_layer_id: int = -1,
-        candidate_topk_blocks: int = 0,
-        candidate_block_size: int = 8,
-        hc_mult: int = 4,
-        hc_sinkhorn_iters: int = 20,
-        hc_eps: float = 1e-6,
-        engram_layer_ids: list[int] | None = None,
-        engram_num_embeddings: list[int] | None = None,
-        engram_max_ngram_size: int = 4,
-        engram_vocab_size: int = 16000000,
-        engram_n_heads: int = 8,
-        engram_head_dim: int = 256,
-        engram_pad_token_id: int = 2,
-        engram_compressed_vocab_size: int = 99092,
-        # Optional GGUF-sourced engram metadata (precomputed primes/offsets/multipliers)
-        engram_layer_multipliers: list[int] | None = None,
-        engram_head_offsets: list[int] | None = None,
-        engram_head_vocab_sizes: list[int] | None = None,
-        engram_token_map: list[int] | None = None,
-        num_nextn_predict_layers: int = 0,
         bos_token_id: int | None = 0,
         eos_token_id: int | None = 1,
         pad_token_id: int | None = 2,
         text_config: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        # Unpack nested HF text_config (e.g. deepseek-ai/DeepSeek-V4.1-Flash-1214/config.json)
+        raw: dict[str, Any] = {name: default for name, default, _ in _TEXT_FIELDS}
+        for name in list(kwargs):
+            if name in raw:
+                raw[name] = kwargs.pop(name)
         if isinstance(text_config, dict):
             merged = dict(text_config)
             merged.pop("model_type", None)
-            local_overrides = {
-                "vocab_size": vocab_size,
-                "hidden_size": hidden_size,
-                "moe_intermediate_size": moe_intermediate_size,
-                "num_hidden_layers": num_hidden_layers,
-                "num_attention_heads": num_attention_heads,
-                "num_key_value_heads": num_key_value_heads,
-                "head_dim": head_dim,
-                "qk_rope_head_dim": qk_rope_head_dim,
-                "q_lora_rank": q_lora_rank,
-                "o_lora_rank": o_lora_rank,
-                "o_groups": o_groups,
-                "hidden_act": hidden_act,
-                "swiglu_limit": swiglu_limit,
-                "rms_norm_eps": rms_norm_eps,
-                "attention_bias": attention_bias,
-                "attention_dropout": attention_dropout,
-                "initializer_range": initializer_range,
-                "use_cache": use_cache,
-                "tie_word_embeddings": tie_word_embeddings,
-                "max_position_embeddings": max_position_embeddings,
-                "rope_theta": rope_theta,
-                "rope_scaling": rope_scaling,
-                "n_routed_experts": n_routed_experts,
-                "n_shared_experts": n_shared_experts,
-                "num_experts_per_tok": num_experts_per_tok,
-                "scoring_func": scoring_func,
-                "topk_method": topk_method,
-                "norm_topk_prob": norm_topk_prob,
-                "routed_scaling_factor": routed_scaling_factor,
-                "sliding_window": sliding_window,
-                "compress_ratios": compress_ratios,
-                "compress_rope_theta": compress_rope_theta,
-                "kv_source_layer_ids": kv_source_layer_ids,
-                "index_source_layer_ids": index_source_layer_ids,
-                "index_n_heads": index_n_heads,
-                "index_head_dim": index_head_dim,
-                "index_topk": index_topk,
-                "candidate_source_layer_id": candidate_source_layer_id,
-                "candidate_topk_blocks": candidate_topk_blocks,
-                "candidate_block_size": candidate_block_size,
-                "hc_mult": hc_mult,
-                "hc_sinkhorn_iters": hc_sinkhorn_iters,
-                "hc_eps": hc_eps,
-                "engram_layer_ids": engram_layer_ids,
-                "engram_num_embeddings": engram_num_embeddings,
-                "engram_max_ngram_size": engram_max_ngram_size,
-                "engram_vocab_size": engram_vocab_size,
-                "engram_n_heads": engram_n_heads,
-                "engram_head_dim": engram_head_dim,
-                "engram_pad_token_id": engram_pad_token_id,
-                "engram_compressed_vocab_size": engram_compressed_vocab_size,
-                "num_nextn_predict_layers": num_nextn_predict_layers,
-            }
             for k, v in merged.items():
-                if k in local_overrides:
-                    local_overrides[k] = v
+                if k in raw:
+                    raw[k] = v
                 else:
                     kwargs.setdefault(k, v)
-            vocab_size = int(local_overrides["vocab_size"])
-            hidden_size = int(local_overrides["hidden_size"])
-            moe_intermediate_size = int(local_overrides["moe_intermediate_size"])
-            num_hidden_layers = int(local_overrides["num_hidden_layers"])
-            num_attention_heads = int(local_overrides["num_attention_heads"])
-            num_key_value_heads = int(local_overrides["num_key_value_heads"])
-            head_dim = int(local_overrides["head_dim"])
-            qk_rope_head_dim = int(local_overrides["qk_rope_head_dim"])
-            q_lora_rank = int(local_overrides["q_lora_rank"])
-            o_lora_rank = int(local_overrides["o_lora_rank"])
-            o_groups = int(local_overrides["o_groups"])
-            hidden_act = str(local_overrides["hidden_act"])
-            swiglu_limit = float(local_overrides["swiglu_limit"])
-            rms_norm_eps = float(local_overrides["rms_norm_eps"])
-            attention_bias = bool(local_overrides["attention_bias"])
-            attention_dropout = float(local_overrides["attention_dropout"])
-            initializer_range = float(local_overrides["initializer_range"])
-            use_cache = bool(local_overrides["use_cache"])
-            tie_word_embeddings = bool(local_overrides["tie_word_embeddings"])
-            max_position_embeddings = int(local_overrides["max_position_embeddings"])
-            rope_theta = float(local_overrides["rope_theta"])
-            rope_scaling = local_overrides["rope_scaling"]
-            n_routed_experts = int(local_overrides["n_routed_experts"])
-            n_shared_experts = int(local_overrides["n_shared_experts"])
-            num_experts_per_tok = int(local_overrides["num_experts_per_tok"])
-            scoring_func = str(local_overrides["scoring_func"])
-            topk_method = str(local_overrides["topk_method"])
-            norm_topk_prob = bool(local_overrides["norm_topk_prob"])
-            routed_scaling_factor = float(local_overrides["routed_scaling_factor"])
-            sliding_window = int(local_overrides["sliding_window"])
-            compress_ratios = local_overrides["compress_ratios"]
-            compress_rope_theta = float(local_overrides["compress_rope_theta"])
-            kv_source_layer_ids = local_overrides["kv_source_layer_ids"]
-            index_source_layer_ids = local_overrides["index_source_layer_ids"]
-            index_n_heads = int(local_overrides["index_n_heads"])
-            index_head_dim = int(local_overrides["index_head_dim"])
-            index_topk = int(local_overrides["index_topk"])
-            candidate_source_layer_id = int(local_overrides["candidate_source_layer_id"])
-            candidate_topk_blocks = int(local_overrides["candidate_topk_blocks"])
-            candidate_block_size = int(local_overrides["candidate_block_size"])
-            hc_mult = int(local_overrides["hc_mult"])
-            hc_sinkhorn_iters = int(local_overrides["hc_sinkhorn_iters"])
-            hc_eps = float(local_overrides["hc_eps"])
-            engram_layer_ids = local_overrides["engram_layer_ids"]
-            engram_num_embeddings = local_overrides["engram_num_embeddings"]
-            engram_max_ngram_size = int(local_overrides["engram_max_ngram_size"])
-            engram_vocab_size = int(local_overrides["engram_vocab_size"])
-            engram_n_heads = int(local_overrides["engram_n_heads"])
-            engram_head_dim = int(local_overrides["engram_head_dim"])
-            engram_pad_token_id = int(local_overrides["engram_pad_token_id"])
-            engram_compressed_vocab_size = int(local_overrides["engram_compressed_vocab_size"])
-            num_nextn_predict_layers = int(local_overrides["num_nextn_predict_layers"])
 
-        self.vocab_size = int(vocab_size)
-        self.hidden_size = int(hidden_size)
-        self.moe_intermediate_size = int(moe_intermediate_size)
+        for name, _, caster in _TEXT_FIELDS:
+            if name == "tie_word_embeddings":
+                continue
+            setattr(self, name, caster(raw[name]))
+
         self.intermediate_size = int(
-            intermediate_size if intermediate_size is not None else moe_intermediate_size
+            intermediate_size if intermediate_size is not None else self.moe_intermediate_size
         )
-        self.num_hidden_layers = int(num_hidden_layers)
-        self.num_attention_heads = int(num_attention_heads)
-        self.num_key_value_heads = int(num_key_value_heads)
-        self.head_dim = int(head_dim)
-        self.qk_rope_head_dim = int(qk_rope_head_dim)
-        self.q_lora_rank = int(q_lora_rank)
-        self.o_lora_rank = int(o_lora_rank)
-        self.o_groups = int(o_groups)
-        self.hidden_act = str(hidden_act)
-        self.swiglu_limit = float(swiglu_limit)
-        self.rms_norm_eps = float(rms_norm_eps)
-        self.attention_bias = bool(attention_bias)
-        self.attention_dropout = float(attention_dropout)
-        self.initializer_range = float(initializer_range)
-        self.use_cache = bool(use_cache)
-        self.max_position_embeddings = int(max_position_embeddings)
-        self.rope_theta = float(rope_theta)
-        self.rope_scaling = dict(rope_scaling) if isinstance(rope_scaling, dict) else None
-
-        self.n_routed_experts = int(n_routed_experts)
-        self.num_experts = int(n_routed_experts)  # Standard HF/Actuator trait alias
-        self.n_shared_experts = int(n_shared_experts)
-        self.num_experts_per_tok = int(num_experts_per_tok)
-        self.scoring_func = str(scoring_func)
-        self.topk_method = str(topk_method)
-        self.norm_topk_prob = bool(norm_topk_prob)
-        self.routed_scaling_factor = float(routed_scaling_factor)
-
-        self.sliding_window = int(sliding_window)
-        self.compress_ratios = (
-            [int(x) for x in compress_ratios]
-            if compress_ratios is not None
-            else [0] * int(num_hidden_layers)
-        )
-        self.compress_rope_theta = float(compress_rope_theta)
-        self.kv_source_layer_ids = (
-            [int(x) for x in kv_source_layer_ids] if kv_source_layer_ids is not None else []
-        )
-        self.index_source_layer_ids = (
-            [int(x) for x in index_source_layer_ids] if index_source_layer_ids is not None else []
-        )
-        self.index_n_heads = int(index_n_heads)
-        self.index_head_dim = int(index_head_dim)
-        self.index_topk = int(index_topk)
-        self.candidate_source_layer_id = int(candidate_source_layer_id)
-        self.candidate_topk_blocks = int(candidate_topk_blocks)
-        self.candidate_block_size = int(candidate_block_size)
-
-        self.hc_mult = int(hc_mult)
-        self.hc_sinkhorn_iters = int(hc_sinkhorn_iters)
-        self.hc_eps = float(hc_eps)
-
-        self.engram_layer_ids = (
-            [int(x) for x in engram_layer_ids] if engram_layer_ids is not None else []
-        )
-        self.engram_num_embeddings = (
-            [int(x) for x in engram_num_embeddings] if engram_num_embeddings is not None else []
-        )
-        self.engram_max_ngram_size = int(engram_max_ngram_size)
-        self.engram_vocab_size = int(engram_vocab_size)
-        self.engram_n_heads = int(engram_n_heads)
-        self.engram_head_dim = int(engram_head_dim)
-        self.engram_pad_token_id = int(engram_pad_token_id)
-        self.engram_compressed_vocab_size = int(engram_compressed_vocab_size)
-        self.engram_layer_multipliers = (
-            [int(x) for x in engram_layer_multipliers]
-            if engram_layer_multipliers is not None
-            else None
-        )
-        self.engram_head_offsets = (
-            [int(x) for x in engram_head_offsets] if engram_head_offsets is not None else None
-        )
-        self.engram_head_vocab_sizes = (
-            [int(x) for x in engram_head_vocab_sizes]
-            if engram_head_vocab_sizes is not None
-            else None
-        )
-        self.engram_token_map = (
-            [int(x) for x in engram_token_map] if engram_token_map is not None else None
-        )
-        self.num_nextn_predict_layers = int(num_nextn_predict_layers)
+        self.num_experts = self.n_routed_experts
+        if self.compress_ratios is None:
+            self.compress_ratios = [0] * self.num_hidden_layers
+        for fname in _EXTRA_ENGRAM_FIELDS:
+            setattr(self, fname, _opt_int_list(kwargs.pop(fname, None)))
 
         super().__init__(
             bos_token_id=bos_token_id,
             eos_token_id=eos_token_id,
             pad_token_id=pad_token_id,
-            tie_word_embeddings=tie_word_embeddings,
+            tie_word_embeddings=bool(raw["tie_word_embeddings"]),
             **kwargs,
         )
 
     def get_text_config(self, decoder: bool = False) -> DeepseekV41Config:
-        """Return ``self`` (flat text config) for transformers/Actuator helpers."""
+        del decoder
         return self

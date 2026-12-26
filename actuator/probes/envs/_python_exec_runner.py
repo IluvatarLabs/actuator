@@ -1,23 +1,49 @@
-"""Isolated child runner for ``env:python-exec`` and ``env:sci-code`` (executed via ``python -I -c``)."""
+"""Runs in the confined child of ``env:python-exec`` and ``env:sci-code`` (``python -I -c``).
 
+Reads one job from stdin, limits itself, runs the model's code, then writes ``READY`` and each
+expression's value to stdout behind a key the code is never given.
+"""
+
+import builtins
+import functools
+import io
+import json
+import numbers
+import os
+import signal
 import sys
+import time
+
+# Names looked up here first, so code that replaces a builtin does not change how it is checked.
+globals().update({k: v for k, v in vars(builtins).items() if not k.startswith("__")})
+_write = os.write
+_now = time.monotonic
+_alarm = getattr(signal, "setitimer", None)
 
 
-def _confine(job):
-    import os
+# json's C encoder, made now: the Python half of ``json`` is open to change by the code.
+_parts = json.encoder.c_make_encoder(
+    None, None, json.encoder.encode_basestring_ascii, None, ": ", ", ", False, False, True
+)
 
+
+def _encode(value):
+    return "".join(_parts(value, 0))
+
+
+def _limit(job):
+    """Drop every privilege the code does not need; return READY, or REFUSE and why."""
     if os.name != "posix":
         return "READY"
     import resource
 
     def cap(kind, value):
         hard = resource.getrlimit(kind)[1]
-        if hard != resource.RLIM_INFINITY:
-            value = min(value, hard)
+        value = value if hard == resource.RLIM_INFINITY else min(value, hard)
         resource.setrlimit(kind, (value, value))
 
-    needed = [p for p in sys.path if p and os.path.isdir(p)]
     if os.geteuid() == 0:
+        needed = [p for p in sys.path if p and os.path.isdir(p)]
         try:
             os.setgroups([])
             os.setgid(job["account"])
@@ -26,9 +52,9 @@ def _confine(job):
             return "REFUSE root " + str(exc)
         if os.getuid() == 0 or os.geteuid() == 0:
             return "REFUSE root"
-        for p in needed:
-            if not os.access(p, os.R_OK | os.X_OK):
-                return "REFUSE unreadable " + p
+        for path in needed:
+            if not os.access(path, os.R_OK | os.X_OK):
+                return "REFUSE unreadable " + path
     try:
         cap(resource.RLIMIT_CPU, job["cpu_seconds"])
         if sys.platform.startswith("linux"):
@@ -38,288 +64,196 @@ def _confine(job):
     except (OSError, ValueError) as exc:
         return "REFUSE limit " + str(exc)
     try:
-        pid = os.fork()
+        child = os.fork()
     except OSError:
         return "READY"
-    if pid == 0:
+    if child == 0:
         os._exit(0)
-    os.waitpid(pid, 0)
+    os.waitpid(child, 0)
     return "REFUSE nproc"
 
 
-class _BlockActuator:
-    @staticmethod
-    def find_spec(fullname, path=None, target=None):
-        if fullname == "actuator" or fullname.startswith("actuator."):
-            raise ModuleNotFoundError("No module named 'actuator'", name=fullname)
-        return None
+def _hide():
+    """Keep this program, this package and so the starter tasks' hidden tests out of reach."""
+    here = os.path.abspath(os.getcwd())
 
+    def kept(entry):
+        folder = os.path.abspath(entry)
+        checkout = os.path.isfile(os.path.join(folder, "pyproject.toml"))
+        checkout = checkout and os.path.isdir(os.path.join(folder, "actuator"))
+        return entry not in ("", ".") and folder != here and not checkout
 
-def _scrub_sys_path():
-    import os
-
-    cwd = os.path.abspath(os.getcwd())
-    kept = []
-    for entry in sys.path:
-        if not entry or entry == ".":
-            continue
-        try:
-            res = os.path.abspath(entry)
-        except OSError:
-            continue
-        if res == cwd or (
-            os.path.isfile(os.path.join(res, "pyproject.toml"))
-            and os.path.isdir(os.path.join(res, "actuator"))
-        ):
-            continue
-        kept.append(entry)
-    sys.path[:] = kept
+    sys.path[:] = filter(kept, sys.path)
     sys.path_importer_cache.clear()
-    for mod in list(sys.modules):
-        if mod == "actuator" or mod.startswith("actuator."):
-            sys.modules.pop(mod, None)
-    sys.meta_path.insert(0, _BlockActuator)
+    sys.modules["actuator"] = None  # importing it now fails
+    sys.modules["__main__"] = type(sys)("__main__")
 
 
-def _make_tokenizer(max_depth, max_tokens, sci_types):
-    import numbers
+class _Encoder:
+    """Turn a value into a postfix list of plain parts, within limits on size and depth."""
 
-    _isinstance = isinstance
-    _int = int
-    _float = float
-    _complex = complex
-    _bytes = bytes
-    _str = str
-    _type = type
-    _len = len
-    _range = range
-    _max = max
-    _dict = dict
-    _list = list
-    _tuple = tuple
-    _frozenset = frozenset
-    _set = set
-    _getattr = getattr
-    _bytearray = bytearray
-    _memoryview = memoryview
-    _ValueError = ValueError
-    _TypeError = TypeError
-    rem = max_tokens
+    def __init__(self, job):
+        self.left = job["max_tokens"]
+        self.max_depth = job["max_depth"]
+        self.tables = job["sci_types"]
 
-    def tokens(value, out, depth):
-        nonlocal rem
-        if depth > max_depth:
-            raise _ValueError("value nested too deeply")
-        if rem <= 0:
-            raise _ValueError("value too large")
-        rem -= 1
-        if value is None or value is True or value is False:
-            out.append(["v", value])
-        elif _isinstance(value, _str):
-            out.append(["v", _str.__str__(value)])
-        elif _isinstance(value, numbers.Integral):
-            out.append(["v", _int(value)])
-        elif _isinstance(value, numbers.Real):
-            out.append(["v", _float(value)])
-        elif _isinstance(value, numbers.Complex):
-            c = _complex(value)
-            out.append(["complex", c.real, c.imag])
-        elif _isinstance(value, (_bytes, _bytearray, _memoryview)):
-            out.append(["bytes", _bytes(value).hex()])
-        elif _isinstance(value, _range):
-            out.append(["range", value.start, value.stop, value.step])
-        elif _type(value).__module__ == "numpy" and _getattr(value, "ndim", None) == 0:
-            rem += 1
-            tokens(value.item(), out, depth)
-        elif (
-            sci_types and _type(value).__module__ == "numpy" and _type(value).__name__ == "ndarray"
-        ):
-            if _int(_getattr(value, "size", 0)) > rem:
-                raise _ValueError("value too large")
-            rem += 1
-            tokens(value.tolist(), out, depth + 1)
-        elif (
-            sci_types
-            and _type(value).__module__.startswith("pandas.")
-            and _type(value).__name__ == "DataFrame"
-        ):
-            if _len(value) * _max(_len(_getattr(value, "columns", ())), 1) * 2 > rem:
-                raise _ValueError("value too large")
-            rem += 1
-            tokens(value.to_dict(orient="records"), out, depth + 1)
-        elif _isinstance(value, _dict):
-            count = 0
-            for k, v in value.items():
-                tokens(k, out, depth + 1)
-                tokens(v, out, depth + 1)
-                count += 1
-            out.append(["dict", count])
+    def _library(self, value):
+        """A NumPy or pandas value as plain Python, else the value itself."""
+        kind = type(value)
+        if kind.__module__ == "numpy" and getattr(value, "ndim", None) == 0:
+            return value.item()
+        if not self.tables:
+            return value
+        if kind.__module__ == "numpy" and kind.__name__ == "ndarray":
+            size = value.size
+            plain = value.tolist
+        elif kind.__module__.startswith("pandas.") and kind.__name__ == "DataFrame":
+            size = 2 * len(value) * max(len(value.columns), 1)
+            plain = functools.partial(value.to_dict, orient="records")
         else:
-            for kind in (_list, _tuple, _frozenset, _set):
-                if _isinstance(value, kind):
-                    count = 0
-                    for item in value:
-                        tokens(item, out, depth + 1)
-                        count += 1
-                    out.append([kind.__name__, count])
-                    return
-            raise _TypeError("produced a " + _type(value).__name__ + ", not a plain value")
+            return value
+        if size > self.left:
+            raise ValueError("value too large")
+        return plain()
 
-    return tokens
+    def add(self, value, out, depth=0):
+        if depth > self.max_depth:
+            raise ValueError("value nested too deeply")
+        if self.left <= 0:
+            raise ValueError("value too large")
+        self.left -= 1
+        if value is None or value is True or value is False:
+            part = ["v", value]
+        elif isinstance(value, str):
+            part = ["v", str.__str__(value)]
+        elif isinstance(value, numbers.Integral):
+            part = ["v", int(value)]
+        elif isinstance(value, numbers.Real):
+            part = ["v", float(value)]
+        elif isinstance(value, numbers.Complex):
+            value = complex(value)
+            part = ["complex", value.real, value.imag]
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            part = ["bytes", bytes(value).hex()]
+        elif isinstance(value, range):
+            part = ["range", value.start, value.stop, value.step]
+        else:
+            plain = self._library(value)
+            if plain is not value:
+                return self.add(plain, out, depth)
+            part = self._container(value, out, depth)
+        out.append(part)
+
+    def _container(self, value, out, depth):
+        for kind in (dict, list, tuple, frozenset, set):
+            if isinstance(value, kind):
+                count = 0
+                for item in value.items() if kind is dict else value:
+                    for part in item if kind is dict else (item,):
+                        self.add(part, out, depth + 1)
+                    count += 1
+                return [kind.__name__, count]
+        raise TypeError("produced a " + type(value).__name__ + ", not a plain value")
 
 
-def _run_expressions(code, expressions, tokens, row_timeout, per_test, dumps):
-    import os
-    import signal
-    import time
+class _OutOfTime(BaseException):
+    """Not an ``Exception``, so the code's own error handling does not catch it."""
 
-    _eval = eval
-    _isinstance = isinstance
-    _len = len
-    _min = min
-    _max = max
-    _type = type
-    _str = str
-    _BaseException = BaseException
-    _monotonic = time.monotonic
-    _sig = getattr(signal, "signal", None)
-    _itimer = getattr(signal, "setitimer", None)
-    _SIGALRM = getattr(signal, "SIGALRM", None)
-    _ITIMER = getattr(signal, "ITIMER_REAL", None)
-    _can_timer = os.name == "posix" and all(
-        x is not None for x in (_sig, _itimer, _SIGALRM, _ITIMER)
-    )
 
-    class _TestTimeout(_BaseException):
-        pass
+def _ring(signum, frame):
+    raise _OutOfTime
 
-    def _on_alarm(_signum, _frame):
-        if _can_timer:
-            _itimer(_ITIMER, 0.0)
-        raise _TestTimeout()
 
-    def _timer(sec):
-        if _can_timer:
-            if sec > 0.0:
-                _sig(_SIGALRM, _on_alarm)
-            _itimer(_ITIMER, sec)
+# The code can ask for the alarm's handler, so that function knows no other name of this program.
+_ring = type(_ring)(_ring.__code__, {"_OutOfTime": _OutOfTime})
 
-    def describe(exc):
+
+def _within(seconds, work):
+    """``(value, None)``, or ``(None, why)`` when it raised or ran past ``seconds``."""
+    try:
+        if _alarm is not None:
+            signal.signal(signal.SIGALRM, _ring)
+            _alarm(signal.ITIMER_REAL, max(0.01, seconds))
         try:
-            return (_type(exc).__name__ + ": " + _str(exc))[:300]
-        except _BaseException:
-            return "an error"
+            return work(), None
+        finally:
+            if _alarm is not None:
+                _alarm(signal.ITIMER_REAL, 0.0)
+    except _OutOfTime:
+        return None, "out of time"
+    except BaseException as exc:
+        try:
+            return None, (type(exc).__name__ + ": " + str(exc))[:300]
+        except BaseException:
+            return None, "an error"
+
+
+def _results(job, code, expressions):
+    space = {}
+    stop = _now() + job["timeout"]
+    encoder = _Encoder(job)
+    _, failed = _within(job["timeout"], lambda: exec(compile(code, "<solution>", "exec"), space))
+    if failed:
+        late = failed == "out of time"
+        why = "row time budget exhausted" if late else "the code failed: " + failed
+        return [_encode({"error": why})] * len(expressions)
+
+    def value_of(expression):
+        if isinstance(expression, BaseException):
+            raise expression
+        out = []
+        encoder.add(eval(expression, space), out)
+        return out
 
     lines = []
-    ns = {}
-    deadline = _monotonic() + row_timeout
-    try:
-        _timer(_max(0.01, row_timeout))
-        exec(compile(code, "<solution>", "exec"), ns)
-        _timer(0.0)
-    except _TestTimeout:
-        _timer(0.0)
-        return [dumps({"error": "row time budget exhausted"})] * _len(expressions)
-    except _BaseException as exc:
-        _timer(0.0)
-        return [dumps({"error": "the code failed: " + describe(exc)})] * _len(expressions)
-
-    for expr in expressions:
-        rem = deadline - _monotonic()
-        if rem <= 0:
-            lines.append(dumps({"error": "row time budget exhausted"}))
-            continue
-        try:
-            _timer(_max(0.01, _min(per_test, rem)))
-            if _isinstance(expr, _BaseException):
-                raise expr
-            out = []
-            tokens(_eval(expr, ns), out, 0)
-            _timer(0.0)
-            lines.append(dumps({"value": out}))
-        except _TestTimeout:
-            lines.append(dumps({"error": "test timed out"}))
-        except _BaseException as exc:
-            lines.append(dumps({"error": describe(exc)}))
-        finally:
-            _timer(0.0)
+    for expression in expressions:
+        left = stop - _now()
+        value = None
+        failed = "row time budget exhausted"
+        if left > 0:
+            seconds = min(job["per_test_timeout"], left)
+            value, failed = _within(seconds, lambda e=expression: value_of(e))
+            failed = "test timed out" if failed == "out of time" else failed
+        lines.append(_encode({"error": failed} if failed else {"value": value}))
     return lines
 
 
+def _send(fd, text):
+    data = text.encode("utf-8")
+    while data:
+        try:
+            data = data[_write(fd, data) :]
+        except OSError:
+            return
+
+
+def _compiled(source, number):
+    try:
+        return compile(source, "<test %d>" % number, "eval")
+    except BaseException as exc:
+        return exc
+
+
 def _main():
-    _scrub_sys_path()
-    import io
-    import json
-    import os
-
-    dumps = json.JSONEncoder().encode
-    _open = open
-    _int = int
-    _float = float
-    _len = len
-    _mv = memoryview
-    _write = os.write
-    _close = os.close
-    _BaseException = BaseException
-
-    def _write_all(fd, payload):
-        view = _mv(payload)
-        written = 0
-        while written < _len(view):
-            try:
-                step = _write(fd, view[written:])
-            except OSError:
-                break
-            if step <= 0:
-                break
-            written += step
-
+    _hide()
     job = json.loads(sys.stdin.read())
     sys.stdin.close()
-    sys.stdin = io.StringIO("")
-    sys.__stdin__ = io.StringIO("")
+    sys.stdin = sys.__stdin__ = io.StringIO("")
     sys.argv = ["<solution>"]
-    to_stdout = bool(job.get("result_stdout"))
-    proto_fd, result = (
-        (os.dup(1), None) if to_stdout else (-1, _open(job["result_name"], "w", encoding="utf-8"))
-    )
-    expressions = []
-    for idx, src in enumerate(job["expressions"]):
-        try:
-            expressions.append(compile(src, "<test %d>" % idx, "eval"))
-        except _BaseException as exc:
-            expressions.append(exc)
-    tokens = _make_tokenizer(
-        _int(job.get("max_depth", 100)),
-        _int(job.get("max_tokens", 50000)),
-        bool(job.get("sci_types", False)),
-    )
-    row_t = _float(job.get("timeout", 3.0))
-    per_t = _float(job.get("per_test_timeout", row_t))
-    status = _confine(job)
-    if to_stdout:
-        _write_all(proto_fd, (status + "\n").encode("utf-8"))
-    else:
-        sys.stdout.write(status + "\n")
-        sys.stdout.flush()
+    out = os.dup(1)
+    key = job.pop("key")
+    code = job.pop("code")
+    expressions = [_compiled(e, i) for i, e in enumerate(job.pop("expressions"))]
+    status = _limit(job)
+    _send(out, status + "\n")
     if status != "READY":
-        _close(proto_fd) if to_stdout else result.close()
         return
     quiet = os.open(os.devnull, os.O_WRONLY)
     os.dup2(quiet, 1)
     os.dup2(quiet, 2)
     os.close(quiet)
-    payload_text = (
-        '{"results": ['
-        + ", ".join(_run_expressions(job["code"], expressions, tokens, row_t, per_t, dumps))
-        + "]}"
-    )
-    if to_stdout:
-        _write_all(proto_fd, payload_text.encode("utf-8"))
-        _close(proto_fd)
-    else:
-        result.write(payload_text)
-        result.close()
+    results = ", ".join(_results(job, code, expressions))
+    _send(out, key + '{"results": [' + results + "]}")
 
 
 if __name__ == "__main__":

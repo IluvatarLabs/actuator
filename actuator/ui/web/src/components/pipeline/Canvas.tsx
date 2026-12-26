@@ -97,9 +97,9 @@ export function Canvas({
             const selected = step.id === selectedStepId;
             const refs = wiredBadges(step);
             const findings = findingsByStep.get(step.id) ?? [];
-            const hasErr = findings.some((f) => (f.level ?? f.state) === "incompatible");
-            const hasOrd = findings.some((f) => (f.level ?? f.state) === "ordered");
-            const hasWarn = findings.some((f) => (f.level ?? f.state) === "degraded");
+            const hasErr = findings.some((f) => f.state === "incompatible");
+            const hasOrd = findings.some((f) => f.state === "ordered");
+            const hasWarn = findings.some((f) => f.state === "degraded");
 
             return (
               <li

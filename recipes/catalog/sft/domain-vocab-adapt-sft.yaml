@@ -56,8 +56,6 @@ eval:
   generation_samples: 6
   strict_gate: false
 
-export_mode: merged
-
 export:
   format: merged
 

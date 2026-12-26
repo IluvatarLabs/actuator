@@ -1,486 +1,509 @@
-"""Training block executors (all Stage-1 training kinds, shared-vLLM launch, and native MLX harness RL)."""
+"""Training step block: compile step recipe, resume checkpoints, run training, emit artifacts."""
 
 from __future__ import annotations
 
 import contextlib
-import json
-import os
-import re
-from collections.abc import Callable, Mapping
+import dataclasses
+import gc
+import importlib.util
+import itertools
+import math
+import shutil
+import sys
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any
 
-from actuator.audit.evidence import digest_problems, write_with_digest
-from actuator.errors import ActuatorRefusal
-from actuator.recipes.blocks._train_step_mlx import (
-    _check_acl_and_elig_batch as _check_acl_and_elig_batch,
-    _collect_local_mlx_env_episodes as _collect_local_mlx_env_episodes,
-    _enforce_mlx_split_hygiene as _enforce_mlx_split_hygiene,
-    _format_mlx_prompt_ids as _format_mlx_prompt_ids,
-    _load_mlx_batches as _load_mlx_batches,
-    _load_mlx_rollout_episodes as _load_mlx_rollout_episodes,
-    _resolve_mlx_harness_setup as _resolve_mlx_harness_setup,
-    _run_mlx_harness_adapter,
+from pydantic import Field
+
+from actuator.actuators import quantize
+from actuator.adapters.mlx import MLX_WEIGHTS, _resolved_model_spec, is_prequantized_mlx_base
+from actuator.adapters.mlx._peft import mlx_to_peft_adapter
+from actuator.adapters.mlx.harness_rl import MLXHarnessGRPOTrainer, MLXHarnessRLConfig
+from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+from actuator.data.rows import iter_rows, split_parts
+from actuator.harness.contracts import harness_training_reasoning_effort, reasoning_setting
+from actuator.harness.traces import SUPPORTED_TRACE_FORMATS
+from actuator.io.checkpoints import checkpoint_problem
+from actuator.modeling.probes import render_chat
+from actuator.probes.envs import load_environment, play_task
+from actuator.recipes.blocks import _common as common
+from actuator.recipes.blocks.harness import Serves, applied, step_split
+from actuator.recipes.pipeline import types as flow
+from actuator.recipes.pipeline.state import (
+    TRY_FILE,
+    Artifact,
+    Outcome,
+    Run,
+    gate_from_receipt,
+    kind_on_disk,
 )
-from actuator.recipes.pipeline.receipts import _step_config_digest
-from actuator.recipes.pipeline.runtime import StepRunState
-from actuator.recipes.pipeline.single_run import run_pipeline
-from actuator.recipes.pipeline.types import (
-    _SPECIALIST_BUNDLE_KINDS,
-    EXIT_OK,
-    EXPORT_ADAPTER_DIR,
-    RUN_ARTIFACTS,
-    FlowError,
-    PipelineResult,
-    _extract_pinned_base_ref,
-    _inspect_saved_weight_artifact_kind,
-    checkpoint_problem,
-)
-from actuator.recipes.pipeline.validate import _compile_pipeline_step_recipe
-from actuator.recipes.pipeline.vllm_client import (
-    _normalize_vllm_base_url,
-    _release_cuda_cache_if_loaded,
-    _sleep_vllm_server,
-    _wake_vllm_server,
-)
-from actuator.recipes.schema import ApplianceRecipe
+from actuator.recipes.pipeline.training import run_pipeline
+from actuator.recipes.schema import ApplianceRecipe, TrainingSettings, value_at
+from actuator.recipes.schema.fields import Count, Number, Share, setting
+from actuator.recipes.schema.options import File, Trains, one_of, only
 from actuator.recipes.stages import StepSpec, is_local_mlx_harness_step
+from actuator.recipes.train import complete, steps
+from actuator.runtime.launch import run_training_step_with_launch
+
+TraceFormat = one_of(*SUPPORTED_TRACE_FORMATS)
+_LEFT_BY_A_TRY = (*flow.RUN_ARTIFACTS, "checkpoints", TRY_FILE)
+_FILLS = {option: made for made, option in steps.PREPARED_DATA.values()}
+_FROM_RECIPE = {
+    "lora_rank": "lora.r",
+    "lora_alpha": "lora.alpha",
+    "learning_rate": "training.learning_rate",
+    "group_size": "trainer_args.num_generations",
+    "kl_beta": "training.beta",
+    "max_seq_len": "training.max_length",
+    "efficiency_weight": "transform.efficiency_weight",
+    "token_weight_mode": "transform.token_weight_mode",
+    "quantization": "quantization",
+}
 
 
-def execute_training_step(
+class LearnsFromPlay(Trains, Serves):
+    """Options for training on live or recorded agent rollouts."""
+
+    split: File = setting(None, "Tasks to train on, as a split that `qualify` made.")
+    episodes: File = setting(None, "Recorded episodes, as token ids.")
+    traces: File = setting(None, "Recorded runs.")
+    trace_format: TraceFormat = setting("auto", "Format of those runs.")
+    require_weight_eligible: bool = setting(True, "Use only runs that may be trained on.")
+    allow_public_without_flag: bool = setting(True, "Use public runs that do not say so.")
+    max_completion_tokens: Count | None = setting(None, "Longest answer of the Mac trainer.")
+    top_p: Annotated[Number, Field(gt=0, le=1)] = setting(0.95, "Mac trainer: top_p.")
+    trust_remote_code: bool = setting(False, "Mac trainer: run code that comes with the model.")
+    local_files_only: bool = setting(False, "Mac trainer: fetch nothing.")
+    base_pass_rate: Share | None = setting(None, "Share of these tasks the model solves today.")
+    warm_start: bool = setting(False, "The model has seen solved tasks already.")
+    capture_tokens: only(
+        True,
+        "harness_rl_missing_token_capture",
+        "training needs the exact tokens the agent program's model wrote",
+    ) = True
+    harness_routing: only(
+        "deterministic",
+        "nondeterministic_harness_routing",
+        "answers to one task are compared only when the same agent program gave them",
+    ) = "deterministic"
+    require_correctness_gate: only(
+        True,
+        "unconditioned_efficiency_shaper",
+        "a reward for short answers alone teaches the model to answer wrongly and briefly",
+    ) = True
+
+
+def run_training(run: Run, step: StepSpec, out: Path) -> Outcome:
+    if is_local_mlx_harness_step(step):
+        return train_mlx_harness(run, step, out)
+    chosen: dict[str, Any] = {}
+    split = step_split(run, step, "train_ids", newest=False, optional=True)
+    if split is not None:
+        chosen["task_ids"] = split.train_ids
+    elif step.kind == "harness_adapter" and any(s.kind == "qualify" for s in run.steps):
+        raise flow.refusal(step, "must declare a qualified_split input when qualify exists.")
+    patch = run.take(step, ("harness_patch",), ("patch",))
+    if patch is not None:
+        chosen["harness_patch_dir"] = applied(patch)
+    adapter = run.take(step, ("adapter",))
+    if adapter is not None:
+        chosen["init_adapter_path"] = adapter.path
+    base = base_model(run, step)
+    return trained_step(run, step, out, compile_step(run, step, base, **chosen), base)
+
+
+def base_model(run: Run, step: StepSpec) -> Artifact | None:
+    return run.source(
+        step, ("merged",), ("model",), named=step.asked("model"), newest=run.latest("merged")
+    )
+
+
+def compile_step(run: Run, step: StepSpec, base: Artifact | None, **chosen: Any) -> ApplianceRecipe:
+    for name in steps.pending_outputs(step, {s.kind for s in run.earlier}):
+        made = run.latest(_FILLS[name])
+        if made is not None:
+            chosen[name] = run.use(made).path
+    chosen.setdefault("rows", run.data_input(step))
+    own = steps.step_recipe(
+        run.pipeline, step, parent_out=run.dir, model=base.ref if base else None, **chosen
+    )
+    return complete(own, gpus=_gpus(run, step) or 1)
+
+
+def _gpus(run: Run, step: StepSpec) -> int | None:
+    return run.opts.gpus if step.options.gpus is None else step.options.gpus
+
+
+def trained_step(
+    run: Run,
+    step: StepSpec,
+    out: Path,
     compiled: ApplianceRecipe,
-    step_dir: Path,
-    *,
-    step_executor: Callable[..., PipelineResult] | None,
-    shared_vllm_url: str | None,
-    gpus: int | None,
-    verbose: bool,
-    overwrite: bool = False,
-) -> PipelineResult:
-    """Run one compiled training step, routing dedicated/async/sleep-wake vLLM through ``cli/launch.py``."""
-    if step_executor is not None:
-        return step_executor(compiled, out_dir=step_dir, overwrite=overwrite, verbose=verbose)
-    from actuator.adapters.trl.vllm_placement import is_dedicated_vllm_server
+    base: Artifact | None,
+    metrics: Mapping[str, Any] = {},
+) -> Outcome:
+    specialist = compiled.transform.kind in flow.HEADS
+    model = flow.with_revision(compiled.model, compiled.model_args.get("revision"))
+    if not specialist:
+        run.set_baseline(model)
+    compiled, out = _resumed(run, step, out, compiled)
+    done = train(run, step, compiled, out)
+    training = (done.receipt or {}).get("training") or {}
+    told = {"verdict": done.verdict, "exit_code": done.exit_code, **metrics}
+    if training.get("steps_completed") is not None:
+        told["steps_completed"] = training["steps_completed"]
+    made = trained_weights(step, compiled, done, out, base)
+    parts = split_parts(compiled.transform.dataset) if compiled.transform.dataset else None
+    cands = (out / "data" / "unseen.jsonl", parts.get("unseen") if parts else None)
+    unseen = next((p for p in cands if p and p.is_file() and p.stat().st_size > 0), None)
+    if unseen is not None:
+        made = [Artifact("heldout_data", unseen, run_dir=out), *made]
+    if not specialist:
+        adapter = next((a.path for a in made if a.kind == "adapter"), None)
+        run.set_baseline(flow.pinned_base_ref(adapter, model, done.receipt))
+    tgate = gate_from_receipt(done.receipt)
+    outcome = Outcome(made, told, train_gate=tgate, receipt=done.receipt_path, stage=done.verdict)
+    if done.exit_code != flow.EXIT_OK:
+        outcome.status = "failed"
+        outcome.error = f"Training step {step.id!r} exited {done.exit_code}."
+    elif specialist and made:
+        common.stamp_bundle_acl(made[-1].path, run.scope(step), done.receipt_path)
+    return outcome
 
-    ts = compiled.trainer_settings
-    tf = compiled.transform
-    is_sleep = tf.execution_mode == "sleep_wake_1gpu"
-    sleep_lvl = int(tf.vllm_sleep_level or 1)
+
+def train(run: Run, step: StepSpec, compiled: ApplianceRecipe, out: Path) -> flow.PipelineResult:
+    s = compiled.trainer_settings
+    t = compiled.transform
     needs_launch = (
-        is_dedicated_vllm_server(ts.vllm_mode, use_vllm=True)
-        or tf.execution_mode in ("shared_vllm_async", "sleep_wake_1gpu")
-        or bool(ts.use_vllm and (tf.harness or tf.harnesses))
+        bool(s.use_vllm and t.harnesses)
+        or t.execution_mode in ("shared_vllm_async", "sleep_wake_1gpu")
+        or is_dedicated_vllm_server(s.vllm_mode)
     )
-    if shared_vllm_url and is_sleep:
-        _sleep_vllm_server(shared_vllm_url, sleep_level=sleep_lvl)
+    if not needs_launch:
+        return run_pipeline(compiled, out_dir=out, verbose=run.opts.verbose)
+    asleep = run.vllm if t.execution_mode == "sleep_wake_1gpu" else None
+    with _server_asleep(asleep, int(t.vllm_sleep_level or 1)):
+        code = run_training_step_with_launch(
+            compiled, out, gpus=_gpus(run, step), shared_vllm_url=run.vllm
+        )
+    receipt = flow.read_json(out / "receipt.json")
+    if receipt is None:
+        return flow.PipelineResult(out, "failed", None, None, code, None)
+    exported = receipt["export"].get("path") if receipt["export"].get("performed") else None
+    return flow.PipelineResult(
+        out,
+        receipt["ship_gate"]["verdict"],
+        out / "receipt.json",
+        exported and Path(exported),
+        code,
+        receipt,
+    )
+
+
+@contextlib.contextmanager
+def _server_asleep(url: str | None, level: int) -> Iterator[None]:
+    control = flow.vllm_control(url)
+    if control is None:
+        yield
+        return
+    slept = control.sleep(level)
     try:
-        if needs_launch:
-            return _run_launched_training(
-                compiled,
-                step_dir,
-                shared_vllm_url=shared_vllm_url,
-                gpus=gpus,
-                verbose=verbose,
-                overwrite=overwrite,
-            )
-        return run_pipeline(compiled, out_dir=step_dir, overwrite=overwrite, verbose=verbose)
+        yield
     finally:
-        if shared_vllm_url and is_sleep:
-            _release_cuda_cache_if_loaded()
-            _wake_vllm_server(shared_vllm_url, sleep_level=sleep_lvl)
+        gc.collect()
+        cuda = getattr(sys.modules.get("torch"), "cuda", None)
+        if cuda is not None and cuda.is_available():
+            cuda.synchronize()
+            cuda.empty_cache()
+        awake = control.wake(reload_weights=level >= 2)
+    if slept and not awake:
+        raise flow.FlowError(
+            f"The vLLM server at {url} did not get its weights back after the training, "
+            "so later steps cannot use it. Restart it and resume the run."
+        )
 
 
-def _run_launched_training(
+def trained_weights(
+    step: StepSpec,
     compiled: ApplianceRecipe,
-    step_dir: Path,
-    *,
-    shared_vllm_url: str | None,
-    gpus: int | None,
-    verbose: bool,
-    overwrite: bool = False,
-) -> PipelineResult:
-    from actuator.cli import launch
-
-    run_launch = getattr(launch, "run_training_step_with_launch", None)
-    if callable(run_launch):
-        rc = int(
-            run_launch(
-                compiled,
-                step_dir,
-                gpus=gpus,
-                shared_vllm_url=_normalize_vllm_base_url(shared_vllm_url)
-                if shared_vllm_url
-                else None,
-                overwrite=overwrite,
-            )
-        )
-        rfile = step_dir / "receipt.json"
-        rec_doc: dict[str, Any] | None = None
-        if rfile.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                loaded = json.loads(rfile.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    rec_doc = loaded
-        art: Path | None = None
-        if (
-            isinstance(rec_doc, Mapping)
-            and isinstance(rec_doc.get("export"), Mapping)
-            and rec_doc["export"].get("path")
-        ):
-            cand = Path(str(rec_doc["export"]["path"]))
-            if cand.exists():
-                art = cand
-        if art is None:
-            for name in (EXPORT_ADAPTER_DIR, "export-native", "adapter", "model"):
-                cand = step_dir / name
-                if cand.is_dir():
-                    art = cand
-                    break
-        verdict = (
-            str((rec_doc.get("ship_gate") or {}).get("verdict") or "ok")
-            if isinstance(rec_doc, Mapping)
-            else ("ok" if rc == EXIT_OK else "failed")
-        )
-        return PipelineResult(
-            run_dir=step_dir,
-            verdict=verdict,
-            receipt_path=rfile if rfile.is_file() else None,
-            artifact_path=art,
-            exit_code=rc,
-            receipt=rec_doc,
-        )
-    if shared_vllm_url:
-        prev = os.environ.get("ACTUATOR_VLLM_SERVER")
-        os.environ["ACTUATOR_VLLM_SERVER"] = _normalize_vllm_base_url(shared_vllm_url)
-        try:
-            return run_pipeline(compiled, out_dir=step_dir, overwrite=overwrite, verbose=verbose)
-        finally:
-            if prev is None:
-                os.environ.pop("ACTUATOR_VLLM_SERVER", None)
-            else:
-                os.environ["ACTUATOR_VLLM_SERVER"] = prev
-    return run_pipeline(compiled, out_dir=step_dir, overwrite=overwrite, verbose=verbose)
-
-
-def finalize_weight_training_artifact(
-    compiled: ApplianceRecipe, step: StepSpec, step_dir: Path, sub: PipelineResult
-) -> tuple[Path | None, Literal["adapter", "merged", "lora_gguf"], Path | None]:
-    """Classify on-disk artifact, preserve retained PEFT adapter for ``lora_gguf``, and enforce ``export_mode: merged``."""
-    art = sub.artifact_path
-    kind = _inspect_saved_weight_artifact_kind(
-        art,
-        fallback_is_adapter=(compiled.lora is not None and compiled.export_mode == "adapter"),
-        export_mode=compiled.export_mode,
+    done: flow.PipelineResult,
+    out: Path,
+    base: Artifact | None = None,
+) -> list[Artifact]:
+    path = done.artifact_path
+    kind = compiled.transform.kind
+    if path is None:
+        return []
+    if kind in flow.HEADS:
+        return [Artifact(f"{kind}_bundle", path, run_dir=out)]
+    facts: dict[str, Any] = {"run_dir": out, "pre_prune": base and base.pre_prune}
+    if kind == "grpo" and compiled.transform.harnesses:
+        facts["reasoning"] = reasoning_setting(harness_training_reasoning_effort(compiled))
+    default = (
+        "adapter" if compiled.lora is not None and compiled.saved_as == "adapter" else "merged"
     )
-    if kind == "lora_gguf":
-        retained: Path | None = None
-        exp = sub.receipt.get("export") if isinstance(sub.receipt, Mapping) else None
-        if (
-            isinstance(exp, Mapping)
-            and exp.get("adapter_path")
-            and (c := Path(str(exp["adapter_path"]))).is_dir()
-            and (c / "adapter_config.json").is_file()
-        ):
-            retained = c
-        else:
-            c = step_dir / EXPORT_ADAPTER_DIR
-            if c.is_dir() and (c / "adapter_config.json").is_file():
-                retained = c
-        return art, "lora_gguf", retained
-    wants_merged = (
-        compiled.export_mode == "merged"
-        or str(step.config.get("export_mode") or "").strip().lower() == "merged"
-    )
-    if (
-        sub.exit_code == EXIT_OK
-        and art is not None
-        and wants_merged
-        and kind == "adapter"
-        and art.is_dir()
-        and (art / "adapter_config.json").is_file()
-    ):
-        if (art / "actuator_gguf_base.json").is_file():
-            raise ActuatorRefusal(
-                (
-                    f"Step {step.id!r} ({step.kind}) requested export_mode='merged' on "
-                    f"packed-GGUF LoRA adapter {art}."
-                ),
-                code="compat_conflict",
-                facts={"step_id": step.id},
-            )
-        from actuator.actuators import quantize
-
-        checked = quantize.run_adapter(art, export_anyway=True)
-        run_m, src_ad = (checked[0], checked[1]) if checked is not None else (None, art)
-        merged = quantize.merged(run_m, src_ad, step_dir / "export-native")
-        if _inspect_saved_weight_artifact_kind(merged, fallback_is_adapter=False) != "merged":
-            raise ActuatorRefusal(
-                (
-                    f"Step {step.id!r} ({step.kind}) merge produced {merged} without valid "
-                    "16-bit weights."
-                ),
-                code="compat_conflict",
-                facts={"step_id": step.id},
-            )
-        return merged, "merged", None
-    return art, kind, (art if kind == "adapter" else None)
-
-
-_CKPT_RE = re.compile(r"^checkpoint-(\d+)$")
-
-
-def _allocate_isolated_exec_dir(step_dir: Path) -> Path:
-    if any(
-        (step_dir / n).exists()
-        for n in (
-            *RUN_ARTIFACTS,
-            "checkpoints",
-            "step_provenance.json",
-            "mlx-adapter",
-            EXPORT_ADAPTER_DIR,
+    shape = kind_on_disk(path, default)
+    if shape == "gguf":
+        export = (done.receipt or {}).get("export") or {}
+        folders = (export.get("adapter_path"), out / flow.EXPORT_ADAPTER_DIR)
+        peft = next(
+            (Path(p) for p in folders if p and (Path(p) / "adapter_config.json").is_file()), None
         )
-    ) or any(step_dir.glob("resume-*")):
-        n = 1
-        while (exec_dir := step_dir / f"resume-{n}").exists():
-            n += 1
-        exec_dir.mkdir(parents=True, exist_ok=True)
-        return exec_dir
-    return step_dir
+        return [
+            *([] if peft is None else [Artifact("adapter", peft, **facts)]),
+            Artifact("lora_gguf", path, peft=peft, **facts),
+        ]
+    if shape != "adapter" or compiled.saved_as != "merged" or done.exit_code != flow.EXIT_OK:
+        return [Artifact(shape, path, **facts)]
+    if (path / "actuator_gguf_base.json").is_file():
+        why = f"cannot merge {path}, a LoRA adapter trained on packed GGUF weights."
+        raise flow.refusal(step, why, "compat_conflict")
+    return [Artifact("merged", Path(quantize.merged(out, path, out / "export-native")), **facts)]
 
 
-def _read_verified_step_provenance(base: Path) -> tuple[str | None, str | None]:
-    prov = base / "step_provenance.json"
-    if (
-        not prov.is_file()
-        or not prov.with_name(prov.name + ".sha256").is_file()
-        or digest_problems(prov)
-    ):
-        return None, None
-    try:
-        doc = json.loads(prov.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(doc, Mapping):
-        return None, None
-    return (
-        doc["step_config_sha256"] if isinstance(doc.get("step_config_sha256"), str) else None
-    ), (doc["acl_scope"] if isinstance(doc.get("acl_scope"), str) else None)
-
-
-def _prepare_resumed_training_dir(
-    state: StepRunState, step: StepSpec, step_dir: Path, compiled: ApplianceRecipe, *, eff_acl: str
+def _resumed(
+    run: Run, step: StepSpec, out: Path, compiled: ApplianceRecipe
 ) -> tuple[ApplianceRecipe, Path]:
-    cur_sha = state.active_step_config_sha256.get(step.id) or _step_config_digest(
-        step, state.pipeline, state=state
-    )
-    if state.resuming and compiled.trainer_settings.resume_from_checkpoint is None:
-        roots = [step_dir] + (
-            [state.resume_from / "steps" / step.id] if state.resume_from is not None else []
-        )
-        seen: set[Path] = set()
-        candidates: list[tuple[int, float, Path]] = []
-        for root in roots:
-            for base in [root, *root.glob("resume-*")]:
-                ck_dir = base / "checkpoints"
-                if not ck_dir.is_dir():
-                    continue
-                rck = ck_dir.resolve()
-                if rck in seen:
-                    continue
-                seen.add(rck)
-                p_sha, p_acl = _read_verified_step_provenance(base)
-                if p_sha != cur_sha or p_acl != eff_acl:
-                    continue
-                for c in ck_dir.iterdir():
-                    m = _CKPT_RE.match(c.name)
-                    if m and c.is_dir() and checkpoint_problem(c) is None:
-                        candidates.append((int(m.group(1)), c.stat().st_mtime, c))
-        if candidates:
-            from actuator.recipes.schema import TrainingSettings
-
-            best = max(candidates, key=lambda item: (item[0], item[1]))[2]
-            tr_s = compiled.training
-            compiled = compiled.model_copy(
-                update={
-                    "training": tr_s.model_copy(
-                        update={"resume_from_checkpoint": str(best.resolve())}
-                    )
-                    if tr_s is not None
-                    else TrainingSettings(resume_from_checkpoint=str(best.resolve()))
-                }
+    mark = {"step_config_sha256": run.digests[step.id]["config"], "acl_scope": run.scope(step)}
+    if run.resume_from and compiled.trainer_settings.resume_from_checkpoint is None:
+        roots = (out, run.resume_from / "steps" / step.id)
+        tries = {t.resolve() for root in roots for t in (root, *root.glob("resume-*"))}
+        found = []
+        for folder in tries:
+            prov = flow.read_digested(folder / TRY_FILE)
+            if not isinstance(prov, Mapping) or prov.get("acl_scope") != mark["acl_scope"]:
+                continue
+            if prov != mark and not run.prior_step_matches(step, prov.get("step_config_sha256")):
+                continue
+            for kept in (folder / "checkpoints").glob("checkpoint-*"):
+                suffix = kept.name.removeprefix("checkpoint-")
+                if suffix.isdigit() and checkpoint_problem(kept) is None:
+                    found.append((int(suffix), kept.stat().st_mtime, str(kept)))
+        if found:
+            settings = (compiled.training or TrainingSettings()).model_copy(
+                update={"resume_from_checkpoint": max(found)[2]}
             )
-    exec_dir = _allocate_isolated_exec_dir(step_dir)
-    write_with_digest(
-        exec_dir / "step_provenance.json",
-        (
-            json.dumps(
-                {"step_config_sha256": cur_sha, "acl_scope": eff_acl}, indent=2, sort_keys=True
-            )
-            + "\n"
-        ).encode("utf-8"),
-    )
-    return compiled, exec_dir
+            compiled = compiled.model_copy(update={"training": settings})
+    out = fresh_folder(out)
+    flow.write_digested(out / TRY_FILE, mark)
+    return compiled, out
 
 
-def run_training_block(state: StepRunState, step: StepSpec, step_dir: Path) -> None:
-    if (
-        step.kind == "harness_adapter"
-        and is_local_mlx_harness_step(step, top_harness=state.pipeline.harness)
-        and state.step_executor is None
-    ):
-        _run_mlx_harness_adapter(state, step, step_dir)
-        return
-    from actuator.harness.contracts import QualifiedTaskSplit
-
-    split_ref = state.resolve_split_input(step)
-    if step.kind == "harness_adapter" and state.has_qualify_step and split_ref is None:
-        raise FlowError(
-            (
-                f"Step {step.id!r} (harness_adapter) must declare a qualified_split input "
-                "when qualify exists."
-            )
+def fresh_folder(out: Path) -> Path:
+    if any((out / name).exists() for name in _LEFT_BY_A_TRY) or any(out.glob("resume-*")):
+        out = next(
+            out / f"resume-{n}" for n in itertools.count(1) if not (out / f"resume-{n}").exists()
         )
-    if isinstance(split_ref, Path) and split_ref.is_file():
-        split_ref = QualifiedTaskSplit.from_dict(json.loads(split_ref.read_text(encoding="utf-8")))
-    train_ids: tuple[str, ...] | None = None
-    if split_ref is not None and hasattr(split_ref, "train_ids"):
-        train_ids = tuple(split_ref.train_ids)
-        if not train_ids:
-            from actuator.harness.contracts import empty_split_refusal
+        out.mkdir()
+    return out
 
-            raise empty_split_refusal(
-                split_ref, what=f"step {step.id!r} ({step.kind})", missing="train_ids"
-            )
-    patch_in = state.resolve_patch_input(step)
-    patch_dir = (
-        Path(patch_in.patch_dir)
-        if (
-            patch_in is not None
-            and hasattr(patch_in, "patch_dir")
-            and getattr(patch_in, "promoted", True)
-            and Path(patch_in.patch_dir).is_dir()
-        )
-        else (patch_in if isinstance(patch_in, Path) and patch_in.is_dir() else None)
-    )
-    prev_ids = state.prev_step_ids()
-    state.assert_training_inputs_consumed(step, prev_ids)
-    init_ad = state.resolve_artifact_path(step, "adapter", "adapter")
-    ds_in = state.resolve_step_dataset_input(step, prev_ids)
-    m_ov, used_ext = state.resolve_training_model_override(step)
-    acls = state.collect_input_acl_sources(step, prev_ids)
-    if not used_ext and m_ov is not None and state.latest_16bit_acl:
-        acls.append(("latest_16bit", state.latest_16bit_acl))
-    eff_acl = state.enforce_consumed_acls(
-        step,
-        str(
-            step.config.get("target_acl_scope")
-            or step.config.get("output_acl_scope")
-            or state.pipeline.effective_acl_scope(step)
-        ),
-        acls,
-    )
-    compiled = _compile_pipeline_step_recipe(
-        state.pipeline,
-        step,
-        parent_out=state.run_dir,
-        task_ids=train_ids,
-        harness_patch_dir=patch_dir,
-        init_adapter_path=str(init_ad) if init_ad else None,
-        model_override=m_ov,
-        dataset_override=ds_in,
-        synthesized_tasks_dir=state.synthesized_tasks_dir,
-        acl_filtered_path=state.acl_filtered_path,
-        company_brain_dataset_path=state.company_brain_dataset_path,
-        company_brain_skill_cards_dir=state.company_brain_skill_cards_dir,
-    )
-    tf_kind = compiled.transform.kind
-    rev = (
-        str(compiled.model_args.get("revision"))
-        if isinstance(compiled.model_args, Mapping) and compiled.model_args.get("revision")
-        else None
-    )
-    if tf_kind not in ("cartridge", "decision", "router", "reward_head"):
-        state.pipeline_ctx.capture_initial_baseline(compiled.model, revision=rev)
-    if tf_kind == "grpo" and (compiled.transform.harness or compiled.transform.harnesses):
-        from actuator.harness.contracts import harness_training_reasoning_effort, reasoning_setting
 
-        state.trained_reasoning_by_step[step.id] = reasoning_setting(
-            harness_training_reasoning_effort(compiled)
-        )
-    compiled, exec_dir = _prepare_resumed_training_dir(
-        state, step, step_dir, compiled, eff_acl=eff_acl
-    )
-    step_gpus = int(step.config["gpus"]) if step.config.get("gpus") is not None else state.gpus
-    sub = execute_training_step(
-        compiled,
-        exec_dir,
-        step_executor=state.step_executor,
-        shared_vllm_url=state.managed_vllm_base,
-        gpus=step_gpus,
-        verbose=state.verbose,
-        overwrite=False,
-    )
-    final_p = sub.artifact_path
-    retained = None
-    if tf_kind in ("cartridge", "decision", "router", "reward_head"):
-        art_kind: Any = f"{tf_kind}_bundle"
+def train_mlx_harness(run: Run, step: StepSpec, out: Path) -> Outcome:
+    from actuator.adapters.trl.methods import pinned_snapshot
+
+    if importlib.util.find_spec("mlx") is None or importlib.util.find_spec("mlx_lm") is None:
+        why = 'needs mlx and mlx-lm. Install them with: pip install "actuator-train[mlx]"'
+        raise flow.refusal(step, why)
+    o = step.options
+    base = base_model(run, step)
+    src = base.ref if base else run.pipeline.model
+    model = flow.with_revision(src, step.asked("model_args.revision")) or ""
+    if is_prequantized_mlx_base(model, read_hub=not o.local_files_only):
+        raise flow.refusal(step, f"cannot train a portable adapter on pre-quantized {model!r}.")
+    run.set_baseline(model)
+    tasks = step_split(run, step, "train_ids", newest=False, optional=True)
+    if tasks is None and any(s.kind == "qualify" for s in run.steps):
+        raise flow.refusal(step, "must declare qualified_split.")
+    rec = steps.step_recipe(run.pipeline, step, parent_out=run.dir, model=model)
+    config = mlx_settings(step, rec)
+    batches, scope = _recorded(run, step, config.group_size)
+    environment = str(step.asked("environment") or "").strip()
+    if not batches and not environment.startswith("env:"):
+        raise flow.refusal(step, "found no tokenized rollout episodes and no env:* environment.")
+    for episode in (e for batch in batches for e in batch) if tasks else ():
+        facts = episode if isinstance(episode, Mapping) else vars(episode)
+        about = facts.get("metadata") or {}
+        raw = (facts.get("task_id"), about.get("task_id"), facts.get("group_id"))
+        ids = {str(n).strip() for n in raw if n}
+        leaked = sorted(ids & {*tasks.dev_ids, *tasks.test_ids})
+        if leaked:
+            why = f"got episode {leaked[0]!r} of the held-out dev/test split."
+            raise flow.refusal(step, why, leaked_id=leaked[0])
+        if not ids & set(tasks.train_ids):
+            raise flow.refusal(step, "got an episode outside the qualified train_ids.")
+    folder = pinned_snapshot(model, MLX_WEIGHTS, offline=o.local_files_only)
+    pinned = _resolved_model_spec(model, folder)[0]
+    cfg = replace(config, model=str(folder))
+    trainer = MLXHarnessGRPOTrainer.from_pretrained(cfg, trust_remote_code=o.trust_remote_code)
+    out = fresh_folder(out)
+    if batches:
+        last: dict[str, Any] = {}
+        for batch in batches[: max(1, int(step.asked("steps", len(batches))))]:
+            last = trainer.train_step(batch, out_dir=out).to_dict()
+            if (run.dir / flow.STOP_FILE).exists():
+                break
     else:
-        final_p, art_kind, retained = finalize_weight_training_artifact(
-            compiled, step, exec_dir, sub
-        )
-        state.pipeline_ctx.pin_initial_baseline(
-            _extract_pinned_base_ref(
-                adapter_dir=retained,
-                receipt=sub.receipt,
-                fallback_model=compiled.model,
-                fallback_revision=rev,
-            )
-        )
-    if sub.exit_code == EXIT_OK and final_p is not None:
-        if art_kind in _SPECIALIST_BUNDLE_KINDS:
-            state.record_specialist_artifact(
-                step,
-                final_p,
-                str(art_kind),
-                acl_scope=eff_acl,
-                originating_run_dir=exec_dir,
-                receipt_path=sub.receipt_path,
-                stamp_acl=True,
-            )
-        else:
-            state.record_weight_artifact(
-                step,
-                final_p,
-                str(art_kind),
-                acl_scope=eff_acl,
-                training_run_dir=exec_dir,
-                retained_peft=retained,
-            )
-    tr_blk = sub.receipt.get("training") if isinstance(sub.receipt, Mapping) else None
-    steps_done = tr_blk.get("steps_completed") if isinstance(tr_blk, Mapping) else None
-    metrics = {
-        "verdict": sub.verdict,
-        "exit_code": sub.exit_code,
-        **({"steps_completed": steps_done} if steps_done is not None else {}),
-    }
-    if sub.exit_code != EXIT_OK:
-        state.fail_and_skip_remaining(
-            step,
-            step_dir,
-            error=f"Training step {step.id!r} exited with code {sub.exit_code}.",
-            artifact_kind=art_kind,
-            artifact_path=final_p,
-            receipt_path=sub.receipt_path,
-            metrics=metrics,
-            stage_status=sub.verdict,
-        )
-        return
-    state.complete_step(
-        step,
-        step_dir,
-        artifact_kind=art_kind,
-        artifact_path=final_p,
-        receipt_path=sub.receipt_path,
-        metrics=metrics,
-        stage_status=sub.verdict,
+        last = _train_live(run, step, environment, tasks, trainer, out)
+    native = trainer.save_adapter(
+        out / "mlx-adapter", extra_metadata={"acl_scope": scope, "engine": "mlx"}
     )
+    adapter = out / flow.EXPORT_ADAPTER_DIR
+    made = mlx_to_peft_adapter(
+        native,
+        folder,
+        adapter,
+        base_model_id=pinned,
+        lora_r=config.lora_rank,
+        lora_alpha=config.lora_alpha,
+        num_layers=trainer.num_lora_layers,
+        spec=pinned,
+    )
+    shutil.copyfile(native / "metrics.jsonl", adapter / "metrics.jsonl")
+    reasoning = reasoning_setting(config.reasoning_effort)
+    told = {"trained_reasoning": reasoning, "acl_scope": scope}
+    if config.quantization:
+        told["quantization"] = config.quantization
+    flow.write_json(adapter / "adapter_config.json", {**made["adapter_config"], **told})
+    run.set_baseline(flow.pinned_base_ref(adapter, pinned))
+    made_art = [Artifact("adapter", adapter, acl=scope, run_dir=out, reasoning=reasoning)]
+    metrics = {"engine": "mlx", "steps_completed": trainer.step_count, "last_step": last}
+    return Outcome(
+        made_art,
+        {**metrics, "config": config.to_dict()},
+        detail=f"mlx harness RL ({trainer.step_count} step(s))",
+    )
+
+
+def mlx_settings(step: StepSpec, recipe: ApplianceRecipe) -> Any:
+    stated = recipe.model_dump(exclude_unset=True)
+    known = {name: value_at(stated, place) for name, place in _FROM_RECIPE.items()}
+    known["reasoning_effort"] = {True: "on", False: "off"}.get(
+        recipe.trainer_settings.enable_thinking
+    )
+    names = {f.name for f in dataclasses.fields(MLXHarnessRLConfig)}
+    own = step.options.model_dump(exclude_unset=True, exclude={"model"})
+    merged = {k: v for k, v in (known | own).items() if k in names and v is not None}
+    try:
+        return MLXHarnessRLConfig(model=recipe.model, seed=recipe.run.seed, **merged)
+    except ValueError as exc:
+        raise flow.refusal(step, f"cannot train with this: {exc}.") from None
+
+
+def _recorded(run: Run, step: StepSpec, size: int) -> tuple[list[Any], str]:
+    target = run.scope(step)
+    traces = run.take(step, ("traces",))
+    named = [
+        traces and traces.path,
+        run.data_input(step),
+        *(step.asked(n) for n in ("episodes", "traces", "dataset")),
+    ]
+    source = next((str(n) for n in named if n), None)
+    if source is None:
+        return [], target
+    path = Path(source).expanduser()
+    if not path.exists():
+        raise flow.refusal(step, f"cannot find its episodes: {path} does not exist.")
+    rows = (
+        [
+            r
+            for r in iter_rows(path)
+            if isinstance(r, Mapping) and {"prompt_ids", "completion_ids"} <= set(r)
+        ]
+        if path.is_file() and path.suffix.lower() == ".jsonl"
+        else []
+    )
+    if rows:
+        episodes = [
+            {
+                **r,
+                "correctness": float(r.get("correctness", r.get("reward", 0.0))),
+                "group_id": str(r.get("group_id") or r.get("task_id") or "default"),
+                "episode_id": str(r.get("episode_id") or f"ep_{i}"),
+            }
+            for i, r in enumerate(rows)
+        ]
+        labels = [(r.get("acl_scope"), r.get("weight_eligible")) for r in rows]
+    else:
+        trs = common.recorded_runs(step, path, target)
+        episodes = [
+            {
+                "prompt_ids": turn.prompt_token_ids,
+                "completion_ids": turn.token_ids,
+                "old_logprobs": turn.logprobs,
+                "correctness": float(tr.passed is True if tr.reward is None else tr.reward),
+                "n_tool_calls": sum(len(t.tool_calls) for t in tr.turns),
+                "episode_id": tr.trace_id,
+                "segment_idx": seg,
+                "group_id": tr.task_id or tr.trace_id,
+            }
+            for tr in trs
+            for seg, turn in enumerate(
+                t for t in tr.turns if t.role == "assistant" and t.prompt_token_ids and t.token_ids
+            )
+        ]
+        labels = [(tr.acl_scope, tr.weight_eligible) for tr in trs]
+    default = common.unlabelled_scope(step, target)
+    scope = common.scope_of_rows(step, labels, default, target, path, unlabelled=default)
+    return [episodes[i : i + size] for i in range(0, len(episodes), size)], scope
+
+
+def _train_live(
+    run: Run, step: StepSpec, environment: str, split: Any | None, trainer: Any, out: Path
+) -> dict[str, Any]:
+    from mlx_lm.sample_utils import make_sampler
+
+    env = load_environment(environment)
+    tasks = [t for t in env.tasks() if split is None or t.task_id in split.train_ids]
+    if not tasks:
+        raise flow.refusal(step, f"found no eligible training tasks in {environment!r}.")
+    o = step.options
+    cap = min(256, max(16, trainer.config.max_seq_len // 4))
+    longest = o.max_completion_tokens or o.max_output_tokens or cap
+    sampler = make_sampler(temp=float(step.asked("temperature", 1.0)), top_p=o.top_p)
+    last: dict[str, Any] = {}
+    for i in range(max(1, int(step.asked("steps", len(tasks))))):
+        task = tasks[i % len(tasks)]
+        name = str(task.task_id or f"task_{i}")
+        trainer.model.eval()
+        batch = [
+            ep
+            for n in range(trainer.config.group_size)
+            for ep in _played(trainer, env, task, f"step{i}_{name}_g{n}", name, longest, sampler)
+        ]
+        last = trainer.train_step(batch, out_dir=out).to_dict()
+        if (run.dir / flow.STOP_FILE).exists():
+            break
+    return last
+
+
+def _played(
+    trainer: Any, env: Any, task: Any, episode_id: str, group: str, longest: int, sampler: Any
+) -> list[dict[str, Any]]:
+    from mlx_lm import stream_generate
+
+    effort = trainer.config.reasoning_effort
+    thinking = None if effort is None else effort != "off"
+    encoder = getattr(trainer.tokenizer, "_tokenizer", trainer.tokenizer)
+    replies: list[dict[str, Any]] = []
+
+    def reply(messages: list[dict[str, Any]]) -> str | None:
+        prompt = render_chat(encoder, messages, tokenize=True, thinking=thinking)
+        room = trainer.config.max_seq_len - len(prompt)
+        if room < 1:
+            return None
+        kw = {"prompt": prompt, "max_tokens": min(longest, room), "sampler": sampler}
+        said = list(stream_generate(trainer.model, trainer.tokenizer, **kw))
+        if said:
+            replies.append({"prompt_ids": prompt, "completion_ids": [int(p.token) for p in said]})
+        return "".join(p.text for p in said)
+
+    reward, calls = play_task(env, task, reply)
+    finite = math.isfinite(reward)
+    shared = {"n_tool_calls": calls, "ok": finite, "episode_id": episode_id, "group_id": group}
+    n = len(replies) - 1
+    return [
+        {**r, **shared, "segment_idx": i, "correctness": reward if finite and i == n else 0.0}
+        for i, r in enumerate(replies)
+    ]

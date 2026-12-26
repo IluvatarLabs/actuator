@@ -21,12 +21,11 @@ model: Qwen/Qwen3-0.6B
 transform:
   kind: cartridge
   dataset: context-qa.jsonl
+  temperature: 1.0
   cartridge:
     context_file: context.md
     num_prefix_tokens: 64
     top_k: 20
-    temperature: 1.0
-    max_seq_len: 1024
     report_fraction: 0.15
 
 budget:
@@ -34,6 +33,7 @@ budget:
 
 training:
   learning_rate: 1.0e-2
+  max_length: 1024
 
 eval:
   mode: fast

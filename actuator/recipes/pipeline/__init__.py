@@ -1,207 +1,33 @@
-"""Unified Actuator recipe and multi-step ``steps:`` pipeline package.
+"""Running a recipe: one training run, or the blocks of a ``steps:`` recipe in order.
 
-Explicit named re-exports preserve full caller compatibility while keeping
-module load lightweight and free of ML/server imports.
+A name loads the module that has it on first use, lightest first, so reading a constant here never
+loads the runner or its blocks.
 """
 
 from __future__ import annotations
 
-from actuator.recipes.blocks import register_builtin_blocks
-from actuator.recipes.compat._artifacts import compat_context_for
-from actuator.recipes.pipeline.eval_prep import (
-    SPLIT_ENV,
-    HeldOut,
-    _effective_reward,
-    _outside_judges,
-    _refusals_block,
-    _scored,
-    _scoring_numerics,
-    check_environment,
-    check_summary,
-    download_phase,
-    measure_reference,
-    outside_calls,
-    plan_held_out,
-    pre_flight_notes,
-    reference_was_cached,
-    run_measurement,
-    write_held_out,
-)
-from actuator.recipes.pipeline.export_ops import (
-    _mlx_heldout_score,
-    export_peft_adapter_to_lora_gguf,
-    materialize_shared_state_dict,
-    save_model_and_tokenizer,
-)
-from actuator.recipes.pipeline.runtime import StepRunState, run_pipeline_recipe
-from actuator.recipes.pipeline.single_run import (
-    after_training,
-    run_pipeline,
-    run_recipe,
-    run_steps_pipeline,
-)
-from actuator.recipes.pipeline.types import (
-    _ADVISED,
-    ADAPTER_DIR,
-    BASELINE_MEASUREMENTS,
-    EXIT_BLOCKED,
-    EXIT_OK,
-    EXPORT_ADAPTER_DIR,
-    FINAL_MEASUREMENTS,
-    PHASES_FILE,
-    PIPELINE_RECIPE_FILE,
-    PIPELINE_SCHEMA,
-    PROBE_SCORES_FILE,
-    PROGRESS_FILE,
-    REFUSED_FILE,
-    RUN_ARTIFACTS,
-    SCORED_EXPORT,
-    STAGE_RECEIPT_FILE,
-    STAGE_RECEIPT_SCHEMA,
-    TRAINED_FILE,
-    TRAINING_STAGE_ENV,
-    ArtifactRecord,
-    ChildFailed,
-    FlowError,
-    PipelineContext,
-    PipelineResult,
-    QuantizedArtifactProvenance,
-    Reference,
-    StageRecord,
-    ValidationReport,
-    _compute_artifact_digest,
-    _phase,
-    checkpoint_problem,
-    claim_run_dir,
-    early_stopped,
-    is_fsdp_checkpoint,
-    local_dataset_path,
-    looks_like_local_dataset_path,
-    random_state_ranks,
-    refuse_claimed,
-    refuse_overwrite_input_overlap,
-    refuse_unresumable,
-    safetensors_tensors,
-    write_run_refused,
-)
-from actuator.recipes.pipeline.validate import (
-    _compat_advisory_lines,
-    _compile_pipeline_step_recipe,
-    _first_row,
-    _step_uses_acl_filter_placeholder,
-    _step_uses_company_brain_placeholder,
-    _step_uses_company_brain_skills_placeholder,
-    _step_uses_task_synth_placeholder,
-    coopt_plan_notes,
-    mac_cannot,
-    refuse_incompatible,
-    unmade_check,
-    validate_document,
-)
-from actuator.recipes.pipeline.vllm_client import (
-    _is_llm_endpoint_reachable,
-    _is_local_lora_adapter_dir,
-    _listed_model_ids,
-    _normalize_vllm_base_url,
-    _refuse_wrong_served_model,
-    _registered_model_name,
-    _served_models,
-    _serves_model,
-    harness_runnable_refusal,
+import importlib
+from typing import Any
+
+importlib.import_module("actuator.recipes.blocks")  # names the function behind each step kind
+
+_MODULES = (
+    "actuator.recipes.pipeline.types",
+    "actuator.io.checkpoints",
+    "actuator.recipes.pipeline.heldout",
+    "actuator.recipes.pipeline.validate",
+    "actuator.recipes.blocks.measure",
+    "actuator.recipes.blocks.weights",
+    "actuator.recipes.pipeline.training",
+    "actuator.recipes.pipeline.runtime",
 )
 
-register_builtin_blocks()
 
-__all__ = [
-    "ADAPTER_DIR",
-    "BASELINE_MEASUREMENTS",
-    "EXIT_BLOCKED",
-    "EXIT_OK",
-    "EXPORT_ADAPTER_DIR",
-    "FINAL_MEASUREMENTS",
-    "PHASES_FILE",
-    "PIPELINE_RECIPE_FILE",
-    "PIPELINE_SCHEMA",
-    "PROBE_SCORES_FILE",
-    "PROGRESS_FILE",
-    "REFUSED_FILE",
-    "RUN_ARTIFACTS",
-    "SCORED_EXPORT",
-    "SPLIT_ENV",
-    "STAGE_RECEIPT_FILE",
-    "STAGE_RECEIPT_SCHEMA",
-    "TRAINED_FILE",
-    "TRAINING_STAGE_ENV",
-    "_ADVISED",
-    "_compat_advisory_lines",
-    "_compile_pipeline_step_recipe",
-    "_compute_artifact_digest",
-    "_effective_reward",
-    "_first_row",
-    "_is_llm_endpoint_reachable",
-    "_is_local_lora_adapter_dir",
-    "_listed_model_ids",
-    "_mlx_heldout_score",
-    "_normalize_vllm_base_url",
-    "_outside_judges",
-    "_phase",
-    "_refusals_block",
-    "_refuse_wrong_served_model",
-    "_registered_model_name",
-    "_scored",
-    "_scoring_numerics",
-    "_served_models",
-    "_serves_model",
-    "_step_uses_acl_filter_placeholder",
-    "_step_uses_company_brain_placeholder",
-    "_step_uses_company_brain_skills_placeholder",
-    "_step_uses_task_synth_placeholder",
-    "ArtifactRecord",
-    "ChildFailed",
-    "FlowError",
-    "HeldOut",
-    "PipelineContext",
-    "PipelineResult",
-    "QuantizedArtifactProvenance",
-    "Reference",
-    "StageRecord",
-    "StepRunState",
-    "ValidationReport",
-    "after_training",
-    "check_environment",
-    "check_summary",
-    "checkpoint_problem",
-    "claim_run_dir",
-    "compat_context_for",
-    "coopt_plan_notes",
-    "download_phase",
-    "early_stopped",
-    "export_peft_adapter_to_lora_gguf",
-    "harness_runnable_refusal",
-    "is_fsdp_checkpoint",
-    "local_dataset_path",
-    "looks_like_local_dataset_path",
-    "mac_cannot",
-    "materialize_shared_state_dict",
-    "measure_reference",
-    "outside_calls",
-    "plan_held_out",
-    "pre_flight_notes",
-    "random_state_ranks",
-    "reference_was_cached",
-    "refuse_claimed",
-    "refuse_incompatible",
-    "refuse_overwrite_input_overlap",
-    "refuse_unresumable",
-    "run_measurement",
-    "run_pipeline",
-    "run_pipeline_recipe",
-    "run_recipe",
-    "run_steps_pipeline",
-    "safetensors_tensors",
-    "save_model_and_tokenizer",
-    "unmade_check",
-    "validate_document",
-    "write_held_out",
-    "write_run_refused",
-]
+def __getattr__(name: str) -> Any:
+    if f"{__name__}.{name}" in _MODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    for module in () if name.startswith("__") else _MODULES:
+        found = vars(importlib.import_module(module))
+        if name in found:
+            return found[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -6,21 +6,20 @@ import json
 import os
 import stat
 import struct
-import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from actuator.actuators import _mlx_compress, quantize
+from actuator.actuators import _mlx_compress, gguf_size, quantize
 from actuator.audit.evidence import digest_file, write_with_digest
 from actuator.cli import _main as cli_main
 from actuator.errors import ActuatorRefusal
 from actuator.recipes.pipeline import refuse_overwrite_input_overlap, run_pipeline_recipe
 from actuator.recipes.stages import load_pipeline_document
-from actuator.server import gguf_size
 from actuator.server.api import create_app
-from actuator.server.jobs import Job, JobStore, refuse_unequipped
+from actuator.server.jobs import JobStore, refuse_unequipped
 
 TOKEN = "compress-safety-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -43,7 +42,6 @@ def test_overwrite_validates_before_deleting_out_and_refuses_input_overlap(tmp_p
     sentinel = out_dir / "important.txt"
     sentinel.write_text("keep-me", encoding="utf-8")
 
-    # (a) Invalid ordering (rotate after quantized export) fails validation BEFORE deleting --out.
     bad_pipe = tmp_path / "bad.yaml"
     bad_pipe.write_text(
         f"model: {model}\nsteps:\n  - id: q\n    kind: quantize\n    config:\n      format: gguf\n      quant: q4_k_m\n  - id: r\n    kind: rotate\n",
@@ -53,16 +51,17 @@ def test_overwrite_validates_before_deleting_out_and_refuses_input_overlap(tmp_p
         run_pipeline_recipe(bad_pipe, out_dir=out_dir, overwrite=True)
     assert sentinel.read_text(encoding="utf-8") == "keep-me"
 
-    # (b) --overwrite refuses overlapping model / dataset / ancestor / child paths before deleting anything.
-    good_pipe = root / "pipe.yaml"
+    recipes = root / "recipes"  # holds the recipe alone, so only the recipe can be what refuses it
+    recipes.mkdir()
+    good_pipe = recipes / "pipe.yaml"
     good_pipe.write_text(
         f"model: {model}\ncalibration_data: {cal}\nsteps:\n  - id: q\n    kind: quantize\n    config:\n      format: gguf\n      quant: q4_k_m\n",
         encoding="utf-8",
     )
     loaded = load_pipeline_document(good_pipe)
-    for bad_out in (root, model, model / "nested", cal.parent):
+    for bad_out in (root, model, model / "nested", recipes):
         with pytest.raises(ActuatorRefusal):
-            refuse_overwrite_input_overlap(bad_out, loaded, recipe_path=good_pipe)
+            refuse_overwrite_input_overlap(bad_out, loaded)
     assert (
         weights.read_text(encoding="utf-8") == "precious-weights"
         and good_pipe.is_file()
@@ -152,11 +151,21 @@ def test_dynamic_gguf_ollama_collision_refuses_overwrite(
 
 
 def test_jobstore_remove_refuses_in_use_resumed_pipeline_and_safetensors_header_cap(
-    tmp_path: Path,
+    tmp_path: Path, write_job_record: Any
 ) -> None:
     root = tmp_path / "jobs"
-    first_id, second_id = str(uuid.uuid4()), str(uuid.uuid4())
-    first_rep, second_rep = root / first_id / "report", root / second_id / "report"
+    first_id, first_rep = write_job_record(
+        root, "pipeline", source="", exit_code=1, started_at=None, finished_at=None, run_number=1
+    )
+    second_id, second_rep = write_job_record(
+        root,
+        "resume",
+        source=str(first_rep),
+        exit_code=0,
+        started_at=None,
+        finished_at=None,
+        run_number=2,
+    )
     kept = first_rep / "01-export" / "model.gguf"
     kept.parent.mkdir(parents=True)
     kept.write_bytes(b"GGUF")
@@ -174,31 +183,6 @@ def test_jobstore_remove_refuses_in_use_resumed_pipeline_and_safetensors_header_
             }
         ).encode("utf-8"),
     )
-    for j in (
-        Job(
-            first_id,
-            "pipeline",
-            str(first_rep),
-            "",
-            [],
-            "2026-12-10T00:00:00Z",
-            status="finished",
-            exit_code=1,
-            run_number=1,
-        ),
-        Job(
-            second_id,
-            "resume",
-            str(second_rep),
-            str(first_rep),
-            [],
-            "2026-12-10T00:01:00Z",
-            status="finished",
-            exit_code=0,
-            run_number=2,
-        ),
-    ):
-        (root / j.id / "job.json").write_text(json.dumps(j.summary()), encoding="utf-8")
 
     store = JobStore(root)
     try:

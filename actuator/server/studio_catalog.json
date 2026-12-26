@@ -1,0 +1,196 @@
+{
+  "addons": [
+    {
+      "name": "documents",
+      "title": "Documents Reader",
+      "description": "Convert PDF, Word (.docx), Markdown, and text files into training examples.",
+      "category": "Data",
+      "modules": ["markitdown"]
+    },
+    {
+      "name": "merge",
+      "title": "Model Merging",
+      "description": "Combine checkpoints using SLERP, TIES, DARE, and linear recipes via mergekit.",
+      "category": "Transforms",
+      "modules": ["mergekit"]
+    },
+    {
+      "name": "heretic",
+      "title": "Refusal Removal",
+      "description": "Directional refusal removal (abliteration) for open models.",
+      "category": "Transforms"
+    },
+    {
+      "name": "vllm-export",
+      "title": "vLLM Quantization",
+      "description": "Quantize trained models for vLLM serving (FP8, AWQ, 4-bit) via llm-compressor.",
+      "category": "Export",
+      "modules": ["llmcompressor"]
+    },
+    {
+      "name": "vllm",
+      "title": "vLLM",
+      "description": "Verify and benchmark vLLM-exported models directly in vLLM.",
+      "category": "Export",
+      "modules": ["vllm"],
+      "needs": ["linux"]
+    },
+    {
+      "name": "unsloth",
+      "title": "Unsloth Engine",
+      "description": "Optional alternative training engine in an isolated venv (x86_64 Linux, NVIDIA GPU).",
+      "category": "Engines",
+      "needs": ["x86_64 linux"]
+    },
+    {
+      "name": "rl",
+      "title": "Agentic RL & Verifiers",
+      "description": "Multi-turn RL environments, verifiers, OpenEnv adapters, math checks, and vLLM.",
+      "category": "Training",
+      "modules": ["verifiers", "math_verify", "websockets", "httpx"],
+      "linux_modules": ["vllm"]
+    },
+    {
+      "name": "harness",
+      "title": "Agent Harness Suite (All-in-One)",
+      "description": "Harbor Agent Tasks, Tool-Call Safety Guard, and Harness Optimizers in one install.",
+      "category": "Agent Harness",
+      "modules": ["harbor", "openenv", "atif_scan", "starlette", "uvicorn", "httpx", "gepa", "skillopt"],
+      "needs": ["no unsloth", "python 3.12"]
+    },
+    {
+      "name": "science",
+      "title": "Science Verifiers",
+      "description": "Symbolic math, units, chemistry, and scientific verifiers (SymPy, Pint, RDKit, SciPy).",
+      "category": "Training",
+      "modules": ["sympy", "pint", "rdkit", "scipy"]
+    },
+    {
+      "name": "embed",
+      "title": "Embeddings & Rerankers",
+      "description": "Fine-tune bi-encoder embedding models and cross-encoder rerankers.",
+      "category": "Training",
+      "modules": ["sentence_transformers"]
+    },
+    {
+      "name": "harbor",
+      "title": "Harbor Agent Tasks",
+      "description": "Run agent tasks with pass/fail checks in Docker containers (Docker 28+ on Linux).",
+      "category": "Agent Harness",
+      "modules": ["harbor", "openenv"],
+      "needs": ["python 3.12"]
+    },
+    {
+      "name": "safeagents",
+      "title": "Tool-Call Safety Guard",
+      "description": "Check every command an agent is about to run locally and block unsafe ones.",
+      "category": "Agent Harness",
+      "modules": ["atif_scan", "starlette", "uvicorn", "httpx"],
+      "needs": ["no unsloth"]
+    },
+    {
+      "name": "optimize",
+      "title": "Harness Optimizers (GEPA & SkillOpt)",
+      "description": "Improve agent instructions and skills from mistakes without weight training.",
+      "category": "Agent Harness",
+      "modules": ["gepa", "skillopt"]
+    },
+    {
+      "name": "track",
+      "title": "Experiment Tracking",
+      "description": "Log live runs to Trackio and TensorBoard.",
+      "category": "Observability",
+      "modules": ["trackio", "tensorboard"]
+    }
+  ],
+  "choice_words": {
+    "recipe": {
+      "balanced": "balanced (the default length)",
+      "best": "thorough",
+      "fast": "quick try",
+      "low-memory": "low memory"
+    },
+    "export": {
+      "adapter": "the adapter alone",
+      "merged": "one whole model, the adapter merged in"
+    },
+    "quant": {
+      "nf4": "4-bit, for NVIDIA graphics cards",
+      "affine4": "4-bit, for Macs with Apple silicon",
+      "affine8": "8-bit, for Macs with Apple silicon"
+    },
+    "device": {
+      "cpu": "the processor",
+      "mps": "the Mac's graphics",
+      "cuda": "an NVIDIA graphics card"
+    },
+    "vllm_mode": {
+      "colocate": "sharing the training graphics card",
+      "server": "on another graphics card",
+      "async": "on another graphics card, while training goes on",
+      "sequential": "taking turns on this graphics card"
+    },
+    "vllm_weight_sharing": {
+      "none": "Off",
+      "auto": "Automatic",
+      "shared": "Zero-copy shared",
+      "sleep": "Sleep between steps"
+    },
+    "actgra_remainder_bits": {
+      "4": "4-bit compact",
+      "8": "8-bit high precision"
+    },
+    "teacher_model_kind": {
+      "base": "the starting model",
+      "ema": "a slow-moving copy of the model",
+      "live": "the model as it trains"
+    },
+    "rubric_mode": {
+      "veto": "can only take points away",
+      "score": "adds to the score"
+    },
+    "reward_normalization": {
+      "group": "within each group of answers",
+      "batch": "across the whole batch",
+      "none": "as scored, not rescaled",
+      "per_reward": "each reward balanced on its own"
+    },
+    "moe_router": {
+      "freeze": "keep fixed",
+      "train": "let it train"
+    },
+    "lora_merge_aware": {
+      "bf16": "match the merged 16-bit model"
+    }
+  },
+  "kinds": {
+    "recipe": {"verb": ["run"], "traits": ["RUN", "KEEPS", "RECIPE", "EXAMPLES"], "engine": "recipe"},
+    "pipeline": {"verb": ["run"], "traits": ["RUN", "RECIPE", "EXAMPLES"], "source": "recipe", "engine": "recipe", "holds": "pipeline"},
+    "search": {"verb": ["search"], "traits": ["RUN"], "engine": "recipe", "holds": "search"},
+    "train": {"verb": ["train", "--data"], "traits": ["RUN", "KEEPS", "ROWS", "DATA"], "source": "datasets", "forms": ["folder", "gguf", "hub"], "engine": "request", "keys": ["mode", "overrides", "more_sources"], "hidden": ["--data"]},
+    "generate": {"verb": ["data", "generate"], "traits": ["DATA"], "source": "documents", "engine": "backend", "keys": ["backend", "model", "endpoint", "max_new_tokens"]},
+    "export": {"verb": ["export"], "traits": ["BY_JOB"], "source": "artifact", "forms": ["folder", "hub"], "engine": "format", "done": "exported", "holds": "export", "keys": ["format"]},
+    "resume": {"verb": ["resume"], "traits": ["RUN", "KEEPS"], "source": "job", "engine": "recipe", "holds": "pipeline"},
+    "push": {"verb": ["push"], "traits": ["BY_JOB"], "source": "artifact", "forms": ["folder"], "done": "uploaded", "out_flag": null},
+    "eval": {"verb": ["eval"], "traits": ["NUMBERED", "BY_JOB", "EXAMPLES"], "source": "artifact", "forms": ["folder", "gguf", "hub"], "engine": "judge", "project_by": "scored"},
+    "merge": {"verb": ["merge"], "traits": ["RUN"], "source": "adapters", "engine": "trl"},
+    "abliterate": {"verb": ["abliterate"], "traits": ["RUN"], "source": "model", "engine": "trl", "holds": "surgery"},
+    "convert": {"verb": ["convert"], "traits": ["RUN"], "source": "model", "engine": "trl", "project_by": "model folder", "holds": "conversion"},
+    "steer": {"verb": ["steer"], "traits": ["RUN"], "source": "model", "engine": "trl", "holds": "steering"},
+    "diff": {"verb": ["diff"], "traits": ["BY_JOB"], "source": "artifact", "forms": ["folder"], "engine": "trl"},
+    "compress-rotate": {"verb": ["compress", "rotate"], "traits": ["RUN"], "source": "model", "forms": ["folder", "hub"], "compressor": "Offline weight rotation", "holds": "model", "words": {"method": {}}},
+    "compress-prune": {"verb": ["compress", "prune"], "traits": ["RUN"], "source": "model", "forms": ["folder", "hub"], "compressor": "MoE expert pruning", "holds": "model", "words": {"method": {}}},
+    "compress-recover": {"verb": ["compress", "recover"], "traits": ["RUN"], "source": "model", "forms": ["folder", "hub"], "compressor": "EoRA quality recovery", "holds": "model", "words": {"method": {}}},
+    "data-validate": {"verb": ["data", "validate"], "traits": ["ROWS"], "engine": "model", "out_flag": null},
+    "data-split": {"verb": ["data", "split"], "traits": ["ROWS", "DATA"]},
+    "data-filter": {"verb": ["data", "filter"], "traits": ["ROWS", "DATA"], "engine": "trl", "out_name": "kept.jsonl"},
+    "corpus-build": {"verb": ["data", "build"], "traits": ["CORPUS"], "source": "concept", "keys": ["spec_yaml", "name"]},
+    "corpus-pull": {"verb": ["data", "pull"], "traits": ["CORPUS"], "source": "provider", "keys": ["source", "name", "tag", "provider_project", "feedback", "since", "until"]}
+  },
+  "judge_providers": {
+    "openai": ["OpenAI", "OPENAI_API_KEY", "openai/gpt-4o-mini"],
+    "anthropic": ["Anthropic", "ANTHROPIC_API_KEY", "anthropic/claude-sonnet-4-5"],
+    "openrouter": ["OpenRouter", "OPENROUTER_API_KEY", "openrouter/openai/gpt-4o-mini"],
+    "openai_compatible": ["OpenAI-Compatible Endpoint", "OPENAI_BASE_URL", "openai/gpt-4o-mini"]
+  }
+}

@@ -1,373 +1,304 @@
-"""Canonical pure-stdlib checkpoint integrity validation for resume safety."""
+"""Checkpoint completeness validation and safetensors header parsing (stdlib only)."""
 
 from __future__ import annotations
 
+import functools
 import json
+import math
+import re
 import zipfile
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any, NamedTuple, NoReturn
 
 from actuator.errors import ActuatorRefusal
 
-__all__ = [
-    "checkpoint_problem",
-    "is_fsdp_checkpoint",
-    "is_torch_archive_whole",
-    "random_state_ranks",
-    "refuse_unresumable",
-    "safetensors_tensors",
-    "whole_checkpoint",
-]
-
-_TORN = "is cut short or empty"
-_ZIP_LOCAL_MAGIC = b"PK\x03\x04"
-
-
-def is_fsdp_checkpoint(checkpoint: str | Path) -> bool:
-    """Return True if ``checkpoint`` contains FSDP model weights or distributed shards."""
-    path = Path(checkpoint)
-    try:
-        if not path.is_dir():
-            return False
-        if (path / "pytorch_model_fsdp.bin").is_file():
-            return True
-        for child in path.iterdir():
-            name = child.name
-            if name.startswith("pytorch_model_fsdp") and (
-                child.is_dir()
-                or (child.is_file() and "_rank" in name[18:] and name.endswith(".bin"))
-            ):
-                return True
-    except OSError:
-        return False
-    return False
+MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
+_DTYPES = {
+    4: ("F4",),
+    6: ("F6_E2M3", "F6_E3M2"),
+    8: ("BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "F8_E8M0", "F8_E4M3FNUZ", "F8_E5M2FNUZ"),
+    16: ("I16", "U16", "F16", "BF16"),
+    32: ("I32", "U32", "F32"),
+    64: ("I64", "U64", "F64", "C64"),
+}
+SAFETENSORS_DTYPE_BITS: dict[str, int] = {
+    name: bits for bits, names in _DTYPES.items() for name in names
+}
 
 
-def random_state_ranks(checkpoint: str | Path) -> list[int]:
-    """Return sorted rank numbers ``k`` for ``rng_state_<k>.pth`` files in ``checkpoint``."""
-    return sorted(
-        int(name[10:-4])
-        for name in (child.name for child in Path(checkpoint).glob("rng_state_*.pth"))
-        if name[10:-4].isdigit()
-    )
+class SafetensorsTensor(NamedTuple):
+    dtype: str
+    shape: tuple[int, ...]
+    begin: int
+    end: int
 
 
-def safetensors_tensors(
-    path: str | Path, *, longest_header: int | None = 100_000_000
-) -> int | None:
-    """Return tensor count when safetensors ``path`` is structurally whole, else ``None``."""
+class SafetensorsHeader(NamedTuple):
+    tensors: dict[str, SafetensorsTensor]
+    metadata: dict[str, str]
+    data_start: int
+
+
+def _counts(value: Any) -> bool:
+    return isinstance(value, list) and all(type(n) is int and n >= 0 for n in value)
+
+
+def read_safetensors_header(
+    path: str | Path,
+    *,
+    max_header_bytes: int | None = MAX_SAFETENSORS_HEADER_BYTES,
+) -> SafetensorsHeader:
+    """Parse and strictly validate a safetensors header and byte layout without loading weights."""
     target = Path(path)
+
+    def refuse(why: str) -> NoReturn:
+        raise ActuatorRefusal(
+            f"safetensors file {target} {why}.", code="refused", facts={"path": str(target)}
+        )
+
     try:
         size = target.stat().st_size
         with target.open("rb") as stream:
             head = stream.read(8)
             if len(head) < 8:
-                return None
+                refuse("is shorter than its 8-byte header length")
             length = int.from_bytes(head, "little")
-            if not 0 < length <= size - 8 or (
-                longest_header is not None and length > longest_header
-            ):
-                return None
-            header = json.loads(stream.read(length))
-    except (OSError, ValueError):
-        return None
+            if max_header_bytes is not None and length > max_header_bytes:
+                refuse(f"declares a {length:,}-byte header, over the {max_header_bytes:,} cap")
+            if length > size - 8:
+                refuse(f"declares a {length:,}-byte header but holds {size - 8:,} bytes after it")
+            raw = stream.read(length)
+        header = json.loads(raw.decode("utf-8"))
+    except OSError as exc:
+        refuse(f"cannot be read ({exc})")
+    except ValueError as exc:
+        refuse(f"has an unreadable JSON header ({exc})")
     if not isinstance(header, dict):
-        return None
-    end = count = 0
+        refuse("has a header that is not a JSON object")
+    metadata = header.pop("__metadata__", None) or {}
+    if not isinstance(metadata, dict) or not all(isinstance(v, str) for v in metadata.values()):
+        refuse("has a __metadata__ that is not an object of strings")
+    tensors: dict[str, SafetensorsTensor] = {}
     for name, entry in header.items():
-        if name == "__metadata__":
-            continue
-        offsets = entry.get("data_offsets") if isinstance(entry, dict) else None
-        if not (
-            isinstance(offsets, list)
-            and len(offsets) == 2
-            and all(type(o) is int for o in offsets)
-            and 0 <= offsets[0] <= offsets[1]
+        if not isinstance(entry, dict):
+            refuse(f"has a non-object entry for tensor {name!r}")
+        dtype = entry.get("dtype")
+        shape = entry.get("shape")
+        span = entry.get("data_offsets")
+        if not isinstance(dtype, str) or dtype not in SAFETENSORS_DTYPE_BITS:
+            refuse(f"gives tensor {name!r} the unknown dtype {dtype!r}")
+        if not _counts(shape):
+            refuse(f"gives tensor {name!r} the invalid shape {shape!r}")
+        if not _counts(span) or len(span) != 2 or span[0] > span[1]:
+            refuse(f"gives tensor {name!r} the invalid data_offsets {span!r}")
+        held = span[1] - span[0]
+        needs = math.prod(shape) * SAFETENSORS_DTYPE_BITS[dtype] / 8
+        if held != needs:
+            refuse(
+                f"gives tensor {name!r} {held} bytes where its {dtype} shape {shape} needs {needs:g}"
+            )
+        tensors[name] = SafetensorsTensor(dtype, tuple(shape), span[0], span[1])
+    end = 0
+    for name, tensor in sorted(tensors.items(), key=lambda item: item[1][2:]):
+        if tensor.begin != end:
+            refuse(f"has a gap or overlap at tensor {name!r} (byte {tensor.begin}, not {end})")
+        end = tensor.end
+    if 8 + length + end != size:
+        refuse(f"holds {size - 8 - length:,} data bytes where its tensors cover {end:,}")
+    return SafetensorsHeader(tensors, metadata, 8 + length)
+
+
+def safetensors_tensors(
+    path: str | Path, *, longest_header: int | None = MAX_SAFETENSORS_HEADER_BYTES
+) -> int | None:
+    try:
+        return len(read_safetensors_header(path, max_header_bytes=longest_header).tensors)
+    except ActuatorRefusal:
+        return None
+
+
+def _fsdp_weights(checkpoint: Path) -> Iterator[Path]:
+    for entry in sorted(checkpoint.iterdir()):
+        if entry.name.startswith("pytorch_model_fsdp") and (
+            entry.is_dir() or re.fullmatch(r"pytorch_model_fsdp(.*_rank.*)?\.bin", entry.name)
         ):
-            return None
-        end = max(end, offsets[1])
-        count = count + 1
-    return count if size == 8 + length + end else None
+            yield entry
+
+
+def is_fsdp_checkpoint(checkpoint: str | Path) -> bool:
+    try:
+        return any(_fsdp_weights(Path(checkpoint)))
+    except OSError:
+        return False
+
+
+def random_state_ranks(checkpoint: str | Path) -> list[int]:
+    matches = (
+        re.fullmatch(r"rng_state_(\d+)\.pth", p.name)
+        for p in Path(checkpoint).glob("rng_state_*.pth")
+    )
+    return sorted(int(m[1]) for m in matches if m)
 
 
 def is_torch_archive_whole(path: str | Path) -> bool:
-    """Verify a ``torch.save`` file (zip archive or binary pickle) is structurally intact."""
     target = Path(path)
     try:
         size = target.stat().st_size
-        if size < 2:
-            return False
         with target.open("rb") as stream:
             magic = stream.read(4)
-    except OSError:
-        return False
-    if magic[0] == 0x80 and 1 <= magic[1] <= 5:
-        return True
-    if magic != _ZIP_LOCAL_MAGIC:
-        return False
-    try:
-        with zipfile.ZipFile(target, "r") as zf:
-            infos = zf.infolist()
-            return bool(infos) and all(
-                0 <= i.header_offset and i.header_offset + i.compress_size <= size for i in infos
-            )
+        if len(magic) > 1 and magic[0] == 0x80:
+            return 1 <= magic[1] <= 5
+        if magic != b"PK\x03\x04":
+            return False
+        with zipfile.ZipFile(target) as archive:
+            held = archive.infolist()
     except (zipfile.BadZipFile, OSError, ValueError):
         return False
+    return bool(held) and all(0 <= e.header_offset <= size - e.compress_size for e in held)
 
 
-def _distributed_whole(folder: Path) -> bool:
-    """Verify a PyTorch distributed checkpoint directory ends with a whole pickle ``.metadata``."""
-    for name in (".metadata", "__0.metadata"):
-        metadata = folder / name
-        try:
-            size = metadata.stat().st_size
-            if size == 0:
-                return False
-            with metadata.open("rb") as stream:
-                stream.seek(size - 1)
-                return stream.read(1) == b"."
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-    return False
+class _Problem(Exception):
+    pass
 
 
-def _json_problem(path: Path, *, required: bool = False, non_empty: bool = False) -> str | None:
+def _json_object(path: Path, *, required: bool = True) -> dict[str, Any]:
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        found = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return f"its {path.name} is missing" if required else None
+        if required:
+            raise _Problem(f"its {path.name} is missing") from None
+        return {}
     except (OSError, ValueError):
-        return f"its {path.name} is unreadable"
-    return (
-        None
-        if (isinstance(parsed, dict) and (not non_empty or bool(parsed)))
-        else f"its {path.name} is unreadable"
-    )
+        found = None
+    if not isinstance(found, dict):
+        raise _Problem(f"its {path.name} is unreadable")
+    return found
 
 
-def _saved_problem(path: Path) -> str | None:
-    """Validate an existing checkpoint artifact (returns ``None`` when absent or intact)."""
-    if path.is_dir():
-        return (
-            None
-            if _distributed_whole(path)
-            else (
-                f"its {path.name} folder was not saved whole (its .metadata, written "
-                "last, is missing or cut short)"
+def _check_saved(
+    paths: Iterable[Path], *, longest_header: int | None = MAX_SAFETENSORS_HEADER_BYTES
+) -> None:
+    for path in paths:
+        if path.is_dir():
+            written = next(
+                (path / n for n in (".metadata", "__0.metadata") if (path / n).is_file()), None
             )
-        )
-    if not path.is_file():
-        return None
-    whole = (
-        bool(safetensors_tensors(path))
-        if path.suffix == ".safetensors"
-        else is_torch_archive_whole(path)
-    )
-    return None if whole else f"its {path.name} {_TORN}"
-
-
-def _weights_problem(checkpoint: Path, *, fsdp: bool) -> str | None:
-    """Validate model/adapter/FSDP weights and reject weightless checkpoint directories."""
-    if fsdp:
-        fsdp_targets = [
-            p
-            for p in (
-                checkpoint / "pytorch_model_fsdp.bin",
-                *sorted(checkpoint.glob("pytorch_model_fsdp*_rank*.bin")),
-                *sorted(
-                    c
-                    for c in checkpoint.iterdir()
-                    if c.is_dir() and c.name.startswith("pytorch_model_fsdp")
-                ),
+            if written is None or not written.read_bytes().endswith(b"."):
+                raise _Problem(
+                    f"its {path.name} folder was not saved whole (its .metadata, written last, is missing or cut short)"
+                )
+        elif path.is_file():
+            whole = (
+                functools.partial(safetensors_tensors, longest_header=longest_header)
+                if path.suffix == ".safetensors"
+                else is_torch_archive_whole
             )
-            if p.exists()
-        ]
-        if not fsdp_targets:
-            return "its FSDP model weights are missing"
-        return next((prob for t in fsdp_targets if (prob := _saved_problem(t)) is not None), None)
+            if not whole(path):
+                raise _Problem(f"its {path.name} is cut short or empty")
 
+
+def _check_weights(checkpoint: Path) -> None:
+    if is_fsdp_checkpoint(checkpoint):
+        return _check_saved(_fsdp_weights(checkpoint))
     for single in ("model.safetensors", "pytorch_model.bin"):
         if (checkpoint / single).is_file():
-            return _saved_problem(checkpoint / single)
-
-    def _has_adapter(folder: Path) -> bool:
-        return any(
-            (folder / n).is_file() for n in ("adapter_model.safetensors", "adapter_model.bin")
-        )
-
-    adapters = [c for c in sorted(checkpoint.iterdir()) if c.is_dir() and _has_adapter(c)]
-    adapters = adapters or ([checkpoint] if _has_adapter(checkpoint) else [])
-    if adapters:
-        for folder in adapters:
-            weights = folder / "adapter_model.safetensors"
-            if not weights.is_file():
-                weights = folder / "adapter_model.bin"
-            problem = _json_problem(folder / "adapter_config.json") or _saved_problem(weights)
-            if (problem) is not None:
-                return (
-                    problem.replace("its ", f"its {folder.name}/", 1)
-                    if folder != checkpoint
-                    else problem
-                )
+            return _check_saved([checkpoint / single])
+    names = ("adapter_model.safetensors", "adapter_model.bin")
+    folders = [e for e in sorted(checkpoint.iterdir()) if e.is_dir()]
+    found = []
+    for folder in [*folders, checkpoint]:
+        weights = next((folder / n for n in names if (folder / n).is_file()), None)
+        if weights is not None:
+            found.append(weights)
+    if len(found) > 1:
+        found = [w for w in found if w.parent != checkpoint]
+    if found:
+        for weights in found:
+            try:
+                _json_object(weights.with_name("adapter_config.json"), required=False)
+                _check_saved([weights])
+            except _Problem as exc:
+                if weights.parent == checkpoint:
+                    raise
+                raise _Problem(str(exc).replace("its ", f"its {weights.parent.name}/", 1)) from None
         return None
-
-    for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
-        index = checkpoint / index_name
-        if not index.is_file():
+    for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        if not (checkpoint / name).is_file():
             continue
-        try:
-            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
-            if not isinstance(weight_map, dict) or not weight_map:
-                return f"its {index_name} names no weight shards"
-            shards = sorted({str(name) for name in weight_map.values()})
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return f"its {index_name} is unreadable"
-        for shard in shards:
+        shards = _json_object(checkpoint / name).get("weight_map", "")
+        if shards == "":
+            raise _Problem(f"its {name} is unreadable")
+        if not isinstance(shards, dict) or not shards:
+            raise _Problem(f"its {name} names no weight shards")
+        for shard in sorted(set(map(str, shards.values()))):
             if not (checkpoint / shard).is_file():
-                return f"its {index_name} names {shard}, which is missing"
-            problem = _saved_problem(checkpoint / shard)
-            if problem is not None:
-                return problem
+                raise _Problem(f"its {name} names {shard}, which is missing")
+            _check_saved([checkpoint / shard])
         return None
-
-    return "its model or adapter weights are missing"
-
-
-def _es_checkpoint_problem(checkpoint: Path, es_state_file: Path) -> str | None:
-    try:
-        es_state = json.loads(es_state_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "its es_state.json is unreadable"
-    if not isinstance(es_state, dict):
-        return "its es_state.json is unreadable"
-    es_step = es_state.get("step", es_state.get("global_step"))
-    if type(es_step) is not int or es_step < 0:
-        return f"its es_state.json records no valid step ({es_step!r})"
-    master_paths: list[Path] = []
-    master_files = es_state.get("master_weights_files")
-    if master_files is not None:
-        if not isinstance(master_files, list) or any(
-            not isinstance(n, str) or not n for n in master_files
-        ):
-            return "its es_state.json records invalid master_weights_files"
-        for rel_name in master_files:
-            rel_path = Path(rel_name)
-            if rel_path.is_absolute() or ".." in rel_path.parts:
-                return f"its es_state.json records invalid master weight path ({rel_name!r})"
-            if not (checkpoint / rel_path).is_file():
-                return f"its {rel_name} is missing"
-            master_paths.append(checkpoint / rel_path)
-    elif (
-        isinstance(es_state.get("config"), dict)
-        and es_state["config"].get("master_weights") == "fp32_cpu"
-    ):
-        master_paths = sorted(
-            p
-            for p in checkpoint.iterdir()
-            if p.is_file() and p.name.startswith("es_master_weights")
-        )
-        if not master_paths:
-            return "its es_master_weights file is missing"
-    prob = next((p for mp in master_paths if (p := _saved_problem(mp)) is not None), None)
-    if (prob) is not None:
-        return prob
-    return _json_problem(checkpoint / "config.json") or _weights_problem(checkpoint, fsdp=False)
+    raise _Problem("its model or adapter weights are missing")
 
 
-def _graft_problem(checkpoint: Path) -> str | None:
-    cfg = checkpoint / "graft_config.json"
+def _check_step(state: dict[str, Any], name: str, *keys: str) -> None:
+    step = next((state[k] for k in keys if k in state), None)
+    if type(step) is not int or step < 0:
+        raise _Problem(f"its {name} records no valid {keys[0]} ({step!r})")
+
+
+def _check(checkpoint: Path) -> None:
+    state = _json_object(checkpoint / "trainer_state.json")
+    _check_step(state, "trainer_state.json", "global_step")
+    if state.get("engine") == "mlx":
+        adapter = checkpoint / str(state.get("adapter_file") or "adapters.safetensors")
+        if not adapter.is_file():
+            raise _Problem(f"its {adapter.name} is missing")
+        _check_saved([adapter], longest_header=None)
+        _json_object(checkpoint / "adapter_config.json")
+        return None
+    _json_object(checkpoint / "config.json", required=False)
+    _check_weights(checkpoint)
+    states = ("optimizer.pt", "optimizer.bin", "scheduler.pt", "scaler.pt", "rng_state.pth")
+    _check_saved(
+        e
+        for e in sorted(checkpoint.iterdir())
+        if e.name in states
+        or re.fullmatch(r"optimizer.*_rank.*\.bin|rng_state_\d+\.pth", e.name)
+        or (e.is_dir() and "optimizer" in e.name)
+    )
     branches = checkpoint / "graft_branches.pt"
-    optims = [
-        p
-        for p in (checkpoint / "split_moment_optimizer.pt", checkpoint / "graft_optim.pt")
-        if p.exists()
-    ]
-    if not (cfg.exists() or branches.exists() or optims):
-        return None
-    prob = _json_problem(cfg, required=True, non_empty=True)
-    if prob is not None:
-        return prob
-    if not branches.is_file():
-        return "its graft_branches.pt is missing"
-    return _saved_problem(branches) or next(
-        (prob for p in optims if (prob := _saved_problem(p)) is not None), None
-    )
-
-
-def _optimizer_and_state_problem(checkpoint: Path) -> str | None:
-    numbered = random_state_ranks(checkpoint)
-    targets = (
-        checkpoint / "optimizer.pt",
-        checkpoint / "optimizer.bin",
-        *sorted(checkpoint.glob("optimizer*_rank*.bin")),
-        *sorted(c for c in checkpoint.iterdir() if c.is_dir() and "optimizer" in c.name),
-        checkpoint / "scheduler.pt",
-        checkpoint / "scaler.pt",
-        *([checkpoint / f"rng_state_{k}.pth" for k in numbered] or [checkpoint / "rng_state.pth"]),
-    )
-    return next(
-        (prob for t in targets if (prob := _saved_problem(t)) is not None), None
-    ) or _graft_problem(checkpoint)
+    g_cfg = checkpoint / "graft_config.json"
+    optims = [checkpoint / n for n in ("split_moment_optimizer.pt", "graft_optim.pt")]
+    if any(p.exists() for p in (branches, g_cfg, *optims)):
+        if not _json_object(g_cfg):
+            raise _Problem("its graft_config.json is unreadable")
+        if not branches.is_file():
+            raise _Problem("its graft_branches.pt is missing")
+        _check_saved([branches, *optims])
+    return None
 
 
 def checkpoint_problem(checkpoint: str | Path) -> str | None:
-    """Return a plain-English reason why ``checkpoint`` cannot be resumed, or ``None`` if intact."""
     folder = Path(checkpoint)
     if not folder.exists():
         return "does not exist"
     if not folder.is_dir():
         return "is not a checkpoint folder"
-    es_state_file = folder / "es_state.json"
-    if es_state_file.is_file():
-        return _es_checkpoint_problem(folder, es_state_file)
     try:
-        state = json.loads((folder / "trainer_state.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return "its trainer_state.json is missing"
-    except (OSError, ValueError):
-        return "its trainer_state.json is unreadable"
-    if not isinstance(state, dict):
-        return "its trainer_state.json is unreadable"
-    step = state.get("global_step")
-    if type(step) is not int or step < 0:
-        return f"its trainer_state.json records no valid global_step ({step!r})"
-    if state.get("engine") == "mlx":
-        adapter = str(state.get("adapter_file") or "adapters.safetensors")
-        if not (folder / adapter).is_file():
-            return f"its {adapter} is missing"
-        if not safetensors_tensors(folder / adapter, longest_header=None):
-            return f"its {adapter} {_TORN}"
-        return _json_problem(folder / "adapter_config.json", required=True)
-    fsdp = is_fsdp_checkpoint(folder)
-    return (
-        _json_problem(folder / "config.json")
-        or _weights_problem(folder, fsdp=fsdp)
-        or _optimizer_and_state_problem(folder)
-    )
-
-
-def whole_checkpoint(checkpoint: str | Path) -> bool:
-    """Return True iff ``checkpoint`` passes all structural resume integrity checks."""
-    return checkpoint_problem(checkpoint) is None
+        _check(folder)
+    except _Problem as exc:
+        return str(exc)
+    return None
 
 
 def refuse_unresumable(
     checkpoint: str | Path, *, error_cls: type[Exception] = ActuatorRefusal
 ) -> None:
-    """Refuse a resume checkpoint path that cannot be safely resumed."""
     path = Path(checkpoint)
-    if not path.exists():
-        why = "does not exist"
-    elif not path.is_dir():
-        why = "is not a checkpoint folder"
-    else:
-        problem = checkpoint_problem(path)
-        if problem is None:
-            return
-        else:
-            why = f"is incomplete: {problem}"
+    problem = checkpoint_problem(path)
+    if problem is None:
+        return
+    why = f"is incomplete: {problem}" if path.is_dir() else problem
     raise error_cls(
         f"training.resume_from_checkpoint: {path.absolute()} {why}; name a complete "
-        f"checkpoint-<step> folder or remove the key to start fresh. Nothing was run."
+        "checkpoint-<step> folder or remove the key to start fresh. Nothing was run."
     )

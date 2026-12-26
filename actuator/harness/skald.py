@@ -1,18 +1,14 @@
-"""Abstract skill-card teacher views for self-distillation (SKALD).
+"""SKALD skill cards: checked Markdown guides that only the teacher sees during self-distillation.
 
-Pure Python (stdlib + ``pyyaml`` + Actuator stdlib helpers; zero ``torch`` or
-``trl`` imports). Validates Markdown skill cards fail-closed against symlink
-escapes, ACL widening, ``weight_eligible: false``, embedded secrets, revoked
-Company Brain documents, and benchmark/verifier hint leakage before pairing
-each training prompt with a concise, answer-stripped procedural skill view in
-``privileged_context`` while keeping the student ``prompt`` untouched.
+A card that is private, revoked, holds a secret or hints at a benchmark is refused, and the row's
+own answer is cut out of the card before it becomes the row's ``privileged_context``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,22 +17,12 @@ from typing import Any
 import yaml
 
 from actuator.errors import ActuatorRefusal
-from actuator.harness.semantic_floor import (
-    scan_benchmark_hint_leakage,
-    scan_benchmark_hint_leakage_text,
-)
+from actuator.harness._traces_records import content_text
+from actuator.harness.contracts import JsonRecord, unsaved
+from actuator.harness.grader_guards import find_leaks, hint_rules, walk_tree
+from actuator.io.frontmatter import split_front_matter
 from actuator.proxy.redact import RedactionStats, redact_text
 from actuator.recipes.stages import acl_allows_target, validate_acl_scope
-
-__all__ = [
-    "SKALD_SDPO_FEEDBACK_TEMPLATE",
-    "SKALD_TEACHER_PROMPT",
-    "SkillCard",
-    "attach_skald_privileged_context",
-    "load_and_validate_skill_cards",
-    "load_consolidation_manifest",
-    "strip_explicit_answer",
-]
 
 SKALD_TEACHER_PROMPT = (
     "{prompt}\n\n"
@@ -45,669 +31,302 @@ SKALD_TEACHER_PROMPT = (
     "{privileged_context}\n\n"
     "Now answer with a concise, accurate response of your own."
 )
-"""Default ``SDFTConfig.teacher_prompt_template`` when abstract skill cards are active."""
-
 SKALD_SDPO_FEEDBACK_TEMPLATE = (
     "\nUse the following abstract procedural skill guide to inform your reasoning "
     "(apply the procedure; do not quote or copy it verbatim):\n\n"
     "{feedback_raw}\n\n"
 )
-"""Default ``SDPOConfig.feedback_template`` when abstract skill cards are active."""
+# A header that does not begin the file, or never ends, would leave its labels unread.
+_STRAY_LABEL = re.compile(
+    r"^---[ \t]*$(?:(?!^---).)*?^[ \t]*(?:weight_eligible|acl_scope|doc_sha)[ \t]*:", re.M | re.S
+)
+_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
+_COMMON_WORDS = re.compile(
+    r"\b(?:the|and|for|that|this|with|from|are|was|were|have|has|had|not|but|your?|our|their|into|"
+    r"about|can|will|should|must|only|when|where|what|which|who|how|all|any|use|using|used|apply|"
+    r"cleared|workflow|procedure)\b"
+)
+_SHORTEST_ANSWER = 12
 
-_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
-_WORD_RE = re.compile(r"[a-z0-9]+")
-_WS_RE = re.compile(r"\s+")
-_MIN_STRIP_SPAN_LEN = 12
-_EXPLICIT_ANSWER_COLUMNS: tuple[str, ...] = (
-    "answer",
-    "solution",
-    "completion",
-    "expected_answer",
-    "reference",
-)
-_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "the",
-        "and",
-        "for",
-        "that",
-        "this",
-        "with",
-        "from",
-        "are",
-        "was",
-        "were",
-        "have",
-        "has",
-        "had",
-        "not",
-        "but",
-        "you",
-        "your",
-        "our",
-        "their",
-        "into",
-        "about",
-        "can",
-        "will",
-        "should",
-        "must",
-        "only",
-        "when",
-        "where",
-        "what",
-        "which",
-        "who",
-        "how",
-        "all",
-        "any",
-        "use",
-        "using",
-        "used",
-        "apply",
-        "cleared",
-        "workflow",
-        "procedure",
-    }
-)
+
+def _refused(code: str, message: str) -> ActuatorRefusal:
+    return ActuatorRefusal(message, code=f"skald_{code}")
 
 
 @dataclass(frozen=True)
-class SkillCard:
-    """Validated Markdown skill card stripped of frontmatter and ready for teacher views."""
-
-    path: Path
+class SkillCard(JsonRecord):
+    path: Path = unsaved()
     rel_path: str
     title: str
-    body: str
+    body: str = unsaved()
     doc_id: str | None = None
     doc_sha: str | None = None
     acl_scope: str | None = None
     classification: str | None = None
     weight_eligible: bool | None = None
     tags: tuple[str, ...] = ()
-    headings: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "rel_path": self.rel_path,
-            "title": self.title,
-            "doc_id": self.doc_id,
-            "doc_sha": self.doc_sha,
-            "acl_scope": self.acl_scope,
-            "classification": self.classification,
-            "weight_eligible": self.weight_eligible,
-            "tags": list(self.tags),
-        }
+    headings: tuple[str, ...] = unsaved(default=())
 
 
-def _normalize_ws(text: str) -> str:
-    return _WS_RE.sub(" ", text).strip().lower()
+def _said(record: Mapping[str, Any], key: str) -> str | None:
+    value = record.get(key)
+    return (str(value).strip() or None) if value is not None else None
 
 
-def _content_tokens(text: str) -> set[str]:
-    return {
-        tok for tok in _WORD_RE.findall(text.lower()) if len(tok) >= 3 and tok not in _STOPWORDS
-    }
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", _COMMON_WORDS.sub(" ", text.lower())))
 
 
-def _extract_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, Mapping):
-        return _extract_text(value.get("content", value.get("text")))
-    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        parts = [_extract_text(item) for item in value]
-        return "\n".join(part for part in parts if part)
-    return str(value).strip()
+def _flat(text: str) -> str:
+    return " ".join(text.split()).lower()
 
 
-def _is_turn_sequence(value: Any) -> bool:
-    return (
-        isinstance(value, Sequence)
-        and not isinstance(value, (str, bytes, bytearray))
-        and bool(value)
-        and all(isinstance(turn, Mapping) and "role" in turn for turn in value)
-    )
-
-
-def _extract_student_prompt(row: Mapping[str, Any]) -> tuple[Any, str, str] | None:
-    """Return ``(student_prompt, prompt_text, trailing_assistant_text)`` or ``None``."""
-    raw_prompt = row.get("prompt")
-    if not _is_turn_sequence(raw_prompt) and not (
-        isinstance(raw_prompt, str) and raw_prompt.strip()
-    ):
-        raw_prompt = row.get("messages")
-    if not _is_turn_sequence(raw_prompt) and not (
-        isinstance(raw_prompt, str) and raw_prompt.strip()
-    ):
-        raw_prompt = row.get("question")
-
-    trailing_assistant = ""
-    if _is_turn_sequence(raw_prompt):
-        user_indices = [i for i, turn in enumerate(raw_prompt) if turn.get("role") == "user"]
-        if not user_indices:
-            return None
-        last_user = user_indices[-1]
-        student_prompt: Any = [dict(turn) for turn in raw_prompt[: last_user + 1]]
-        trailing_assistant = _extract_text(raw_prompt[last_user + 1 :])
-        prompt_text = _extract_text(student_prompt)
-        return student_prompt, prompt_text, trailing_assistant
-    if isinstance(raw_prompt, str) and raw_prompt.strip():
-        clean = raw_prompt.strip()
-        return clean, clean, ""
+def load_consolidation_manifest(cards_dir: Path | str) -> dict[str, Any] | None:
+    """The Company Brain's ``consolidation_manifest.json``, in the cards' folder or beside it."""
+    folder = Path(cards_dir).expanduser().resolve()
+    for path in (place / "consolidation_manifest.json" for place in (folder, folder.parent)):
+        if path.is_symlink() and not path.resolve().is_relative_to(folder.parent):
+            why = f"Manifest symlink {path} escapes parent directory {folder.parent}."
+            raise _refused("symlink_escape", why)
+        if not path.is_file():
+            continue
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            why = f"Could not read consolidation manifest {path}: {exc}"
+            raise _refused("invalid_manifest", why) from exc
+        if not isinstance(manifest, dict):
+            why = f"Consolidation manifest {path} must be a JSON object."
+            raise _refused("invalid_manifest", why)
+        return manifest
     return None
 
 
-def _parse_frontmatter(raw_text: str, *, rel_path: str) -> tuple[dict[str, Any], str]:
-    """Split optional YAML frontmatter from Markdown body; fail closed on malformed YAML."""
-    match = _FRONTMATTER_RE.match(raw_text)
-    if match is None:
-        return {}, raw_text.strip()
-    yaml_block = match.group(1)
-    body = raw_text[match.end() :].strip()
-    try:
-        parsed = yaml.safe_load(yaml_block)
-    except yaml.YAMLError as exc:
-        raise ActuatorRefusal(
-            f"Skill card {rel_path!r} has invalid YAML frontmatter: {exc}",
-            code="skald_invalid_frontmatter",
-            facts={"card": rel_path},
-        ) from exc
-    if parsed is None:
-        return {}, body
-    if not isinstance(parsed, Mapping):
-        raise ActuatorRefusal(
-            (
-                f"Skill card {rel_path!r} frontmatter must be a YAML mapping, got "
-                f"{type(parsed).__name__}."
-            ),
-            code="skald_invalid_frontmatter",
-            facts={"card": rel_path},
-        )
-    return dict(parsed), body
-
-
-def _normalize_tags(raw: Any) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        parts = [p.strip() for p in re.split(r"[,;]", raw) if p.strip()]
-        return tuple(dict.fromkeys(parts))
-    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-        parts = [str(item).strip() for item in raw if str(item).strip()]
-        return tuple(dict.fromkeys(parts))
-    return ()
-
-
-def _read_manifest_file(path: Path) -> dict[str, Any]:
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ActuatorRefusal(
-            f"Could not read consolidation manifest {path}: {exc}",
-            code="skald_invalid_manifest",
-            facts={"manifest_path": str(path)},
-        ) from exc
-    if not isinstance(loaded, dict):
-        raise ActuatorRefusal(
-            f"Consolidation manifest {path} must be a JSON object, got {type(loaded).__name__}.",
-            code="skald_invalid_manifest",
-            facts={"manifest_path": str(path)},
-        )
-    return loaded
-
-
-def load_consolidation_manifest(
-    cards_dir: Path | str,
-    manifest_path: Path | str | None = None,
-) -> dict[str, Any] | None:
-    """Load an explicit or sibling ``consolidation_manifest.json`` safely without symlink escape."""
-    cards_root = Path(cards_dir).expanduser()
-    if manifest_path is not None:
-        explicit = Path(manifest_path).expanduser()
-        if not explicit.is_file():
-            raise ActuatorRefusal(
-                f"Skill card manifest not found at {explicit}.",
-                code="skald_manifest_missing",
-                facts={"manifest_path": str(explicit)},
-            )
-        return _read_manifest_file(explicit)
-
-    if not cards_root.exists():
-        return None
-    resolved_cards = cards_root.resolve()
-    for candidate in (
-        resolved_cards / "consolidation_manifest.json",
-        resolved_cards.parent / "consolidation_manifest.json",
-    ):
-        if candidate.is_symlink():
-            target = candidate.resolve()
-            if not target.is_relative_to(resolved_cards.parent):
-                raise ActuatorRefusal(
-                    (
-                        f"Manifest symlink {candidate} escapes parent directory "
-                        f"{resolved_cards.parent}."
-                    ),
-                    code="skald_symlink_escape",
-                )
-        if candidate.is_file():
-            return _read_manifest_file(candidate)
-    return None
-
-
-def _check_text_secrets(text: str, *, label: str) -> None:
-    stats = RedactionStats()
-    redacted = redact_text(text, stats)
-    if stats.total > 0 or redacted != text:
-        kinds = sorted(stats.by_kind) or ["secret"]
-        raise ActuatorRefusal(
-            f"Skill card {label!r} contains unredacted secret material ({', '.join(kinds)}). "
+def _refuse_secrets(text: str, what: str) -> None:
+    found = RedactionStats()
+    redact_text(text, found)
+    if found.total:
+        raise _refused(
+            "secret_detected",
+            f"{what} contains unredacted secret material ({', '.join(sorted(found.by_kind))}). "
             "Scrub credentials before using skill cards in training. Nothing was run.",
-            code="skald_secret_detected",
-            facts={"card": label, "secret_kinds": kinds, "count": stats.total},
         )
 
 
-def _check_inline_hint_leakage(
-    text: str,
-    *,
-    label: str,
-    forbidden_task_ids: Sequence[str] = (),
-    benchmark_names: Sequence[str] = (),
-) -> None:
-    """Enforce the same fail-closed benchmark/verifier hint scan on inline skill cards as disk cards."""
-    leakage = scan_benchmark_hint_leakage_text(
-        text,
-        "inline_skill_card.md",
-        forbidden_task_ids=forbidden_task_ids,
-        benchmark_names=benchmark_names,
+def _refuse_hints(cards: Mapping[str, str | Path], what: str) -> None:
+    hints = find_leaks(cards, hint_rules())
+    if hints:
+        raise _refused(
+            "hint_leakage",
+            f"{what} failed benchmark/verifier hint leakage scan: {hints[:5]}. Remove task IDs, "
+            "benchmark names, and verifier references from skill cards.",
+        )
+
+
+def _read_card(card: str, path: Path, target: str | None, revoked: set[str]) -> SkillCard:
+    what = f"Skill card {card!r}"
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _refused("card_unreadable", f"{what} could not be read as UTF-8: {exc}") from exc
+    _refuse_secrets(text, what)
+    try:
+        header, body = split_front_matter(text)
+    except yaml.YAMLError as exc:
+        why = f"{what} has invalid YAML frontmatter: {exc}"
+        raise _refused("invalid_frontmatter", why) from exc
+    if header is None and _STRAY_LABEL.search(text):
+        why = f"{what} has labels in a YAML header that does not begin the file or never ends."
+        raise _refused("invalid_frontmatter", f"{why} Start the file with the header's --- line.")
+    header = {} if header is None else header
+    body = body.strip()
+    if not isinstance(header, Mapping):
+        why = f"{what} frontmatter must be a YAML mapping, got {type(header).__name__}."
+        raise _refused("invalid_frontmatter", why)
+    cleared = header.get("weight_eligible")
+    if "weight_eligible" in header and cleared is not True:
+        raise _refused(
+            "not_weight_eligible",
+            f"{what} has weight_eligible={cleared!r}; only cards explicitly cleared with "
+            "weight_eligible: true may inform weight training.",
+        )
+    given = _said(header, "acl_scope")
+    try:
+        scope = validate_acl_scope(given) if given else None
+    except ValueError as exc:
+        raise _refused("acl_violation", f"{what} has invalid acl_scope {given!r}: {exc}") from exc
+    if target is not None and not acl_allows_target(scope or "org", target):
+        raise _refused(
+            "acl_violation",
+            f"{what} has acl_scope={scope or 'org'!r}, which cannot enter "
+            f"target_acl_scope={target!r} (refusing cross-scope widening).",
+        )
+    sha = _said(header, "doc_sha")
+    if sha in revoked:
+        raise _refused(
+            "card_revoked",
+            f"{what} (doc_sha={sha}) is listed as revoked in consolidation_manifest.json; remove "
+            "or rebuild skill cards before training.",
+        )
+    if not body:
+        raise _refused("card_empty", f"{what} has empty Markdown body.")
+    headings = tuple(_HEADING.findall(body))
+    tags = header.get("tags") or ()
+    tags = re.split(r"[,;]", tags) if isinstance(tags, str) else map(str, tags)
+    return SkillCard(
+        path=path,
+        rel_path=card,
+        title=_said(header, "title") or (*headings, re.sub("[-_]", " ", path.stem))[0],
+        body=body,
+        doc_id=_said(header, "doc_id"),
+        doc_sha=sha,
+        acl_scope=scope,
+        classification=(_said(header, "classification") or "").lower() or None,
+        weight_eligible=cleared,
+        tags=tuple(dict.fromkeys(filter(None, (tag.strip() for tag in tags)))),
+        headings=headings,
     )
-    if leakage:
-        raise ActuatorRefusal(
-            f"Skill card {label!r} failed benchmark/verifier hint leakage scan: {leakage[:5]}. "
-            "Remove task IDs, benchmark names, and verifier references before training.",
-            code="skald_hint_leakage",
-            facts={"card": label, "findings": leakage[:10]},
-        )
 
 
 def load_and_validate_skill_cards(
-    cards_dir: Path | str,
-    *,
-    target_acl_scope: str | None = None,
-    manifest_path: Path | str | None = None,
-    forbidden_task_ids: Sequence[str] = (),
-    benchmark_names: Sequence[str] = (),
+    cards_dir: Path | str, *, target_acl_scope: str | None = None
 ) -> list[SkillCard]:
-    """Load and fail-closed validate all ``*.md`` skill cards under ``cards_dir``.
-
-    Enforces:
-    1. Non-empty directory with zero symlink escapes outside ``cards_dir``.
-    2. Valid YAML frontmatter, ``weight_eligible is True`` when present, and
-       non-widening ``acl_allows_target`` when ``target_acl_scope`` is set.
-    3. Active non-revoked status when a ``consolidation_manifest.json`` is present.
-    4. Zero unredacted secrets (:func:`actuator.proxy.redact.redact_text`).
-    5. Zero benchmark/task-ID/verifier tamper hint leakage
-       (:func:`actuator.harness.semantic_floor.scan_benchmark_hint_leakage`).
-    """
-    raw_root = Path(cards_dir).expanduser()
-    if not raw_root.exists() or not raw_root.is_dir():
-        raise ActuatorRefusal(
-            f"Skill cards directory does not exist or is not a directory: {raw_root}.",
-            code="skald_cards_missing",
-            facts={"cards_dir": str(raw_root)},
-        )
-
-    clean_target_acl: str | None = None
+    """Every ``*.md`` card under ``cards_dir``; one that may not be trained on refuses them all."""
+    folder = Path(cards_dir).expanduser()
+    if not folder.is_dir():
+        why = f"Skill cards directory does not exist or is not a directory: {folder}."
+        raise _refused("cards_missing", why)
+    folder = folder.resolve()
     if target_acl_scope is not None:
         try:
-            clean_target_acl = validate_acl_scope(target_acl_scope)
+            target_acl_scope = validate_acl_scope(target_acl_scope)
         except ValueError as exc:
-            raise ActuatorRefusal(
-                f"Invalid target_acl_scope {target_acl_scope!r}: {exc}",
-                code="skald_acl_violation",
-            ) from exc
-
-    resolved_root = raw_root.resolve(strict=True)
-    manifest = load_consolidation_manifest(resolved_root, manifest_path=manifest_path)
-    revoked_shas: set[str] = set()
-    if manifest is not None:
-        status = str(manifest.get("status") or "active").strip().lower()
-        if status != "active":
-            raise ActuatorRefusal(
-                f"Consolidation manifest for {resolved_root} has status={status!r}; "
-                "rebuild consolidated skill cards before training.",
-                code="skald_card_revoked",
-                facts={"cards_dir": str(resolved_root), "status": status},
-            )
-        raw_revoked = manifest.get("revoked_doc_shas") or ()
-        if isinstance(raw_revoked, Sequence) and not isinstance(raw_revoked, (str, bytes)):
-            revoked_shas = {str(sha).strip() for sha in raw_revoked if str(sha).strip()}
-
-    md_entries: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        base = Path(dirpath)
-        for dirname in list(dirnames):
-            entry = base / dirname
-            if entry.is_symlink():
-                target = entry.resolve()
-                if not target.exists() or not target.is_relative_to(resolved_root):
-                    raise ActuatorRefusal(
-                        f"Symlink directory {entry} escapes skill cards root {resolved_root}.",
-                        code="skald_symlink_escape",
-                        facts={"path": str(entry)},
-                    )
-        for filename in sorted(filenames):
-            entry = base / filename
-            if entry.is_symlink():
-                target = entry.resolve()
-                if not target.exists() or not target.is_relative_to(resolved_root):
-                    raise ActuatorRefusal(
-                        f"Symlink {entry} escapes skill cards root {resolved_root}.",
-                        code="skald_symlink_escape",
-                        facts={"path": str(entry)},
-                    )
-                if target.is_file() and entry.suffix.lower() == ".md":
-                    md_entries.append((entry.relative_to(resolved_root).as_posix(), target))
-            elif entry.is_file() and entry.suffix.lower() == ".md":
-                md_entries.append((entry.relative_to(resolved_root).as_posix(), entry))
-
-    md_entries.sort(key=lambda item: item[0])
-    if not md_entries:
-        raise ActuatorRefusal(
-            f"Skill cards directory {resolved_root} contains no Markdown (*.md) skill cards.",
-            code="skald_cards_empty",
-            facts={"cards_dir": str(resolved_root)},
+            why = f"Invalid target_acl_scope {target_acl_scope!r}: {exc}"
+            raise _refused("acl_violation", why) from exc
+    manifest = load_consolidation_manifest(folder) or {}
+    status = str(manifest.get("status") or "active").strip().lower()
+    if status != "active":
+        raise _refused(
+            "card_revoked",
+            f"Consolidation manifest for {folder} has status={status!r}; rebuild consolidated "
+            "skill cards before training.",
         )
-
-    rel_paths = [rel for rel, _ in md_entries]
-    leakage = scan_benchmark_hint_leakage(
-        resolved_root,
-        forbidden_task_ids=forbidden_task_ids,
-        benchmark_names=benchmark_names,
-        relative_paths=rel_paths,
-    )
-    if leakage:
-        raise ActuatorRefusal(
-            f"Skill cards failed benchmark/verifier hint leakage scan: {leakage[:5]}. "
-            "Remove task IDs, benchmark names, and verifier references from skill cards.",
-            code="skald_hint_leakage",
-            facts={"findings": leakage[:10]},
-        )
-
-    cards: list[SkillCard] = []
-    for rel_path, file_path in md_entries:
-        try:
-            raw_text = file_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ActuatorRefusal(
-                f"Skill card {rel_path!r} could not be read as UTF-8: {exc}",
-                code="skald_card_unreadable",
-                facts={"card": rel_path},
-            ) from exc
-
-        _check_text_secrets(raw_text, label=rel_path)
-        frontmatter, body = _parse_frontmatter(raw_text, rel_path=rel_path)
-
-        if "weight_eligible" in frontmatter:
-            raw_elig = frontmatter["weight_eligible"]
-            if raw_elig is not True:
-                raise ActuatorRefusal(
-                    f"Skill card {rel_path!r} has weight_eligible={raw_elig!r}; only cards "
-                    "explicitly cleared with weight_eligible: true may inform weight training.",
-                    code="skald_not_weight_eligible",
-                    facts={"card": rel_path, "weight_eligible": raw_elig},
-                )
-            weight_eligible: bool | None = True
-        else:
-            weight_eligible = None
-
-        raw_acl = frontmatter.get("acl_scope")
-        card_acl: str | None = None
-        if raw_acl is not None and str(raw_acl).strip():
-            try:
-                card_acl = validate_acl_scope(str(raw_acl))
-            except ValueError as exc:
-                raise ActuatorRefusal(
-                    f"Skill card {rel_path!r} has invalid acl_scope {raw_acl!r}: {exc}",
-                    code="skald_acl_violation",
-                    facts={"card": rel_path, "acl_scope": raw_acl},
-                ) from exc
-
-        if clean_target_acl is not None:
-            effective_src_acl = card_acl if card_acl is not None else "org"
-            if not acl_allows_target(effective_src_acl, clean_target_acl):
-                raise ActuatorRefusal(
-                    f"Skill card {rel_path!r} has acl_scope={effective_src_acl!r}, which cannot "
-                    f"enter target_acl_scope={clean_target_acl!r} (refusing cross-scope widening).",
-                    code="skald_acl_violation",
-                    facts={
-                        "card": rel_path,
-                        "card_acl_scope": effective_src_acl,
-                        "target_acl_scope": clean_target_acl,
-                    },
-                )
-
-        doc_id = (
-            str(frontmatter["doc_id"]).strip() if frontmatter.get("doc_id") is not None else None
-        )
-        doc_sha = (
-            str(frontmatter["doc_sha"]).strip() if frontmatter.get("doc_sha") is not None else None
-        )
-        if doc_id == "":
-            doc_id = None
-        if doc_sha == "":
-            doc_sha = None
-        if doc_sha is not None and doc_sha in revoked_shas:
-            raise ActuatorRefusal(
-                f"Skill card {rel_path!r} (doc_sha={doc_sha}) is listed as revoked in "
-                "consolidation_manifest.json; remove or rebuild skill cards before training.",
-                code="skald_card_revoked",
-                facts={"card": rel_path, "doc_sha": doc_sha},
-            )
-
-        classification = (
-            str(frontmatter["classification"]).strip().lower()
-            if frontmatter.get("classification") is not None
-            else None
-        )
-        if classification == "":
-            classification = None
-
-        if not body:
-            raise ActuatorRefusal(
-                f"Skill card {rel_path!r} has empty Markdown body.",
-                code="skald_card_empty",
-                facts={"card": rel_path},
-            )
-
-        headings = tuple(
-            m.group(1).strip() for m in _HEADING_RE.finditer(body) if m.group(1).strip()
-        )
-        raw_title = frontmatter.get("title")
-        if isinstance(raw_title, str) and raw_title.strip():
-            title = raw_title.strip()
-        elif headings:
-            title = headings[0]
-        else:
-            title = file_path.stem.replace("-", " ").replace("_", " ").strip() or rel_path
-
-        tags = _normalize_tags(frontmatter.get("tags"))
-        cards.append(
-            SkillCard(
-                path=file_path,
-                rel_path=rel_path,
-                title=title,
-                body=body,
-                doc_id=doc_id,
-                doc_sha=doc_sha,
-                acl_scope=card_acl,
-                classification=classification,
-                weight_eligible=weight_eligible,
-                tags=tags,
-                headings=headings,
-            )
-        )
-
-    return cards
+    files, links = walk_tree(folder)
+    for link, _, problem in links:
+        if problem:
+            why = f"Symlink {folder / link} escapes skill cards root {folder}."
+            raise _refused("symlink_escape", why)
+    cards = {name: path for name, path in files.items() if name.lower().endswith(".md")}
+    if not cards:
+        why = f"Skill cards directory {folder} contains no Markdown (*.md) skill cards."
+        raise _refused("cards_empty", why)
+    _refuse_hints(cards, "Skill cards")
+    revoked = {str(sha).strip() for sha in manifest.get("revoked_doc_shas") or ()}
+    return [_read_card(n, cards[n], target_acl_scope, revoked) for n in sorted(cards)]
 
 
-def strip_explicit_answer(card_text: str, reference_answer: str | None) -> str:
-    """Strip verbatim answer/solution spans (length >= 12 normalized chars) from ``card_text``.
-
-    Ensures the teacher sees abstract procedural guidance rather than a
-    copy-paste answer key for the active training example.
-    """
-    text = str(card_text or "").strip()
-    ref = str(reference_answer or "").strip()
-    if not text or not ref:
-        return text
-
-    # Collect normalized candidate spans (full reference + non-trivial lines), longest first.
-    raw_candidates: list[str] = [ref]
-    for line in ref.splitlines():
-        cleaned = line.strip()
-        if cleaned:
-            raw_candidates.append(cleaned)
-
-    spans: list[str] = []
-    seen_norm: set[str] = set()
-    for cand in raw_candidates:
-        norm = _normalize_ws(cand)
-        if len(norm) >= _MIN_STRIP_SPAN_LEN and norm not in seen_norm:
-            seen_norm.add(norm)
-            spans.append(cand)
-    spans.sort(key=lambda s: len(_normalize_ws(s)), reverse=True)
+def strip_explicit_answer(card_text: str, answer: str) -> str:
+    """The card without the answer, or any line of it, wherever it repeats them word for word."""
+    spans = {_flat(span): span for span in (answer, *answer.splitlines())}
+    spans = {flat: span for flat, span in spans.items() if len(flat) >= _SHORTEST_ANSWER}
     if not spans:
+        return card_text.strip()
+
+    def repeats(line: str) -> bool:
+        return len(line) >= _SHORTEST_ANSWER and any(line in flat for flat in spans)
+
+    text = "\n".join(line for line in card_text.splitlines() if not repeats(_flat(line)))
+    for span in sorted(spans.values(), key=len, reverse=True):
+        text = re.sub(r"\s+".join(map(re.escape, span.split())), "", text, flags=re.IGNORECASE)
+    text = "\n".join(re.sub(r"[ \t]{2,}", " ", line).rstrip() for line in text.splitlines())
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _shorten(text: str, limit: int) -> str:
+    if len(text) <= limit:
         return text
-
-    # First drop whole lines whose normalized form matches or contains an answer span.
-    kept_lines: list[str] = []
-    for line in text.splitlines():
-        norm_line = _normalize_ws(line)
-        if not norm_line:
-            kept_lines.append("")
-            continue
-        if any(
-            norm_line == span_norm
-            or (len(norm_line) >= _MIN_STRIP_SPAN_LEN and norm_line in span_norm)
-            for span_norm in seen_norm
-        ):
-            continue
-        kept_lines.append(line)
-    out = "\n".join(kept_lines)
-
-    # Next strip inline multi-word or exact verbatim spans (flexible whitespace, case-insensitive).
-    for span in spans:
-        tokens = span.split()
-        if not tokens:
-            continue
-        pattern = re.compile(r"\s+".join(re.escape(tok) for tok in tokens), re.IGNORECASE)
-        out = pattern.sub("", out)
-
-    # Tidy residual blank lines / trailing spaces left by removals.
-    cleaned_lines = [re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in out.splitlines()]
-    collapsed: list[str] = []
-    blank_run = 0
-    for ln in cleaned_lines:
-        if ln.strip():
-            blank_run = 0
-            collapsed.append(ln)
-        else:
-            blank_run += 1
-            if blank_run <= 1 and collapsed:
-                collapsed.append("")
-    return "\n".join(collapsed).strip()
+    text = text[:limit]
+    for ending in ("\n\n", "\n", ". ", " "):
+        cut = text.rfind(ending)
+        if cut >= max(1, limit // 2):
+            return text[: cut + (ending == ". ")].rstrip()
+    return text.rstrip()
 
 
-def _truncate_clean(text: str, max_chars: int) -> tuple[str, bool]:
-    """Truncate ``text`` cleanly to ``max_chars`` on a paragraph, line, or word boundary."""
-    clean = text.strip()
-    if len(clean) <= max_chars:
-        return clean, False
-    window = clean[:max_chars]
-    min_keep = max(1, max_chars // 2)
-    for sep in ("\n\n", "\n", ". ", " "):
-        cut = window.rfind(sep)
-        if cut >= min_keep:
-            end = cut + (1 if sep == ". " else 0)
-            return window[:end].rstrip(), True
-    return window.rstrip(), True
+def _is_turns(value: Any) -> bool:
+    is_list = isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+    return is_list and bool(value) and all(isinstance(t, Mapping) and "role" in t for t in value)
 
 
-def _non_heading_chars(text: str) -> int:
-    body_lines = [
-        ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
-    ]
-    return sum(len(ln) for ln in body_lines)
+def _text(value: Any) -> str:
+    parts = [turn.get("content") for turn in value] if _is_turns(value) else [value]
+    return "\n".join(filter(None, map(content_text, parts))).strip()
 
 
-def _match_card_for_row(
-    row: Mapping[str, Any],
-    prompt_text: str,
-    cards: Sequence[SkillCard],
-    *,
-    by_sha: Mapping[str, SkillCard],
-    by_id: Mapping[str, SkillCard],
-    by_name: Mapping[str, SkillCard],
-    card_tokens: Sequence[tuple[set[str], set[str]]],
-    forbidden_task_ids: Sequence[str] = (),
-    benchmark_names: Sequence[str] = (),
-) -> tuple[SkillCard | None, str | None, str | None]:
-    """Return ``(matched_card, inline_text, match_source)`` for one row."""
-    raw_sha = row.get("doc_sha")
-    if isinstance(raw_sha, str) and raw_sha.strip():
-        card = by_sha.get(raw_sha.strip())
-        if card is not None:
-            return card, None, "doc_sha"
+def _split_prompt(row: Mapping[str, Any]) -> tuple[Any, str, str] | None:
+    asked = (row.get(key) for key in ("prompt", "messages", "question"))
+    given = next((v for v in asked if _is_turns(v) or (isinstance(v, str) and v.strip())), None)
+    if given is None or isinstance(given, str):
+        return given and (given.strip(), given.strip(), "")
+    end = max((n for n, turn in enumerate(given, 1) if turn.get("role") == "user"), default=0)
+    prompt = [dict(turn) for turn in given[:end]]
+    return (prompt, _text(prompt), _text(given[end:])) if end else None
 
-    raw_id = row.get("doc_id")
-    if isinstance(raw_id, str) and raw_id.strip():
-        card = by_id.get(raw_id.strip())
-        if card is not None:
-            return card, None, "doc_id"
 
-    raw_explicit = row.get("skill_card")
-    if isinstance(raw_explicit, str) and raw_explicit.strip():
-        key = raw_explicit.strip().replace("\\", "/")
-        for lookup in (key, key.removeprefix("skill_cards/"), Path(key).name, Path(key).stem):
-            if lookup in by_name:
-                return by_name[lookup], None, "skill_card"
-        if key in by_id:
-            return by_id[key], None, "skill_card"
-        if key in by_sha:
-            return by_sha[key], None, "skill_card"
-        # Explicit inline skill-card guidance: enforce the same fail-closed secret & hint gates.
-        _check_text_secrets(raw_explicit, label="row.skill_card")
-        _check_inline_hint_leakage(
-            raw_explicit,
-            label="row.skill_card",
-            forbidden_task_ids=forbidden_task_ids,
-            benchmark_names=benchmark_names,
-        )
-        return None, raw_explicit.strip(), "skill_card_inline"
+class _CardIndex:
+    def __init__(self, cards: Sequence[SkillCard], manifest: Mapping[str, Any] | None) -> None:
+        self.by_name = {card.path.stem: card for card in reversed(cards)}
+        self.by_name.update({card.path.name: card for card in cards})
+        self.by_name.update({card.rel_path: card for card in cards})
+        self.by_id = {card.doc_id: card for card in cards if card.doc_id}
+        self.by_sha = {card.doc_sha: card for card in cards if card.doc_sha}
+        paths = (manifest or {}).get("skill_card_paths")
+        for sha, name in (paths if isinstance(paths, Mapping) else {}).items():
+            card = self.named(str(name))
+            if card:
+                self.by_sha.setdefault(str(sha).strip(), card)
+        self.words = [
+            (card, _words(" ".join([card.title, *card.headings, *card.tags])), _words(card.body))
+            for card in cards
+        ]
 
-    prompt_toks = _content_tokens(prompt_text)
-    if not prompt_toks:
-        return None, None, None
+    def named(self, name: str) -> SkillCard | None:
+        name = name.strip().replace("\\", "/")
+        tries = (name, name.removeprefix("skill_cards/"), Path(name).name, Path(name).stem)
+        return next((self.by_name[t] for t in tries if t in self.by_name), None)
 
-    best_score = 0
-    best_card: SkillCard | None = None
-    for card, (header_toks, body_toks) in zip(cards, card_tokens, strict=True):
-        header_hits = len(prompt_toks & header_toks)
-        body_hits = len(prompt_toks & body_toks)
-        score = 2 * header_hits + body_hits
-        if score > best_score:
-            best_score = score
-            best_card = card
-    if best_card is not None and best_score > 0:
-        return best_card, None, "lexical"
-    return None, None, None
+    def find(self, row: Mapping[str, Any], prompt: str) -> tuple[SkillCard | None, str, str]:
+        for key, known in (("doc_sha", self.by_sha), ("doc_id", self.by_id)):
+            card = known.get(_said(row, key))
+            if card:
+                return card, card.body, key
+        given = _said(row, "skill_card")
+        if given:
+            card = self.named(given) or self.by_id.get(given) or self.by_sha.get(given)
+            if card:
+                return card, card.body, "skill_card"
+            _refuse_secrets(given, "Skill card 'row.skill_card'")
+            _refuse_hints({"inline_skill_card.md": given}, "Skill card 'row.skill_card'")
+            return None, given, "skill_card_inline"
+        asked = _words(prompt)
+        ranks = [(2 * len(asked & top) + len(asked & body), card) for card, top, body in self.words]
+        score, card = max(ranks, key=lambda rank: rank[0])
+        return (card, card.body, "lexical") if score else (None, "", "")
+
+
+def _answers(row: Mapping[str, Any], card: SkillCard | None, reply: str) -> list[str]:
+    keys = ("answer", "solution", "completion", "expected_answer", "reference")
+    answers = []
+    for key in keys:
+        text = _text(row.get(key))
+        if text:
+            answers.append(text)
+    kind = str(row.get("classification") or (card and card.classification) or "").lower()
+    # A reply written from the card's own document is the procedure itself, not an answer to hide.
+    own = card and card.doc_sha and _said(row, "doc_sha") == card.doc_sha
+    if reply and (answers or not own or kind not in ("workflow", "procedure")):
+        answers.append(reply)
+    return answers
 
 
 def attach_skald_privileged_context(
@@ -716,167 +335,52 @@ def attach_skald_privileged_context(
     *,
     max_chars: int = 2000,
     manifest: Mapping[str, Any] | None = None,
-    forbidden_task_ids: Sequence[str] = (),
-    benchmark_names: Sequence[str] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Pair each row with an abstract, answer-stripped skill card in ``privileged_context``.
-
-    Keeps ``row["prompt"]`` strictly student-only (never injects skill cards into
-    the student prompt), pairs via ``doc_sha``/``doc_id``/explicit ``skill_card``/
-    deterministic lexical overlap, strips verbatim explicit answers, truncates
-    cleanly to ``max_chars``, and refuses if zero rows match.
-    """
+    """Give each row its card as ``privileged_context``, and count how the cards were matched."""
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
-        raise ActuatorRefusal(
-            f"skald_max_chars must be a positive integer, got {max_chars!r}.",
-            code="skald_invalid_budget",
-        )
+        why = f"skald_max_chars must be a positive integer, got {max_chars!r}."
+        raise _refused("invalid_budget", why)
     if not cards:
-        raise ActuatorRefusal(
-            "SKALD requires at least one validated skill card.",
-            code="skald_cards_empty",
-        )
+        raise _refused("cards_empty", "SKALD requires at least one validated skill card.")
     if not rows:
-        raise ActuatorRefusal(
-            "SKALD received an empty dataset; at least one training row is required.",
-            code="skald_empty_dataset",
-        )
-
-    by_sha: dict[str, SkillCard] = {}
-    by_id: dict[str, SkillCard] = {}
-    by_name: dict[str, SkillCard] = {}
-    for card in cards:
-        if card.doc_sha:
-            by_sha[card.doc_sha] = card
-        if card.doc_id:
-            by_id[card.doc_id] = card
-        by_name[card.rel_path] = card
-        by_name[card.path.name] = card
-        by_name.setdefault(card.path.stem, card)
-
-    if isinstance(manifest, Mapping):
-        manifest_paths = manifest.get("skill_card_paths")
-        if isinstance(manifest_paths, Mapping):
-            for sha, raw_rel in manifest_paths.items():
-                rel = str(raw_rel).strip().replace("\\", "/")
-                candidate = (
-                    by_name.get(rel)
-                    or by_name.get(rel.removeprefix("skill_cards/"))
-                    or by_name.get(Path(rel).name)
-                )
-                if candidate is not None:
-                    by_sha.setdefault(str(sha).strip(), candidate)
-
-    card_tokens: list[tuple[set[str], set[str]]] = []
-    for card in cards:
-        header_text = " ".join([card.title, *card.headings, *card.tags])
-        card_tokens.append((_content_tokens(header_text), _content_tokens(card.body)))
-
-    updated_rows: list[dict[str, Any]] = []
-    match_counts: dict[str, int] = {}
-    matched_rows = 0
-    unmatched_rows = 0
-    answers_stripped = 0
-    truncated_cards = 0
-
-    for idx, raw_row in enumerate(rows):
-        if not isinstance(raw_row, Mapping):
-            raise ActuatorRefusal(
-                f"SKALD row {idx} must be a mapping, got {type(raw_row).__name__}.",
-                code="skald_invalid_row",
-            )
-        extracted = _extract_student_prompt(raw_row)
-        if extracted is None:
-            raise ActuatorRefusal(
-                (
-                    f"SKALD row {idx} has no usable prompt or user turn in messages. Nothing "
-                    "was trained."
-                ),
-                code="skald_missing_prompt",
-            )
-        student_prompt, prompt_text, trailing_assistant = extracted
-
-        card, inline_text, source = _match_card_for_row(
-            raw_row,
-            prompt_text,
-            cards,
-            by_sha=by_sha,
-            by_id=by_id,
-            by_name=by_name,
-            card_tokens=card_tokens,
-            forbidden_task_ids=forbidden_task_ids,
-            benchmark_names=benchmark_names,
-        )
-
-        # Gather explicit answer text to strip from the teacher card.
-        explicit_answers = [
-            _extract_text(raw_row.get(col))
-            for col in _EXPLICIT_ANSWER_COLUMNS
-            if _extract_text(raw_row.get(col))
-        ]
-        # Company Brain procedural rows store the cleared procedure itself in the trailing
-        # assistant turn; strip explicit answer columns always, and strip trailing assistant turns
-        # on general Q&A/task rows so teacher cards never leak copy-paste answers.
-        is_cb_procedural_row = (
-            card is not None
-            and not explicit_answers
-            and str(raw_row.get("classification") or card.classification or "").lower()
-            in ("workflow", "procedure")
-            and bool(card.doc_sha)
-            and str(raw_row.get("doc_sha") or "").strip() == card.doc_sha
-        )
-        if trailing_assistant and not is_cb_procedural_row:
-            explicit_answers.append(trailing_assistant)
-
-        privileged_context = ""
-        if card is not None or inline_text is not None:
-            matched_rows += 1
-            if source is not None:
-                match_counts[source] = match_counts.get(source, 0) + 1
-            raw_card_body = card.body if card is not None else str(inline_text)
-            filtered = raw_card_body
-            for ref_ans in explicit_answers:
-                after = strip_explicit_answer(filtered, ref_ans)
-                if after != filtered:
-                    answers_stripped += 1
-                filtered = after
-            if not filtered and card is not None:
-                filtered = f"# {card.title}"
-            elif (
-                card is not None
-                and _non_heading_chars(filtered) == 0
-                and not filtered.startswith("#")
-            ):
-                filtered = f"# {card.title}"
-            privileged_context, was_truncated = _truncate_clean(filtered, max_chars)
-            if was_truncated:
-                truncated_cards += 1
-        else:
-            unmatched_rows += 1
-
-        # Preserve downstream reward/metadata columns while ensuring prompt is student-only.
-        out_row = {k: v for k, v in raw_row.items() if k != "messages"}
-        out_row["prompt"] = student_prompt
-        out_row["privileged_context"] = privileged_context
-        updated_rows.append(out_row)
-
-    if matched_rows == 0:
-        raise ActuatorRefusal(
+        raise _refused("empty_dataset", "SKALD needs at least one training row; got none.")
+    index = _CardIndex(cards, manifest)
+    sources = Counter()
+    stripped = 0
+    truncated = 0
+    out = []
+    for number, row in enumerate(rows):
+        asked = _split_prompt(row)
+        if asked is None:
+            why = f"SKALD row {number} has no usable prompt or user turn in messages."
+            raise _refused("missing_prompt", f"{why} Nothing was trained.")
+        prompt, prompt_text, reply = asked
+        card, text, source = index.find(row, prompt_text)
+        sources.update([source] if source else [])
+        for answer in _answers(row, card, reply) if source else ():
+            left = strip_explicit_answer(text, answer)
+            stripped += left != text
+            text = left
+        if card and not text:
+            text = f"# {card.title}"
+        shown = _shorten(text, max_chars)
+        truncated += shown != text
+        kept = {key: value for key, value in row.items() if key != "messages"}
+        out.append({**kept, "prompt": prompt, "privileged_context": shown})
+    if not sources:
+        raise _refused(
+            "zero_matches",
             f"SKALD matched 0 of {len(rows)} row(s) to the {len(cards)} validated skill card(s). "
             "Include matching doc_sha/doc_id/skill_card metadata or ensure prompt terms overlap "
             "skill card titles/headings. Nothing was trained.",
-            code="skald_zero_matches",
-            facts={"total_rows": len(rows), "cards_loaded": len(cards)},
         )
-
-    summary: dict[str, Any] = {
+    return out, {
         "cards_loaded": len(cards),
         "total_rows": len(rows),
-        "matched_rows": matched_rows,
-        "unmatched_rows": unmatched_rows,
-        "match_sources": dict(sorted(match_counts.items())),
-        "answers_stripped": answers_stripped,
-        "truncated_cards": truncated_cards,
+        "matched_rows": sources.total(),
+        "unmatched_rows": len(rows) - sources.total(),
+        "match_sources": dict(sorted(sources.items())),
+        "answers_stripped": stripped,
+        "truncated_cards": truncated,
         "max_chars": max_chars,
     }
-    return updated_rows, summary

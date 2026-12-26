@@ -1,913 +1,466 @@
-"""Operational trace parsing, safe virtual-FS replay, episode extraction, and Harbor bundle emission."""
+"""Turn an agent's trace into Harbor tasks: replay its file edits, find where tests went green."""
 
 from __future__ import annotations
 
+import ast
+import base64
+import hashlib
 import json
-import os
+import logging
 import re
-from collections.abc import Mapping, Sequence
-from pathlib import Path
+import shlex
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from actuator.errors import ActuatorRefusal
-from actuator.harness._task_synth_parse_bundle import (
-    _ATIF_ID_RE as _ATIF_ID_RE,
-    _BASE_IMAGE_RE as _BASE_IMAGE_RE,
-    _HOMEBREW_RE as _HOMEBREW_RE,
-    _SAFE_PATH_SEGMENT_RE as _SAFE_PATH_SEGMENT_RE,
-    _SLUG_RE as _SLUG_RE,
-    _WINDOWS_DRIVE_RE as _WINDOWS_DRIVE_RE,
-    _CandidateEpisode as _CandidateEpisode,
-    _count_python_defs as _count_python_defs,
-    _emit_task_bundle as _emit_task_bundle,
-    _extract_episodes as _extract_episodes,
-    _is_test_entrypoint_name as _is_test_entrypoint_name,
-    _is_test_file as _is_test_file,
-    _normalize_workspace_path,
-    _rebase_project_path,
-    _render_instruction as _render_instruction,
-    _render_solution_script as _render_solution_script,
-    _render_task_toml as _render_task_toml,
-    _render_test_sh as _render_test_sh,
-    _replay_trace_vfs as _replay_trace_vfs,
-    _scan_trace_with_atif_scan as _scan_trace_with_atif_scan,
-    _scrub_text as _scrub_text,
-    _slugify as _slugify,
-    _split_impl_and_tests as _split_impl_and_tests,
-    _stable_source_trace,
-    _synthesize_atif_from_trace as _synthesize_atif_from_trace,
-    _synthesize_inline_verifier as _synthesize_inline_verifier,
-    _validate_base_image as _validate_base_image,
-)
-from actuator.io.atomic import iter_jsonl_text
+from actuator.harness._traces_records import pick, tool_kind, unwrap_reply
+from actuator.harness.traces import CapturedTrace, collect_trace_files, load_traces
+from actuator.net.redact import redact_text
+from actuator.proxy.dialects import as_map
 
-_EXIT_CODE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:exit\s+code|returncode|exit_code)\s*[:=]\s*(-?\d+)", re.IGNORECASE),
-    re.compile(r"process\s+exited\s+with\s+code\s+(-?\d+)", re.IGNORECASE),
-)
-_TEST_CMD_RE = re.compile(
-    r"(?:^|[;&|]\s*|\s)(?:pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|unittest|nosetests|tox)\b"
+logger = logging.getLogger(__name__)
+_SUFFIXES = (".jsonl", ".json")
+_SAFE_PART = re.compile(r"(?!-)[A-Za-z0-9._-]+")
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@:-]{0,254}")
+_PATHS = ("file_path", "filePath", "path", "target_file")
+_CONTENTS = ("content", "file_text", "text")
+_OLD = ("old_string", "oldString", "old_str", "oldText", "target_content")
+_NEW = ("new_string", "newString", "new_str", "newText", "replacement_content")
+_LINE_NUMBERS = re.compile(r"^ *\d+(?:\t|→)", re.M)
+_TEST_COMMAND = re.compile(
+    r"(?i)(?:^|[;&|\s])(?:pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|unittest|nosetests|tox)\b"
     r"|python3?\s+(?:[^\s;&|]*/)?(?:test_[^\s;&|]+\.py|[^\s;&|]+_test\.py)\b",
-    re.IGNORECASE,
 )
-_PYTEST_FAIL_RE = re.compile(
-    r"\b\d+\s+failed\b|\bFAILED\b|ERROR collecting|AssertionError|Traceback \(most recent call last\)"
+_NO_TESTS = re.compile(r"\bno tests ran\b|\bcollected 0 items\b", re.I)
+_TESTS_FAILED = re.compile(
+    r"\b\d+\s+failed\b|\bFAILED\b|ERROR collecting|AssertionError|"
+    r"Traceback \(most recent call last\)"
 )
-_PYTEST_PASS_RE = re.compile(r"\b(\d+)\s+passed\b")
-_PYTEST_NO_TESTS_RE = re.compile(r"\bno tests ran\b|\bcollected 0 items\b", re.IGNORECASE)
-_UNITTEST_OK_RE = re.compile(r"Ran\s+(\d+)\s+tests?\b.*\bOK\b", re.DOTALL)
-_UNITTEST_FAIL_RE = re.compile(r"\bFAILED\s*\(")
+_TESTS_PASSED = re.compile(r"\b\d+\s+passed\b|Ran\s+\d+\s+tests?\b.*\bOK\b", re.S)
+_WHAT_TO_DO = {
+    "repair": "Fix the bug in the workspace implementation",
+    "build": "Implement the required functionality in the workspace",
+    "extend": "Extend the existing workspace implementation with the requested behavior",
+}
+_SCRIPT_START = """\
+#!/usr/bin/env bash
+set -euo pipefail
+WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+"""
+_APPLY_SOLUTION = """\
+import base64, json, pathlib, sys
 
-# ---------------------------------------------------------------------------
-# Multi-Format Operational Trace Parser
-# ---------------------------------------------------------------------------
+workspace = pathlib.Path(sys.argv[1])
+payload = json.loads(base64.b64decode(sys.stdin.read()))
+for item in payload["writes"]:
+    path = workspace / item["path"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(base64.b64decode(item["b64"]))
+for name in payload["deletes"]:
+    (workspace / name).unlink(missing_ok=True)
+"""
+# Python and pytest load before the workspace is on the path, so nothing in it can stand in for them.
+# The tests then get a module of the workspace before one of Python's with the same name, as usual.
+_RUN_TESTS = """\
+import importlib.util, pathlib, sys, types, unittest
+pytest = importlib.util.find_spec("pytest") and importlib.import_module("pytest")
+with open(3) as given:
+    secret = given.read()
+workspace, tests, answer = map(pathlib.Path, sys.argv[1:])
+sys.path[:0] = [str(workspace), str(tests)]
+for path in workspace.iterdir():
+    if path.stem not in ("pytest", "_pytest", "unittest"):
+        sys.modules.pop(path.stem, None)
+if pytest:
+    passed = pytest.main(["-q", "-p", "no:cacheprovider", str(tests)]) == 0
+else:
+    suite = unittest.TestSuite()
+    for path in sorted({*tests.rglob("test_*.py"), *tests.rglob("*_test.py")}):
+        sys.path.append(str(path.parent))
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
+        for name, test in vars(module).items():
+            is_own = getattr(test, "__module__", None) == module.__name__
+            if name.startswith("test_") and is_own and isinstance(test, types.FunctionType):
+                suite.addTest(unittest.FunctionTestCase(test))
+    passed = suite.countTestCases() and unittest.TextTestRunner().run(suite).wasSuccessful()
+answer.write_text(secret if passed else "")
+"""
+# Only a test program that gets to its end can hand back the secret, which is new for each grading
+# and read before any code of the workspace runs. Code in that process could still dig it out.
+_TEST_SCRIPT = """\
+REWARD_PATH="${REWARD_PATH:-/logs/verifier/reward.txt}"
+TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$(dirname "${REWARD_PATH}")"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="${WORKSPACE_DIR}:${TEST_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+SECRET="${RANDOM}-${RANDOM}-${RANDOM}"
+ANSWER="$(mktemp)"
+"${PYTHON_BIN}" -I -B - "${WORKSPACE_DIR}" "${TEST_DIR}" "${ANSWER}" 3<<<"${SECRET}" <<'PYEOF' || true
+%s
+PYEOF
+if [ "$(cat "${ANSWER}")" = "${SECRET}" ]; then PASSED=1; else PASSED=0; fi
+echo "${PASSED}" > "${REWARD_PATH}"
+"""
 
-
-def _extract_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, Mapping):
-                bt = str(item.get("type") or "").lower()
-                if bt in ("", "text", "input_text", "output_text") and isinstance(
-                    item.get("text"), str
-                ):
-                    parts.append(item["text"])
-                elif isinstance(item.get("content"), str):
-                    parts.append(item["content"])
-        return "\n".join(p for p in parts if p)
-    if isinstance(content, Mapping):
-        for k in ("text", "output", "stdout", "content"):
-            if isinstance(content.get(k), str):
-                return content[k]
-    return ""
-
-
-def _parse_json_obj(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if isinstance(raw, str):
-        s = raw.strip()
-        if s.startswith("{"):
-            try:
-                loaded = json.loads(s)
-                if isinstance(loaded, Mapping):
-                    return dict(loaded)
-            except ValueError:
-                pass
-    return {}
-
-
-def _extract_exit_code(
-    raw_output: Any, *, explicit_exit_code: int | None = None, is_error: bool | None = None
-) -> tuple[str, int | None]:
-    ec = explicit_exit_code
-    text = ""
-    if isinstance(raw_output, Mapping):
-        meta = raw_output.get("metadata") if isinstance(raw_output.get("metadata"), Mapping) else {}
-        for box in (meta, raw_output):
-            if ec is None:
-                for k in ("exit_code", "exitCode", "returncode"):
-                    v = box.get(k)
-                    if isinstance(v, int) and not isinstance(v, bool):
-                        ec = v
-                        break
-        text = _extract_text(raw_output)
-    elif isinstance(raw_output, str):
-        s = raw_output.strip()
-        if (s.startswith("{")) and (s.endswith("}")):
-            parsed = _parse_json_obj(s)
-            if parsed and (any(k in parsed for k in ("output", "stdout", "metadata", "exit_code"))):
-                return _extract_exit_code(parsed, explicit_exit_code=ec, is_error=is_error)
-        text = raw_output
-    elif raw_output is not None:
-        text = _extract_text(raw_output)
-    if ec is None and text:
-        for pat in _EXIT_CODE_PATTERNS:
-            m = pat.search(text)
-            if m:
-                try:
-                    ec = int(m.group(1))
-                    break
-                except ValueError:
-                    pass
-    return text, (1 if (ec is None and is_error is True) else ec)
+Files = dict[str, str]
 
 
-def _infer_test_signals(
-    command: str, output: str, exit_code: int | None
-) -> tuple[bool, int | None, bool | None]:
-    if not _TEST_CMD_RE.search(command):
-        return False, exit_code, None
-    if _PYTEST_NO_TESTS_RE.search(output):
-        return True, exit_code if exit_code is not None else 5, False
-    if exit_code is not None:
-        return True, exit_code, exit_code == 0
-    if _PYTEST_FAIL_RE.search(output) or _UNITTEST_FAIL_RE.search(output):
-        return True, 1, False
-    if _PYTEST_PASS_RE.search(output) or _UNITTEST_OK_RE.search(output):
-        return True, 0, True
-    return True, None, None
+@dataclass(frozen=True)
+class Episode:
+    source_trace: str
+    family: str
+    request: str
+    before: Files
+    after: Files
+    tests: Files
 
 
-def _normalize_bash_command(raw_cmd: Any) -> str:
-    if isinstance(raw_cmd, str):
-        return raw_cmd.strip()
-    if isinstance(raw_cmd, Sequence) and not isinstance(raw_cmd, (bytes, bytearray)):
-        parts = [str(p) for p in raw_cmd]
-        if (
-            len(parts) >= 3
-            and parts[0] in ("bash", "/bin/bash", "sh", "/bin/sh", "zsh")
-            and parts[1] in ("-c", "-lc")
-        ):
-            return parts[2].strip()
-        return " ".join(parts).strip()
-    return ""
+@dataclass(frozen=True)
+class _Edit:
+    path: str
+    old: str
+    new: str | None
+    everywhere: bool = False
 
 
-def _make_event(
-    *,
-    kind: str,
-    path: str | None = None,
-    content: str | None = None,
-    old_str: str | None = None,
-    new_str: str | None = None,
-    command: str | None = None,
-    output: str | None = None,
-    exit_code: int | None = None,
-    is_test: bool = False,
-    test_passed: bool | None = None,
-) -> dict[str, Any]:
-    return {
-        "kind": kind,
-        "path": path,
-        "content": content,
-        "old_str": old_str,
-        "new_str": new_str,
-        "command": command,
-        "output": output,
-        "exit_code": exit_code,
-        "is_test": is_test,
-        "test_passed": test_passed,
-    }
+@dataclass(frozen=True)
+class _TestRun:
+    command: str
+    passed: bool | None
+    files: Files
 
 
-def _parse_apply_patch(patch_text: str, *, project_dir: str | None = None) -> list[dict[str, Any]]:
-    events = []
-    lines = patch_text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if line.startswith("*** Add File:"):
-            path = _rebase_project_path(line.split(":", 1)[1].strip(), project_dir)
-            i = i + 1
-            body = []
-            while i < len(lines) and not lines[i].startswith("*** "):
-                body.append(lines[i].removeprefix("+"))
-                i += 1
-            events.append(
-                _make_event(
-                    kind="write", path=path, content="\n".join(body) + ("\n" if body else "")
-                )
-            )
-        elif line.startswith("*** Delete File:"):
-            events.append(
-                _make_event(
-                    kind="delete",
-                    path=_rebase_project_path(line.split(":", 1)[1].strip(), project_dir),
-                )
-            )
-            i += 1
-        elif line.startswith("*** Update File:"):
-            path = _rebase_project_path(line.split(":", 1)[1].strip(), project_dir)
-            i = i + 1
-            old_l = []
-            new_l = []
-            while i < len(lines) and not lines[i].startswith("*** "):
-                cur = lines[i]
-                if cur.startswith("@@"):
-                    if old_l or new_l:
-                        events.append(
-                            _make_event(
-                                kind="edit",
-                                path=path,
-                                old_str="\n".join(old_l),
-                                new_str="\n".join(new_l),
-                            )
-                        )
-                        old_l.clear()
-                        new_l.clear()
-                elif cur.startswith("-"):
-                    old_l.append(cur[1:])
-                elif cur.startswith("+"):
-                    new_l.append(cur[1:])
-                elif cur.startswith(" "):
-                    old_l.append(cur[1:])
-                    new_l.append(cur[1:])
-                i += 1
-            if old_l or new_l:
-                events.append(
-                    _make_event(
-                        kind="edit", path=path, old_str="\n".join(old_l), new_str="\n".join(new_l)
-                    )
-                )
-        else:
-            i += 1
-    return events
+def refused(message: str, code: str = "invalid_config") -> ActuatorRefusal:
+    return ActuatorRefusal(message, code=code)
 
 
-_READ_TOOLS = ("read", "read_file", "view_file", "cat", "file_read")
+def _scrub_text(text: str, *, scrub_homebrew: bool = False) -> str:
+    text = redact_text(text, home_replacement="/workspace")[0]
+    if scrub_homebrew:
+        text = text.replace("/opt/homebrew/", "/usr/local/")
+        text = re.sub(r"[A-Za-z]:\\{1,2}", "/workspace/", text)
+    return text
 
 
-def _extract_result_status(
-    record: Mapping[str, Any] | None,
-    raw_output: Any = None,
-    *,
-    fallback_record: Mapping[str, Any] | None = None,
-    parse_str: bool = False,
-) -> tuple[bool | None, int | None]:
-    is_err = None
-    ec = None
-    parsed_out = (
-        _parse_json_obj(raw_output)
-        if (isinstance(raw_output, Mapping) or (parse_str and isinstance(raw_output, str)))
-        else {}
-    )
-    boxes = [
-        b
-        for src in (record, fallback_record, parsed_out)
-        if isinstance(src, Mapping) and src
-        for b in (src, src.get("metadata"), src.get("details"))
-        if isinstance(b, Mapping)
-    ]
-    for box in boxes:
-        if is_err is None:
-            for k in ("is_error", "isError"):
-                if k in box and box[k] is not None:
-                    is_err = bool(box[k])
-                    break
-        if ec is None:
-            for k in ("exit_code", "exitCode", "returncode"):
-                v = box.get(k)
-                if isinstance(v, int) and not isinstance(v, bool):
-                    ec = v
-                    break
-    return is_err, ec
+def _slug(text: str, longest: int) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:longest].rstrip("-") or "trace"
 
 
-def _tool_call_to_events(
-    tool_name: str,
-    raw_args: Any,
-    raw_result: Any,
-    *,
-    explicit_exit_code: int | None = None,
-    is_error: bool | None = None,
-    initial_files: dict[str, str] | None = None,
-    project_dir: str | None = None,
-) -> list[dict[str, Any]]:
-    lname = tool_name.strip().lower()
-    args = _parse_json_obj(raw_args)
-    res_err, res_ec = _extract_result_status(None, raw_result, parse_str=lname not in _READ_TOOLS)
-    eff_err = is_error if is_error is not None else res_err
-    eff_ec = explicit_exit_code if explicit_exit_code is not None else res_ec
-    failed = bool(eff_err) or (eff_ec is not None and eff_ec != 0)
-    if lname in ("apply_patch", "patch"):
-        return (
-            []
-            if failed
-            else _parse_apply_patch(
-                str(
-                    args.get("patch")
-                    or args.get("input")
-                    or args.get("diff")
-                    or (raw_args if isinstance(raw_args, str) else "")
-                ),
-                project_dir=project_dir,
-            )
+def _validate_base_image(base_image: Any) -> str:
+    named = isinstance(base_image, str) and _IMAGE.fullmatch(base_image)
+    if not named or ".." in base_image:
+        raise refused(
+            f"Invalid base_image {base_image!r}: must match ^[A-Za-z0-9][A-Za-z0-9._/@:-]*$, be "
+            "<=255 chars, and contain no whitespace, control chars, or '..'."
         )
-    if lname in _READ_TOOLS:
-        path = str(args.get("file_path") or args.get("filePath") or args.get("path") or "").strip()
-        if (path) and (initial_files is not None) and (not failed):
-            norm = _normalize_workspace_path(path, project_dir=project_dir)
-            if norm:
-                txt = _extract_text(raw_result)
-                if txt and (norm not in initial_files):
-                    initial_files[norm] = txt
-        return []
-    if lname in ("write", "write_file", "create_file", "file_write", "write_to_file", "save_file"):
-        path = _rebase_project_path(
-            str(
-                args.get("file_path")
-                or args.get("filePath")
-                or args.get("path")
-                or args.get("target_file")
-                or ""
-            ).strip(),
-            project_dir,
-        )
-        content = args.get("content", args.get("file_text", args.get("text")))
-        return (
-            []
-            if failed
-            else (
-                [_make_event(kind="write", path=path, content=content)]
-                if (path and isinstance(content, str))
-                else []
-            )
-        )
-    if lname in ("multiedit", "multi_edit"):
-        path = _rebase_project_path(
-            str(args.get("file_path") or args.get("filePath") or args.get("path") or "").strip(),
-            project_dir,
-        )
-        edits = args.get("edits")
-        if failed or not path or not isinstance(edits, list):
-            return []
-        return [
-            _make_event(kind="edit", path=path, old_str=os_s, new_str=ns)
-            for ed in edits
-            if isinstance(ed, Mapping)
-            and isinstance(
-                (
-                    os_s := ed.get(
-                        "old_string", ed.get("oldString", ed.get("old_str", ed.get("oldText")))
-                    )
-                ),
-                str,
-            )
-            and isinstance(
-                (
-                    ns := ed.get(
-                        "new_string", ed.get("newString", ed.get("new_str", ed.get("newText")))
-                    )
-                ),
-                str,
-            )
-        ]
-    if lname in (
-        "edit",
-        "edit_file",
-        "str_replace",
-        "str_replace_editor",
-        "str_replace_based_edit_tool",
-        "file_edit",
-        "replace_file_content",
-    ):
-        if failed:
-            return []
-        path = _rebase_project_path(
-            str(
-                args.get("file_path")
-                or args.get("filePath")
-                or args.get("path")
-                or args.get("target_file")
-                or ""
-            ).strip(),
-            project_dir,
-        )
-        if str(args.get("command") or "").strip().lower() == "create":
-            ft = args.get("file_text", args.get("content"))
-            return (
-                [_make_event(kind="write", path=path, content=ft)]
-                if (path and isinstance(ft, str))
-                else []
-            )
-        os_s = args.get(
-            "old_string",
-            args.get(
-                "oldString", args.get("old_str", args.get("oldText", args.get("target_content")))
-            ),
-        )
-        ns = args.get(
-            "new_string",
-            args.get(
-                "newString",
-                args.get("new_str", args.get("newText", args.get("replacement_content"))),
-            ),
-        )
-        return (
-            [_make_event(kind="edit", path=path, old_str=os_s, new_str=ns)]
-            if (path and isinstance(os_s, str) and isinstance(ns, str))
-            else []
-        )
-    if lname in ("delete", "delete_file", "remove_file", "rm"):
-        p = _rebase_project_path(
-            str(args.get("file_path") or args.get("filePath") or args.get("path") or "").strip(),
-            project_dir,
-        )
-        return [_make_event(kind="delete", path=p)] if (not failed and p) else []
-    if lname in (
-        "bash",
-        "shell",
-        "shell_command",
-        "exec_command",
-        "run_command",
-        "execute_command",
-        "terminal",
-        "run_shell_command",
-        "local_shell_call",
-    ):
-        cmd = _normalize_bash_command(args.get("command", args.get("cmd", args.get("script"))))
-        if not (cmd):
-            return []
-        out_text, ec = _extract_exit_code(raw_result, explicit_exit_code=eff_ec, is_error=eff_err)
-        is_test, inf_ec, test_ok = _infer_test_signals(cmd, out_text, ec)
-        return [
-            _make_event(
-                kind="bash",
-                command=cmd,
-                output=out_text,
-                exit_code=inf_ec,
-                is_test=is_test,
-                test_passed=test_ok,
-            )
-        ]
-    return []
+    return base_image
 
 
-def _events_from_calls(
-    pending_calls: Sequence[tuple[str, str, Any]],
-    call_results: Mapping[str, tuple[Any, bool | None, int | None]],
-    initial_files: dict[str, str],
-) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    for cid, name, raw_args in pending_calls:
-        res_val, is_err, ec = call_results.get(cid, (None, None, None))
-        events.extend(
-            _tool_call_to_events(
-                name,
-                raw_args,
-                res_val,
-                explicit_exit_code=ec,
-                is_error=is_err,
-                initial_files=initial_files,
-            )
-        )
-    return events
-
-
-def _parse_atif_doc(doc: Mapping[str, Any], file_name: str, idx: int = 0) -> dict[str, Any]:
-    sid = str(doc.get("session_id") or f"{Path(file_name).stem}-{idx}")
-    user_prompt = ""
-    events = []
-    init_files = {}
-    for step in doc.get("steps") if isinstance(doc.get("steps"), list) else ():
-        if not isinstance(step, Mapping):
-            continue
-        if str(step.get("source") or "").strip().lower() in ("user", "human") and not user_prompt:
-            user_prompt = _extract_text(step.get("message")).strip()
-        obs = step.get("observation") if isinstance(step.get("observation"), Mapping) else {}
-        by_id = {}
-        pos_res = []
-        for r in obs.get("results") if isinstance(obs.get("results"), list) else ():
-            if not isinstance(r, Mapping):
-                continue
-            raw_out = r.get("content", r)
-            ie, ec = _extract_result_status(r, raw_out)
-            entry = (raw_out, ec, ie)
-            cid = r.get("source_call_id") or r.get("tool_call_id")
-            if cid:
-                by_id[str(cid)] = entry
-            pos_res.append(entry)
-        for ci, tc in enumerate(
-            step.get("tool_calls") if isinstance(step.get("tool_calls"), list) else ()
-        ):
-            if isinstance(tc, Mapping):
-                entry = by_id.get(str(tc.get("tool_call_id") or tc.get("id") or "")) or (
-                    pos_res[ci] if ci < len(pos_res) else (None, None, None)
-                )
-                events.extend(
-                    _tool_call_to_events(
-                        str(tc.get("function_name") or tc.get("name") or ""),
-                        tc.get("arguments", tc.get("input", {})),
-                        entry[0],
-                        explicit_exit_code=entry[1],
-                        is_error=entry[2],
-                        initial_files=init_files,
-                    )
-                )
-    return {
-        "source_trace": _stable_source_trace(file_name, sid),
-        "format": "atif",
-        "user_prompt": user_prompt,
-        "events": events,
-        "initial_files": init_files,
-        "raw_atif": dict(doc),
-    }
-
-
-def _parse_message_sequence(
-    records: Sequence[Mapping[str, Any]], *, file_name: str, session_key: str, fmt: str
-) -> dict[str, Any]:
-    """Unified operational-event extractor for generic, Claude Code, Codex, and Pi message streams."""
-    user_prompt = ""
-    pending = []
-    results = {}
-    init_files = {}
-    for rec in records:
-        if fmt == "codex":
-            p = (
-                rec.get("payload")
-                if rec.get("type") == "response_item" and isinstance(rec.get("payload"), Mapping)
-                else rec
-            )
-            pt = str(p.get("type") or "").strip().lower()
-            if (
-                pt == "message"
-                and str(p.get("role") or "").strip().lower() == "user"
-                and not user_prompt
-            ):
-                user_prompt = _extract_text(p.get("content")).strip()
-            elif pt in ("function_call", "custom_tool_call", "local_shell_call"):
-                cid = str(p.get("call_id") or p.get("id") or f"call-{len(pending)}")
-                pending.append(
-                    (
-                        cid,
-                        str(
-                            p.get("name")
-                            or ("local_shell_call" if pt == "local_shell_call" else "")
-                        ),
-                        p.get("arguments", p.get("input", p.get("action", {}))),
-                    )
-                )
-            else:
-                if pt in (
-                    "function_call_output",
-                    "custom_tool_call_output",
-                    "local_shell_call_output",
-                ):
-                    cid = str(p.get("call_id") or p.get("id") or "")
-                    if cid:
-                        out_val = p.get("output", p)
-                        ie, ec = _extract_result_status(
-                            p, out_val, fallback_record=rec if p is not rec else None
-                        )
-                        results[cid] = (out_val, ie, ec)
-            continue
-
-        msg = (
-            rec.get("message")
-            if isinstance(rec.get("message"), Mapping)
-            else (None if fmt == "claude_code" else rec)
-        )
-        if not isinstance(msg, Mapping):
-            continue
-        role = (
-            str(msg.get("role") or (rec.get("type") if fmt == "claude_code" else "") or "")
-            .strip()
-            .lower()
-        )
-        content = msg.get("content")
-        if role in ("user", "human"):
-            if isinstance(content, list):
-                bits = []
-                for blk in content:
-                    if isinstance(blk, Mapping) and str(blk.get("type") or "") == "tool_result":
-                        cid = str(blk.get("tool_use_id") or blk.get("id") or "")
-                        if cid:
-                            ie, ec = _extract_result_status(blk, blk.get("content"))
-                            results[cid] = (blk.get("content"), ie, ec)
-                    else:
-                        t = _extract_text(blk).strip()
-                        if t:
-                            bits.append(t)
-                if not user_prompt and bits:
-                    user_prompt = "\n".join(bits)
-            else:
-                if not user_prompt:
-                    t = _extract_text(content).strip()
-                    if t:
-                        user_prompt = t
-        elif role in ("assistant", "model"):
-            for tc in (
-                *((msg.get("tool_calls") or ()) if isinstance(msg.get("tool_calls"), list) else ()),
-                *((msg.get("toolCalls") or ()) if isinstance(msg.get("toolCalls"), list) else ()),
-            ):
-                if isinstance(tc, Mapping):
-                    cid = str(tc.get("id") or f"call-{len(pending)}")
-                    fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
-                    name = str(fn.get("name") or "")
-                    if name:
-                        pending.append((cid, name, fn.get("arguments", fn.get("input", {}))))
-            if isinstance(content, list):
-                for blk in content:
-                    if isinstance(blk, Mapping) and str(blk.get("type") or "") in (
-                        "tool_use",
-                        "toolCall",
-                    ):
-                        pending.append(
-                            (
-                                str(blk.get("id") or f"call-{len(pending)}"),
-                                str(blk.get("name") or ""),
-                                blk.get("input", blk.get("arguments", {})),
-                            )
-                        )
-        elif role in ("tool", "function", "toolresult"):
-            cid = str(msg.get("tool_call_id") or msg.get("toolCallId") or msg.get("id") or "")
-            if cid:
-                ie, ec = _extract_result_status(msg, content)
-                results[cid] = (content, ie, ec)
-
-    return {
-        "source_trace": _stable_source_trace(file_name, session_key),
-        "format": fmt,
-        "user_prompt": user_prompt,
-        "events": _events_from_calls(pending, results, init_files),
-        "initial_files": init_files,
-        "raw_atif": None,
-    }
-
-
-def _is_opencode_doc(item: Mapping[str, Any]) -> bool:
-    msgs = item.get("messages")
-    if not isinstance(msgs, list):
-        return False
-    first = msgs[0] if msgs and isinstance(msgs[0], Mapping) else None
-    return (
-        isinstance(item.get("info"), Mapping)
-        and (not msgs or (first is not None and ("parts" in first or "info" in first)))
-    ) or (first is not None and "parts" in first and isinstance(first.get("info"), Mapping))
-
-
-def _parse_opencode_doc(item: Mapping[str, Any], file_name: str, idx: int = 0) -> dict[str, Any]:
-    from actuator.harness._traces_parsers import _parse_opencode
-
-    parsed = _parse_opencode(
-        [item], Path(file_name), default_acl_scope="org", default_weight_eligible=False
-    )
-    info = item.get("info") if isinstance(item.get("info"), Mapping) else {}
-    sid = str(info.get("id") or item.get("id") or f"{Path(file_name).stem}-{idx}")
-    project_dir = (
-        str(
-            (parsed[0].metadata.get("cwd") if parsed else None) or info.get("directory") or ""
-        ).strip()
-        or None
-    )
-    user_prompt = ""
-    events = []
-    init_files = {}
-    for turn in parsed[0].turns if parsed else ():
-        if turn.role == "user" and not user_prompt and turn.content.strip():
-            user_prompt = turn.content.strip()
-        for tc in turn.tool_calls:
-            raw_args = tc.arguments["raw"] if set(tc.arguments) == {"raw"} else tc.arguments
-            events.extend(
-                _tool_call_to_events(
-                    tc.name,
-                    raw_args,
-                    tc.output,
-                    explicit_exit_code=tc.exit_code,
-                    is_error=tc.is_error,
-                    initial_files=init_files,
-                    project_dir=project_dir,
-                )
-            )
-    return {
-        "source_trace": _stable_source_trace(file_name, sid),
-        "format": "opencode",
-        "user_prompt": user_prompt,
-        "events": events,
-        "initial_files": init_files,
-        "raw_atif": None,
-    }
-
-
-def _parse_doc_item(item: Mapping[str, Any], file_name: str, idx: int = 0) -> dict[str, Any] | None:
-    if str(item.get("schema_version") or "").upper().startswith("ATIF"):
-        return _parse_atif_doc(item, file_name, idx)
-    if _is_opencode_doc(item):
-        return _parse_opencode_doc(item, file_name, idx)
-    if any(k in item for k in ("messages", "conversation", "turns")):
-        msgs = (
-            item.get("messages")
-            if isinstance(item.get("messages"), list)
-            else (item.get("conversation") or item.get("turns") or [])
-        )
-        sid = str(
-            item.get("session_id")
-            or item.get("sessionId")
-            or item.get("id")
-            or item.get("trace_id")
-            or f"{Path(file_name).stem}-{idx}"
-        )
-        return _parse_message_sequence(msgs, file_name=file_name, session_key=sid, fmt="generic")
-    return None
-
-
-def _detect_jsonl_stream_format(records: Sequence[Mapping[str, Any]]) -> str:
-    for rec in records:
-        rt = str(rec.get("type") or "")
-        if (
-            rt == "response_item"
-            or "payload" in rec
-            or rt
-            in (
-                "function_call",
-                "function_call_output",
-                "custom_tool_call",
-                "custom_tool_call_output",
-            )
-        ):
-            return "codex"
-        if rt == "session":
-            return "pi"
-        msg = rec.get("message")
-        if isinstance(msg, Mapping):
-            if "toolCalls" in msg or msg.get("role") == "toolResult":
-                return "pi"
-            if rt in ("user", "assistant"):
-                return "claude_code"
-    return "claude_code"
-
-
-def _parse_single_trace_file(path: Path) -> list[dict[str, Any]]:
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
-        return []
-    if not text.strip():
-        return []
-    if path.suffix.lower() == ".json":
-        try:
-            doc = json.loads(text)
-        except ValueError:
-            return []
-        items: Sequence[Any] = ()
-        if isinstance(doc, Mapping):
-            parsed = _parse_doc_item(doc, path.name)
-            if parsed:
-                return [parsed]
-            items = next(
-                (
-                    doc[k]
-                    for k in ("traces", "sessions", "episodes", "items", "records")
-                    if isinstance(doc.get(k), list)
-                ),
-                (),
-            )
-        elif isinstance(doc, list):
-            items = doc
-        return [
-            p
-            for idx, it in enumerate(items)
-            if isinstance(it, Mapping) and (p := _parse_doc_item(it, path.name, idx)) is not None
-        ]
-
-    parsed_lines: list[dict[str, Any]] = []
-    for raw_line in iter_jsonl_text(text):
-        try:
-            obj = json.loads(raw_line.strip())
-            if isinstance(obj, Mapping):
-                parsed_lines.append(dict(obj))
-        except ValueError:
-            continue
-    if not parsed_lines:
-        return []
-    if all(
-        str(r.get("schema_version") or "").upper().startswith("ATIF")
-        or any(k in r for k in ("messages", "conversation", "turns"))
-        for r in parsed_lines
-    ):
-        return [
-            p
-            for idx, r in enumerate(parsed_lines)
-            if (p := _parse_doc_item(r, path.name, idx)) is not None
-        ]
-
-    fmt = _detect_jsonl_stream_format(parsed_lines)
-    default_sess = path.stem
-    for r in parsed_lines:
-        if (
-            r.get("type") == "session_meta"
-            and isinstance(r.get("payload"), Mapping)
-            and r["payload"].get("id")
-        ):
-            default_sess = str(r["payload"]["id"])
-            break
-        if (r.get("type") == "session" and r.get("id")) or (
-            c := r.get("sessionId") or r.get("session_id") or r.get("conversation_id")
-        ):
-            default_sess = str(r["id"] if r.get("type") == "session" and r.get("id") else c)
-            break
-    sessions: dict[str, list[dict[str, Any]]] = {}
-    cur_sess = default_sess
-    for r in parsed_lines:
-        if r.get("type") == "session" and r.get("id"):
-            cur_sess = str(r["id"])
-        elif (
-            r.get("type") == "session_meta"
-            and isinstance(r.get("payload"), Mapping)
-            and r["payload"].get("id")
-        ):
-            cur_sess = str(r["payload"]["id"])
-        sessions.setdefault(
-            str(r.get("sessionId") or r.get("session_id") or r.get("conversation_id") or cur_sess),
-            [],
-        ).append(r)
-    return [
-        _parse_message_sequence(recs, file_name=path.name, session_key=sk, fmt=fmt)
-        for sk, recs in sessions.items()
-    ]
+def _normalize_workspace_path(path: Any, *, project_dir: str = "") -> str | None:
+    path = str(path or "").strip().replace("\\", "/")
+    for base in (project_dir.replace("\\", "/").rstrip("/"), "/workspace"):
+        path = path.removeprefix(f"{base}/") if base else path
+    while path.startswith("./"):
+        path = path[2:]
+    parts = re.split("/+", path)
+    if any(part in (".", "..", ".git") or not _SAFE_PART.fullmatch(part) for part in parts):
+        return None
+    return "/".join(parts)
 
 
 def _collect_safe_trace_files(root: Path) -> list[Path]:
-    root_res = root.resolve()
-    files = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        cur = Path(dirpath)
-        kept = []
-        for dn in sorted(dirnames):
-            dp = cur / dn
-            if not dn.startswith(".") and not dp.is_symlink():
-                try:
-                    if dp.resolve(strict=True).is_relative_to(root_res):
-                        kept.append(dn)
-                except OSError:
-                    continue
-        dirnames[:] = kept
-        for fn in sorted(filenames):
-            fp = cur / fn
-            if (
-                fn.startswith(".")
-                or fp.is_symlink()
-                or fp.suffix.lower() not in (".jsonl", ".json")
-                or not fp.is_file()
-            ):
-                continue
-            try:
-                if fp.resolve(strict=True).is_relative_to(root_res):
-                    files.append(fp)
-            except OSError:
-                continue
-    return sorted(files)
+    return [path for path in collect_trace_files(root) if path.suffix.lower() in _SUFFIXES]
 
 
-def parse_operational_traces(traces_path: str | Path) -> list[dict[str, Any]]:
-    """Parse operational agent traces from a ``.jsonl``/``.json`` file or directory."""
+def read_operational_traces(traces_path: str | Path) -> Iterator[tuple[str, CapturedTrace]]:
+    """Every trace in a file or folder, with a name for it that stays the same between runs."""
     root = Path(traces_path).expanduser()
     if not root.exists():
         raise ActuatorRefusal(
-            f"Traces path does not exist: {root}. Provide a .jsonl/.json file or directory.",
-            code="refused",
+            f"Traces path does not exist: {root}. Provide a .jsonl/.json file or directory."
         )
-    if root.is_file():
-        if root.suffix.lower() not in (".jsonl", ".json"):
-            raise ActuatorRefusal(
-                (
-                    "Expected a .jsonl or .json trace file, got "
-                    f"{root.suffix or 'no extension'}: {root}"
-                ),
-                code="refused",
-            )
-        files = [root]
-    elif root.is_dir():
-        files = _collect_safe_trace_files(root)
-    else:
+    if root.is_file() and root.suffix.lower() not in _SUFFIXES:
         raise ActuatorRefusal(
-            f"Traces path is not a readable file or directory: {root}", code="refused"
+            f"Expected a .jsonl or .json trace file, got {root.suffix or 'no extension'}: {root}"
         )
-    return [tr for fp in files for tr in _parse_single_trace_file(fp)]
+    for file in [root] if root.is_file() else _collect_safe_trace_files(root):
+        try:
+            traces = load_traces(file)
+        except ActuatorRefusal as exc:
+            logger.warning("Skipped %s: %s", file, exc)
+            continue
+        for trace in traces:
+            digest = hashlib.sha256(f"{file.name}::{trace.trace_id}".encode()).hexdigest()[:8]
+            own_id = trace.trace_id not in ("", file.stem)
+            session = f"{_slug(trace.trace_id, 16)}-" if own_id else ""
+            yield f"{_slug(file.stem, 24)}-{session}{digest}", trace
+
+
+def _argument(arguments: Mapping[str, Any], names: Sequence[str]) -> Any:
+    return next((arguments[n] for n in names if n in arguments), None)
+
+
+def _read_edits(kind: str, arguments: Mapping[str, Any]) -> Iterator[_Edit]:
+    if kind == "patch":
+        patch = str(pick(arguments, "patch", "input", "diff", "raw") or "")
+        for section in re.split(r"^\*\*\* ", patch, flags=re.M)[1:]:
+            header, _, body = section.partition("\n")
+            action, _, path = header.partition(" File:")
+            if action == "Delete":
+                yield _Edit(path, "", None)
+            elif action == "Add":
+                yield _Edit(
+                    path, "", "".join(f"{l.removeprefix('+')}\n" for l in body.splitlines())
+                )
+            elif action == "Update":
+                for hunk in re.split(r"^@@.*$", body, flags=re.M):
+                    lines = hunk.splitlines()
+                    old = "\n".join(l[1:] for l in lines if l[:1] in ("-", " "))
+                    new = "\n".join(l[1:] for l in lines if l[:1] in ("+", " "))
+                    if old:
+                        yield _Edit(path, old, new)
+        return
+    path = str(pick(arguments, *_PATHS) or "")
+    if kind == "delete":
+        yield _Edit(path, "", None)
+    elif kind == "write":
+        content = _argument(arguments, _CONTENTS)
+        if isinstance(content, str):
+            yield _Edit(path, "", content)
+    else:
+        edits = arguments.get("edits")
+        for edit in map(as_map, edits if isinstance(edits, list) else [arguments]):
+            old = _argument(edit, _OLD)
+            new = _argument(edit, _NEW)
+            if isinstance(old, str) and isinstance(new, str):
+                yield _Edit(path, old, new, bool(edit.get("replace_all")))
+
+
+def _replay(trace: CapturedTrace) -> tuple[Files, list[_TestRun]]:
+    replies = {t.tool_call_id: t for t in trace.turns if t.role == "tool"}
+    project = str(trace.metadata.get("cwd") or "").strip()
+    found: Files = {}
+    steps: list[_Edit | tuple[str, bool | None]] = []
+    changed: set[str] = set()
+    for call in (c for turn in trace.turns for c in turn.tool_calls):
+        asked = str(call.arguments.get("command") or "").strip().lower()
+        kind = tool_kind(call.name)
+        if kind == "edit" and asked in ("create", "view"):
+            kind = "write" if asked == "create" else "read"
+        said: Any = call if call.output is not None else replies.get(call.call_id, call)
+        output = (call.output if said is call else said.content) or ""
+        exit_code = 1 if said.exit_code is None and said.is_error else said.exit_code
+        if kind == "read":
+            path = _normalize_workspace_path(pick(call.arguments, *_PATHS), project_dir=project)
+            if path and output and not exit_code and path not in changed:
+                numbered = len(_LINE_NUMBERS.findall(output)) == len(output.splitlines())
+                found.setdefault(path, _LINE_NUMBERS.sub("", output) if numbered else output)
+            continue
+        output, exit_code = unwrap_reply(output, exit_code)
+        if kind == "shell":
+            cmd = pick(call.arguments, "command", "cmd", "script") or ""
+            if isinstance(cmd, str):
+                command = cmd.strip()
+            else:
+                parts = [str(p) for p in cmd]
+                sh = len(parts) > 2 and parts[0].endswith("sh") and parts[1] in ("-c", "-lc")
+                command = parts[2].strip() if sh else " ".join(parts)
+            if _TEST_COMMAND.search(command):
+                if _NO_TESTS.search(output):
+                    passed: bool | None = False
+                elif exit_code is not None:
+                    passed = exit_code == 0
+                elif _TESTS_FAILED.search(output):
+                    passed = False
+                else:
+                    passed = True if _TESTS_PASSED.search(output) else None
+                steps.append((command, passed))
+        elif kind and not exit_code:
+            for edit in _read_edits(kind, call.arguments):
+                path = _normalize_workspace_path(edit.path, project_dir=project)
+                if path:
+                    steps.append(_Edit(path, edit.old, edit.new, edit.everywhere))
+                    changed.add(path)
+    files = dict(found)
+    runs: list[_TestRun] = []
+    for step in steps:
+        if isinstance(step, tuple):
+            runs.append(_TestRun(*step, dict(files)))
+        elif step.new is None:
+            files.pop(step.path, None)
+        elif not step.old:
+            files[step.path] = step.new
+        else:
+            text = files.get(step.path, "")
+            if step.old in text:
+                files[step.path] = text.replace(step.old, step.new, -1 if step.everywhere else 1)
+    return found, runs
+
+
+def is_test_file(name: str) -> bool:
+    path = PurePosixPath(name)
+    named = path.name == "conftest.py" or _runs_in_pytest(path.name)
+    return path.suffix == ".py" and (named or "tests" in path.parts[:-1])
+
+
+def _runs_in_pytest(name: str) -> bool:
+    return name.endswith("_test.py") or (name.startswith("test_") and name.endswith(".py"))
+
+
+def _split_tests(files: Files) -> tuple[Files, Files]:
+    tests = {name: files[name] for name in sorted(files) if is_test_file(name)}
+    return {name: files[name] for name in sorted(files) if name not in tests}, tests
+
+
+def _inline_test(command: str) -> Files:
+    try:
+        words = shlex.split(command)
+        code = words[words.index("-c") + 1]
+        ast.parse(code)
+    except (IndexError, SyntaxError, ValueError):
+        return {}
+    if "assert" not in code:
+        return {}
+    body = "\n".join(f"    {line}" if line.strip() else "" for line in code.splitlines())
+    return {"test_verifier.py": f"def test_inline_check():\n{body}\n"}
+
+
+def _definitions(source: str) -> int:
+    try:
+        nodes = ast.walk(ast.parse(source))
+    except SyntaxError:
+        return 0
+    return sum(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in nodes)
+
+
+def find_episodes(name: str, trace: CapturedTrace, families: Sequence[str]) -> list[Episode]:
+    """The tasks whose solution is the code at the trace's last passing test run."""
+    found, runs = _replay(trace)
+    passed = [i for i, run in enumerate(runs) if run.passed]
+    if not passed:
+        return []
+    last = runs[passed[-1]]
+    after, tests = _split_tests(last.files)
+    tests = tests or _inline_test(last.command)
+    if not after or not tests:
+        return []
+    begun = _split_tests(found)[0]
+    before: dict[str, Files] = {}
+    if "repair" in families:
+        failed = [r for r in runs[: passed[-1]] if r.passed is False]
+        code = None
+        for r in reversed(failed):
+            candidate = _split_tests(r.files)[0]
+            if candidate and candidate != after:
+                code = candidate
+                break
+        if code:
+            before["repair"] = code
+    if "extend" in families:
+        first, first_tests = _split_tests(runs[passed[0]].files)
+        if first and first != after and first_tests != tests:
+            before["extend"] = first
+        elif not before and begun and begun != after:
+            if len(after) > len(begun) or any(
+                _definitions(after.get(n, "")) > _definitions(begun[n]) for n in begun
+            ):
+                before["extend"] = begun
+    if "build" in families and not before and not after.keys() <= begun.keys():
+        before["build"] = begun
+    request = next(
+        (t.content.strip() for t in trace.turns if t.role == "user" and t.content.strip()), ""
+    )
+    return [Episode(name, family, request, code, after, tests) for family, code in before.items()]
+
+
+def _render_solution_script(after: Files, before: Files) -> str:
+    for name in (*after, *before):
+        if _normalize_workspace_path(name) != name:
+            raise refused(f"Unsafe workspace path in synthesized solution: {name!r}.")
+
+    def encoded(text: str) -> str:
+        return base64.b64encode(text.encode()).decode()
+
+    writes = [{"path": name, "b64": encoded(after[name])} for name in sorted(after)]
+    payload = {"writes": writes, "deletes": sorted(before.keys() - after.keys())}
+    return (
+        f'{_SCRIPT_START}mkdir -p "${{WORKSPACE_DIR}}"\n'
+        f'PAYLOAD_BASE64="{encoded(json.dumps(payload, sort_keys=True))}"\n'
+        f'printf %s "${{PAYLOAD_BASE64}}" | "${{PYTHON_BIN}}" -c \'{_APPLY_SOLUTION}\' '
+        '"${WORKSPACE_DIR}"\n'
+    )
+
+
+def _verifier_files(tests: Files) -> Files:
+    placed: Files = {}
+    names = {name: PurePosixPath(name.removeprefix("tests/")) for name in sorted(tests)}
+    if not any(_runs_in_pytest(path.name) for path in names.values()):
+        helpers = ("conftest.py", "__init__.py")
+        usable = [name for name, path in names.items() if path.name not in helpers]
+        usable.sort(key=lambda name: not re.search(r"def test_|assert ", tests[name]))
+        for name in usable[:1]:
+            names[name] = names[name].with_name(f"test_{names[name].name}")
+    for name, path in names.items():
+        free = path
+        number = 2
+        while free.as_posix() in placed:
+            free = path.with_name(f"{path.stem}_{number}.py")
+            number += 1
+        placed[free.as_posix()] = tests[name]
+    return placed
+
+
+def write_task(
+    folder: Path, episode: Episode, *, base_image: str, agent_sec: float, verifier_sec: float
+) -> None:
+    """Write an episode as a Harbor task that runs without network, with secrets removed. Its tests
+    run in a container of their own, where nothing the agent left running can touch them."""
+    held = (episode.before, episode.after, episode.tests)
+    before, after, tests = ({n: _scrub_text(text) for n, text in part.items()} for part in held)
+    # JSON strings are valid TOML strings.
+    source = json.dumps(episode.source_trace, ensure_ascii=False)
+    family = json.dumps(episode.family)
+    config = (
+        'artifacts = ["/workspace"]\n\n'
+        f"[metadata]\nsource_trace = {source}\nfamily = {source}\n"
+        f"synth_family = {family}\ncategory = {family}\n"
+        'synthesized_by = "actuator.task_synth"\nlicense = "proprietary-derived"\n'
+        f"base_image = {json.dumps(base_image)}\n\n"
+        '[environment]\nnetwork_mode = "no-network"\ncpus = 1\nmemory_mb = 2048\n\n'
+        f'[agent]\ntimeout_sec = {agent_sec:.1f}\nnetwork_mode = "no-network"\n\n'
+        f'[verifier]\ntimeout_sec = {verifier_sec:.1f}\nnetwork_mode = "no-network"\n'
+        'environment_mode = "separate"\n'
+    )
+    request = _scrub_text(episode.request, scrub_homebrew=True).strip()
+    instruction = (
+        f"# Task ({episode.family})\n\n{_WHAT_TO_DO[episode.family]} under `/workspace` so that "
+        "all behavior checks pass offline.\n\n"
+        + (f"## Request\n\n{request}\n\n" if request else "")
+        + "## Workspace Files\n\n"
+        + "".join(f"- `{name}`\n" for name in sorted(after))
+    )
+    files = {
+        "task.toml": config,
+        "instruction.md": instruction,
+        "environment/Dockerfile": (
+            f"FROM {base_image}\nWORKDIR /workspace\nCOPY workspace/ /workspace/\n"
+        ),
+        "solution/solve.sh": _render_solution_script(after, before),
+        "tests/test.sh": _SCRIPT_START + _TEST_SCRIPT % _RUN_TESTS.rstrip(),
+        **{f"environment/workspace/{name}": text for name, text in before.items()},
+        **{f"tests/{name}": text for name, text in _verifier_files(tests).items()},
+    }
+    if not before:
+        files["environment/workspace/.gitkeep"] = ""
+    for name, text in files.items():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        if path.suffix == ".sh":
+            path.chmod(0o755)

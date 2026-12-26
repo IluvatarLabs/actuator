@@ -165,6 +165,12 @@ stages:
     context: 32768
 ```
 
+`calibration_mode: assistant-dense` reads examples to see which weights matter, and the last step judges the result on others, so give both files:
+
+```bash
+actuator run convert-hybrid-gguf.yaml --data cal.jsonl --eval-data eval.jsonl --out runs/hybrid-gguf
+```
+
 - **Pre-load input checks:** `convert` requires an unquantized 16-bit dense SwiGLU/SiLU Hugging Face transformer. Pre-quantized checkpoints, GGUF/MLX/vLLM/TorchAO artifacts, unmerged LoRA adapters (unless preceded by `merge`), MoE models, existing hybrid/SSM models, and non-SwiGLU activations are refused before any GPU spend.
 - **Stage ordering:** `merge` and `surgery` may precede `convert`. `convert` must precede `rotate`, `prune`, `export`, `recover`, and `eval`. CUDA `train` (SFT/LoRA/DPO) may follow `convert`; Mac MLX training (`engine: mlx`) is refused on `qwen3_5_text`.
 - **Apple Silicon MLX export:** Downstream `export` with `runtime: mlx` works when `convert` uses a fixed full-attention interval (`full_attn_ratio: 0.25` or evenly spaced `full_attn_layers`). Non-interval `full_attn_layers` layouts are refused up front.

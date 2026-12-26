@@ -1,26 +1,16 @@
-"""``actuator`` — the command-line front door.
+"""``actuator``: the command line. It is quiet by default, and ``--verbose`` prints every detail.
 
-Primary commands (10 verbs):
-
-    actuator ui                          open the web UI in your browser
-    actuator train DATA [flags]          auto-fit hardware, train, and compute a Verdict
-    actuator run RECIPE.yaml [flags]     execute a YAML recipe end-to-end
-    actuator chat MODEL [--compare]      talk to a model or compare against its base
-    actuator export MODEL --out DIR      export to GGUF/Ollama, vLLM, MLX, torchao, or adapter
-    actuator eval MODEL --eval SPEC      score a model or judge it against another
-    actuator push ARTIFACT --repo ID     upload a trained model to Hugging Face Hub
-    actuator merge CONFIG.yml --out DIR  merge checkpoints with mergekit and judge the result
-    actuator recipes [list | fetch ID]   browse presets and the production YAML catalog
-    actuator doctor                      inspect GPUs, VRAM, installed extras, and model fit
-
-More commands: ``abliterate``, ``data``, ``serve``, ``stop``, ``resume``, ``explain``,
-``agent-docs``, ``validate``, ``search``.
-
-**Quiet by default; ``--verbose`` prints every detail.**
-**Errors are validation errors (exit 2), never tracebacks; internal defects exit 3.**
-**No LLM anywhere in ``explain``**: deterministic rendering from the run's recorded bytes.
+A mistake in what was asked exits 2 with a sentence, never a traceback; a defect in Actuator exits 3.
 """
 
-from actuator.cli._main import build_parser, main
+from typing import Any
 
 __all__ = ["build_parser", "main"]
+
+
+def __getattr__(name: str) -> Any:
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from actuator.cli import _main
+
+    return getattr(_main, name)

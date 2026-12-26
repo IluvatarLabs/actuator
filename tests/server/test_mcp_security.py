@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 Iluvatar Labs
 
-"""``POST /mcp`` on the real server (``create_app``): who may reach it, and what an assistant that
-reaches it may never do (change settings, unlock refusal removal, touch the Hugging Face sign-in,
-delete), since the server holds the person's key and token and can run code."""
+"""``POST /mcp`` auth, loopback/Host/Origin confinement, key non-leak, and route restrictions."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,24 +23,18 @@ PEER = ("127.0.0.1", 50000)
 
 
 @pytest.fixture(autouse=True)
-def _own_home(tmp_path, monkeypatch):
-    """Settings live under the home folder: each test gets its own, with nothing switched on."""
-    for k, sub in (
-        ("HOME", "home"),
-        ("USERPROFILE", "home"),
-        ("XDG_DATA_HOME", "home/data"),
-        ("XDG_CONFIG_HOME", "home/cfg"),
-        ("LOCALAPPDATA", "home/local"),
-        ("APPDATA", "home/roam"),
-    ):
-        monkeypatch.setenv(k, str(tmp_path / sub))
+def _own_home(isolate_home: None, monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("ACTUATOR_ALLOW_MCP", "ACTUATOR_ALLOW_ABLITERATION"):
         monkeypatch.delenv(name, raising=False)
 
 
 @contextmanager
 def _client(
-    tmp_path, *, enable_mcp: bool = True, allow_remote: bool = False, peer=PEER
+    tmp_path: Path,
+    *,
+    enable_mcp: bool = True,
+    allow_remote: bool = False,
+    peer: tuple[str, int] = PEER,
 ) -> Iterator[TestClient]:
     store = JobStore(tmp_path / "jobs")
     try:
@@ -75,7 +68,7 @@ def _call(
     return resp.json()["result"]
 
 
-def test_only_this_computer_with_the_key_reaches_mcp(tmp_path) -> None:
+def test_only_this_computer_with_the_key_reaches_mcp(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         assert client.post("/mcp", json=_rpc("ping")).status_code == 401
         assert (
@@ -84,7 +77,6 @@ def test_only_this_computer_with_the_key_reaches_mcp(tmp_path) -> None:
             ).status_code
             == 401
         )
-        # The key in the address or the page's cookie never stands in for the bearer key.
         assert client.post(f"/mcp?token={TOKEN}", json=_rpc("ping")).status_code == 401
         assert (
             client.post(
@@ -92,8 +84,6 @@ def test_only_this_computer_with_the_key_reaches_mcp(tmp_path) -> None:
             ).status_code
             == 401
         )
-        # A web page (any Origin but the server's own), another name for this computer (DNS
-        # rebinding) and a malformed Host or Origin are refused with the key, never a server error.
         for headers in (
             {"Origin": "https://evil.example"},
             {"Origin": "null"},
@@ -104,29 +94,33 @@ def test_only_this_computer_with_the_key_reaches_mcp(tmp_path) -> None:
             {"Host": "127.0.0.1:abc"},
             {"Host": "[::1]:99999"},
         ):
-            resp = client.post("/mcp", json=_rpc("ping"), headers={**AUTH, **headers})
-            assert resp.status_code == 403, (headers, resp.status_code, resp.text)
+            assert (
+                client.post("/mcp", json=_rpc("ping"), headers={**AUTH, **headers}).status_code
+                == 403
+            )
         assert client.post("/mcp", json=_rpc("ping"), headers=AUTH).json()["result"] == {}
 
-    # Another computer, even claiming to be this one, with the key.
     with _client(tmp_path, peer=("198.51.100.10", 50000)) as remote:
-        resp = remote.post(
-            "/mcp", json=_rpc("ping"), headers={**AUTH, "X-Forwarded-For": "127.0.0.1"}
+        assert (
+            remote.post(
+                "/mcp", json=_rpc("ping"), headers={**AUTH, "X-Forwarded-For": "127.0.0.1"}
+            ).status_code
+            == 403
         )
-        assert resp.status_code == 403
 
-    # Switched off: not there, with the key, from this computer.
     with _client(tmp_path, enable_mcp=False) as off:
         assert off.post("/mcp", json=_rpc("ping"), headers=AUTH).status_code == 404
 
 
-def test_mcp_config_never_holds_the_key(tmp_path) -> None:
+def test_mcp_config_never_holds_the_key(tmp_path: Path) -> None:
     for enable_mcp in (False, True):
         with _client(tmp_path, enable_mcp=enable_mcp) as client:
             resp = client.get("/v0/mcp/config", headers=AUTH)
-            assert resp.status_code == 200
-            assert TOKEN not in resp.text
-            assert resp.json()["enabled"] is enable_mcp
+            assert (
+                resp.status_code == 200
+                and TOKEN not in resp.text
+                and resp.json()["enabled"] is enable_mcp
+            )
 
 
 @pytest.mark.parametrize(
@@ -146,13 +140,13 @@ def test_mcp_config_never_holds_the_key(tmp_path) -> None:
     ],
 )
 def test_an_assistant_cannot_change_settings_sign_in_or_delete(
-    tmp_path, method, path, body
+    tmp_path: Path, method: str, path: str, body: dict[str, Any] | None
 ) -> None:
     with _client(tmp_path) as client:
-        result = _call(client, method, path, body)
-        assert result["isError"] is True
-        shown = client.get("/v0/settings", headers=AUTH).json()
-        assert shown["allow_abliteration"]["value"] is False
+        assert _call(client, method, path, body)["isError"] is True
+        assert (
+            client.get("/v0/settings", headers=AUTH).json()["allow_abliteration"]["value"] is False
+        )
 
 
 @pytest.mark.parametrize(
@@ -170,6 +164,8 @@ def test_an_assistant_cannot_change_settings_sign_in_or_delete(
         "/",
     ],
 )
-def test_call_actuator_api_refuses_traversal_ssrf_and_streams(tmp_path, bad_path: str) -> None:
+def test_call_actuator_api_refuses_traversal_ssrf_and_streams(
+    tmp_path: Path, bad_path: str
+) -> None:
     with _client(tmp_path) as client:
         assert _call(client, "GET", bad_path)["isError"] is True

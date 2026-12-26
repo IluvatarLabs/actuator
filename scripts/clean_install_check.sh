@@ -67,20 +67,17 @@ model: $MODEL
 transform:
   kind: sft
   dataset: example:tiny-sft
-  backend: trl
 
 budget:
   steps: $TRAIN_STEPS
 
-preserve:
-  - probe: format-invariants
-    setpoint: no-regression
+eval:
+  checks: [format-invariants]
 
 control:
   safety:
     interlock: true
 
-compute: local
 report: out/smoke-sft/
 EOF
 cat >"$WORK/smoke-search.yaml" <<EOF

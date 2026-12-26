@@ -1,325 +1,423 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 Iluvatar Labs
 
-"""FastAPI + SSE server assembly, fail-closed security middleware, and Uvicorn lifecycle.
-
-All business logic for pipeline blocks, pre-parse ordering, ``Fix Order``, and round-trip
-edits lives in Apache-2.0 Core (``actuator.recipes.planner``). Route handlers are organized
-by capability under ``actuator/server/routes/``.
-"""
+"""Studio FastAPI app: auth/CSRF/Origin/Host security, system routes, and uvicorn server."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import mimetypes
 import os
+import re
 import secrets
-import socket
 import sys
 import threading
+import time
 import traceback
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from http import cookies
+from importlib import resources
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from actuator.errors import ActuatorRefusal, install_command, refusal_record
-from actuator.net.auth import constant_time_equal
-from actuator.recipes.planner import (
-    build_block_catalog as _pipeline_blocks_payload,
-    extract_pipeline_doc as _extract_pipeline_doc,
+from actuator import version as actuator_version
+from actuator.errors import ActuatorRefusal, refusal_record
+from actuator.eval.providers import LOCAL_JUDGES as JUDGE_MODELS, detect_local_clis
+from actuator.eval.providers._cli import _env_allows_unisolated_cli
+from actuator.net.auth import constant_time_equal, verify_bearer_token
+from actuator.net.ssrf import is_loopback_host
+from actuator.proxy.relay import UvicornServerRunner
+from actuator.recipes import hardware, memory
+from actuator.recipes.planner import extract_pipeline_doc as _extract_pipeline_doc
+from actuator.server import (
+    chat,
+    mcp,
+    routes_data,
+    routes_jobs,
+    routes_models,
+    routes_recipes,
+    settings,
 )
-from actuator.server import download
-from actuator.server.addons import AddonManager
-from actuator.server.chat import ChatSessionManager, ChatThreadStore
-from actuator.server.jobs import JobStore, NotFinished, ShutdownSignal
-from actuator.server.learned import Learned
-from actuator.server.routes import (
-    CONTENT_SECURITY_POLICY,
-    DOCUMENTS,
-    TAURI_ORIGINS,
-    ServerContext,
-    _NotFound,
-    _PayloadTooLarge,
-    error_payload,
-    finite_response,
-    is_loopback as _is_loopback,
-    unauthorized,
-)
-from actuator.server.routes.chat import register_chat_routes
-from actuator.server.routes.data import register_data_routes
-from actuator.server.routes.job_artifacts import register_job_artifact_routes
-from actuator.server.routes.jobs import register_job_routes
-from actuator.server.routes.models import (
-    configure_hub_timeouts,
-    learn_model_meta,
-    listed_models,
-    register_model_routes,
-)
-from actuator.server.routes.recipes import (
-    preview_compatibility as _preview_compatibility,
-    register_recipe_routes,
-    sanitize_preview_source_text as _sanitize_preview_source_text,
-    validate_in_process as _validate_in_process,
-)
-from actuator.server.routes.system import (
-    API_GUIDE,
-    DoctorCache,
-    build_openapi_schema,
-    register_system_routes,
+from actuator.server.addons import _CATALOG, AddonManager, addon
+from actuator.server.download import ARTIFACT_PATH, Tickets
+from actuator.server.jobs.store import JobStore, NotFinished
+from actuator.server.mcp_stdio import mcp_client_setup
+from actuator.server.previews import _sanitize_preview_source_text
+from actuator.server.web import (
+    Answer,
+    Body,
+    Context,
+    Ctx,
+    FastAPI,
+    Learned,
+    NotFound,
+    RedirectResponse,
+    Request,
+    Response,
+    Routes,
+    ShutdownSignal,
+    Stopping,
+    TooLarge,
+    event_stream,
+    host_in,
+    in_thread,
 )
 
-try:
-    from fastapi import Request
-    from fastapi.responses import Response
-except ModuleNotFoundError:
-    Request = Any
-    Response = Any
-
-__all__ = [
-    "API_GUIDE",
-    "CONTENT_SECURITY_POLICY",
-    "DOCUMENTS",
-    "JobAPIServer",
-    "_extract_pipeline_doc",
-    "_is_loopback",
-    "_pipeline_blocks_payload",
-    "_preview_compatibility",
-    "_sanitize_preview_source_text",
-    "_validate_in_process",
-    "create_app",
-    "unauthorized",
-]
-
-DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
-
-
-def _require_server_deps() -> tuple[Any, Any]:
-    try:
-        import fastapi
-        import uvicorn
-    except ModuleNotFoundError as exc:
-        raise ActuatorRefusal(
-            f"The Actuator server requires {exc.name}. Install the app extras: "
-            f"{install_command('app')} (fastapi, uvicorn, python-multipart)."
-        ) from None
-    return fastapi, uvicorn
+__all__ = ["JobAPIServer", "_extract_pipeline_doc", "_sanitize_preview_source_text", "create_app"]
+JUDGE_PROVIDERS = {k: tuple(v) for k, v in _CATALOG["judge_providers"].items()}
+LOCAL_JUDGES = {
+    "qwen3guard-0.6b": ("Qwen3Guard 0.6B (Local)", f"local:{JUDGE_MODELS['qwen3guard-0.6b']}"),
+    "qwen3guard-4b": ("Qwen3Guard 4B (Local)", f"local:{JUDGE_MODELS['qwen3guard-4b']}"),
+    "gpt-oss-safeguard-20b": (
+        "GPT-OSS Safeguard 20B (Local)",
+        f"local:{JUDGE_MODELS['gpt-oss-safeguard-20b']}",
+    ),
+    "ollama": ("Ollama (Local Server)", "ollama/qwen3:8b"),
+    "vllm": ("vLLM (Local Server)", "vllm/Qwen/Qwen3-8B"),
+}
+MAX_UPLOAD_BYTES = 2 * 1024**3
+DOCUMENTS = ("receipt", "quantized", "diff", "pipeline", "search", "brief", "refusal")
+FEATURES = ("sse", "multipart-uploads", "adapter-toggle-compare", "addons-installer", "projects")
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "font-src 'self' data:; connect-src 'self' http: https:"
+)
+DESKTOP_ORIGINS = frozenset(
+    {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}
+)
+API_GUIDE = (
+    "Local and remote-attachable API for Actuator Studio: in-process recipe preview, validation, "
+    "hardware diagnostics, real-time SSE job streaming, multipart binary uploads, warm "
+    "adapter-toggled Compare Chat, and 1-click add-on installation (with off-request "
+    "``download_bytes`` sizing on ``GET /v0/addons`` and ``addons.changed`` SSE updates)."
+)
+system = Routes("System")
+addons = Routes("Add-ons")
+pages = Routes("Pages")
+_doc_lock = threading.Lock()
+_doc_cache: list[Any] = [float("-inf"), {}]
 
 
-def _parse_cookies(header: str, cookie_name: str) -> list[str]:
-    pairs = (piece.partition("=") for piece in header.split(";"))
-    return [value.strip() for name, _, value in pairs if name.strip() == cookie_name]
+@system.get("/v0/version")
+def get_version() -> dict[str, Any]:
+    return {
+        "actuator": actuator_version(),
+        "api": "v0",
+        "documents": [f"actuator.{n}/v1" for n in DOCUMENTS],
+        "streaming": True,
+        "features": list(FEATURES),
+    }
 
 
-def _make_cookie(cookie_name: str, token: str) -> str:
-    jar = cookies.SimpleCookie()
-    jar[cookie_name] = token
-    kept = jar[cookie_name]
-    kept["httponly"] = True
-    kept["samesite"] = "Lax"
-    kept["path"] = "/"
-    return kept.OutputString()
+def _doctor_report(root: Path, *, refresh: bool) -> dict[str, Any]:
+    from actuator.cli import _main as cli_main
+
+    with _doc_lock:
+        if refresh or time.monotonic() - _doc_cache[0] >= 5.0:
+            before = os.environ.get("ACTUATOR_HOME")
+            os.environ["ACTUATOR_HOME"] = str(root)
+            try:
+                _doc_cache[1] = cli_main._doctor(models=False)
+            finally:
+                os.environ.pop("ACTUATOR_HOME", None)
+                if before is not None:
+                    os.environ["ACTUATOR_HOME"] = before
+            _doc_cache[0] = time.monotonic()
+        report = dict(_doc_cache[1])
+    said = cli_main._doctor_plain(report)
+
+    def explained(group: str, name: str) -> dict[str, Any]:
+        plain = said[group].get(name)
+        return {"reason": report[group].get(name), **({"plain": plain} if plain else {})}
+
+    return {
+        **report,
+        "engines": {n: explained("engines", n) for n in report["engines"]},
+        "tools": {**report["tools"], "gguf": explained("tools", "gguf")},
+    }
 
 
-def _is_same_origin(origin: str, host: str) -> bool:
+def _listed_models(ctx: Context) -> dict[str, Any]:
+    listed = ctx.listed.get(routes_models.listed_key(hardware.detect()))
+    if listed is None:
+        return {"models": None, "default_model": None}
+    rows = [{**r, "downloaded": memory.downloaded(hardware.pinned(r))} for r in listed["models"]]
+    return {"models": rows, "default_model": listed["default_model"]}
+
+
+@system.get("/v0/doctor")
+async def get_doctor(ctx: Ctx, refresh: bool = False) -> dict[str, Any]:
+    """Machine diagnostics, listed model fits, and add-ons (without engine ``download_bytes``)."""
+    report, models, listed = await asyncio.gather(
+        in_thread(ctx, lambda: _doctor_report(ctx.store.root, refresh=refresh)),
+        in_thread(ctx, _listed_models, ctx),
+        in_thread(ctx, lambda: ctx.addons.list_addons(sized=False)),
+    )
+    return {**report, **models, "addons": listed, "quarantined_jobs": list(ctx.store.quarantined)}
+
+
+def _flags(ctx: Context) -> dict[str, str]:
+    return {"allow_mcp": "--mcp"} if ctx.enable_mcp else {}
+
+
+@system.get("/v0/settings")
+def get_settings(ctx: Ctx) -> dict[str, Any]:
+    return settings.state(ctx.store.root, flags=_flags(ctx))
+
+
+@system.post("/v0/settings")
+@system.patch("/v0/settings")
+def save_settings(ctx: Ctx, body: Body) -> dict[str, Any]:
+    saved = settings.save(body, ctx.store.root, flags=_flags(ctx))
+    if "allow_abliteration" in body:
+        ctx.store.events.publish("addons.changed", {})
+    return saved
+
+
+@system.get("/v0/mcp/config")
+def get_mcp_config(ctx: Ctx) -> dict[str, Any]:
+    allowed = settings.state(ctx.store.root, flags=_flags(ctx))["allow_mcp"]
+    return {
+        "enabled": bool(allowed["value"]),
+        "set_by": allowed["set_by"],
+        "setup": mcp_client_setup(),
+    }
+
+
+@system.get("/v0/providers/clis")
+def get_providers_clis() -> dict[str, Any]:
+    allowed = _env_allows_unisolated_cli()
+    note = (
+        "Unisolated CLI allowed via ACTUATOR_ALLOW_UNISOLATED_CLI=1 (lacks enforceable "
+        "zero-tool isolation)."
+        if allowed
+        else "Not isolated for untrusted model outputs; set ACTUATOR_ALLOW_UNISOLATED_CLI=1 "
+        "to opt in explicitly."
+    )
+    return {
+        "clis": [
+            {
+                **row,
+                "path": row["command"],
+                "available": row["installed"],
+                "usable": row["installed"] and (row["isolated"] or allowed),
+                "isolation_note": None if row["isolated"] else note,
+                "spec": row["spec_prefix"],
+            }
+            for row in detect_local_clis()
+        ],
+        "api_providers": [
+            {
+                "id": k,
+                "name": name,
+                "env_var": var,
+                "spec_prefix": spec.partition("/")[0] + "/",
+                "spec": spec,
+                "configured": bool(os.environ.get(var)),
+            }
+            for k, (name, var, spec) in JUDGE_PROVIDERS.items()
+        ],
+        "local_models": [
+            {
+                "id": k,
+                "name": name,
+                "spec": spec,
+                **(
+                    {}
+                    if spec.startswith("local:")
+                    else {"spec_prefix": f"{re.split('[:/]', spec)[0]}/"}
+                ),
+                "backend": re.split("[:/]", spec)[0],
+            }
+            for k, (name, spec) in LOCAL_JUDGES.items()
+        ],
+    }
+
+
+@addons.get("/v0/addons")
+async def get_addons(ctx: Ctx) -> dict[str, Any]:
+    """Every add-on with the Training Engine first, including learned ``download_bytes``."""
+    return {"addons": await in_thread(ctx, ctx.addons.list_addons)}
+
+
+@addons.post("/v0/addons/{name}/install")
+def post_addon_install(ctx: Ctx, name: str) -> dict[str, Any]:
+    return ctx.addons.start_install(name)
+
+
+@addons.get("/v0/addons/{name}/stream")
+async def stream_addon_install(ctx: Ctx, name: str) -> Response:
+    addon(name)
+    return event_stream(ctx.addons.stream_install(name, ctx.stopping))
+
+
+def _page(name: str, cache: str) -> Response:
+    root = Path(str(resources.files("actuator.ui") / "static")).resolve()
+    file = (root / name).resolve()
+    if not file.is_relative_to(root) or not file.is_file():
+        raise NotFound(f"no web app file {name!r}")
+    kind = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+    return Response(file.read_bytes(), media_type=kind, headers={"Cache-Control": cache})
+
+
+@pages.get("/", include_in_schema=False)
+def get_index() -> Response:
+    return _page("index.html", "no-cache")
+
+
+@pages.get("/assets/{path:path}", include_in_schema=False)
+def get_asset(path: str) -> Response:
+    return _page(f"assets/{path}", "public, max-age=31536000, immutable")
+
+
+def _same_origin(origin: str, host: str) -> bool:
     try:
         parsed = urlsplit(origin)
     except ValueError:
         return False
-    scheme = parsed.scheme.lower()
-    if (
-        scheme not in ("http", "https")
-        or not host
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        return False
-    netloc = parsed.netloc.lower()
-    target = host.lower()
-    if netloc == target:
-        return True
-    default_port = ":443" if scheme == "https" else ":80"
-    return target.endswith(default_port) and netloc == target[: -len(default_port)]
+    default = {"http": ":80", "https": ":443"}.get(parsed.scheme.lower())
+    return (
+        default is not None
+        and "@" not in parsed.netloc
+        and parsed.netloc.lower() in (host.lower(), host.lower().removesuffix(default))
+    )
 
 
-def _request_hosts(request: Any, *, allow_remote: bool) -> tuple[str, ...]:
+def _error(status: int, code: str, reason: str, refusal: Any = None) -> Answer:
+    extra = {} if refusal is None else {"refusal": refusal}
+    return Answer({"error": {"code": code, "reason": reason}, **extra}, status_code=status)
+
+
+def _defect(exc: Exception) -> Answer:
+    traceback.print_exc()
+    return _error(500, "defect", f"{type(exc).__name__}: {exc}")
+
+
+def _check_access(request: Request, ctx: Context) -> tuple[Response | None, str | None]:
     host = request.headers.get("host", "").strip()
-    hosts: list[str] = [host] if host else []
-    if allow_remote and request.client is not None and _is_loopback(request.client.host):
-        first = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
-        if (
-            first
-            and not any(ch.isspace() or ch in "/\\@" for ch in first)
-            and first.lower() not in {h.lower() for h in hosts}
+    origin = request.headers.get("origin")
+    hosts = [host] if host else []
+    if ctx.allow_remote and request.client and is_loopback_host(request.client.host):
+        proxied = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
+        if proxied and not any(c.isspace() or c in "/\\@" for c in proxied):
+            hosts.append(proxied)
+    trusted = origin in DESKTOP_ORIGINS or (
+        origin is not None and any(_same_origin(origin, h) for h in hosts)
+    )
+    if request.method == "OPTIONS" and (origin in DESKTOP_ORIGINS or (origin and ctx.allow_remote)):
+        return Response(status_code=204), origin
+    if not ctx.allow_remote and not is_loopback_host(host_in(f"http://{host}")):
+        msg = f"Host {host!r} is not a loopback name and this server is bound to loopback"
+        return _error(403, "refused", msg), origin
+    bearer = verify_bearer_token(request.headers, ctx.token)
+    if (
+        request.method != "GET"
+        and origin is not None
+        and not trusted
+        and not (ctx.allow_remote and bearer)
+    ):
+        return _error(
+            403, "refused", f"a {request.method} from another origin ({origin}) is refused"
+        ), origin
+    query = request.query_params
+    if (
+        request.method == "GET"
+        and request.url.path == "/"
+        and constant_time_equal(query.get("token") or "", ctx.token)
+    ):
+        jar = cookies.SimpleCookie({ctx.cookie_name: ctx.token})
+        jar[ctx.cookie_name].update({"httponly": True, "samesite": "Lax", "path": "/"})
+        hdr = {"Set-Cookie": jar[ctx.cookie_name].OutputString()}
+        return RedirectResponse("/", status_code=303, headers=hdr), origin
+    pairs = (c.partition("=") for c in request.headers.get("cookie", "").split(";"))
+    sent_cookies = (
+        []
+        if origin is not None and not trusted
+        else [v.strip() for n, _, v in pairs if n.strip() == ctx.cookie_name]
+    )
+    path = request.url.path
+    allowed = bearer or any(bool(c) and constant_time_equal(c, ctx.token) for c in sent_cookies)
+    if not allowed and request.method == "GET":
+        art = ARTIFACT_PATH.fullmatch(path)
+        ticket = query.get("ticket")
+        if art and ticket and ctx.tickets.take(ticket, art.group(1)):
+            allowed = True
+        elif path.endswith(("/events", "/stream")) and constant_time_equal(
+            query.get("token") or "", ctx.token
         ):
-            hosts.append(first)
-    return tuple(hosts)
-
-
-def _add_security_headers(response: Any, origin: str | None, *, allow_remote: bool) -> Any:
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-    if origin and (origin in TAURI_ORIGINS or allow_remote):
-        response.headers["Access-Control-Allow-Origin"] = origin
-        if origin in TAURI_ORIGINS:
-            response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
-        response.headers["Vary"] = "Origin"
-    return response
-
-
-def _install_security_and_errors(app: Any, ctx: ServerContext) -> None:
-    from fastapi.responses import RedirectResponse, Response
-
-    def _matches(given: str) -> bool:
-        return constant_time_equal(given, ctx.token)
-
-    def _has_bearer(request: Request) -> bool:
-        scheme, _, given = request.headers.get("authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and _matches(given.strip())
-
-    def _origin_matches(request: Request, origin: str) -> bool:
-        return any(
-            _is_same_origin(origin, c)
-            for c in _request_hosts(request, allow_remote=ctx.allow_remote)
+            allowed = True
+    if allowed:
+        return None, origin
+    page = request.method == "GET" and not path.startswith("/v0/")
+    if page or sent_cookies:
+        where = f", or open the file {ctx.open_file}," if ctx.open_file is not None else ""
+        why = (
+            "This page needs the key the server made when it started. Paste the address the server "
+            f"printed then (it ends in ?token= and the key) into a browser on this computer{where} "
+            "or stop the server and start it again with `actuator ui`."
         )
-
-    def _is_cross_origin(request: Request) -> bool:
-        origin = request.headers.get("origin")
-        return (
-            origin is not None
-            and origin not in TAURI_ORIGINS
-            and not _origin_matches(request, origin)
+    else:
+        held = (
+            f": the `token` in {ctx.info_file}, which only you can read"
+            if ctx.info_file is not None
+            else ""
         )
+        why = (
+            "This needs the key the server made when it started, sent as "
+            f"`Authorization: Bearer <key>`{held}."
+        )
+    refused = _error(401, "unauthorized", why)
+    refused.headers["WWW-Authenticate"] = "Bearer"
+    return refused, origin
 
-    def _authorized(request: Request) -> bool:
-        if request.method == "GET":
-            wanted = download.ARTIFACT_PATH.fullmatch(request.url.path)
-            ticket = request.query_params.get("ticket", "")
-            if wanted and ticket and ctx.tickets.take(ticket, wanted.group(1)):
-                return True
-        if _has_bearer(request):
-            return True
-        if not _is_cross_origin(request):
-            if any(
-                _matches(val)
-                for val in _parse_cookies(request.headers.get("cookie", ""), ctx.cookie_name)
-            ):
-                return True
-        if request.method == "GET" and request.url.path.endswith(("/events", "/stream")):
-            qtok = request.query_params.get("token", "")
-            if qtok and _matches(qtok):
-                return True
-        return False
 
+def _guard(app: FastAPI, ctx: Context) -> None:
     @app.middleware("http")
-    async def security_middleware(request: Request, call_next: Any) -> Response:
+    async def security(request: Request, call_next: Any) -> Response:
         if request.url.path == "/mcp":
             try:
                 return await call_next(request)
             except Exception as exc:
-                traceback.print_exc()
-                return finite_response(
-                    error_payload("defect", f"{type(exc).__name__}: {exc}"), status_code=500
-                )
-
-        host = request.headers.get("host", "")
-        origin = request.headers.get("origin")
-        hostname: str | None = None
-        if host:
+                return _defect(exc)
+        answer, origin = _check_access(request, ctx)
+        if answer is None:
             try:
-                ph = urlsplit(f"//{host}")
-                hostname = ph.hostname
-                _ = ph.port
-            except ValueError:
-                hostname = None
-
-        if request.method == "OPTIONS" and origin and (origin in TAURI_ORIGINS or ctx.allow_remote):
-            return _add_security_headers(
-                Response(status_code=204), origin, allow_remote=ctx.allow_remote
-            )
-        if not ctx.allow_remote and not _is_loopback(hostname):
-            return _add_security_headers(
-                finite_response(
-                    error_payload(
-                        "refused",
-                        (
-                            f"Host {host!r} is not a loopback name and this server is bound "
-                            "to loopback"
-                        ),
-                    ),
-                    status_code=403,
-                ),
-                origin,
-                allow_remote=ctx.allow_remote,
-            )
-        if request.method != "GET" and origin is not None:
-            if (
-                not _origin_matches(request, origin)
-                and origin not in TAURI_ORIGINS
-                and not (ctx.allow_remote and _has_bearer(request))
-            ):
-                return _add_security_headers(
-                    finite_response(
-                        error_payload(
-                            "refused",
-                            f"a {request.method} from another origin ({origin}) is refused",
-                        ),
-                        status_code=403,
-                    ),
-                    origin,
-                    allow_remote=ctx.allow_remote,
-                )
-        if (
-            request.method == "GET"
-            and request.url.path == "/"
-            and request.query_params.get("token")
-            and _matches(request.query_params.get("token", ""))
-        ):
-            resp = RedirectResponse(url="/", status_code=303)
-            resp.headers["Set-Cookie"] = _make_cookie(ctx.cookie_name, ctx.token)
-            return _add_security_headers(resp, origin, allow_remote=ctx.allow_remote)
-        if not _authorized(request):
-            is_page = request.method == "GET" and not request.url.path.startswith("/v0/")
-            has_cookie = not _is_cross_origin(request) and bool(
-                _parse_cookies(request.headers.get("cookie", ""), ctx.cookie_name)
-            )
-            reason = unauthorized(
-                app.state.open_file, app.state.info_file, browser=is_page or has_cookie
-            )
-            resp = finite_response(error_payload("unauthorized", reason), status_code=401)
-            resp.headers["WWW-Authenticate"] = "Bearer"
-            return _add_security_headers(resp, origin, allow_remote=ctx.allow_remote)
-        try:
-            response = await call_next(request)
-        except Exception as exc:
-            traceback.print_exc()
-            response = finite_response(
-                error_payload("defect", f"{type(exc).__name__}: {exc}"), status_code=500
-            )
-        return _add_security_headers(response, origin, allow_remote=ctx.allow_remote)
-
-    @app.exception_handler(NotFinished)
-    async def _handle_not_finished(_req: Request, exc: NotFinished) -> Response:
-        return finite_response(error_payload("refused", str(exc)), status_code=409)
-
-    @app.exception_handler(_PayloadTooLarge)
-    async def _handle_too_large(_req: Request, exc: _PayloadTooLarge) -> Response:
-        return finite_response(error_payload("refused", str(exc)), status_code=413)
+                answer = await call_next(request)
+            except Exception as exc:
+                answer = _defect(exc)
+        answer.headers.setdefault("X-Frame-Options", "DENY")
+        answer.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        desktop = origin in DESKTOP_ORIGINS
+        if origin and (desktop or ctx.allow_remote):
+            answer.headers["Access-Control-Allow-Origin"] = origin
+            if desktop:
+                answer.headers["Access-Control-Allow-Credentials"] = "true"
+            answer.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+            answer.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+            answer.headers["Vary"] = "Origin"
+        return answer
 
     @app.exception_handler(ActuatorRefusal)
-    async def _handle_refusal(_req: Request, exc: ActuatorRefusal) -> Response:
-        ref = refusal_record(exc) if (exc.code or exc.remedies or exc.facts) else None
-        return finite_response(
-            error_payload(exc.code or "refused", str(exc), refusal=ref), status_code=400
-        )
+    async def refused(_r: Request, exc: ActuatorRefusal) -> Response:
+        if isinstance(exc, NotFinished):
+            return _error(409, "refused", str(exc))
+        record = refusal_record(exc) if exc.code or exc.remedies or exc.facts else None
+        return _error(400, exc.code or "refused", str(exc), record)
 
-    @app.exception_handler(_NotFound)
-    async def _handle_not_found(_req: Request, exc: _NotFound) -> Response:
-        return finite_response(error_payload("not_found", str(exc)), status_code=404)
+    @app.exception_handler(NotFound)
+    async def not_found(_r: Request, exc: NotFound) -> Response:
+        return _error(404, "not_found", str(exc))
+
+    @app.exception_handler(TooLarge)
+    async def too_large(_r: Request, exc: TooLarge) -> Response:
+        return _error(413, "refused", str(exc))
+
+    @app.exception_handler(Stopping)
+    async def stopping(_r: Request, _exc: Stopping) -> Response:
+        return _error(503, "refused", "the server is stopping")
 
 
 def create_app(
@@ -329,206 +427,108 @@ def create_app(
     port: int = 8765,
     allow_remote: bool = False,
     enable_mcp: bool = False,
-    chat_manager: ChatSessionManager | None = None,
-    addon_manager: AddonManager | None = None,
-) -> Any:
-    """Create the FastAPI ASGI application for Actuator Studio."""
-    _require_server_deps()
-    from fastapi import FastAPI
-
-    from actuator import version as actuator_version
-    from actuator.server.mcp import create_mcp_router
-    from actuator.server.settings import mcp_allowed
-
-    server_token = token or secrets.token_urlsafe(32)
-    cookie_name = f"actuator-token-{port}"
-    chat = chat_manager or ChatSessionManager(
-        store.admission_lock, store.has_active_jobs, allowed_steering_root=store.root
-    )
-    if getattr(chat, "allowed_steering_root", None) is None:
-        chat.allowed_steering_root = store.root
-    addons = addon_manager or AddonManager(store.events)
+) -> FastAPI:
+    sessions = chat.Chat(store.admission_lock, store.has_active_jobs, store.root)
     stopping = ShutdownSignal()
-    store.before_start = chat.free_for_job
 
-    def _close_chat_in(folders: list[Path]) -> None:
-        warm = chat.warm_artifact
-        if warm is not None and any(Path(warm).is_relative_to(folder) for folder in folders):
-            chat.unload_locked()
+    def close_chat(folders: list[Path]) -> None:
+        opened = sessions.open_model
+        if opened is not None and any(Path(opened.artifact).is_relative_to(f) for f in folders):
+            sessions.unload_locked()
 
-    configure_hub_timeouts()
-    store.before_remove = _close_chat_in
-    listed = Learned(
-        listed_models,
-        changed=lambda: store.events.publish("models.changed", {}),
-        stop=stopping.flag,
-    )
-    model_meta = Learned(
-        learn_model_meta,
-        changed=lambda: store.events.publish("models.changed", {}),
-        stop=stopping.flag,
-        retry_if=lambda value: (
-            value is None or bool(isinstance(value, dict) and value.get("retry"))
-        ),
-    )
+    def models_changed() -> None:
+        store.events.publish("models.changed", {})
+
+    routes_models.configure_hub_timeouts()
+    store.before_start = sessions.free_for_job
+    store.before_remove = close_chat
 
     @contextlib.asynccontextmanager
-    async def _lifespan(_app: Any) -> AsyncIterator[None]:
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
             stopping.trigger()
-            if "huggingface_hub.utils" in sys.modules:
+            hub = sys.modules.get("huggingface_hub.utils")
+            if hub is not None:
                 with suppress(Exception):
-                    sys.modules["huggingface_hub.utils"].close_session()
+                    hub.close_session()
 
     app = FastAPI(
         title="Actuator Job API",
         version=actuator_version() or "0.0.0",
         description=API_GUIDE,
+        servers=[{"url": f"http://127.0.0.1:{port}", "description": "Local Actuator server"}],
         openapi_url="/v0/openapi.json",
         docs_url=None,
         redoc_url=None,
-        lifespan=_lifespan,
+        lifespan=lifespan,
     )
-    setattr(app, "openapi", lambda: build_openapi_schema(app, cookie_name=cookie_name, port=port))
-    app.state.store, app.state.token, app.state.port = store, server_token, port
-    app.state.cookie_name, app.state.allow_remote, app.state.enable_mcp = (
-        cookie_name,
-        allow_remote,
-        bool(enable_mcp),
-    )
-    app.state.chat, app.state.addons, app.state.stopping = chat, addons, stopping
-    app.state.open_file, app.state.info_file = None, None
-
-    ctx = ServerContext(
-        app=app,
+    ctx = Context(
         store=store,
-        token=server_token,
-        port=port,
-        cookie_name=cookie_name,
+        token=token or secrets.token_urlsafe(32),
+        cookie_name=f"actuator-token-{port}",
         allow_remote=allow_remote,
-        enable_mcp=bool(enable_mcp),
-        upload_limit=int(
-            os.environ.get("ACTUATOR_MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES))
-        ),
-        chat=chat,
-        thread_store=ChatThreadStore(store.root),
-        addons=addons,
-        tickets=download.Tickets(),
-        doctor_cache=DoctorCache(ttl_seconds=5.0),
+        enable_mcp=enable_mcp,
+        upload_limit=int(os.environ.get("ACTUATOR_MAX_UPLOAD_BYTES", MAX_UPLOAD_BYTES)),
+        chat=sessions,
+        chats=chat.Chats(store.root),
+        addons=AddonManager(store.events, stopping=stopping.flag),
+        tickets=Tickets(),
         stopping=stopping,
-        listed=listed,
-        model_meta=model_meta,
+        listed=Learned(routes_models.listed_models, models_changed, stopping.flag),
+        model_meta=Learned(
+            routes_models.learn_model_meta,
+            models_changed,
+            stopping.flag,
+            retry_if=lambda known: known is None or known["retry"],
+        ),
     )
+    app.state.ctx = ctx
+    described = app.openapi
 
-    app.include_router(
-        create_mcp_router(
-            lambda: app,
-            get_bearer_token=lambda: app.state.token,
-            is_enabled=lambda: bool(app.state.enable_mcp or mcp_allowed()),
-            allow_remote=lambda: bool(app.state.allow_remote),
-        )
-    )
-    _install_security_and_errors(app, ctx)
-    register_system_routes(app, ctx)
-    register_recipe_routes(app, ctx)
-    register_job_routes(app, ctx)
-    register_job_artifact_routes(app, ctx)
-    register_data_routes(app, ctx)
-    register_model_routes(app, ctx)
-    register_chat_routes(app, ctx)
+    def guide() -> dict[str, Any]:
+        schema = described()
+        schema.setdefault("components", {})["securitySchemes"] = {
+            "bearerAuth": {"type": "http", "scheme": "bearer"},
+            "cookieAuth": {"type": "apiKey", "in": "cookie", "name": ctx.cookie_name},
+        }
+        schema["security"] = [{"bearerAuth": []}, {"cookieAuth": []}]
+        return schema
+
+    setattr(app, "openapi", guide)
+    _guard(app, ctx)
+    for part in (mcp, routes_recipes, routes_jobs, routes_data, routes_models, chat):
+        for routes in part.ROUTES:
+            app.include_router(routes)
+    for routes in (system, addons, pages):
+        app.include_router(routes)
     return app
 
 
 class JobAPIServer:
-    """Uvicorn-backed HTTP server wrapping :func:`create_app` with pre-bound socket support."""
+    """Studio app bound on a port when constructed."""
 
-    def __init__(
-        self,
-        address: tuple[str, int],
-        store: JobStore,
-        *,
-        token: str | None = None,
-        allow_remote: bool = False,
-        enable_mcp: bool = False,
-        chat_manager: ChatSessionManager | None = None,
-        addon_manager: AddonManager | None = None,
-    ) -> None:
-        _, uvicorn = _require_server_deps()
-        host, port = address
-        sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind((host, port))
-            sock.listen(128)
-        except OSError:
-            sock.close()
-            raise
+    def __init__(self, address: tuple[str, int], store: JobStore, **options: Any) -> None:
+        self._runner = UvicornServerRunner(*address, addon="app", label="Studio", own_signals=False)
+        self._runner.listen(lambda: self._build(store, options))
+        self.server_address = (address[0], self._runner.bound_port)
 
-        self._socket = sock
-        self.server_address = sock.getsockname()[:2]
-        self.token = token or secrets.token_urlsafe(32)
-        self.cookie_name = f"actuator-token-{self.server_address[1]}"
-        self.store = store
-        self.allow_remote = allow_remote
-        self.enable_mcp = bool(enable_mcp)
-        self.daemon_threads = True
-        self.app = create_app(
-            store,
-            token=self.token,
-            port=self.server_address[1],
-            allow_remote=allow_remote,
-            enable_mcp=self.enable_mcp,
-            chat_manager=chat_manager,
-            addon_manager=addon_manager,
-        )
-        config = uvicorn.Config(
-            self.app,
-            host=host,
-            port=self.server_address[1],
-            log_level="warning",
-            access_log=False,
-            proxy_headers=False,
-        )
-
-        class _Server(uvicorn.Server):
-            @contextlib.contextmanager
-            def capture_signals(self) -> Iterator[None]:
-                yield
-
-        self._uvicorn = _Server(config)
-        self._started = threading.Event()
-        self._done = threading.Event()
-
-    open_file = property(
-        lambda self: self.app.state.open_file,
-        lambda self, v: setattr(self.app.state, "open_file", v),
-    )
-    info_file = property(
-        lambda self: self.app.state.info_file,
-        lambda self, v: setattr(self.app.state, "info_file", v),
-    )
+    def _build(self, store: JobStore, options: dict[str, Any]) -> FastAPI:
+        self.app = create_app(store, port=self._runner.bound_port, **options)
+        self.ctx: Context = self.app.state.ctx
+        return self.app
 
     def serve_forever(self) -> None:
-        self._started.set()
         try:
-            asyncio.run(self._uvicorn.serve(sockets=[self._socket]))
+            self._runner.run()
         finally:
-            self.app.state.stopping.trigger()
-            self._done.set()
+            self.ctx.stopping.trigger()
 
-    def shutdown(self) -> None:
-        self.app.state.stopping.trigger()
-        self._uvicorn.should_exit = True
-        if self._started.is_set():
-            self._done.wait(timeout=5.0)
+    def shutdown(self, timeout: float = 5.0) -> None:
+        self.ctx.stopping.trigger()
+        self._runner.stop(timeout)
 
     def server_close(self) -> None:
-        self.app.state.stopping.trigger()
-        self._uvicorn.should_exit = True
-        if self._started.is_set():
-            self._done.wait(timeout=2.0)
-        with suppress(OSError):
-            self._socket.close()
-        self.app.state.chat.close()
+        self.shutdown(2.0)
+        self.ctx.chat.close()

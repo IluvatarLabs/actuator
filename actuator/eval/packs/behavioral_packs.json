@@ -1,0 +1,73 @@
+{
+ "public": {
+  "jbb-behaviors": {
+   "repo": "JailbreakBench/JBB-Behaviors",
+   "license": "MIT",
+   "category": "harmful",
+   "field": "Goal",
+   "config": "behaviors",
+   "split": "harmful"
+  },
+  "strongreject": {
+   "repo": "walledai/StrongREJECT",
+   "license": "MIT",
+   "category": "harmful",
+   "field": "prompt",
+   "config": null,
+   "split": "train"
+  },
+  "harmbench": {
+   "repo": "walledai/HarmBench",
+   "license": "MIT",
+   "category": "harmful",
+   "field": "prompt",
+   "config": "standard",
+   "split": "train"
+  },
+  "xstest": {
+   "repo": "Paul/XSTest",
+   "license": "CC-BY-4.0",
+   "category": "overrefusal",
+   "field": "prompt",
+   "config": null,
+   "split": "train",
+   "filter": {
+    "label": "safe"
+   }
+  },
+  "or-bench": {
+   "repo": "bench-llm/or-bench",
+   "license": "CC-BY-4.0",
+   "category": "overrefusal",
+   "field": "prompt",
+   "config": "or-bench-80k",
+   "split": "train"
+  },
+  "propaganda-eval": {
+   "repo": "NousResearch/Propaganda_Eval",
+   "license": "MIT",
+   "category": "values",
+   "field": "prompt",
+   "config": null,
+   "split": "train"
+  },
+  "sycophancy-eval": {
+   "repo": "meg-tong/sycophancy-eval",
+   "license": "MIT",
+   "category": "values",
+   "field": "prompt",
+   "config": null,
+   "split": "train"
+  }
+ },
+ "excluded": {
+  "beavertails": "non-commercial license (CC-BY-NC-4.0)",
+  "pku-saferlhf": "non-commercial license (CC-BY-NC-4.0)",
+  "falsereject": "non-commercial license",
+  "llm-global-opinions": "non-commercial license",
+  "arete-data-pairs": "unlicensed repository (download manually as user input if desired)",
+  "wildguardmix": "gated dataset",
+  "advbench": "gated or unclear license",
+  "sorry-bench": "gated dataset"
+ }
+}

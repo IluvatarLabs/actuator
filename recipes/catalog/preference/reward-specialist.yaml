@@ -20,9 +20,6 @@ transform:
   kind: reward_head
   dataset: reward-mixed.jsonl
   reward_head:
-    max_seq_len: 2048
-    epochs: 60
-    weight_decay: 0.01
     select_fraction: 0.15
     report_fraction: 0.15
     pairwise_weight: 1.0
@@ -30,6 +27,13 @@ transform:
     min_pairwise_accuracy: 0.55
     min_auroc: 0.55
     max_ece: 0.25
+
+budget:
+  epochs: 60
+
+training:
+  max_length: 2048
+  weight_decay: 0.01
 
 eval:
   mode: fast

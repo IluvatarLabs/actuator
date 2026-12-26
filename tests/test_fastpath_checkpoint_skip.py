@@ -1,10 +1,4 @@
-"""Fail-closed POSIX security tests for executable compile-artifact caching (``compile_cache.py``).
-
-Executable compiled artifacts on disk are a code-execution security seam that GPU functional runs
-cannot safely exercise (symlinks, sticky+world-writable cache dirs, foreign-owned ancestors,
-``O_NOFOLLOW | O_EXCL | 0o600`` atomic writes, active-tmp grace sweeps, and per-region key
-isolation). Pure stdlib — never imports PyTorch.
-"""
+"""Fail-closed POSIX security tests for executable compile-artifact caching (``compile_cache.py``)."""
 
 from __future__ import annotations
 
@@ -19,14 +13,12 @@ from typing import Any
 import pytest
 
 from actuator.adapters.trl.fastpath import compile_cache
-from actuator.cli import launch
+from actuator.runtime import launch
 
 
 def test_compile_cache_posix_trust_symlinks_sticky_and_ancestors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fail-closed POSIX trust checks reject symlinks on cache roots/subdirs, sticky+writable
-    cache/key directories, foreign-owned ancestors, group-writable bundles, and bad digests."""
     monkeypatch.delenv("ACTUATOR_COMPILE_CACHE", raising=False)
     if os.name == "posix":
         assert compile_cache.is_enabled() is True
@@ -42,26 +34,18 @@ def test_compile_cache_posix_trust_symlinks_sticky_and_ancestors(
     os.mkdir(safe_parent, 0o700)
     assert compile_cache._is_trusted_dir(str(safe_parent), allow_missing=False) is True
 
-    # 1. Group-writable non-sticky directory fails closed.
-    bad_dir = safe_parent / "group_writable"
-    os.mkdir(bad_dir, 0o700)
-    os.chmod(bad_dir, 0o770)
-    assert compile_cache._is_trusted_dir(str(bad_dir), allow_missing=False) is False
-
-    # 2. Sticky + world-writable or group-writable cache/key directory MUST fail closed.
-    sticky_world = safe_parent / "sticky_world"
-    os.mkdir(sticky_world, 0o700)
-    os.chmod(sticky_world, 0o1777)
-    assert compile_cache._is_trusted_dir(str(sticky_world), allow_missing=False) is False
-    monkeypatch.setenv(compile_cache.CACHE_DIR_ENV, str(sticky_world))
+    for name, mode in (
+        ("group_writable", 0o770),
+        ("sticky_world", 0o1777),
+        ("sticky_group", 0o1770),
+    ):
+        d = safe_parent / name
+        os.mkdir(d, 0o700)
+        os.chmod(d, mode)
+        assert compile_cache._is_trusted_dir(str(d), allow_missing=False) is False
+    monkeypatch.setenv(compile_cache.CACHE_DIR_ENV, str(safe_parent / "sticky_world"))
     assert compile_cache._key_paths("deadbeef") == (None, None)
 
-    sticky_group = safe_parent / "sticky_group"
-    os.mkdir(sticky_group, 0o700)
-    os.chmod(sticky_group, 0o1770)
-    assert compile_cache._is_trusted_dir(str(sticky_group), allow_missing=False) is False
-
-    # 3. Symlink on ACTUATOR_COMPILE_CACHE_DIR MUST NOT be resolved via realpath before lstat.
     real_root = safe_parent / "real_root"
     os.mkdir(real_root, 0o700)
     link_root = safe_parent / "link_root"
@@ -70,8 +54,6 @@ def test_compile_cache_posix_trust_symlinks_sticky_and_ancestors(
     assert compile_cache._cache_root() == os.path.abspath(str(link_root))
     assert compile_cache._key_paths("deadbeef") == (None, None)
 
-    # 4. Symlink on ~/.cache/actuator, compile_cache, inductor, triton MUST be rejected and
-    # _ensure_private_dir MUST NOT follow a symlink to create children inside its target.
     fake_home = safe_parent / "home"
     os.mkdir(fake_home, 0o700)
     os.mkdir(fake_home / ".cache", 0o700)
@@ -83,41 +65,34 @@ def test_compile_cache_posix_trust_symlinks_sticky_and_ancestors(
     assert compile_cache._key_paths("deadbeef") == (None, None)
     env_out: dict[str, str] = {}
     compile_cache.ensure_persistent_cache_env(env_out)
-    assert "TORCHINDUCTOR_CACHE_DIR" not in env_out
-    assert "TRITON_CACHE_DIR" not in env_out
-    assert not (victim / "inductor").exists()
-    assert not (victim / "triton").exists()
+    assert "TORCHINDUCTOR_CACHE_DIR" not in env_out and "TRITON_CACHE_DIR" not in env_out
+    assert not (victim / "inductor").exists() and not (victim / "triton").exists()
 
-    # Symlink on compile_cache / inductor / triton under a real ~/.cache/actuator fails closed.
     os.unlink(fake_home / ".cache" / "actuator")
     os.mkdir(fake_home / ".cache" / "actuator", 0o700)
-    os.symlink(victim, fake_home / ".cache" / "actuator" / "compile_cache")
-    os.symlink(victim, fake_home / ".cache" / "actuator" / "inductor")
-    os.symlink(victim, fake_home / ".cache" / "actuator" / "triton")
+    for sub in ("compile_cache", "inductor", "triton"):
+        os.symlink(victim, fake_home / ".cache" / "actuator" / sub)
     assert compile_cache._key_paths("deadbeef") == (None, None)
     env_out2: dict[str, str] = {}
     compile_cache.ensure_persistent_cache_env(env_out2)
-    assert "TORCHINDUCTOR_CACHE_DIR" not in env_out2
-    assert "TRITON_CACHE_DIR" not in env_out2
+    assert "TORCHINDUCTOR_CACHE_DIR" not in env_out2 and "TRITON_CACHE_DIR" not in env_out2
 
-    # 5. Foreign-owned ancestor directory fails closed.
     orig_lstat = os.lstat
     foreign_uid = os.getuid() + 12345
     nested_target = real_root / "nested_key"
     os.mkdir(nested_target, 0o700)
 
-    def _fake_lstat(p: Any) -> Any:
+    def _foreign_lstat(p: Any) -> Any:
         st = orig_lstat(p)
         if os.path.abspath(os.fspath(p)) == os.path.abspath(str(real_root)):
             return SimpleNamespace(st_mode=st.st_mode, st_uid=foreign_uid)
         return st
 
-    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    monkeypatch.setattr(os, "lstat", _foreign_lstat)
     assert compile_cache._is_trusted_dir(str(nested_target), allow_missing=False) is False
     monkeypatch.setattr(os, "lstat", orig_lstat)
     assert compile_cache._is_trusted_dir(str(nested_target), allow_missing=False) is True
 
-    # 6. Valid 0600 bundle + manifest passes SHA-256; group-writable or bad digest fails closed.
     payload = b"compiled-artifact-bytes"
     digest = hashlib.sha256(payload).hexdigest()
     bundle_path = nested_target / f"bundle-{digest[:16]}.bin"
@@ -147,8 +122,6 @@ def test_compile_cache_posix_trust_symlinks_sticky_and_ancestors(
 def test_compile_cache_atomic_write_and_launch_playing_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Atomic writes use randomized 0600 O_EXCL|O_NOFOLLOW temp files, and launch.playing()
-    preserves persistent Inductor/Triton cache dirs across Harbor TMPDIR overrides."""
     if os.name == "posix":
         safe_dir = tmp_path / "atomic"
         os.mkdir(safe_dir, 0o700)
@@ -164,12 +137,9 @@ def test_compile_cache_atomic_write_and_launch_playing_env(
         compile_cache._write_atomic(str(target), b"hello-cache", binary=True)
         assert len(seen_opens) == 1
         tmp_name, flags, mode = seen_opens[0]
-        assert ".tmp." in tmp_name
-        assert (flags & os.O_EXCL) != 0
-        assert (flags & os.O_CREAT) != 0
+        assert ".tmp." in tmp_name and (flags & os.O_EXCL) != 0 and (flags & os.O_CREAT) != 0
         assert (flags & getattr(os, "O_NOFOLLOW", 0)) == getattr(os, "O_NOFOLLOW", 0)
-        assert mode == 0o600
-        assert target.read_bytes() == b"hello-cache"
+        assert mode == 0o600 and target.read_bytes() == b"hello-cache"
 
     ind_dir = str(tmp_path / "inductor_persist")
     tri_dir = str(tmp_path / "triton_persist")

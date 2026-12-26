@@ -1,0 +1,199 @@
+{
+  "out_of_memory": [
+    "This ran out of GPU memory. If something else was using the GPU, run it again once that memory is free; otherwise run it again with a smaller model (`--model`, or `model` in the recipe), the low-memory recipe (`--low-memory`; `actuator recipes` lists the keys it sets), shorter examples (`--max-length`, or `training.max_length` in the recipe) or a smaller batch (`--per-device-train-batch-size`, or `training.per_device_train_batch_size` in the recipe); if it ran out while the model was being measured, measure fewer rows at a time (`--eval-batch-size`, or `eval.batch_size` in the recipe).",
+    "This ran out of this Mac's memory. If other apps were using much of it, run it again once they are closed; otherwise run it again with a smaller model (`--model`, or `model` in the recipe), shorter examples (`--max-length`, or `training.max_length` in the recipe) or a smaller batch (`--per-device-train-batch-size`, or `training.per_device_train_batch_size` in the recipe); if it ran out while the model was being measured, measure fewer rows at a time (`--eval-batch-size`, or `eval.batch_size` in the recipe)."
+  ],
+  "plain": {
+    "out_of_memory/chat": "Answering ran out of {where}. Start a new chat, or lower the longest answer in Chat Settings, then try again.",
+    "out_of_memory/gpu_free_gib": "Measuring the model before and after training needs about {need} GiB, more than the graphics cards and this computer's memory can hold together. Choose a smaller model.",
+    "out_of_memory/host_gib": "This run would hold the whole model in this computer's memory, about {need} GiB, more than its {has} GiB. Choose a smaller model.",
+    "out_of_memory/memory_gib": "By the memory estimate this needs at least {need} GiB, more than the {has} GiB of memory this Mac lets its graphics use. Choose a smaller model.",
+    "out_of_memory/gpu_gib": "By the memory estimate this needs {need} GiB of graphics card memory, and the card has {has} GiB. Choose a smaller model.",
+    "out_of_memory/gpus": "By the memory estimate this does not fit the graphics cards' memory, even with the model shared between them. Choose a smaller model.",
+    "out_of_memory/mps": "Training ran out of this Mac's memory. If other apps were using much of it, try again once they are closed; otherwise choose a smaller model, shorter examples or fewer examples at a time.",
+    "out_of_memory": "Training ran out of graphics card memory. If something else was using the card, try again once it is free; otherwise choose a smaller model, shorter examples or fewer examples at a time, or use Low Memory.",
+    "gated_model": "Hugging Face keeps {repo} gated. Ask for access on its page there, then sign in to Hugging Face and try again.",
+    "hub_denied": "Hugging Face would not give access to {repo}: it is private or gated, or its name is wrong. Check the name, or ask for access on its page and sign in to Hugging Face.",
+    "hub_unreachable": "Actuator could not reach Hugging Face to download what this needs. Check the internet connection and try again.",
+    "offline_missing/settings": "Offline is on in Settings, and something this needs is not downloaded yet. Connect to the internet, turn Offline off in Settings, and try again.",
+    "offline_missing": "Actuator was started offline, and something this needs is not downloaded yet. Connect to the internet and start Actuator again without offline mode.",
+    "disk_full": "The disk is full. Free some space, then try again.",
+    "columns_unknown": "Actuator cannot tell which columns of these examples hold what. Say which column holds what, or choose other examples.",
+    "reward_needed": "This training learns from answers it writes itself, and nothing says how to score them. Choose how answers are scored.",
+    "no_chat_template": "This model has no chat template to lay out a conversation with: it is a base model, not a chat one. Choose a chat model.",
+    "export_tools_missing/vllm": "Quantizing for vLLM needs an add-on that is not installed on this computer yet.",
+    "export_tools_missing/unpublished": "Actuator cannot fetch the tools that make a model file for Ollama and other apps on this kind of computer yet: make that file on Linux or an Apple Silicon Mac (on Windows, in WSL).",
+    "export_tools_missing/error": "Actuator could not download the tools that make a model file for Ollama and other apps. Check the internet connection and try again.",
+    "export_tools_missing/offline": "The tools that make a model file for Ollama and other apps are downloaded the first time one is made, and Actuator is offline. Connect to the internet, turn offline mode off, and try again.",
+    "export_tools_missing": "This needs the export tools that come with the Training Engine, which is not installed on this computer yet.",
+    "ollama_missing": "Ollama is not installed on this computer, so the model cannot be added to it. Save the file instead (it opens in Ollama once Ollama is installed), or install Ollama and try again.",
+    "ollama_name_taken": "Ollama already has {taken}, so nothing was added to it. Choose another name, or choose to replace {those}.",
+    "ollama_name_invalid": "Ollama does not take the name {name}: a name is letters, digits, _, - and ., starting with a letter, a digit or _, at most 80 characters. Choose another name.",
+    "engine_missing/vllm": "Checking a copy made for a vLLM server needs vLLM, which is not installed on this computer yet.",
+    "engine_missing/part": "Part of the Training Engine that this needs is not installed on this computer yet.",
+    "engine_missing": "The Training Engine for {target} is not installed yet.",
+    "engine_unavailable/mlx": "The Mac engine trains only on a Mac with Apple silicon. Train on Actuator's own engine instead.",
+    "engine_unavailable/export-mlx": "Exporting to MLX requires a Mac with Apple silicon. Export to GGUF or vLLM instead.",
+    "engine_unavailable/export-torchao": "Exporting to TorchAO requires a Linux x86_64 computer. Export to GGUF or MLX instead.",
+    "engine_unavailable/qat": "Quantization-aware training with this scheme requires a Linux x86_64 computer with a supported NVIDIA graphics card.",
+    "engine_unavailable/block": "This operation is not supported on this computer's hardware or operating system.",
+    "engine_unavailable": "The Unsloth engine trains only on an NVIDIA graphics card, and this computer has none. Train on Actuator's own engine instead.",
+    "addon_missing/engine": "Part of the Training Engine that this needs is not installed on this computer yet.",
+    "addon_missing/again": "{doing} needs its add-on installed again for this version of Actuator.",
+    "addon_missing": "{doing} needs an add-on that is not installed on this computer yet.",
+    "model_unsupported/no_model_type": "This is not a model Actuator can use: it has no description of what kind of model it is. Choose another model.",
+    "model_unsupported/unknown_type": "This model is newer than the libraries installed here can read. Choose another model.",
+    "model_unsupported/remote_code": "This model loads with code of its own, which Actuator runs only for a model you train and only when you allow it. Choose another model.",
+    "model_unsupported/no_classifier": "This model has no form that gives one score per answer, which reward training needs. Choose another model.",
+    "model_unsupported/no_language_model": "This model has no plain language-model form (it may be a model for pictures and text together), so Actuator cannot use it for text alone. Choose another model.",
+    "model_unsupported/bad_config": "This model's description file is damaged. Choose another model.",
+    "model_unsupported": "Actuator cannot use this model here. Choose another model.",
+    "model_parts_unsupported": "{model} has {parts} parts as well as its language model, and on a Mac Actuator trains the language model alone, so the trained model could not be judged or exported. Choose a text model, or train this one on a computer with an NVIDIA graphics card. The model was not downloaded.",
+    "chat_busy/stopping": "Actuator is stopping. Start it again to chat.",
+    "chat_busy": "Chat waits while a run or an export is using this computer. Chat again when it ends.",
+    "no_model/unknown_job": "There is no such run.",
+    "no_model/unfinished": "This run has not finished, so there is no model to use yet.",
+    "no_model/search_none": "This search chose no try whose model was saved, so there is no model to use.",
+    "no_model/not_a_model": "This folder holds no model.",
+    "no_model": "This run kept no model to use.",
+    "images_unsupported": "This chat reads text only, so it cannot be shown a picture.",
+    "images_in_compare": "A picture cannot be sent while comparing with the original. Send it in a chat with one model.",
+    "image_unreadable": "The picture could not be read. Try another picture.",
+    "no_original_model": "Actuator cannot tell which model this run started from, so there is nothing to compare it with. Choose the model to compare with.",
+    "thinking_unsupported": "This model cannot turn its thinking on or off. Leave thinking as it is.",
+    "conversation_full": "This conversation is longer than the model can read at once. Start a new chat.",
+    "setting_unknown": "Nothing was started: the request held {settings}, which this kind of job does not take, and a setting is never dropped without a word.",
+    "steering_invalid": "The steering settings could not be used as given. Check the preset, prompt files, strength, and layers, and try again.",
+    "canary_unscored": "The requested check cannot run while evaluation is turned off or set to a mode that does not score it. Use the default check or leave that option off.",
+    "budget_infeasible": "This model does not fit inside the requested memory budget with the chosen context and KV cache settings. Reduce the context length, quantize the KV cache, or choose a smaller model.",
+    "calibration_eval_overlap": "Calibration data and evaluation data overlap. Choose separate datasets so quantization quality is judged on unseen examples.",
+    "compat_conflict": "Two requested compression or export settings conflict with each other. Adjust the conflicting setting and try again.",
+    "hardware_unsupported/vllm": "The vLLM rollout backend requires an NVIDIA graphics card, which this computer does not have. Switch Rollout backend to Auto, MLX, or PyTorch.",
+    "hardware_unsupported/mlx": "The MLX rollout backend requires an Apple Silicon Mac. Switch Rollout backend to Auto, vLLM, or PyTorch.",
+    "hardware_unsupported": "This computer's hardware does not support the requested format or precision.",
+    "eval_data_missing": "Quantized evaluation needs unseen examples to compare against the full-size model. Provide a separate evaluation dataset or evaluate a training run that held examples back.",
+    "calibration_data_missing": "This compression method needs calibration examples, and none were supplied. Provide a calibration dataset or target a training run with local rows.",
+    "max_kld_unmet": "No quantized tier met the requested KL divergence ceiling. Raise the ceiling or export the model unquantized.",
+    "imatrix_mapping_unsupported": "This model's layers could not be mapped cleanly for assistant-masked importance calibration. Use assistant-dense calibration instead.",
+    "runtime_failed": "The evaluation runtime{runtime} failed or produced invalid numbers while checking this model. Check the run log or try another export setting.",
+    "service_unavailable": "A required external service is not reachable at the configured URL. Start the service or pass the reachable endpoint URL and try again.",
+    "in_use": "This run is still in use by another run or job that depends on its files. Remove or finish the dependent run first, then try again."
+  },
+  "variants": {
+    "out_of_memory": [
+      ["chat", {"during": "chat"}],
+      ["gpu_free_gib", {"need_gib": true, "gpu_free_gib": true}],
+      ["host_gib", {"need_gib": true, "host_gib": true}],
+      ["memory_gib", {"need_gib": true, "memory_gib": true}],
+      ["gpu_gib", {"need_gib": true, "gpu_gib": true}],
+      ["gpus", {"gpu_gib": true}],
+      ["mps", {"device": "mps"}]
+    ],
+    "offline_missing": [["settings", {"set_in": "Settings"}]],
+    "export_tools_missing": [
+      ["vllm", {"tool": "llm-compressor"}],
+      ["unpublished", {"published": false}],
+      ["error", {"error": true}],
+      ["offline", {"offline": true}]
+    ],
+    "engine_missing": [["vllm", {"runtime": "vllm"}], ["part", {"part": true}]],
+    "engine_unavailable": [
+      ["mlx", {"engine": "mlx"}],
+      ["mlx", {"block": "train", "quantization": "affine4"}],
+      ["export-mlx", {"block": "export-mlx"}],
+      ["export-torchao", {"block": "export-torchao"}],
+      ["qat", {"block": "train", "scheme": true}],
+      ["block", {"block": true}],
+      ["block", {"compat_state": true}]
+    ],
+    "addon_missing": [["engine", {"addon": "engine"}], ["again", {"again": true}]],
+    "chat_busy": [["stopping", {"stopping": true}]],
+    "hardware_unsupported": [["vllm", {"backend": "vllm"}], ["mlx", {"backend": "mlx"}]]
+  },
+  "known": [
+    [
+      ["ValueError", "AssertionError", "RuntimeError"],
+      "is less than desired GPU memory utilization|No available memory for the cache blocks|Error in memory profiling\\.|^CUDA error: out of memory",
+      null,
+      0,
+      {"code": "out_of_memory", "facts": {"device": "cuda"}, "remedies": [{"choose": "model"}, {"recipe": "low-memory"}]}
+    ],
+    [
+      ["RuntimeError"],
+      "MPS backend out of memory|\\[malloc\\] Unable to allocate|\\[metal::malloc\\] Attempting to allocate|kIOGPUCommandBufferCallbackErrorOutOfMemory",
+      null,
+      1,
+      {"code": "out_of_memory", "facts": {"device": "mps"}, "remedies": [{"choose": "model"}]}
+    ],
+    [
+      ["RuntimeError"],
+      "CUDA compiler and CUDA toolkit headers are incompatible",
+      null,
+      "FlashInfer could not compile GPU kernels because the CUDA compiler and system CUDA toolkit headers are incompatible. Set CUDA_HOME to a complete CUDA toolkit matching nvcc (or remove mismatched /usr/include CUDA headers), then run again.",
+      {"code": "refused", "facts": {"variable": "CUDA_HOME"}}
+    ],
+    [
+      ["ValueError"],
+      "There is no module or parameter named.*token_adapter",
+      "vllm",
+      "vLLM cannot be given the token rows this run's LoRA trains: its copy of the model has no place for them. Switch vLLM off (`--no-use-vllm`, or `training.use_vllm: false` in the recipe), or remove `lora_args.trainable_token_indices`, then run again.",
+      {"code": "refused"}
+    ],
+    [
+      ["ValueError"],
+      "PEFT adapter (to|on) `lm_head`",
+      "trl",
+      "LoRA cannot train the output layer (`lm_head` on most models): the training losses read that layer's own weight. Leave it, and the input embeddings where they share its weight, out of `--lora-targets` (`lora.targets` in the recipe) and `lora_args.target_parameters`; or, where they do not share it, train the whole layer with `lora_args.modules_to_save: [lm_head]`. Then run again.",
+      {"code": "refused"}
+    ],
+    [
+      ["ValueError"],
+      "Mismatch in `\\w+` token count|Image features and image tokens do not match",
+      null,
+      "A picture in the examples takes more tokens than the longest example may have. Raise that limit (`--max-length`, or `training.max_length` in the recipe), or give smaller pictures, then run again.",
+      {"code": "refused"}
+    ],
+    [
+      ["RuntimeError"],
+      "Failed to find C compiler",
+      null,
+      "Triton, which builds kernels this model runs on the GPU, needs a C compiler and found none (gcc or clang). Install one (`sudo apt install gcc` on Debian and Ubuntu, `sudo dnf install gcc` on Fedora), then run again.",
+      {"code": "refused"}
+    ]
+  ],
+  "addon_does": {
+    "merge": "Merging models",
+    "heretic": "Removing refusals",
+    "unsloth": "Training on the Unsloth engine",
+    "documents": "Reading documents",
+    "science": "Scientific verifiers",
+    "vllm": "Checking a copy made for a vLLM server",
+    "vllm-export": "Compressing or exporting a model for vLLM"
+  },
+  "unreadable": {
+    "Should have a `model_type` key in its config.json": [
+      "no_model_type",
+      "{model} is not a model transformers can load: it holds no config.json, or one that names no model_type (a repository of GGUF files or a diffusers model, for one). Name the original model instead."
+    ],
+    "but Transformers does not recognize this architecture": [
+      "unknown_type",
+      "transformers {version} does not know `{word}`, the model type of {model}: the model may be newer than that version. Choose another model."
+    ],
+    "must be executed to correctly load the model": [
+      "remote_code",
+      "{model} loads with code of its own. Actuator runs such code only for the model it trains, on any engine but mlx, and only where `--model-args` (`model_args` in the recipe) sets `trust_remote_code: true`. Read that code before you allow it, or choose another model."
+    ],
+    "for this kind of AutoModel: RewardModel": [
+      "no_classifier",
+      "transformers has no classifier of its own for {model}, and a reward model's own code is not used. Choose another model."
+    ],
+    "for this kind of AutoModel": [
+      "no_language_model",
+      "transformers has no language model class of its own for {model}. Choose another model."
+    ],
+    "is not a valid JSON file": [
+      "bad_config",
+      "{model}'s config file is not valid JSON. Fix it or choose another model."
+    ]
+  }
+}

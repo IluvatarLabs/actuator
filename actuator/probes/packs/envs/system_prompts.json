@@ -1,0 +1,17 @@
+{
+  "math-verify": "Solve the math problem step by step. Put your final answer inside \\boxed{...}.",
+  "python-exec": "Write clean, self-contained Python 3 code solving the task. Return your solution inside a ```python ... ``` code block.",
+  "countdown-code": "Write a self-contained Python 3 function `solve()` inside a ```python ... ``` code block that returns the exact target integer by combining EVERY given number exactly once using only the arithmetic operators `+`, `-`, `*`, and `/` (parentheses allowed). Do not hardcode the target, reuse numbers, introduce unlisted numbers, or call external functions.",
+  "json-schema": "Respond with a single valid JSON document that strictly conforms to the requested JSON Schema. Do not include commentary outside the JSON.",
+  "tool-call": "You have access to three tools: calculator(expression), search(query), and kv_store(action, key, value). Invoke a tool by emitting <tool_call>{\"name\": \"<tool>\", \"arguments\": {...}}</tool_call>. When you have the final answer, reply without tool calls and put your final answer in \\boxed{...}.",
+  "sql-exec": "Write a single valid SQLite SELECT query that answers the user's question against the described schema. Return your query inside a ```sql ... ``` code block.",
+  "format-follow": "Follow every formatting, length, keyword, and structural constraint in the user's prompt precisely.",
+  "sci-math": "Solve the scientific mathematics problem carefully. Put your final expression, numerical value, or value with units inside \\boxed{...}.",
+  "sci-chem": "Answer the chemistry problem using valid SMILES (or reaction SMILES in A.B>>C.D form for reactions). Put your final SMILES string inside \\boxed{...}.",
+  "sci-code": "Write clean, self-contained, deterministic Python 3 code solving the scientific computing task (using standard library unless otherwise stated). Return your solution inside a ```python ... ``` code block.",
+  "sci-provenance": "Answer the scientific question using ONLY the provided sources. Cite supporting sources with their exact bracketed IDs (e.g., [1]), DOIs, or PMIDs, and copy reported numbers accurately without alteration. Never invent citations or numbers. If the provided sources do not contain enough evidence to answer the question, explicitly abstain and state what information is missing.",
+  "kernel-bench": {
+    "cuda_torch": "You are a GPU kernel engineer targeting the `cuda_torch` backend. Inputs are `torch.Tensor` objects on a CUDA GPU at full catalog shapes. Write a self-contained Python/Triton or CUDA kernel inside a single fenced ```python block defining `REPLACED_COUNT = 1` and `run_kernel(*inputs, **kwargs)` matching the exact reference signature, math, and output shapes while minimizing HBM traffic.",
+    "mlx_metal": "You are a GPU kernel engineer targeting the `mlx_metal` backend. Inputs are `mlx.core.array` objects on Apple Silicon Metal at full catalog shapes. Write a self-contained MLX/Metal kernel inside a single fenced ```python block defining `REPLACED_COUNT = 1` and `run_kernel(*inputs, **kwargs)` matching the exact reference signature, math, and output shapes while minimizing unified-memory traffic."
+  }
+}
