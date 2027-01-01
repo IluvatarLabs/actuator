@@ -50,6 +50,14 @@ CLASHES = {
     "reads_original + changing_start": "without the adapter that part is missing",
     "reads_original + trained_bias": "the bias stays changed when the adapter is off",
     "other_attention + padding_free": "they do not see where one example ends and the next begins",
+    "sparse_attention + padding_free": "sparse block masks expect unflattened sequences",
+    "sparse_attention + packing": "packed multi-document rows share sparse block boundaries",
+    "sparse_attention + mlx": "sparse attention runs on PyTorch FlexAttention/SDPA, not MLX",
+    "sparse_attention + unsloth": "Unsloth patches the same attention layers with its own kernels",
+    "sparse_attention + one_kv": "MLA models compress keys and values into shared latents",
+    "sparse_attention + kv_cache": "both sparse attention and compressed KV cache own the attention backend",
+    "sparse_attention + vllm": "vLLM writes dense rollouts while training uses sparse masks",
+    "sparse_attention + sharded|deepspeed": "multi-GPU sharded sparse attention is not verified end-to-end",
     "shared_part + trained_router": "it keeps the router frozen",
     "shared_part + vectors": "these models have no experts",
     "merge_aware + four_bit|packed_experts": "merging needs 16-bit weights",
@@ -158,7 +166,7 @@ CLASHES = {
     "scores_answers + merge_back": "the original gives no scores to blend with",
     "bundled + writes_text": "it leaves an adapter or a model",
     "vllm_in_turn|streamed_gguf + episodes": "it answers each prompt once",
-    "vllm_in_turn|streamed_gguf + best": "it never stops to compare checkpoints",
+    "vllm_in_turn|streamed_gguf|asynchronous|agent + best": "it never stops to compare checkpoints",
     "vllm_in_turn|streamed_gguf + adaptive_entropy": "its loss has a fixed entropy term",
     "vllm_in_turn|streamed_gguf + graft": "it keeps no second set of branches",
     "streamed_gguf + each_reward": "it adds rewards up first",
@@ -247,6 +255,7 @@ NOTES = {
     "topic_edit + unprotected": "nearby topics can change too",
     "refusal_edit + kept_safety": "one step undoes what the other was for",
     "rotated + k_quant": "no measurement shows that a rotation makes these better",
+    "sparse_attention + not_nvidia": "without NVIDIA GPU, sparse attention uses exact masked-SDPA fallback",
 }
 # Pairs that work, but not so surely that Actuator would choose them itself.
 DOUBTS = {

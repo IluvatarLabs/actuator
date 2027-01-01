@@ -269,6 +269,19 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
             {canary.countsText && <span> · {canary.countsText}</span>}{canary.detail && <p>{canary.detail}</p>}
           </div>
         )}
+        {!unverified && reading.phase === "ended" && (reading.ended === "completed" || reading.ended === "stopped") && receipt && !canary && !isNonCausal && (Boolean(training) || job.kind === "train" || job.kind === "recipe" || job.kind === "resume") && (
+          <p className="verdict-prose muted">
+            Other skills were not checked.
+            {reading.hasModel && (
+              <>
+                {" "}
+                <button type="button" className="link" onClick={() => go({ to: "setup", project: job.project ?? null, kind: "eval", from: job.id })}>
+                  Judge on Another Test…
+                </button>
+              </>
+            )}
+          </p>
+        )}
         {!unverified && integrityAudit?.alarm && <div className={`banner ${integrityAudit.alarm.tone === "bad" ? "banner-bad" : "banner-warn"}`} role="alert">{integrityAudit.alarm.sentence}</div>}
         {docsError && <p className="muted">{docsError}</p>}
       </section>

@@ -7,11 +7,12 @@ import json
 import math
 import re
 import zipfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
 from actuator.errors import ActuatorRefusal
+from actuator.io.atomic import read_json
 
 MAX_SAFETENSORS_HEADER_BYTES = 100_000_000
 _DTYPES = {
@@ -116,6 +117,26 @@ def safetensors_tensors(
         return len(read_safetensors_header(path, max_header_bytes=longest_header).tensors)
     except ActuatorRefusal:
         return None
+
+
+def safetensors_shards(
+    directory: Path, *, exclude: Collection[str] = ()
+) -> tuple[dict[str, Path], list[Path]]:
+    """Indexed ``weight_map`` (when present) and ordered safetensors shards in ``directory``."""
+    index = read_json(directory / "model.safetensors.index.json")
+    listed = index.get("weight_map") if isinstance(index, dict) else None
+    if isinstance(listed, dict):
+        weight_map = {
+            str(k): directory / f
+            for k, f in listed.items()
+            if isinstance(f, str) and (directory / f).is_file()
+        }
+        if weight_map:
+            return weight_map, list(dict.fromkeys(weight_map.values()))
+    shards = sorted(directory.glob("model*.safetensors")) or sorted(
+        p for p in directory.glob("*.safetensors") if p.name not in exclude
+    )
+    return {}, shards
 
 
 def _fsdp_weights(checkpoint: Path) -> Iterator[Path]:

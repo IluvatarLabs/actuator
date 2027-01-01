@@ -78,8 +78,42 @@ pub struct Env {
 /// One plain sentence for the window saying what failed and what to do.
 pub type InstallError = String;
 
+fn clean_ld_library_path(ld: &OsStr, appdir: &Path) -> Option<std::ffi::OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(ld)
+        .filter(|p| !p.as_os_str().is_empty() && !p.starts_with(appdir))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        std::env::join_paths(kept).ok()
+    }
+}
+
+fn sanitize_appimage_env(
+    cmd: &mut Command,
+    appimage: Option<&OsStr>,
+    appdir: Option<&OsStr>,
+    ld_library_path: Option<&OsStr>,
+) {
+    if !appimage.is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    cmd.env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONDONTWRITEBYTECODE");
+    if let (Some(appdir), Some(ld)) = (appdir.filter(|v| !v.is_empty()), ld_library_path) {
+        match clean_ld_library_path(ld, Path::new(appdir)) {
+            Some(cleaned) => {
+                cmd.env("LD_LIBRARY_PATH", cleaned);
+            }
+            None => {
+                cmd.env_remove("LD_LIBRARY_PATH");
+            }
+        }
+    }
+}
+
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -87,6 +121,12 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    sanitize_appimage_env(
+        &mut cmd,
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+    );
     cmd
 }
 
@@ -240,14 +280,16 @@ print(v)
 print(' '.join(missing))
 "#;
 
-fn probe(python: &Path) -> Probe {
+fn probe(python: &Path, log: Option<&mut std::fs::File>) -> Probe {
     if !python.is_file() {
+        if let Some(log) = log {
+            let _ = writeln!(log, "start check: {} not found", python.display());
+        }
         return Probe::Unusable;
     }
     match command(python)
         .args(["-c", PROBE])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
     {
         Ok(out) if out.status.success() => {
@@ -257,9 +299,26 @@ fn probe(python: &Path) -> Probe {
             let missing = lines.next().unwrap_or_default().split_whitespace().map(str::to_string).collect();
             Probe::Ready { version, missing }
         }
-        Ok(out) if out.status.code() == Some(3) => Probe::Unusable,
-        Ok(out) if out.status.code().is_some() => Probe::NeedsInstall,
-        _ => Probe::Unusable,
+        Ok(out) => {
+            if let Some(log) = log {
+                let _ = writeln!(log, "start check failed ({}):", out.status);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.trim().is_empty() {
+                    let _ = writeln!(log, "{}", stderr.trim_end());
+                }
+            }
+            if out.status.code() == Some(3) || out.status.code().is_none() {
+                Probe::Unusable
+            } else {
+                Probe::NeedsInstall
+            }
+        }
+        Err(e) => {
+            if let Some(log) = log {
+                let _ = writeln!(log, "start check could not run {}: {e}", python.display());
+            }
+            Probe::Unusable
+        }
     }
 }
 
@@ -286,7 +345,7 @@ fn ensure_env_for(
     // The version installed now, when the update cannot finish: kept running if the screens can
     // drive it, else named in the sentence.
     let mut installed: Option<String> = None;
-    let fresh = match probe(&python) {
+    let fresh = match probe(&python, None) {
         Probe::Ready { version, missing } if version == app && missing.is_empty() => {
             return Ok(Env { python, uv: usable_uv(data_dir), waiting: None });
         }
@@ -318,7 +377,7 @@ fn ensure_env_for(
     let _ = writeln!(log, "Actuator {app}: setting up {}", env_dir.display());
 
     match install_into(data_dir, &env_dir, &python, fresh, &mut log, running, report) {
-        Ok(uv) => match probe(&python) {
+        Ok(uv) => match probe(&python, Some(&mut log)) {
             Probe::Ready { version, missing } if version == app && missing.is_empty() => {
                 Ok(Env { python, uv: Some(uv), waiting: None })
             }
@@ -348,7 +407,7 @@ fn ensure_env_for(
             if let Some(version) = keep {
                 // The failed step may have changed the environment: it is run only if its server
                 // still imports and reports the version it had.
-                if matches!(probe(&python), Probe::Ready { version: now, .. } if now == version) {
+                if matches!(probe(&python, Some(&mut log)), Probe::Ready { version: now, .. } if now == version) {
                     let _ = writeln!(log, "running the installed {version} until the update can finish");
                     return Ok(Env {
                         python,
@@ -1085,5 +1144,53 @@ mod tests {
         assert!(!drivable_by(Some("0.4.0rc1"), "0.4.1"));
         assert!(drivable_by(Some("0.4.0rc1"), "0.4.0rc1"));
         assert!(!drivable(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_env_is_stripped_from_child_commands() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", r#"printf 'PH=%s|PP=%s|PB=%s|LD=%s' "$PYTHONHOME" "$PYTHONPATH" "$PYTHONDONTWRITEBYTECODE" "$LD_LIBRARY_PATH""#])
+            .env("PYTHONHOME", "/tmp/.mount_Actuat/usr")
+            .env("PYTHONPATH", "/tmp/.mount_Actuat/usr/lib/python")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        sanitize_appimage_env(
+            &mut cmd,
+            Some(OsStr::new("/opt/Actuator.AppImage")),
+            Some(OsStr::new("/tmp/.mount_Actuat")),
+            Some(OsStr::new("/tmp/.mount_Actuat/usr/lib:/usr/local/cuda/lib64:/tmp/.mount_Actuat/lib")),
+        );
+        let out = cmd.output().expect("run sh");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "PH=|PP=|PB=|LD=/usr/local/cuda/lib64");
+
+        let mut only_mount = Command::new("sh");
+        only_mount.args(["-c", r#"printf 'LD=%s' "${LD_LIBRARY_PATH-<unset>}""#])
+            .env("LD_LIBRARY_PATH", "/tmp/.mount_Actuat/usr/lib");
+        sanitize_appimage_env(
+            &mut only_mount,
+            Some(OsStr::new("/opt/Actuator.AppImage")),
+            Some(OsStr::new("/tmp/.mount_Actuat")),
+            Some(OsStr::new("/tmp/.mount_Actuat/usr/lib")),
+        );
+        let out2 = only_mount.output().expect("run sh");
+        assert_eq!(String::from_utf8_lossy(&out2.stdout), "LD=<unset>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_check_writes_stderr_to_install_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("actuator-probe-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_py = dir.join("fake-python");
+        std::fs::write(&fake_py, "#!/bin/sh\necho \"ModuleNotFoundError: No module named 'resource'\" >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log_path = dir.join("install.log");
+        let mut log = std::fs::File::create(&log_path).unwrap();
+        assert!(matches!(probe(&fake_py, Some(&mut log)), Probe::NeedsInstall));
+        drop(log);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("ModuleNotFoundError: No module named 'resource'"), "log was: {logged}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

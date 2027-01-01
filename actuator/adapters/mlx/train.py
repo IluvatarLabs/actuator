@@ -52,7 +52,12 @@ from actuator.io.atomic import (
     iter_jsonl_lines,
     read_json,
 )
-from actuator.io.checkpoints import checkpoint_problem, safetensors_tensors
+from actuator.io.checkpoints import (
+    checkpoint_problem,
+    read_safetensors_header,
+    safetensors_shards,
+    safetensors_tensors,
+)
 from actuator.modeling.probes import render_chat
 from actuator.recipes.schema import GRPO_GENERATIONS, ApplianceRecipe, hub_source
 from actuator.recipes.schema.fields import AFFINE_BITS
@@ -336,9 +341,18 @@ def _run_trainer(
         elif said["actuator_event"] == "train":
             end["reported"] = iterations
             memory = said.get("peak_memory")
+            loss = said.get("train_loss")
+            if (
+                isinstance(loss, (int, float))
+                and not isinstance(loss, bool)
+                and not math.isfinite(loss)
+            ):
+                end.setdefault(
+                    "non_finite_loss", (plan["step"] + iterations // accumulation, float(loss))
+                )
             record(
                 iterations,
-                loss=said.get("train_loss"),
+                loss=loss,
                 learning_rate=said.get("learning_rate"),
                 tokens_per_second=said.get("tokens_per_second"),
                 memory_gib=None if memory is None else round(memory * 1e9 / _GIB, 2),
@@ -419,6 +433,61 @@ def _readback(
     if kind == "grpo":
         readback["num_generations"] = GRPO_GENERATIONS
     return readback
+
+
+def _non_finite_safetensors(path: Path, *, limit: int = 4) -> list[str]:
+    """Return up to ``limit`` non-finite floating-point tensor names in a safetensors file."""
+    import numpy as np
+
+    header = read_safetensors_header(path)
+    np_dtypes = {"F16": "<f2", "F32": "<f4", "F64": "<f8"}
+    bad: list[str] = []
+    with path.open("rb") as stream:
+        for name, entry in header.tensors.items():
+            if entry.end <= entry.begin:
+                continue
+            if entry.dtype not in np_dtypes and entry.dtype != "BF16":
+                continue
+            stream.seek(header.data_start + entry.begin)
+            raw = stream.read(entry.end - entry.begin)
+            if entry.dtype == "BF16":
+                arr = np.frombuffer(raw, dtype="<u2")
+                finite = bool(((arr & 0x7F80) != 0x7F80).all())
+            else:
+                arr = np.frombuffer(raw, dtype=np_dtypes[entry.dtype])
+                finite = bool(np.isfinite(arr).all())
+            if not finite:
+                bad.append(f"{name} ({entry.dtype} in {path.name})")
+                if len(bad) >= limit:
+                    break
+    return bad
+
+
+def _verify_adapter_finite(
+    adapters_dir: Path, *, non_finite_loss: tuple[int, float] | None = None
+) -> None:
+    """Refuse to export an MLX adapter after non-finite loss or non-finite adapter weights."""
+    shards = safetensors_shards(Path(adapters_dir))[1]
+    bad: list[str] = []
+    for shard in shards:
+        bad.extend(_non_finite_safetensors(shard, limit=4 - len(bad)))
+        if len(bad) >= 4:
+            break
+    if bad:
+        raise ActuatorRefusal(
+            f"Training diverged (non-finite MLX adapter weights in {', '.join(bad[:4])}); "
+            "stopped without exporting.",
+            code="non_finite_weights",
+            facts={"tensors": bad[:4]},
+        )
+    if non_finite_loss is not None:
+        step, value = non_finite_loss
+        raise ActuatorRefusal(
+            f"Training diverged (non-finite loss {value!r} at step {step}); "
+            "stopped without exporting.",
+            code="non_finite_weights",
+            facts={"step": step, "loss": str(value)},
+        )
 
 
 def train_to_artifact(recipe: ApplianceRecipe, out_dir: Path) -> tuple[Path, dict[str, Any]]:
@@ -503,6 +572,7 @@ def train_to_artifact(recipe: ApplianceRecipe, out_dir: Path) -> tuple[Path, dic
             trainer = "mlx-lm" if kind == "sft" else "mlx-lm-lora"
             rows = len(splits["train"].rows)
             end, seconds = _run_trainer(plan, work, out_dir / "metrics.jsonl", trainer, rows)
+        _verify_adapter_finite(adapters, non_finite_loss=end.get("non_finite_loss"))
         if export == "adapter":
             mlx_to_peft_adapter(
                 adapters,

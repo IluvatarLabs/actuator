@@ -21,6 +21,7 @@ from actuator.recipes.contracts import (
     refuse,
     warn,
 )
+from actuator.recipes.schema.places import value_at
 from actuator.recipes.stages import acl_allows_target, is_restricted_acl_scope
 from actuator.recipes.train.steps import PREPARED_DATA, reads_placeholder, recipe_to_check
 
@@ -28,13 +29,19 @@ ADAPTERS = ("adapter", "lora_gguf")
 # Stands in for the examples nobody named, so that the rest can be checked.
 UNNAMED_ROWS = "unnamed/rows"
 _KINDS = (*WEIGHTS, *BUNDLES, "harness_patch", "verdict")
-_ROWS = ("acl_filtered_dataset", "company_brain_dataset", "synthesized_tasks", "heldout_data")
+_ROWS = (
+    "acl_filtered_dataset",
+    "company_brain_dataset",
+    "synthesized_tasks",
+    "heldout_data",
+)
 # What a step can read: the names an input may have for it, and the artifacts that can fill it.
 ROLES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "weights": (("model", "source", "input", "quantized", *WEIGHTS), WEIGHTS),
     "model": (("model", "merged"), ("merged",)),
     "adapter": (("adapter",), ADAPTERS),
     "rows": (("dataset", "data", "calibration_data"), _ROWS),
+    "sparse_profile": (("sparse_profile",), ("sparse_profile",)),
     "split": (("split", "qualified_split"), ("qualified_split",)),
     "harness_patch": (("harness_patch", "patch"), ("harness_patch",)),
     "traces": (("traces",), ("traces",)),
@@ -46,6 +53,7 @@ ROLES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 _TRAINING = ("model", "adapter", "rows", "split", "harness_patch", "traces")
 _NAMES = {
     "acl_filtered_dataset": "examples",
+    "sparse_profile": "a sparse attention head profile",
     "model": "a whole model",
     "weights": "a model",
     "rows": "examples",
@@ -69,7 +77,10 @@ def kinds_named(kinds: Any) -> str:
 def reads(step: Step) -> tuple[str, ...]:
     """The roles an input of ``step`` can have."""
     trains = step.block.trains or step.kind == "trace_sft"
-    given = ("weights", "rows") if step.block.accepts else _TRAINING if trains else ()
+    if step.kind == "eval_heldout":
+        given: tuple[str, ...] = ("weights", "rows", "sparse_profile")
+    else:
+        given = ("weights", "rows") if step.block.accepts else _TRAINING if trains else ()
     left = ["adapter", "harness_patch"] if step.agent_on_mac else []
     left += [] if step.block.from_adapter else ["adapter"]
     return step.block.takes or tuple(role for role in given if role not in left)
@@ -182,11 +193,13 @@ def _compile(step: Step) -> None:
 
 
 def gives_scope(step: Step) -> str:
-    """The access scope of what a step makes."""
+    """The access scope of what a step makes, from user-stated values only (not class defaults)."""
     o = step.options
-    said = o.target_acl_scope or o.output_acl_scope or o.acl_scope
+    said = o.get("target_acl_scope") or o.get("output_acl_scope") or o.get("acl_scope")
+    if not said and step.body:
+        said = value_at(step.body, "transform.acl_scope")
     if step.kind in ("company_brain", "acl_filter"):
-        said = said or o.source_acl_scope
+        said = said or o.get("source_acl_scope")
     elif not said and step.kind == "export":  # a copy is for whom the original is
         said = step.scope or (step.start and step.start.scope)
     return str(said or step.scope or step.asked.scope)
@@ -280,7 +293,11 @@ def follow(asked: Asked) -> None:
             found = _from_path(entry, role) if entry.path else _from_step(step, entry, role, made)
             step.taken += [(role, found)] if found else []
         step.start = _start(step, made)
-        step.taken += [("rows", rows) for rows in _prepared(step, made)]
+        for item in _prepared(step, made):
+            if item.kind in _ROWS:
+                step.taken.append(("rows", item))
+            else:
+                step.taken.append(("skills", item))
         if step.spec is not None:
             _compile(step)
         step.leaves = _leave(step)
@@ -388,7 +405,11 @@ def check_needs(step: Step) -> Iterator[CompatFinding]:
     what = kinds_named(sorted(step.block.accepts if needs == {"weights"} else needs))
     has = {name for role, made in step.taken for name in (role, made.kind)}
     has |= {key for key, value in step.options.items() if value}
-    if "weights" in needs and step.start and step.start.step:
+    if (
+        "weights" in needs
+        and step.start
+        and (step.start.step or step.start.kind in step.block.accepts)
+    ):
         has.add("weights")
     if "any" in needs:
         what = "something to deliver"
@@ -426,7 +447,16 @@ def check_verdict(step: Step) -> Iterator[CompatFinding]:
 
 # Who may read it
 
-_READERS = ("weights", "model", "adapter", "rows", "anything", "harness_patch", "traces")
+_READERS = (
+    "weights",
+    "model",
+    "adapter",
+    "rows",
+    "skills",
+    "anything",
+    "harness_patch",
+    "traces",
+)
 
 
 def check_access(step: Step) -> Iterator[CompatFinding]:

@@ -708,18 +708,15 @@ def server_config(recipe: Any, *, asleep: bool = False, **asked: Any) -> VllmSer
     port_raw = (
         args.get("vllm_port") if args.get("vllm_port") is not None else args.get("vllm_server_port")
     )
-    if port_raw is None and not harnesses:
-        port = VLLM_PORT
+    text = str(port_raw or "").strip().lower()
+    if text in ("", "auto", "0"):
+        port = find_free_local_port()
+    elif text.isdigit() and int(text) <= 65535:
+        port = int(text)
     else:
-        text = str(port_raw or "").strip().lower()
-        if text in ("", "auto", "0"):
-            port = find_free_local_port()
-        elif text.isdigit() and int(text) <= 65535:
-            port = int(text)
-        else:
-            raise ActuatorRefusal(
-                f"trainer_args.vllm_port must be 0 to 65535, or 'auto', got {port_raw!r}. Nothing was run."
-            )
+        raise ActuatorRefusal(
+            f"trainer_args.vllm_port must be 0 to 65535, or 'auto', got {port_raw!r}. Nothing was run."
+        )
     lora = None
     if "lora" not in asked and harnesses:
         ranks = [32, *(_adapter_ranks(recipe) if recipe.lora else [])]
@@ -883,8 +880,10 @@ def running(
             stack.callback(shutil.rmtree, output.parent, ignore_errors=True)
         server: VllmServerHandle | None = None
         for attempt in range(2):
-            server = start_vllm_server(
-                command, port=config.port, env=env, cuda_visible_devices=card, log_path=output
+            server = stack.enter_context(
+                start_vllm_server(
+                    command, port=config.port, env=env, cuda_visible_devices=card, log_path=output
+                )
             )
             try:
                 wait_vllm_ready(server, timeout_s=math.inf, poll_interval_s=2)
@@ -923,7 +922,7 @@ def running(
             yield url
         except KeyboardInterrupt:
             stopping = False
-            print(f"Stopping  the {what} ...", flush=True)
+            print(f"Stopping the {what} ...", flush=True)
             raise
         except Exception:
             if stopping and server.proc.poll() is None:

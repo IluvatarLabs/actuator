@@ -38,10 +38,6 @@ def is_offloaded(module: Any) -> bool:
     return any(p.device.type == "meta" for p in module.parameters())
 
 
-def _is_model(p: Path) -> bool:
-    return (p / "config.json").is_file() or (p / "adapter_config.json").is_file()
-
-
 def _same_ref(a: tuple[str, str | None], b: tuple[str, str | None]) -> bool:
     paths = [Path(ref[0]).expanduser() for ref in (a, b)]
     same = (
@@ -50,34 +46,11 @@ def _same_ref(a: tuple[str, str | None], b: tuple[str, str | None]) -> bool:
     return same and (a[1] is None or b[1] is None or a[1] == b[1])
 
 
-def _find_model(artifact: str | Path) -> tuple[Path, Path | None]:
-    """``(model folder, run folder)`` of a run, model or adapter folder."""
-    from actuator.actuators.quantize import kept_model
-
-    cand = Path(artifact).expanduser()
-    in_run = (cand.parent / "receipt.json").is_file()
-    if _is_model(cand):
-        return cand, cand.parent if in_run else None
-    if cand.is_dir():
-        found = kept_model(cand)
-        if found is not None:
-            return found[0], cand
-        if (cand / "receipt.json").is_file():
-            raise ActuatorRefusal(f"The run in {cand} kept no model (`actuator explain {cand}`).")
-    siblings = {"export-adapter": "export-native", "export-native": "export-adapter"}
-    if in_run and cand.name in siblings:
-        sibling = cand.parent / siblings[cand.name]
-        if _is_model(sibling):
-            raise ActuatorRefusal(
-                f"{cand} does not exist (saved {sibling}); pass {cand.parent} or {sibling}."
-            )
-    raise ActuatorRefusal(f"{artifact} is not a run, model, or LoRA adapter directory.")
-
-
 def resolve_diff_target(artifact: str | Path, *, against: str | Path | None = None) -> DiffTarget:
+    from actuator.cli.commands.export_helpers import resolve_local_model_dir
     from actuator.recipes.pipeline.types import started_from
 
-    model_dir, run_dir = _find_model(artifact)
+    model_dir, run_dir = resolve_local_model_dir(artifact)
     is_adapter = not (model_dir / "config.json").is_file()
     receipt = (_read_json_dict(run_dir / "receipt.json") if run_dir else None) or {}
     started = started_from(model_dir, receipt)

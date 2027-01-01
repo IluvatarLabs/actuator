@@ -6,31 +6,18 @@ import contextlib
 import inspect
 import types
 import weakref
-from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
 
 from actuator.adapters.trl.fastpath import loss
-from actuator.adapters.trl.fastpath._patch import base_of, inactive
+from actuator.adapters.trl.fastpath._patch import base_of, eval_mode, inactive
 from actuator.adapters.trl.fastpath.chunked_lm_head import _text_config, logit_scale_and_softcap
 from actuator.errors import ActuatorDefect
 
 _DONE = "TRL's fused LM head runs"
 _DPO_DONE = "TRL's fused DPO LM head runs"
 _POLICY_ONLY = ("past_key_values", "output_hidden_states", "output_attentions")
-
-
-@contextlib.contextmanager
-def _eval_mode(modules: Iterable[Any]) -> Iterator[None]:
-    training = [m for m in modules if m.training]
-    for module in training:
-        module.training = False
-    try:
-        yield
-    finally:
-        for module in training:
-            module.training = True
 
 
 def _reference(trainer: Any, model: Any, args: Any, kwargs: Any) -> tuple[torch.Tensor, Any]:
@@ -53,7 +40,7 @@ def _reference(trainer: Any, model: Any, args: Any, kwargs: Any) -> tuple[torch.
         modules = model.modules() if walks is None else walks.of(live).modules
         disable = type(peft_model).disable_adapter if walks is None else walks.without_adapters
         adapters = disable(peft_model)
-    with adapters, _eval_mode(modules), torch.no_grad():
+    with adapters, eval_mode(modules), torch.no_grad():
         hidden = ref.base_model(*args, **kwargs).last_hidden_state
     return hidden, loss.output_head(ref).weight
 

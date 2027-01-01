@@ -241,7 +241,7 @@ info:
     can run, even when the add-on is not wholly installed (llama.cpp''s tools, or
     a library only some features use, still to install); a part still missing is refused
     where it is needed, naming the add-on.'
-  version: 0.4.1
+  version: 0.4.2
 paths:
   /mcp:
     post:

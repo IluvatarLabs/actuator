@@ -11,6 +11,7 @@ from actuator.recipes.compat.flow import awaited
 from actuator.recipes.compat.step import Asked, Input, Step
 from actuator.recipes.contracts import PACKED, WEIGHTS, CompatFinding, refuse, warn
 from actuator.recipes.registry import FIRST_THEN, STAGE_LABELS, STAGE_ORDER
+from actuator.recipes.train.steps import placeholder_owner
 
 _EDITS = ("abliterate", "heal", "steer")
 _WRITES = ("quantize", *(f"quantize_{form}" for form in PACKED))
@@ -90,7 +91,7 @@ def sorted_ids(asked: Asked) -> tuple[str, ...]:
 
 
 def _reads(step: Step, maker: Step) -> bool:
-    return maker.kind in (name.removesuffix("_skills") for name in awaited(step))
+    return maker.kind in (placeholder_owner(name) for name in awaited(step))
 
 
 def canonical_order(asked: Asked) -> tuple[str, ...]:
@@ -119,7 +120,7 @@ def check_order(asked: Asked) -> Iterator[CompatFinding]:
                 told.add(pair)
                 yield _miswired(asked, step, entry)
         for name in awaited(step):
-            kind = name.removesuffix("_skills")
+            kind = placeholder_owner(name)
             if step.kind != kind and not step.after(kind):
                 maker = next((s for s in asked.steps if s.kind == kind), None)
                 told |= {(maker.id, step.id)} if maker else set()

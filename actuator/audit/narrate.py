@@ -245,8 +245,20 @@ def plain_gate(source: ReceiptSummary | Mapping[str, Any]) -> str:
         else ("it is not certified; it can still be exported, so you can try it")
     )
     if canary_regressed(doc):
-        lead = "better on your examples, but" if _sum._improved_elsewhere(doc) else "your model"
-        return f"Warning: {lead} forgot general skills, so {out}."
+        skills = [
+            label
+            for key, label in (
+                ("canary", "general skills"),
+                ("science_canary", "scientific skills"),
+            )
+            if _sum.canary_score_regressed(doc, key)
+        ]
+        if not skills and not submap(doc, "canary") and not submap(doc, "science_canary"):
+            skills = ["general skills"]
+        if skills:
+            what = " and ".join(skills)
+            lead = "better on your examples, but" if _sum._improved_elsewhere(doc) else "your model"
+            return f"Warning: {lead} forgot {what}, so {out}."
     if status == "certified":
         held = by_v.get("held", []) + by_v.get("passed", [])
         met = {e.get("probe"): e.get("met") for e in _ev.maps(doc.get("preserved"))}

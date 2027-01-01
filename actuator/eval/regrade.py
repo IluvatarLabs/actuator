@@ -213,17 +213,44 @@ def _score(
         "log_metric": _ignore,
         **{name: [row.get(name) for row in rows] for name in own},
     }
-    totals = [0.0] * len(rows)
-    for function, weight in scorers:
+    totals: list[float | None] = [None] * len(rows)
+    invalid = [False] * len(rows)
+    try:
+        entries = [spec] if spec.startswith("rubric:") else [e for e, _ in reward._entries(spec)]
+    except ValueError:
+        entries = []
+    for idx, (function, weight) in enumerate(scorers):
+        entry = entries[idx] if idx < len(entries) else ""
+        is_judge = (
+            entry.strip().lower().startswith(("judge:", "rubric:"))
+            or getattr(function, "judge", None) is not None
+            or getattr(function, "rubric_judge", None) is not None
+            or str(getattr(function, "__name__", "") or "")
+            .lower()
+            .startswith(("judge:", "group_judge:", "rubric:"))
+        )
         for index, score in enumerate(_call(function, spec, columns)):
+            if score is None:
+                if is_judge:
+                    invalid[index] = True
+                continue
             try:
-                totals[index] += 0.0 if score is None else float(weight) * float(score)
+                value = float(score)
             except (TypeError, ValueError):
                 raise _refusal(f"The checker {spec} gave non-numeric score {score!r}.") from None
-    groups = [totals[start : start + samples] for start in range(0, len(totals), samples)]
+            if math.isfinite(value):
+                prev = 0.0 if totals[index] is None else totals[index]
+                totals[index] = prev + float(weight) * value
+            elif is_judge:
+                invalid[index] = True
+    final = [None if bad else total for total, bad in zip(totals, invalid, strict=True)]
+    groups = [final[start : start + samples] for start in range(0, len(final), samples)]
     return HeldoutScore(
         "reward",
-        tuple(math.fsum(g) / samples if all(map(math.isfinite, g)) else None for g in groups),
+        tuple(
+            math.fsum(g) / samples if all(v is not None and math.isfinite(v) for v in g) else None
+            for g in groups
+        ),
     )
 
 

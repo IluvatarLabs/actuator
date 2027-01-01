@@ -44,6 +44,7 @@ export type ArtifactKind =
   | "synthesized_tasks"
   | "acl_filtered_dataset"
   | "company_brain_dataset"
+  | "sparse_profile"
   | "traces"
   | "decision_bundle"
   | "router_bundle"

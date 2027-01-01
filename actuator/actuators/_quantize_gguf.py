@@ -42,7 +42,7 @@ from actuator.recipes.contracts import GGUF_DROPS_OUTPUT, GGUF_UNQUANTIZED_KV, C
 from actuator.recipes.registry import GGUF_KV_DTYPES
 from actuator.recipes.schema.fields import Share, Text, Whole, checked, option
 from actuator.recipes.schema.options import NUMERIC, File, coded, one_of
-from actuator.recipes.traits import _QWEN_HYBRID_TYPES
+from actuator.recipes.traits import _QWEN_HYBRID_TYPES, ENCODER_CONFIG_KEYS, PROCESSOR_FILES
 
 GGUF_TYPES: tuple[str, ...] = tuple(_dg._SIZE_RULES["gguf_types"])
 GGUF_DEFAULT = "q4_k_m"
@@ -68,15 +68,25 @@ def supports_mmproj(model: Any, converter: str | None = None) -> bool:
     return bool(MMPROJ_ARCHITECTURES.intersection(str(a).lower() for a in archs or ()))
 
 
+def folder_supports_mmproj(folder: Path, converter: str | None = None) -> bool:
+    """Whether ``folder`` itself holds a multimodal encoder and processor config for ``--mmproj``."""
+    if not supports_mmproj(folder, converter):
+        return False
+    cfg = _qs._jdict(folder / "config.json")
+    has_encoder = any(cfg.get(k) for k in ENCODER_CONFIG_KEYS)
+    has_proc = any((folder / name).is_file() for name in PROCESSOR_FILES)
+    return bool(has_encoder and has_proc)
+
+
 def with_auto_mmproj(traits: Any, options: Mapping[str, Any]) -> dict[str, Any]:
-    """Enable ``mmproj`` automatically for VLMs whose vision projector llama.cpp supports."""
+    """Mark multimodal export eligible for VLMs; actual ``mmproj`` is decided from the merged folder."""
     out = dict(options)
     if (
         getattr(traits, "has_processor", False)
         and not (out.get("text_only") or out.get("trim_vocab"))
         and (out.get("mmproj") or supports_mmproj(traits, out.get("converter")))
     ):
-        out |= {"mmproj": True, "multimodal_export": True}
+        out["multimodal_export"] = True
     return out
 
 
@@ -300,6 +310,15 @@ def _mmproj_problem(model: Any, o: GgufOptions, *, check_arch: bool = True) -> C
             why,
             "Pass `--text-only` (or `text_only: true`) to export text weights only.",
         )
+    if o.mmproj and isinstance(model, (str, Path)) and not o.converter:
+        folder = Path(model)
+        if not any((folder / name).is_file() for name in PROCESSOR_FILES):
+            why = f"{folder} has no processor config file required for `--mmproj`."
+            return refuse(
+                "mmproj_missing_processor",
+                why,
+                "Pass `--text-only` (or `text_only: true`) to export text weights only.",
+            )
     return None
 
 
@@ -394,7 +413,7 @@ class _GgufExport:
             raise ActuatorRefusal("--no-nextn and --mtp cannot both be set.")
         mm_err = _mmproj_problem(model, o)
         if mm_err is not None:
-            raise ActuatorRefusal(f"{mm_err.why} {mm_err.fix}".strip(), code=mm_err.code)
+            raise ActuatorRefusal(f"{mm_err.message} {mm_err.remedy}".strip(), code=mm_err.code)
         place = Path(os.path.abspath(out))
         default_log = None if o.verbose else place.with_name(f"{place.name}{EXPORT_LOG}")
         self.log = o.log if o.log is not None else default_log

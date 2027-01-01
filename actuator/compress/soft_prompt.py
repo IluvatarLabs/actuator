@@ -213,13 +213,13 @@ def compose_soft_prompts(
     import numpy as np
     from safetensors.numpy import save_file
 
-    b_src, _, b_disk, b_live = _base_of(first)
+    base = _base_of(first)
     modes = [b.mode for b in bundles]
-    live = {_base_of(b)[3] for b in bundles}
+    live = {_base_of(b).live for b in bundles}
     known = {
-        "base_model_source_id": b_src,
-        "base_model_weights_digest": b_disk,
-        "base_model_live_weights_digest": b_live if len(live) == 1 else None,
+        "base_model_source_id": base.src,
+        "base_model_weights_digest": base.disk,
+        "base_model_live_weights_digest": base.live if len(live) == 1 else None,
         **{
             k: first.config.get(k)
             for k in ("base_model_arch_fingerprint", "system_header_token_ids", "bos_token_id")

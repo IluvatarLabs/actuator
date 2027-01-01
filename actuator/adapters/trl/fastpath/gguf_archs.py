@@ -328,14 +328,31 @@ def _ngram_vocabulary(index: GGUFIndex) -> dict[str, int]:
     }
 
 
+# Gemma 2/3 27B scale queries by hidden_size // num_attention_heads (144 / 168); smaller sizes use head_dim.
+# Matches llama.cpp src/models/gemma2.cpp and src/models/gemma3.cpp.
+_GEMMA_27B_LAYERS = {"gemma2": 46, "gemma3": 62, "gemma3_text": 62}
+
+
 def _patch_gguf_config(index: GGUFIndex, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Fill metadata fields upstream ``get_gguf_config`` omits (Granite, Llama3, SmolLM, tie)."""
+    """Fill metadata fields upstream ``get_gguf_config`` omits (Granite, Gemma, SmolLM, tie)."""
     arch = index.architecture
     cfg["tie_word_embeddings"] = "output.weight" not in index.tensors
     if "blk.0.attn_q.bias" in index.tensors:
         cfg.setdefault("attention_bias", True)
     if arch in ("qwen3moe", "qwen3_moe"):
         cfg.setdefault("norm_topk_prob", True)
+    if arch in _GEMMA_27B_LAYERS and cfg.get("query_pre_attn_scalar") is None:
+        explicit = index.fact("attention.query_pre_attn_scalar")
+        layers = cfg.get("num_hidden_layers") or index.fact("block_count")
+        heads = int(cfg.get("num_attention_heads") or index.fact("attention.head_count") or 0)
+        hidden = int(cfg.get("hidden_size") or index.fact("embedding_length") or 0)
+        head_dim = cfg.get("head_dim") or index.fact("attention.key_length")
+        if explicit is not None:
+            cfg["query_pre_attn_scalar"] = int(explicit)
+        elif layers == _GEMMA_27B_LAYERS[arch] and heads > 0 and hidden > 0:
+            cfg["query_pre_attn_scalar"] = hidden // heads
+        elif head_dim:
+            cfg["query_pre_attn_scalar"] = int(head_dim)
     if arch.startswith("granite"):
         cfg.update({k: float(v) for k, v in index.facts(_GRANITE_FIELDS).items()})
     if arch.startswith("smollm") and index.fact("attention.no_rope_layers") is not None:

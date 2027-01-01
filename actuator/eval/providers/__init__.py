@@ -9,6 +9,7 @@ import logging
 import math
 import random
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -376,6 +377,22 @@ def _joined(messages: Sequence[Mapping[str, Any]], *, system: bool) -> str:
     ).strip()
 
 
+def _clear_loaded_unlocked() -> None:
+    _LOADED.clear()
+    gc.collect()
+    if torch := sys.modules.get("torch"):
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if (mps := getattr(torch.backends, "mps", None)) and mps.is_available():
+            torch.mps.empty_cache()
+
+
+def release_local_models() -> None:
+    """Release any cached local HF provider model and free GPU/MPS cache."""
+    with _MODEL_LOCK:
+        _clear_loaded_unlocked()
+
+
 def _load_local(parsed: ParsedProvider) -> Loaded:
     name = parsed.model.strip()
     if name in _LOADED:
@@ -400,11 +417,9 @@ def _load_local(parsed: ParsedProvider) -> Loaded:
     revision = None
     if not folder.exists() and "@" in name and not name.startswith(("/", ".")):
         source, _, revision = name.rpartition("@")
-    _LOADED.clear()
-    gc.collect()
+    _clear_loaded_unlocked()
     dtype = "float32"
     if torch.cuda.is_available():
-        torch.cuda.empty_cache()
         dtype = "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
     _LOADED[name] = load(LoadSpec(source, revision=revision, dtype=dtype, device="auto"))
     return _LOADED[name]
@@ -474,11 +489,16 @@ def _complete_http(
     allow_lan = bool(opts.get("allow_private_lan", False))
     claude = parsed.kind == "anthropic"
     base = parsed.base_url.rstrip("/")
+    given_hdrs = {k.lower() for k in (opts.get("headers") or {})}
     if claude:
-        if not parsed.api_key:
-            raise ActuatorRefusal(
-                "Anthropic provider requires ANTHROPIC_API_KEY (or cli:claude for local CLI)."
+        if not parsed.api_key and "x-api-key" not in given_hdrs:
+            hint = _spec.missing_key_advice(
+                base,
+                candidates=("ANTHROPIC_API_KEY", "ACTUATOR_JUDGE_API_KEY"),
+                allow_role=_spec.provider_allows_role(parsed),
+                extra=", or use cli:claude for local CLI",
             )
+            raise ActuatorRefusal(f"Anthropic provider at {base} requires an API key. {hint}.")
         system = _joined(messages, system=True)
         payload: dict[str, Any] = {
             "model": parsed.model,
@@ -487,8 +507,28 @@ def _complete_http(
             **({"system": system} if system else {}),
         }
         url = f"{base}/messages"
-        headers = {"x-api-key": parsed.api_key, "anthropic-version": _ANTHROPIC_VERSION}
+        headers = {
+            **({"x-api-key": parsed.api_key} if parsed.api_key else {}),
+            "anthropic-version": _ANTHROPIC_VERSION,
+        }
     else:
+        if (
+            not parsed.api_key
+            and "authorization" not in given_hdrs
+            and opts.get("transport") is None
+            and (
+                _spec._same_endpoint(base, _spec.DEFAULT_OPENAI_BASE_URL)
+                or _spec._same_endpoint(base, _spec.DEFAULT_OPENROUTER_BASE_URL)
+            )
+        ):
+            hint = _spec.missing_key_advice(
+                base,
+                candidates=_spec.provider_key_candidates(parsed),
+                allow_role=_spec.provider_allows_role(parsed),
+            )
+            raise ActuatorRefusal(
+                f"Provider {parsed.raw_spec!r} at {base} requires an API key. {hint}."
+            )
         spend.model = parsed.model or discover_openai_model(
             parsed.base_url, api_key=parsed.api_key, timeout=timeout
         )
@@ -510,18 +550,36 @@ def _complete_http(
         }
         url = f"{base.removesuffix('/chat/completions')}/chat/completions"
         headers = {"Authorization": f"Bearer {parsed.api_key}"} if parsed.api_key else {}
-    doc, retries = _http_request_json(
-        url,
-        payload,
-        headers={**(opts.get("headers") or {}), **headers},
-        timeout=timeout,
-        allow_loopback=True,
-        allow_private=allow_lan,
-        max_retries=int(opts.get("max_retries", 2)),
-        retry_backoff=float(opts.get("retry_backoff", 0.5)),
-        spend=spend,
-        transport=opts.get("transport"),
-    )
+    try:
+        doc, retries = _http_request_json(
+            url,
+            payload,
+            headers={**(opts.get("headers") or {}), **headers},
+            timeout=timeout,
+            allow_loopback=True,
+            allow_private=allow_lan,
+            max_retries=int(opts.get("max_retries", 2)),
+            retry_backoff=float(opts.get("retry_backoff", 0.5)),
+            spend=spend,
+            transport=opts.get("transport"),
+        )
+    except ProviderHTTPError as exc:
+        if (
+            exc.status in (401, 403)
+            and parsed.api_key in ("", "EMPTY")
+            and "authorization" not in given_hdrs
+            and "x-api-key" not in given_hdrs
+        ):
+            hint = _spec.missing_key_advice(
+                base,
+                candidates=_spec.provider_key_candidates(parsed),
+                allow_role=_spec.provider_allows_role(parsed),
+                extra=" (or ?api_key_env=NAME for judge: specs)",
+            )
+            raise ProviderHTTPError(
+                exc.status, f"{exc} No API key was sent. {hint}.", ambiguous=exc.ambiguous
+            ) from exc
+        raise
     if claude:
         text = "\n".join(
             str(b.get("text") or "")

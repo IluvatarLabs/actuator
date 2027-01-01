@@ -33,6 +33,7 @@ from actuator.recipes.pipeline import (
     _served_models,
     _serves_model,
     harness_runnable_refusal,
+    refuse_without_docker,
 )
 from actuator.recipes.planner.roundtrip import step_enabled
 from actuator.recipes.schema import load_recipe_or_pipeline
@@ -480,11 +481,10 @@ def _step_engine(step: StepSpec) -> str | None:
 
 def _recipe_engine(doc: Mapping[str, Any]) -> tuple[bool, str | None]:
     pipe = _read(doc)
-    engines = [
-        "mlx" if is_local_mlx_harness_step(step) else _step_engine(step)
-        for step in (pipe.enabled_steps() if pipe else ())
-        if not _trains_nothing(step.kind, step.config, {"inputs": step.inputs})
-    ]
+    engines: list[str | None] = []
+    for step in pipe.enabled_steps() if pipe else ():
+        if not _trains_nothing(step.kind, step.config, {"inputs": step.inputs}):
+            engines.append("mlx" if is_local_mlx_harness_step(step) else _step_engine(step))
     if set(engines) == {"mlx"}:
         return True, "mlx"
     return bool(engines), next((e for e in ("unsloth", "trl") if e in engines), None)
@@ -625,12 +625,7 @@ def refuse_unequipped(
     if doc is None and spec.has(Is.RECIPE):
         doc = _request_document(body, text)
     if _runs_agents(spec, body, doc if spec.has(Is.RECIPE) else None):
-        for reason, code in (
-            (contracts.container_runs_refusal(), AGENT_TASKS_PLATFORM_CODE),
-            (contracts.container_runtime_refusal(), contracts.DOCKER_UNAVAILABLE_CODE),
-        ):
-            if reason is not None:
-                raise ActuatorRefusal(f"{reason} Nothing was started.", code=code)
+        refuse_without_docker(what="started")
     form = export_form(body) if spec.is_export else None
     if spec.compressor is not None:
         refuse_missing_llmcompressor(spec.compressor, allow_current_eora=kind.endswith("recover"))

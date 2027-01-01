@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 97,
+  "count": 98,
   "categories": [
     "sft",
     "vision",
@@ -1085,6 +1085,17 @@
       "hardware": "1x 4 GB+ CUDA GPU, Apple Silicon, or CPU",
       "path": "recipes/catalog/specialist/router-pareto-pipeline.yaml",
       "description": "Multi-step modular specialist pipeline that ACL-filters per-(prompt, model) traces, trains a calibrated frozen-backbone cost-quality Pareto router head within max_quality_drop, and packages the verified router_bundle."
+    },
+    {
+      "id": "sft/long-context-sparse-attention",
+      "category": "sft",
+      "title": "Long-Context Sparse-Attention QLoRA SFT (Block Top-K FlexAttention)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (Ampere or newer)",
+      "path": "recipes/catalog/sft/long-context-sparse-attention.yaml",
+      "description": "Trains standard QLoRA adapters at 8,192 context with parameter-free dynamic block-sparse attention via PyTorch FlexAttention (exact gradients through selected blocks; zero custom checkpoint weights)."
     }
   ]
 }

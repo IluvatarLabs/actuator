@@ -31,6 +31,7 @@ __all__ = [
     "ZClipConfig",
     "ZClipResult",
     "is_non_finite",
+    "non_finite_parameters",
     "walk_gradients",
 ]
 
@@ -107,6 +108,47 @@ def is_non_finite(tensor: Any) -> bool:
     import torch
 
     return bool((~torch.isfinite(tensor)).any().item())
+
+
+def non_finite_parameters(model: Any, *, limit: int = 4, trainable_only: bool = True) -> list[str]:
+    """Return up to ``limit`` parameter names on ``model`` carrying NaN or Inf values."""
+    if model is None:
+        return []
+    target = _unwrap_model(model)
+    if not callable(getattr(target, "named_parameters", None)):
+        target = getattr(target, "transformers_model", None) or getattr(target, "model", None)
+    if target is None or not callable(getattr(target, "named_parameters", None)):
+        return []
+    import torch
+
+    named = list(target.named_parameters())
+    if trainable_only:
+        checked = [(name, param) for name, param in named if getattr(param, "requires_grad", False)]
+        if not checked:
+            checked = named
+    else:
+        checked = named
+    bad: list[str] = []
+    for name, param in checked:
+        tensor = getattr(param, "ds_tensor", None) if param.numel() == 0 else param
+        if tensor is None or getattr(tensor, "is_meta", False) or tensor.numel() == 0:
+            continue
+        if hasattr(tensor, "to_local"):
+            tensor = tensor.to_local()
+            if tensor.numel() == 0:
+                continue
+        if not tensor.is_floating_point():
+            continue
+        data = tensor.detach()
+        try:
+            finite = bool(torch.isfinite(data).all().item())
+        except (RuntimeError, NotImplementedError):
+            finite = bool(torch.isfinite(data.float()).all().item())
+        if not finite:
+            bad.append(name)
+            if len(bad) >= limit:
+                break
+    return bad
 
 
 @dataclass(frozen=True)
@@ -459,6 +501,7 @@ class SafetyGuard(Stateful):
         self.last_step_result: SafetyStepResult | None = None
         self.accelerator: Any = None
         self._trainer: Any = None
+        self._neutralized_step: int | None = None
         if trainer is not None:
             self.attach_trainer(trainer)
 
@@ -471,6 +514,9 @@ class SafetyGuard(Stateful):
         """Adopt ``args.max_grad_norm`` behind ZClip sensing; refuse loss-scaled fp16."""
         self._trainer = trainer
         self.accelerator = getattr(trainer, "accelerator", None)
+        for cb in getattr(getattr(trainer, "callback_handler", None), "callbacks", ()):
+            if hasattr(cb, "attach_safety_guard"):
+                cb.attach_safety_guard(self)
         args = getattr(trainer, "args", None)
         if not self.config.zclip or args is None:
             return self
@@ -551,6 +597,17 @@ class SafetyGuard(Stateful):
         clip = getattr(accel, "clip_grad_norm_", torch.nn.utils.clip_grad_norm_)
         clip(params, bound)
 
+    def _clear_neutralized_tr_loss(self) -> None:
+        """Reset HF Trainer's running ``_tr_loss`` after an interlock-neutralized step.
+
+        Called ONLY when ``interlock.check_and_neutralize`` actually zeroed gradients on this step:
+        with ``logging_nan_inf_filter=False``, Trainer's ``tr_loss -= tr_loss`` leaves NaN as NaN,
+        which would poison every subsequent logged loss and final ``train_loss``.
+        """
+        tr_loss = getattr(self._trainer, "_tr_loss", None)
+        if tr_loss is not None and is_non_finite(tr_loss):
+            tr_loss.zero_()
+
     def before_optimizer_step(
         self,
         model: Any,
@@ -568,6 +625,7 @@ class SafetyGuard(Stateful):
         nf = self.non_finite_sensor.check(walk=walk)
         self.last_raw_norm = walk.grad_norm
         if walk.unmeasurable:
+            self._neutralized_step = None
             res = SafetyStepResult(int(step), walk, nf, None, None, None, False, False)
             self.last_step_result = res
             return res
@@ -579,10 +637,23 @@ class SafetyGuard(Stateful):
             rb = self.consecutive_non_finite >= c.max_consecutive_non_finite
             if rb:
                 self._request_rollback(step, "repeated_non_finite_gradients")
+            if zeroed is not None and not (rb and c.halt_on_rollback):
+                self._neutralized_step = int(step)
+                self._clear_neutralized_tr_loss()
+            else:
+                self._neutralized_step = None
             res = SafetyStepResult(int(step), walk, nf, zeroed, z_res, None, False, rb)
             self.last_step_result = res
             return res
         self.consecutive_non_finite = 0
+        self._neutralized_step = None
+        if (
+            not c.halt_on_rollback
+            and self.rollback_request is not None
+            and self.rollback_request.reason
+            in ("repeated_non_finite_gradients", "repeated_non_finite_loss")
+        ):
+            self.rollback_request = None
         z_res = self.zclip.update(walk.grad_norm) if c.zclip else None
         z_bound = z_res.clipped_norm if (z_res is not None and z_res.fired) else None
         bound = min((b for b in (z_bound, self.hard_max_grad_norm) if b), default=0.0)
@@ -692,9 +763,22 @@ class SafetyGuard(Stateful):
         **kwargs: Any,
     ) -> Any:
         if logs and isinstance(logs.get("loss"), (int, float)):
-            stop = self.check_loss(
-                float(logs["loss"]), int(getattr(state, "global_step", 0)), optimizer, lr_scheduler
-            )
+            step = int(getattr(state, "global_step", 0))
+            if self._neutralized_step is not None and step in (
+                self._neutralized_step,
+                self._neutralized_step + 1,
+            ):
+                return control
+            self._neutralized_step = None
+            loss = float(logs["loss"])
+            stop = self.check_loss(loss, step, optimizer, lr_scheduler)
+            if (
+                math.isfinite(loss)
+                and not self.config.halt_on_rollback
+                and self.rollback_request is not None
+                and self.rollback_request.reason == "repeated_non_finite_loss"
+            ):
+                self.rollback_request = None
             if stop and self.config.halt_on_rollback and control is not None:
                 control.should_training_stop = True
         return control

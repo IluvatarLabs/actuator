@@ -16,7 +16,6 @@ __all__ = [
     "attention_implementation",
     "attention_model_problem",
     "install",
-    "lean_step_arguments",
     "packs_experts",
 ]
 _ORDER = (
@@ -87,6 +86,8 @@ def _stood_aside(recipe: Any, model: Any) -> Iterator[tuple[tuple[str, ...], str
         yield compiled, "disabled while vllm_mode: sequential offloads weights between CPU and GPU"
     if s.moe_chunk_size:
         yield compiled, "disabled while training.moe_chunk_size chunked MoE MLP is active"
+    if s.sparse_attention is not None:
+        yield ("fast_attention", "fast_qsa", "compile_layers"), "disabled with sparse_attention"
     if s.cpu_offload_activations:
         yield compiled, "disabled while cpu_offload_activations is active (hooks untraceable)"
     if s.qat_scheme and s.qat_warmup_steps > 0:
@@ -222,13 +223,6 @@ def packs_experts(recipe: Any) -> bool:
     import torch
 
     return torch.cuda.is_available()
-
-
-def lean_step_arguments(recipe: Any) -> dict[str, Any]:
-    """Return ``{"logging_nan_inf_filter": False}`` on SFT/DPO when ``lean_step`` is enabled."""
-    if recipe.transform.kind not in ("sft", "dpo") or _why_not(recipe, "lean_step") is not None:
-        return {}
-    return {"logging_nan_inf_filter": False}
 
 
 def _liger_rotary(trainer: Any) -> bool:

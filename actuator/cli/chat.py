@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from actuator import engine
-from actuator.actuators.quantize import is_adapter, kept_model
+from actuator.actuators.quantize import is_adapter
 from actuator.adapters.inference import chat as sessions
 from actuator.adapters.inference.transformers import adapter_base, named
-from actuator.cli.commands.export_helpers import NOT_A_MODEL, run_export_sibling
+from actuator.cli.commands.export_helpers import resolve_local_model_dir
 from actuator.cli.declare import arg, flag, given
 from actuator.errors import ActuatorRefusal
 from actuator.recipes.pipeline.types import started_from
@@ -67,6 +67,11 @@ ChatFlags = {
         "compress full-attention KV cache during local generation to cut long-context memory: "
         "int4 (~3.8x smaller KV on long contexts, near-lossless) or int3 (~5.0x smaller KV, "
         "lowest memory); off by default",
+        metavar="MODE",
+    ),
+    "sparse_attention": flag(
+        "enable sparse attention during local generation: quest, sliding_sink, block_topk, "
+        "duo_heads, or auto (off by default)",
         metavar="MODE",
     ),
 }
@@ -128,7 +133,7 @@ def open_chat(
 ) -> tuple[Path, Any, str | None, Any]:
     """Load ``artifact`` (and optional comparison model) and return ``(dir, chat, name, other)``."""
     sessions.require_settings(**settings)
-    model = _model_dir(artifact)
+    model = resolve_local_model_dir(artifact)[0]
     started = started_from(model)
     ours = _Side(str(model))
     ours.look(image)
@@ -181,20 +186,20 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
     picture = None if args.image is None else sessions.image_part(args.image)
     if as_json:
         turn = json.load(sys.stdin)
-        said = [
-            [*msgs[:-1], _shown(msgs[-1], picture)]
-            for msgs in (turn["messages"], turn.get("compared_messages") or turn["messages"])
-        ]
+        pair = (turn["messages"], turn.get("compared_messages") or turn["messages"])
+        said = [[*msgs[:-1], _shown(msgs[-1], picture)] for msgs in pair]
         out: dict[str, Any] = {"message": answer(said[0])}
         if compare is not None:
             out["compared"] = {"model": other, "message": compare(said[1])}
-        print(json.dumps(out), file=stdout)
+        print(json.dumps(out), file=stdout, flush=True)
         return 0
     also = "" if other is None else f", and {other} beside it"
     if picture is not None:
         also += f"; your first message shows {args.image}"
     if args.kv_cache is not None:
         also += f"; kv-cache: {args.kv_cache}"
+    if args.sparse_attention is not None:
+        also += f"; sparse-attention: {args.sparse_attention}"
     print(f"chatting with {model}{also} (an empty line ends the conversation)")
     models = {"model": answer, "original" if args.compare == ORIGINAL else "compared": compare}
     histories: dict[str, list[dict[str, Any]]] = {name: [] for name, fn in models.items() if fn}
@@ -217,22 +222,6 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
                 print(
                     f"  [reply reached --max-tokens {limit} limit; pass --max-tokens N for longer replies]"
                 )
-
-
-def _model_dir(path: str | Path) -> Path:
-    model = Path(path)
-    if (model / "config.json").is_file() or is_adapter(model):
-        return model
-    if model.is_dir():
-        found = kept_model(model)
-        if found is not None:
-            return found[0]
-    sibling = run_export_sibling(model)
-    if sibling is not None:
-        raise ActuatorRefusal(
-            f"{model} does not exist (this run saved {sibling}); pass {model.parent} or {sibling} instead."
-        )
-    raise ActuatorRefusal(f"{model} {NOT_A_MODEL}")
 
 
 def _one_loaded(

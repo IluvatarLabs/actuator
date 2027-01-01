@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from actuator.adapters import sparse_attn as sa
 from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
 from actuator.adapters.inference.transformers import GRPO_SAMPLING, GenSpec, context
 from actuator.adapters.inference.transformers import generate as replies
@@ -32,7 +33,7 @@ from actuator.eval.heldout import (
 )
 from actuator.modeling.probes import model_input_device, no_cache_kwargs, render_chat
 from actuator.probes.envs.base import completion_text
-from actuator.probes.reward import reward_functions
+from actuator.probes.reward import _entries as _reward_entries, reward_functions
 from actuator.runtime._process import answer_module, stops_on_sigterm
 
 logger = logging.getLogger(__name__)
@@ -429,6 +430,7 @@ def _heldout(
     *,
     processor: Any = None,
     kv_cache: str | None = None,
+    on_scored: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """One model on a held-out plan: a value per row, and the answers kept to show."""
     from actuator.adapters.trl.fastpath import layer_stream
@@ -519,6 +521,8 @@ def _heldout(
                 for r, c in zip(rows, costs, strict=True)
             ]
         }
+    if on_scored is not None:
+        on_scored()
     asks = [question(row) != [] for row in shown]
     texts, ended = answers([row for row, asked in zip(shown, asks) if asked])
     written = iter(zip(texts, ended, strict=True))
@@ -557,7 +561,17 @@ def score_in_process(
 # --- Grading ---
 
 
-def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> list[float]:
+def _is_judge_scorer(func: Any, entry: str = "") -> bool:
+    low = entry.strip().lower()
+    if low.startswith(("judge:", "rubric:")):
+        return True
+    if getattr(func, "judge", None) is not None or getattr(func, "rubric_judge", None) is not None:
+        return True
+    name = str(getattr(func, "__name__", "") or "").lower()
+    return name.startswith(("judge:", "group_judge:", "rubric:"))
+
+
+def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> list[float | None]:
     """The recipe's rewards for each measured completion, weighted and added up."""
     from transformers import TrainerState
     from trl import is_conversational
@@ -601,16 +615,25 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
         "completions": completions,
         "completion_ids": measured["completion_ids"],
     }
-    totals = [0.0] * len(rows)
+    totals: list[float | None] = [None] * len(rows)
+    invalid = [False] * len(rows)
     funcs, weights = reward_functions(reward, rows)
-    for func, weight in zip(funcs, weights or [1.0] * len(funcs), strict=True):
+    try:
+        entries = [entry for entry, _ in _reward_entries(reward)]
+    except ValueError:
+        entries = []
+    for idx, (func, weight) in enumerate(zip(funcs, weights or [1.0] * len(funcs), strict=True)):
+        entry = entries[idx] if idx < len(entries) else ""
+        is_judge = _is_judge_scorer(func, entry)
         scores = run_async(func(**given))
         if len(scores) != len(rows):
             raise RuntimeError(f"Reward returned {len(scores)} values for {len(rows)} completions.")
         for i, score in enumerate(scores):
             if score is not None and math.isfinite(score):
-                totals[i] += float(weight) * float(score)
-    return totals
+                totals[i] = (0.0 if totals[i] is None else totals[i]) + float(weight) * float(score)
+            elif is_judge:
+                invalid[i] = True
+    return [None if bad else total for total, bad in zip(totals, invalid, strict=True)]
 
 
 def grade_rl_integrity(
@@ -769,61 +792,96 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
     if batch is None and declared.batch_size is None:
         spills = "cpu" in set(getattr(model, "hf_device_map", {}).values())
         batch = 1 if spills or is_layer_streamed(model) else None
+    from actuator.recipes.schema.sections import SparseAttentionSpec
+
     kept = spec.get("kv_cache") or declared.kv_cache
+    raw_sa = spec.get("sparse_attention") or declared.sparse_attention
+    sparse = sa.normalize_sparse_attention(raw_sa, kv_cache=kept)
+    sa_spec = None if sparse is None else SparseAttentionSpec.model_validate(sparse.as_dict())
     profile = (declared if declared.whole else reading).model_copy(
         update={
             "batch_size": declared.batch_size if batch is None else batch,
             "kv_cache": normalize_kv_cache_mode(kept) if kept else None,
+            "sparse_attention": sa_spec,
         }
     )
     packs = {name: load_pack(name) for name in spec["packs"]}
     told = {"processor": encoder if images else None, "kv_cache": profile.kv_cache}
-    result.update(
-        completions=generate_with(model, tokenizer, packs, profile=profile) if packs else {},
-        numerics=[reading.device, reading.dtype],
-        batch=profile.batch,
-        placement=_placement(model),
-        heldout=heldout and _heldout(model, tokenizer, heldout, profile.batch, device, **told),
-        lm_eval={},
-    )
-    if profile.kv_cache is not None:
-        result["kv_cache"] = profile.kv_cache
-    if asked:
-        after = {n: next_token_logprobs(model, ids, device=device) for n, ids in asked.items()}
-        kl_out: dict[str, Any] = {}
-        for n in asked:
-            each = first_token_kl(before[n], after[n])
-            mean = None if not each or None in each else sum(each) / len(each)
-            kl_out[n] = {"mean": mean, "prompts": len(asked[n])}
-        result["kl"] = kl_out
-    if spec["lm_eval"]:
+
+    sa_by_eval: dict[str, dict[str, Any]] = {}
+
+    @contextlib.contextmanager
+    def _track_sa(name: str, rep: Any):
+        s0 = dict(rep["stats"]) if rep else {}
+
+        def mark():
+            if rep and name not in sa_by_eval:
+                sa_by_eval[name] = {**rep, **{k: v - s0[k] for k, v in rep["stats"].items()}}
+
+        yield mark
+        mark()
+
+    def _score_lm_eval(loaded: Any, rep: Any = None) -> None:
         from actuator.eval.harness import EvalConfig, item_digest, item_scores, run_lm_eval
 
-        loaded = None if vllm else (model, tokenizer)
-        if vllm:
-            del model
-            _release(device)
         m_src, m_rev = hub_source(spec["model"])
         t_src = hub_source(spec["tokenizer"])[0] if spec["tokenizer"] else None
         for task in spec["lm_eval"]:
-            cfg = EvalConfig(
-                model=m_src,
-                tasks=(task,),
-                seed=spec["seed"],
-                dtype=reading.dtype,
-                apply_chat_template=tokenizer.chat_template is not None,
-                batch_size=profile.batch,
-                device=reading.device,
-                log_samples=True,
-                revision=m_rev,
-                tokenizer=t_src,
-                vllm=loaded is None,
+            with _track_sa(f"lm-eval:{task}", rep):
+                cfg = EvalConfig(
+                    model=m_src,
+                    tasks=(task,),
+                    seed=spec["seed"],
+                    dtype=reading.dtype,
+                    apply_chat_template=tokenizer.chat_template is not None,
+                    batch_size=profile.batch,
+                    device=reading.device,
+                    log_samples=True,
+                    revision=m_rev,
+                    tokenizer=t_src,
+                    vllm=loaded is None,
+                )
+                report = run_lm_eval(cfg, loaded=loaded)
+                result["lm_eval"][task] = {
+                    "items": item_scores(report, task),
+                    "digest": item_digest(report, task),
+                }
+
+    with sa.scoped_sparse_attention(model, sparse, mode="eval") as sparse_rep:
+        result.update(
+            completions={},
+            numerics=[reading.device, reading.dtype],
+            batch=profile.batch,
+            placement=_placement(model),
+            lm_eval={},
+        )
+        for name, pack in packs.items():
+            with _track_sa(name, sparse_rep):
+                result["completions"].update(
+                    generate_with(model, tokenizer, {name: pack}, profile=profile)
+                )
+        with _track_sa("heldout", sparse_rep if heldout else None) as mark_ho:
+            result["heldout"] = heldout and _heldout(
+                model, tokenizer, heldout, profile.batch, device, on_scored=mark_ho, **told
             )
-            report = run_lm_eval(cfg, loaded=loaded)
-            result["lm_eval"][task] = {
-                "items": item_scores(report, task),
-                "digest": item_digest(report, task),
-            }
+        if asked:
+            after = {n: next_token_logprobs(model, ids, device=device) for n, ids in asked.items()}
+            kl_out: dict[str, Any] = {}
+            for n in asked:
+                each = first_token_kl(before[n], after[n])
+                mean = None if not each or None in each else sum(each) / len(each)
+                kl_out[n] = {"mean": mean, "prompts": len(asked[n])}
+            result["kl"] = kl_out
+        if spec["lm_eval"] and not vllm:
+            _score_lm_eval((model, tokenizer), sparse_rep or None)
+    if profile.kv_cache is not None:
+        result["kv_cache"] = profile.kv_cache
+    if spec["lm_eval"] and vllm:
+        del model
+        _release(device)
+        _score_lm_eval(None, sparse_rep or None)
+    if sparse_rep:
+        result["sparse_attention"] = {**sparse_rep, **sparse_rep["stats"], "by_audit": sa_by_eval}
     return result
 
 

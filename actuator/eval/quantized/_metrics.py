@@ -19,6 +19,7 @@ from actuator.eval.stats import ALPHA, paired_axis
 from actuator.probes.envs import load_environment
 from actuator.probes.envs._core_envs import extract_json_payload, validate_json_schema
 from actuator.probes.envs.base import EnvironmentTask, RolloutEnvironment, play_task
+from actuator.proxy.dialects import json_object
 from actuator.text.thinking import strip_thinking
 
 Outcomes = tuple[list[dict[str, Any]], dict[str, tuple[list[bool], list[float]]]]
@@ -114,18 +115,10 @@ def evaluate_rollout_sanity(
     }
 
 
-def _json_object(text: str) -> dict[str, Any] | None:
-    try:
-        found = json.loads(text)
-    except ValueError:
-        return None
-    return found if isinstance(found, dict) else None
-
-
 def grade_tool_call_json_response(reply: str, probe: Mapping[str, Any]) -> dict[str, Any]:
     said = strip_thinking(str(reply or "")).strip()
     tagged = _TOOL_CALL_RE.search(said)
-    call = _json_object(tagged[1]) if tagged else None
+    call = json_object(tagged[1]) if tagged else None
     if call is None and said:
         ok, found = extract_json_payload(said, allow_fence=True)
         call = found if ok and isinstance(found, dict) else None
@@ -136,7 +129,7 @@ def grade_tool_call_json_response(reply: str, probe: Mapping[str, Any]) -> dict[
     if call.get("name") != probe["tool_name"]:
         problems = [f"expected tool name {probe['tool_name']!r}, got {call.get('name')!r}"]
     elif isinstance(args, str):
-        args = _json_object(args)
+        args = json_object(args)
         if args is None:
             problems = ["arguments string is not valid JSON"]
     if not problems and not isinstance(args, dict):

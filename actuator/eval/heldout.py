@@ -15,7 +15,7 @@ from typing import Any
 from actuator.data.rows import images_digest, split_parts, validate
 from actuator.errors import ActuatorRefusal
 from actuator.eval.sanity import GenerationSanity, check_generation_sanity
-from actuator.eval.spec import HELDOUT, _unbiased_pass_at_k, vllm_spec
+from actuator.eval.spec import HELDOUT, _unbiased_pass_at_k
 from actuator.eval.stats import (
     ALPHA,
     continuous_paired_test,
@@ -235,7 +235,12 @@ def heldout_score(
             expanded = {**plan, "rows": [r for r in plan["rows"] for _ in range(samples)]}
             flat = grade(reward, expanded, raw)
             groups = [flat[i : i + samples] for i in range(0, len(flat), samples)]
-            values = [sum(g) / samples for g in groups]
+            values = [
+                math.fsum(g) / samples
+                if g and all(v is not None and math.isfinite(v) for v in g)
+                else None
+                for g in groups
+            ]
             graded["passes"] = pass_at_k(groups)
             if integrity:
                 graded["rl_integrity"] = grade_rl_integrity(reward, plan, raw)
@@ -556,48 +561,8 @@ def plan(recipe: Any) -> dict[str, Any] | None:
     return planned
 
 
-def generate_heldout_via_vllm(
-    plan: Mapping[str, Any],
-    vllm_url: str,
-    *,
-    served_model: str | None = None,
-    concurrency: int = 16,
-    label: str = "Scoring held-out",
-    timeout: float = 180.0,
-    transport: Any = None,
-) -> dict[str, Any]:
-    """Generate held-out reward completions against a running vLLM OpenAI endpoint."""
-    from actuator.eval import providers
-
-    rows = list(plan.get("rows") or ())
-    k = int(plan.get("samples") or 1)
-    shown = int(plan.get("examples") or 0)
-    items = [r.get("prompt", question(r)) for r in rows for _ in range(k)]
-    tpl = rows[0].get("chat_template_kwargs") if rows else None
-    texts, ended = providers.complete_batch(
-        vllm_spec(vllm_url, served_model),
-        items,
-        temperature=0.7 if k > 1 else 0.0,
-        max_tokens=int(plan.get("max_new_tokens") or ANSWER_FLOOR),
-        timeout=timeout,
-        max_concurrency=concurrency,
-        label=label,
-        transport=transport,
-        chat_template_kwargs=tpl if isinstance(tpl, Mapping) else None,
-    )
-    return {
-        "metric": "reward",
-        "completions": texts,
-        "samples": k,
-        "completions_eos": ended,
-        "completion_ids": [[] for _ in texts],
-        "answers": texts[: shown * k : k],
-        "answers_eos": ended[: shown * k : k],
-    }
-
-
 def pass_at_k(
-    groups: Sequence[Sequence[float]], ks: Sequence[int] | int | None = None
+    groups: Sequence[Sequence[float | None]], ks: Sequence[int] | int | None = None
 ) -> dict[str, float]:
     if not groups or not all(g and {*g} <= {0, 1} for g in groups):
         return {}

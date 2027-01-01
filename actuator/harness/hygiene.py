@@ -36,6 +36,7 @@ from actuator.harness import contracts
 from actuator.harness.task_sets import cache_folder, task_internet_reason
 from actuator.io.atomic import atomic_write_json, read_json
 from actuator.proxy.dialects import as_map
+from actuator.recipes.hardware import host_memory
 from actuator.runtime import docker
 from actuator.runtime._process import stops_on_sigterm
 
@@ -156,7 +157,7 @@ def default_max_concurrent_containers(task_dirs: Sequence[Path]) -> int:
     limits = told.stdout.split() if told is not None and told.returncode == 0 else []
     if len(limits) != 2 or not all(limit.isdigit() and int(limit) for limit in limits):
         # Docker did not say, so go by this computer.
-        limits = [os.cpu_count() or 1, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")]
+        limits = [os.cpu_count() or 1, host_memory() or 0]
     asked = [as_map(contracts.read_task_toml(task).get("environment")) for task in task_dirs]
 
     def most(name: str, least: float) -> float:

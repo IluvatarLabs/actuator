@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from typing import Annotated, Any, ClassVar, Literal
@@ -111,6 +112,43 @@ class LoRASettings(Section):
     )
 
 
+def _sparse_attn_value(value: Any) -> Any:
+    if value is None or value is False:
+        return None
+    if isinstance(value, str):
+        w = value.strip()
+        value = json.loads(w) if w.startswith("{") else {"method": w}
+    if not isinstance(value, Mapping):
+        return value
+    d = dict(value)
+    for k in ("method", "scorer"):
+        if isinstance(d.get(k), str):
+            d[k] = d[k].strip().lower()
+    if isinstance(d.get("profile_path"), str) and not d["profile_path"].strip():
+        d["profile_path"] = None
+    return None if d.get("method") in ("none", "off", "false", "") else d
+
+
+class SparseAttentionSpec(Section):
+    method: Literal["sliding_sink", "block_topk", "duo_heads", "quest", "auto", "qsa"] = (
+        "block_topk"
+    )
+    block_size: Literal[64, 128, 256] = 64
+    top_k_blocks: Whole = 16
+    sink_tokens: Whole = 16
+    window_size: Count = 512
+    sink_blocks: Whole = 2
+    local_blocks: Whole = 4
+    top_p: Annotated[Number, Field(gt=0.0, le=1.0)] | None = None
+    skip_first_n_layers: Whole | None = None
+    scorer: Literal["mean", "quest_minmax"] | None = None
+    min_sparse_len: Whole | None = None
+    profile_path: Text | None = setting(None, "Calibrated DuoAttention profile JSON.", file=True)
+
+
+SparseAttentionField = Annotated[SparseAttentionSpec | None, BeforeValidator(_sparse_attn_value)]
+
+
 class TrainingSettings(Section):
     """How a run trains. What a recipe leaves out comes from :mod:`defaults`."""
 
@@ -204,6 +242,7 @@ class TrainingSettings(Section):
         "Join the examples of a batch, so that no time goes into padding.",
         methods=("sft",),
     )
+    sparse_attention: SparseAttentionField = setting(None, "Sparse attention method or config.")
     use_liger_kernel: bool = setting(
         False,
         f"Liger's kernels: faster, and less memory for the loss. {_ON_NVIDIA}",
@@ -536,6 +575,7 @@ class Measurement(Section):
     kv_cache: Literal["int4", "int3"] | None = setting(
         None, "Compress the cache while measuring.", was=("evaluation.kv_cache",)
     )
+    sparse_attention: SparseAttentionField = setting(None, "Sparse attention while measuring.")
     engine_version: Text | None = setting(
         None,
         "A whole measurement of your own: its name, given with `device`, `dtype` and "

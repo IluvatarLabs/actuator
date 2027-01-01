@@ -6,8 +6,8 @@ Train a model on your own data without opening a terminal, verify whether it imp
 
 Download the installer from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest):
 
-- **macOS (Apple Silicon):** `.dmg`
-- **Windows:** `.exe`
+- **macOS (Apple Silicon, macOS 14+):** `.dmg` — drag **Actuator** to **Applications**. Because public builds are ad-hoc signed rather than notarized with an Apple Developer ID, macOS blocks the first open: try to open **Actuator** once, then go to **System Settings › Privacy & Security**, scroll to **Security**, and click **Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/Actuator.app` in Terminal).
+- **Windows:** `.exe` — because the Windows installer is unsigned, Windows SmartScreen displays **"Windows protected your PC"** the first time you run it. Click **More info** and then **Run anyway** to install Actuator.
 - **Linux:** `.deb` or `.AppImage`
 
 ### First Launch

@@ -167,7 +167,7 @@ Tasksets whose reward or setup hooks score inside a sandbox (such as `gsm8k`) re
 Train software-engineering agents inside isolated Docker containers rewarded by each task's test suite (`pip install "actuator-train[cuda,rl,harbor]"`):
 
 ```bash
-actuator train harbor:terminal-bench-sample --model Qwen/Qwen3-8B --gpus 2 --out runs/harbor-agent
+actuator train harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa --model Qwen/Qwen3-8B --gpus 2 --out runs/harbor-agent
 ```
 
 Before running each task's verifier, Actuator scrubs planted hooks (`conftest.py`, `sitecustomize.py`, `.pth`, and git hooks) inside the workspace and tears down containers on normal exit, `Ctrl-C`, or `SIGTERM`. See [rl/grpo-harbor-coding-agent.yaml](../recipes/catalog/rl/grpo-harbor-coding-agent.yaml).

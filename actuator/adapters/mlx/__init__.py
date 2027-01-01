@@ -29,6 +29,7 @@ from actuator.errors import (
     ActuatorRefusal,
     install_command,
 )
+from actuator.recipes.gguf_header import is_commit_sha
 from actuator.recipes.traits import _EXPERT_COUNT_KEYS, stored_as, text_config
 from actuator.runtime._process import run_module
 
@@ -77,8 +78,7 @@ def __getattr__(name: str) -> Any:
     return getattr(importlib.import_module(f"{__name__}.{_LAZY[name]}"), name)
 
 
-def is_commit(revision: str | None) -> bool:
-    return revision is not None and len(revision) == 40 and not revision.strip("0123456789abcdef")
+is_commit = is_commit_sha
 
 
 def encode_raw(tokenizer: Any, text: str) -> list[int]:

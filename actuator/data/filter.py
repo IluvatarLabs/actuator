@@ -18,6 +18,7 @@ from typing import Any
 from actuator.data.rows import conversational, validate
 from actuator.data.rows.types import DataRefusal
 from actuator.data.synth import Answer, digest, in_process, refuse_existing, served, some
+from actuator.errors import ActuatorRefusal
 from actuator.eval.spec import DEFAULT_BATCH_SIZE
 from actuator.io.atomic import atomic_write_json, atomic_write_jsonl
 from actuator.io.safe_tree import sha256_file
@@ -278,7 +279,7 @@ class _Run:
         if not prompts:
             return
         if self.asked.use_vllm or self.asked.vllm_url:
-            key = os.environ.get("VLLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
+            key = (os.environ.get("VLLM_API_KEY") or "").strip() or None
             settings = {
                 "model": how["model"],
                 "temperature": how["temperature"],
@@ -287,13 +288,30 @@ class _Run:
                 "max_tokens": how["max_new_tokens"],
                 **some(reasoning_effort=how["reasoning_effort"]),
             }
-            ask = served(
-                (self.asked.vllm_url or "").strip() or DEFAULT_SERVER,
-                settings,
-                thinking=self.asked.enable_thinking,
-                headers={"Authorization": f"Bearer {key}"} if key else None,
-                max_retries=0,
-            )
+            url = (self.asked.vllm_url or "").strip() or DEFAULT_SERVER
+            try:
+                ask = served(
+                    url,
+                    settings,
+                    thinking=self.asked.enable_thinking,
+                    headers={"Authorization": f"Bearer {key}"} if key else None,
+                    max_retries=0,
+                )
+            except ActuatorRefusal as exc:
+                if "allow_insecure_http=True" in str(exc):
+                    raise DataRefusal(
+                        f"{url}: refused sending VLLM_API_KEY over plaintext http:// to a "
+                        "non-loopback host. Use https://, or forward the port over SSH "
+                        "(e.g. `ssh -L 8000:127.0.0.1:8000 <host>`) and pass "
+                        "`--vllm-url http://127.0.0.1:8000`."
+                    ) from None
+                if exc.facts.get("classification") == "private":
+                    raise DataRefusal(
+                        f"{url}: refused connecting directly to a private network address. "
+                        "Forward the server over SSH (e.g. `ssh -L 8000:127.0.0.1:8000 <host>`) "
+                        "and pass `--vllm-url http://127.0.0.1:8000`."
+                    ) from None
+                raise
             with ThreadPoolExecutor(min(together, len(prompts))) as pool:
                 fut = {pool.submit(ask, p, how["seed"] + i): i for i, p in enumerate(prompts)}
                 for done in as_completed(fut):

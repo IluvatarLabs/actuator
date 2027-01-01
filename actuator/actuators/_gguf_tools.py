@@ -20,6 +20,7 @@ from pathlib import Path
 
 from actuator.errors import ActuatorRefusal
 from actuator.io.atomic import atomic_stage_dir, file_lock
+from actuator.net.http import head_content_length
 from actuator.recipes.traits import _is_offline
 
 _MANIFEST = json.loads(
@@ -153,18 +154,11 @@ def download_size() -> int | None:
     root = locate_tools("convert", "llama-quantize")
     if asset is None or _has(root, "convert", "llama-quantize"):
         return 0
-    req = urllib.request.Request(
-        f"{_RELEASE}/{asset[0]}", method="HEAD", headers={"User-Agent": "actuator"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as answer:
-            size = answer.headers.get("Content-Length")
-    except (OSError, ValueError, EOFError, http.client.HTTPException):
-        return None
-    if size is None or not str(size).isdigit():
+    size = head_content_length(f"{_RELEASE}/{asset[0]}", timeout=_TIMEOUT)
+    if size is None:
         return None
     convert = _pinned("convert") or {}
-    return int(size) + sum(entry[1] for entry in convert.values() if isinstance(entry, tuple))
+    return size + sum(entry[1] for entry in convert.values() if isinstance(entry, tuple))
 
 
 def tools_refusal(

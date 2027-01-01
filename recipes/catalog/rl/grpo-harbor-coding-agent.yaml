@@ -21,7 +21,7 @@ lora:
 
 transform:
   kind: grpo
-  environment: harbor:terminal-bench-sample
+  environment: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
 
 budget:
   steps: 100

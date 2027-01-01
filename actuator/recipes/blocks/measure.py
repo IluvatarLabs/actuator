@@ -21,7 +21,7 @@ from actuator.compress._gguf_contracts import expand_gguf_shard_patterns
 from actuator.errors import ActuatorRefusal, plain_error, refusal_record
 from actuator.eval import heldout as heldout_check
 from actuator.eval.heldout import HeldoutScore, heldout_score
-from actuator.eval.spec import LM_EVAL, REFUSALS, is_pack, lm_eval_task, vllm_spec
+from actuator.eval.spec import LM_EVAL, REFUSALS, is_pack, lm_eval_task
 from actuator.io.atomic import atomic_write_bytes
 from actuator.probes import ProbePack, load_pack
 from actuator.probes.pack import PackScore
@@ -116,24 +116,6 @@ def run_measurement(
 
     began = time.perf_counter()
     held = spec.get("heldout") or {}
-    vllm_url = str(spec.get("vllm_url") or "").strip()
-    pure_reward = isinstance(held, Mapping) and held.get("metric") == "reward"
-    if (
-        vllm_url
-        and pure_reward
-        and not (spec.get("packs") or spec.get("lm_eval") or spec.get("kl"))
-    ):
-        raw = heldout_check.generate_heldout_via_vllm(
-            held, vllm_url, served_model=spec.get("served_model"), label=f"{doing} {what} (vLLM)"
-        )
-        return {
-            "numerics": [str(spec.get("device") or "cuda"), str(spec.get("dtype") or "bfloat16")],
-            "batch": int((spec.get("profile") or {}).get("batch_size") or 16),
-            "completions": {},
-            "heldout": raw,
-            "lm_eval": {},
-            "seconds": time.perf_counter() - began,
-        }
     plays = held.get("metric") == heldout_check.TASK_REWARD
     n_rows = len(held.get("rows") or ())
     if n_rows >= 25:
@@ -162,17 +144,6 @@ def measure(
     log: Path | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    vllm_url = extra.get("vllm_url")
-    if vllm_url is None and model == recipe.model:
-        candidate = (recipe.trainer_args or {}).get("vllm_server_base_url") or os.environ.get(
-            "ACTUATOR_VLLM_SERVER"
-        )
-        if candidate:
-            from actuator.eval.providers import parse_provider_spec, served_context
-
-            base = parse_provider_spec(vllm_spec(str(candidate))).base_url
-            if served_context(base, "", "", True) is not None:
-                vllm_url = base
     spec = {
         "model": model,
         "tokenizer": None,
@@ -181,7 +152,6 @@ def measure(
         "dtype": numerics[1],
         "profile": _measurement(recipe),
         "model_args": dict(recipe.model_args),
-        **({"vllm_url": vllm_url} if vllm_url else {}),
         **scorers,
         **extra,
     }
@@ -301,7 +271,7 @@ def _reference_key(
         "original_sources": {role: bound["identity"] for role, bound in sorted(sources.items())},
         "seed": recipe.run.seed,
         "max_new_tokens": DECODE_LENGTH,
-        "generation": "measure, batched, 13",
+        "generation": "measure, batched, 14",
         "batch_size": recipe.eval.batch,
         "tokenizer": sources["tokenizer"]["declared"],
         "evaluation": _measurement(recipe),

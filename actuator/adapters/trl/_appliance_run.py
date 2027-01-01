@@ -38,7 +38,7 @@ from actuator.adapters.trl.circuit_breaker import (
 from actuator.adapters.trl.fastpath.layer_stream import is_layer_streamed
 from actuator.adapters.trl.graft import fold_graft_branches, has_graft_branches
 from actuator.adapters.trl.methods import drop_page_cache, merge_lora
-from actuator.adapters.trl.progress import ROWS, ProgressCallback, RowsCallback
+from actuator.adapters.trl.progress import ROWS, FiniteLossCallback, ProgressCallback, RowsCallback
 from actuator.adapters.trl.readback import read_back
 from actuator.adapters.trl.grpo import layer_stream_handle, trainer_paused
 from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
@@ -458,6 +458,8 @@ def run_training(job: flow.Job, trainer: Any, tokenizer: Any) -> None:
     kind = recipe.transform.kind
     if job.dir is not None:
         trainer.add_callback(ProgressCallback(job.dir / flow.PROGRESS_FILE))
+    finite_guard = FiniteLossCallback(getattr(trainer, "accelerator", None))
+    trainer.add_callback(finite_guard)
     if recipe.probe_scores is not None:
         training.score_probes_midway(job, trainer, tokenizer)
     session = attach_control(trainer, recipe.control_config(), transform_kind=kind)
@@ -466,6 +468,10 @@ def run_training(job: flow.Job, trainer: Any, tokenizer: Any) -> None:
         trainer, recipe, text, enable_thinking=bool(thinking_setting(recipe))
     )
     trainer.train(**train_kwargs(recipe))
+    diverged = finite_guard.failure_message()
+    if diverged is not None:
+        ROWS.flush()
+        raise flow.FlowError(diverged)
     job.training = {**read_back(trainer, kind), **launch_read_back(trainer)}
     if hasattr(trainer, "actuator_sequential"):
         job.training["sequential"] = dict(trainer.actuator_sequential)

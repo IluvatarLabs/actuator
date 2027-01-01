@@ -256,8 +256,70 @@ def _load_packed_gguf_model(recipe: ApplianceRecipe, limit: int | None) -> Any:
     return model
 
 
+def _prompt_char_length(prompt: Any) -> int:
+    if isinstance(prompt, str):
+        return len(prompt)
+    if isinstance(prompt, (list, tuple)):
+        return sum(
+            len(str(turn.get("content") or "")) if isinstance(turn, Mapping) else len(str(turn))
+            for turn in prompt
+        )
+    return 0
+
+
+def _longest_prompt_tokens(
+    rows: Any, tokenizer: Any, *, thinking: bool | None = None
+) -> int | None:
+    """Token length of the longest prompt in ``rows``, or ``None`` if unavailable."""
+    if rows is None or tokenizer is None:
+        return None
+    text_tok = getattr(tokenizer, "tokenizer", tokenizer)
+    if hasattr(rows, "column_names"):
+        col = (
+            "prompt"
+            if "prompt" in rows.column_names
+            else "messages"
+            if "messages" in rows.column_names
+            else None
+        )
+        if col is None or not len(rows):
+            return None
+        prompts = rows[col]
+    else:
+        prompts = [
+            r["prompt"] if r.get("prompt") is not None else r.get("messages")
+            for r in rows
+            if isinstance(r, Mapping)
+            and (r.get("prompt") is not None or r.get("messages") is not None)
+        ]
+        if not prompts:
+            return None
+    if len(prompts) > 64:
+        import heapq
+
+        prompts = heapq.nlargest(64, prompts, key=_prompt_char_length)
+    from actuator.modeling.probes import render_chat
+
+    longest = 0
+    for prompt in prompts:
+        if prompt is None:
+            continue
+        if isinstance(prompt, str):
+            ids = text_tok.encode(prompt, add_special_tokens=True)
+        else:
+            ids = render_chat(text_tok, prompt, tokenize=True, thinking=thinking)
+        if len(ids) > longest:
+            longest = len(ids)
+    return longest or None
+
+
 def bounded_vllm_length(
-    recipe: ApplianceRecipe, config: Any = None, *, default: int | None = None
+    recipe: ApplianceRecipe,
+    config: Any = None,
+    *,
+    default: int | None = None,
+    rows: Any = None,
+    tokenizer: Any = None,
 ) -> int | None:
     """Bounded ``max_model_len`` for colocated/shared vLLM from recipe length and model context."""
     told = recipe.trainer_args
@@ -266,7 +328,15 @@ def bounded_vllm_length(
     if explicit is not None:
         length: int | None = int(explicit)
     elif answer is not None:
-        length = int(answer) + int(told.get("max_prompt_length") or 512)
+        prompt_limit = told.get("max_prompt_length")
+        if prompt_limit is not None:
+            prompt_budget = int(prompt_limit)
+        else:
+            measured = _longest_prompt_tokens(
+                rows, tokenizer, thinking=recipe.trainer_settings.enable_thinking
+            )
+            prompt_budget = max(512, measured + 64) if measured is not None else 512
+        length = int(answer) + prompt_budget
     else:
         length = default
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
@@ -276,7 +346,9 @@ def bounded_vllm_length(
     return length
 
 
-def _load_shared_vllm_model(recipe: ApplianceRecipe, limit: int | None) -> Any:
+def _load_shared_vllm_model(
+    recipe: ApplianceRecipe, limit: int | None, *, tokenizer: Any = None, rows: Any = None
+) -> Any:
     import torch
     from transformers import AutoConfig
 
@@ -319,7 +391,9 @@ def _load_shared_vllm_model(recipe: ApplianceRecipe, limit: int | None) -> Any:
         steps = told.get("gradient_accumulation_steps") or s.gradient_accumulation_steps or 1
         many = max(int(told.get("num_generations") or 8), batch * int(steps))
     served = {
-        "max_model_len": bounded_vllm_length(recipe, config, default=4096),
+        "max_model_len": bounded_vllm_length(
+            recipe, config, default=4096, rows=rows, tokenizer=tokenizer
+        ),
         "max_num_seqs": max(8, many),
         "seed": recipe.run.seed,
         "return_sampling_mask": compute_shared_vllm_return_sampling_mask(tf.kind, told),
@@ -431,7 +505,7 @@ def _load_hub_model(
     return model
 
 
-def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any:
+def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool, rows: Any = None) -> Any:
     """Load the run's base model, ready for its adapter."""
     import torch
     from transformers.integrations import is_fsdp_enabled
@@ -451,7 +525,7 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
         return _load_packed_gguf_model(recipe, limit)
     local = cuda and not is_fsdp_enabled()
     if sharing == "shared" and local:
-        return _load_shared_vllm_model(recipe, limit)
+        return _load_shared_vllm_model(recipe, limit, tokenizer=tokenizer, rows=rows)
     model = _load_hub_model(recipe, tokenizer, limit, images=images, local=local)
     template = template_source(recipe)
     if template is not None:

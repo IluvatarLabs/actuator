@@ -576,10 +576,7 @@ def _export_gguf(given: dict[str, Any], out: Path, ctx: ExportContext) -> Export
     types = gguf_types(given.pop("quant", None))
     ollama = given.pop("ollama", None)
     replaces = bool(given.pop("ollama_replace", False))
-    if given.pop("multimodal_export", False) and not (
-        given.get("text_only") or given.get("trim_vocab")
-    ):
-        given.setdefault("mmproj", True)
+    auto_mmproj = bool(given.pop("multimodal_export", False))
     names: list[str] = []
     if ollama:
         _qs.refuse_without_ollama()
@@ -597,7 +594,15 @@ def _export_gguf(given: dict[str, Any], out: Path, ctx: ExportContext) -> Export
     if _qs.is_adapter(ctx.model):
         _qg.gguf_ready(types, **given)
     with ctx.whole(out) as whole:
-        written = _qg.gguf(whole, out, types, **given)
+        run_opts = dict(given)
+        if (
+            auto_mmproj
+            and not run_opts.get("mmproj")
+            and not (run_opts.get("text_only") or run_opts.get("trim_vocab"))
+            and _qg.folder_supports_mmproj(whole, run_opts.get("converter"))
+        ):
+            run_opts["mmproj"] = True
+        written = _qg.gguf(whole, out, types, **run_opts)
     text_written = [(k, a, mf) for k, a, mf in written if k != "mmproj"]
     if names:
         _qs.add_to_ollama(

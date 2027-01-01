@@ -38,6 +38,11 @@ def _files(folder: Path) -> dict[str, str]:
     }
 
 
+def _set_folder(store: JobStore, folder: Path) -> int:
+    client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
+    return client.post("/v0/settings", json={"runs_folder": str(folder)}, headers=AUTH).status_code
+
+
 def test_a_new_projects_folder_leaves_the_old_one_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolate_home: None, write_job_record: Any
 ) -> None:
@@ -49,15 +54,14 @@ def test_a_new_projects_folder_leaves_the_old_one_whole(
 
     first = restart()
     old = first.root
+    kw = {"source": "rows.jsonl", "command": ["actuator", "train"], "started_at": None}
     jid, report = write_job_record(
         old,
         "train",
         job_id="11111111-1111-4111-8111-111111111111",
-        source="rows.jsonl",
-        command=["actuator", "train"],
-        started_at=None,
         finished_at=None,
         request={},
+        **kw,
     )
     report.mkdir(parents=True)
     (report / "adapter.safetensors").write_bytes(b"weights")
@@ -65,32 +69,20 @@ def test_a_new_projects_folder_leaves_the_old_one_whole(
 
     store = JobStore(old)
     before = _files(old)
-    client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
-
     theirs = tmp_path / "Documents"
     (theirs / "notes").mkdir(parents=True)
     (theirs / "notes" / "job.json").write_text("not ours", encoding="utf-8")
-    assert (
-        client.post("/v0/settings", json={"runs_folder": str(theirs)}, headers=AUTH).status_code
-        == 400
-    )
+    assert _set_folder(store, theirs) == 400
     assert _files(theirs) == {"notes/job.json": hashlib.sha256(b"not ours").hexdigest()}
 
     drive = tmp_path / "Drive" / "Actuator"
     drive.mkdir(parents=True)
-    assert (
-        client.post("/v0/settings", json={"runs_folder": str(drive)}, headers=AUTH).status_code
-        == 200
-    )
+    assert _set_folder(store, drive) == 200
     store.close()
 
     moved = restart()
     assert moved.root == drive.resolve() and moved.jobs() == [] and _files(old) == before
-    on_drive = TestClient(create_app(moved, token=TOKEN, port=8765), base_url=LOOPBACK)
-    assert (
-        on_drive.post("/v0/settings", json={"runs_folder": str(old)}, headers=AUTH).status_code
-        == 200
-    )
+    assert _set_folder(moved, old) == 200
     moved.close()
 
     back = restart()
@@ -98,11 +90,7 @@ def test_a_new_projects_folder_leaves_the_old_one_whole(
     back.close()
 
     chooser = JobStore(old)
-    picked = TestClient(create_app(chooser, token=TOKEN, port=8765), base_url=LOOPBACK)
-    assert (
-        picked.post("/v0/settings", json={"runs_folder": str(drive)}, headers=AUTH).status_code
-        == 200
-    )
+    assert _set_folder(chooser, drive) == 200
     chooser.close()
     drive.rename(drive.with_name("unplugged"))
 

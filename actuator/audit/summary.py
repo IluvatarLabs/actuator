@@ -259,6 +259,86 @@ def kept_path(doc: Mapping[str, Any]) -> str | None:
     return str(submap(exp, "kept").get("path") or "").strip() or None
 
 
+_SIDE_PROBES = {
+    "canary": "canary",
+    "canary:science": "science",
+    "science_canary": "science",
+    "safety_audit": "safety",
+    "epistemic": "epistemic",
+    "redteam": "redteam",
+    "behavioral_audit": "behavioral",
+}
+
+
+def _side_probe_key(probe: str) -> str:
+    if probe in _SIDE_PROBES:
+        return _SIDE_PROBES[probe]
+    if ":" in probe:
+        tail = probe.split(":", 1)[1]
+        if tail in _SIDE_PROBES:
+            return _SIDE_PROBES[tail]
+        last = probe.rsplit(":", 1)[-1]
+        if last in _SIDE_PROBES:
+            return _SIDE_PROBES[last]
+    return "other"
+
+
+def _regressed_checks(
+    doc: Mapping[str, Any],
+    *,
+    held_status: str | None = None,
+    hv_status: str | None = None,
+) -> tuple[str, ...]:
+    bad: list[str] = []
+    canary = submap(doc, "canary")
+    if (
+        canary.get("significant_regression")
+        or canary.get("regressed")
+        or canary.get("thinking_collapse")
+        or canary.get("generation_warning")
+    ):
+        bad.append("canary")
+    sci = submap(doc, "science_canary")
+    if (
+        sci.get("significant_regression")
+        or sci.get("regressed")
+        or sci.get("thinking_collapse")
+        or sci.get("generation_warning")
+    ):
+        bad.append("science")
+    for chk in _ev.maps(submap(doc, "ship_gate").get("checks")):
+        if chk.get("verdict") not in ("regressed", "generation_warning"):
+            continue
+        probe = str(chk.get("probe") or "")
+        if probe == HELDOUT or probe.endswith(f":{HELDOUT}"):
+            if held_status not in ("worse", "generation_warning"):
+                bad.append("training")
+            continue
+        if probe.startswith("harness:") or ":harness:" in probe:
+            if not (held_status is None and hv_status == "worse"):
+                bad.append("harness")
+            continue
+        bad.append(_side_probe_key(probe))
+    safety = submap(doc, "safety_audit")
+    safety_codes = {str(w.get("code") or "") for w in _ev.maps(safety.get("warnings"))}
+    if safety.get("strict_gate_passed") is False or safety_codes & {
+        "safety_erosion_warning",
+        "overrefusal_warning",
+    }:
+        bad.append("safety")
+    epi = submap(doc, "epistemic")
+    if epi.get("regressed") or epi.get("epistemic_warning"):
+        bad.append("epistemic")
+    if submap(doc, "redteam").get("verdict") == "regressed":
+        bad.append("redteam")
+    beh = submap(doc, "behavioral_audit")
+    if beh.get("blocks_export") or beh.get("verdict") == "failed":
+        bad.append("behavioral")
+    if not bad and canary_regressed(doc) and not sci:
+        bad.append("canary")
+    return tuple(dict.fromkeys(bad))
+
+
 def canary_regressed(doc: Mapping[str, Any]) -> bool:
     c = submap(doc, "canary")
     return bool(
@@ -309,8 +389,14 @@ class ReceiptSummary:
 
     def studio_facts(self) -> dict[str, Any]:
         doc = self.document
+        held = self.section("heldout")
         hv = self.section("harness_verdict")
         steps = doc.get("pipeline_steps")
+        regressed = _regressed_checks(
+            doc,
+            held_status=held.status if held else None,
+            hv_status=hv.status if hv else None,
+        )
         extra = {
             **{k: submap(doc, k) for k in (*_AUDITS, "surgery")},
             "rl_integrity": submap(submap(doc, "heldout"), "rl_integrity"),
@@ -320,6 +406,8 @@ class ReceiptSummary:
             "ok": True,
             "outcome": self.outcome,
             "counts": self.counts,
+            "canary_checked": bool(submap(doc, "canary")),
+            **({"regressed_checks": list(regressed)} if regressed else {}),
             "pipeline_steps": _ev.maps(steps) if isinstance(steps, list) else None,
             "harness_verdict": dict(hv.facts) if hv else None,
             "split_digests": self.split_digests,
@@ -497,6 +585,15 @@ def harness_section(source: Any) -> SummarySection | None:
     )
 
 
+def canary_score_regressed(doc: Mapping[str, Any], key: str = "canary") -> bool:
+    block = submap(doc, key)
+    want = "canary" if key == "canary" else "science"
+    return bool(block.get("regressed") or block.get("significant_regression")) or any(
+        c.get("verdict") == "regressed" and _side_probe_key(str(c.get("probe") or "")) == want
+        for c in _ev.maps(submap(doc, "ship_gate").get("checks"))
+    )
+
+
 def canary_section(doc: Mapping[str, Any], key: str = "canary") -> SummarySection | None:
     block = submap(doc, key)
     if not block:
@@ -504,8 +601,12 @@ def canary_section(doc: Mapping[str, Any], key: str = "canary") -> SummarySectio
     tpl = "{original.hits}/{original.n} -> {trained.hits}/{trained.n}<, p={statistics.p_one_sided:.3g}>"
     score = _ev.fill(tpl, block)
     gen = key == "canary"
-    reg = bool(block.get("regressed") or block.get("significant_regression")) or (
-        gen and canary_regressed(doc)
+    want = "canary" if gen else "science"
+    reg = canary_score_regressed(doc, key)
+    gen_warn = bool(block.get("thinking_collapse") or block.get("generation_warning")) or any(
+        c.get("verdict") == "generation_warning"
+        and _side_probe_key(str(c.get("probe") or "")) == want
+        for c in _ev.maps(submap(doc, "ship_gate").get("checks"))
     )
     headline = str(block.get("summary") or (f"{key}: {score}." if score else "")).strip()
     if reg:
@@ -519,9 +620,17 @@ def canary_section(doc: Mapping[str, Any], key: str = "canary") -> SummarySectio
         rem = _ev.fill(_REMEDY, {"lr": _num(submap(doc, "training").get("learning_rate"))})
         adv = "" if "--preserve-kl" in headline else f" {rem}"
         headline = f"WARNING: {headline.removeprefix('WARNING: ')}{adv}"
+    elif gen_warn and headline:
+        headline = f"WARNING: {headline.removeprefix('WARNING: ')}"
     title = "General capability canary" if gen else "Scientific retention canary"
     rows = ({} if not score else {"score": score}) | _ev.rows({"summary": "{summary}"}, block)
-    warns = [f"SIGNIFICANT REGRESSION ({score})"] if reg else ()
+    warns = (
+        [f"SIGNIFICANT REGRESSION ({score})"]
+        if reg
+        else (
+            [f"GENERATION WARNING ({score})" if score else "GENERATION WARNING"] if gen_warn else ()
+        )
+    )
     return SummarySection(key, title, rows, headline, warnings=warns, facts={"score": score})
 
 
@@ -711,6 +820,33 @@ def summarize_receipt(
         else (hv.status if hv else None)
     )
     out = held.status if held else fb
+    regressed = _regressed_checks(
+        doc,
+        held_status=held.status if held else None,
+        hv_status=hv.status if hv else None,
+    )
+    gate_bad = (
+        gate.get("status") == "regressed"
+        or gate.get("verdict") == "regressed"
+        or (gate.get("status") == "blocked" and gate.get("verdict") != "inconclusive")
+    )
+    gate_warn = (
+        gate.get("status") == "generation_warning" or gate.get("verdict") == "generation_warning"
+    )
+    if regressed:
+        tags = "+".join(regressed)
+        if out == "better":
+            out = f"better_worse_{tags}"
+        elif out not in ("worse", "generation_warning"):
+            out = f"worse_{tags}"
+    elif gate_warn:
+        if out not in ("worse", "generation_warning"):
+            out = "generation_warning"
+    elif gate_bad:
+        if out == "better":
+            out = "better_worse_other"
+        elif out not in ("worse", "generation_warning"):
+            out = "worse"
     kept = tuple(filter(None, secs))
     cnts = dict(held.facts) if held and held.facts else None
     dmap = {str(k): str(v) for k, v in digs.items()} or None
@@ -722,8 +858,14 @@ def _as_summary(source: ReceiptSummary | Mapping[str, Any]) -> ReceiptSummary:
 
 
 def gate_section(gate: Mapping[str, Any]) -> SummarySection:
+    status = str(gate.get("status", ""))
+    verdict_label = (
+        f"{str(gate.get('verdict') or 'held').upper()} (unpersisted)"
+        if status == "certified" and gate.get("certified") is False
+        else status.upper()
+    )
     rows = {
-        "verdict": str(gate.get("status", "")).upper(),
+        "verdict": verdict_label,
         "certified": gate.get("certified"),
         "blocks export": gate.get("blocks_export"),
         **{

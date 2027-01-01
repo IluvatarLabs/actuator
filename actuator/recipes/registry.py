@@ -26,6 +26,7 @@ ArtifactKind = Literal[
     "synthesized_tasks",
     "acl_filtered_dataset",
     "company_brain_dataset",
+    "sparse_profile",
     "heldout_data",
     "traces",
     "decision_bundle",

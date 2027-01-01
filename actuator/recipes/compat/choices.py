@@ -428,6 +428,7 @@ _TRAINING = {
     "packing": Choice("packed examples", "training.packing"),
     "other_attention": Choice("a model with other layers than full attention", when=_mixes_rows),
     "padding_free": Choice("batches without padding", "training.padding_free"),
+    "sparse_attention": Choice("sparse attention", "training.sparse_attention"),
     "liger": Choice("Liger's kernels", "training.use_liger_kernel"),
     "liger_layers": Choice(
         "Liger's kernels in every layer",

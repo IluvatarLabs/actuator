@@ -779,12 +779,19 @@ async def _sent(
 
     threading.Thread(target=say, daemon=True, name="actuator-chat").start()
     try:
+        last_sent = time.monotonic()
         while not await request.is_disconnected():
-            with suppress(TimeoutError):
+            try:
                 item = await ctx.stopping.wait(waiting.get(), timeout=0.1)
-                if item is None:
-                    return
-                yield item
+            except TimeoutError:
+                if time.monotonic() - last_sent >= ctx.keepalive_seconds:
+                    last_sent = time.monotonic()
+                    yield "ping", None
+                continue
+            if item is None:
+                return
+            last_sent = time.monotonic()
+            yield item
     finally:
         stop.set()
 

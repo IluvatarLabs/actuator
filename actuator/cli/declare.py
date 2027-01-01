@@ -75,7 +75,7 @@ def flags_of(*tables: FlagTable) -> dict[str, Flag]:
     return out
 
 
-def _fields(schema: Any) -> dict[str, dict[str, Any]]:
+def schema_fields(schema: Any) -> dict[str, dict[str, Any]]:
     hints = typing.get_type_hints(schema)
     found: dict[str, dict[str, Any]] = {}
     for item in dataclasses.fields(schema):
@@ -94,7 +94,7 @@ def _fields(schema: Any) -> dict[str, dict[str, Any]]:
 
 
 def register(target: Any, *tables: FlagTable, defaults: Any = None, when: str = "") -> None:
-    fields = {} if defaults is None else _fields(defaults)
+    fields = {} if defaults is None else schema_fields(defaults)
     for dest, item in flags_of(*tables).items():
         item.add_to(target, dest, when, **fields.get(dest, {}))
 

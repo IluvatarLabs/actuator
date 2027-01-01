@@ -6,12 +6,14 @@ print its key where the app keeps its log, or delete a folder a removal did not 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -38,8 +40,12 @@ def _mk_client(
     allow_remote: bool = False,
     base_url: str = LOOPBACK,
     peer: tuple[str, int] | None = None,
+    token: str | None = TOKEN,
+    public_hosts: tuple[str, ...] | None = None,
 ) -> TestClient:
-    app = create_app(store, token=TOKEN, port=8765, allow_remote=allow_remote)
+    app = create_app(
+        store, token=token, port=8765, allow_remote=allow_remote, public_hosts=public_hosts
+    )
     kw: dict[str, Any] = {"base_url": base_url}
     if peer is not None:
         kw["client"] = peer
@@ -59,6 +65,10 @@ def _val(client: TestClient, headers: dict[str, str]) -> Any:
     return client.post("/v0/validate", json={"source_text": "foo: bar"}, headers=headers)
 
 
+def _ver(client: TestClient, headers: dict[str, str] | None = None) -> int:
+    return client.get("/v0/version", headers=headers or {}).status_code
+
+
 def test_only_a_caller_with_the_key_and_on_this_computer_reaches_the_server(tmp_path: Path) -> None:
     """Reject missing key, DNS rebinding, cross-site CSRF, cookie riding, and forged proxy headers."""
     store = JobStore(tmp_path / "jobs")
@@ -69,48 +79,31 @@ def test_only_a_caller_with_the_key_and_on_this_computer_reaches_the_server(tmp_
         assert "default-src 'self'" in unauth.headers.get("content-security-policy", "")
 
         first = local.get(f"/?token={TOKEN}", follow_redirects=False)
-        assert first.status_code == 303
         cookie_hdr = first.headers.get("set-cookie", "")
-        assert "HttpOnly" in cookie_hdr and "SameSite=Lax" in cookie_hdr
-        cookie = {"Cookie": f"actuator-token-8765={TOKEN}"}
-        assert local.get("/v0/version", headers=cookie).status_code == 200
-
         assert (
-            local.get("/v0/version", headers={**AUTH, "Host": "evil.example:8765"}).status_code
-            == 403
+            first.status_code == 303 and "HttpOnly" in cookie_hdr and "SameSite=Lax" in cookie_hdr
         )
+        cookie = {"Cookie": f"actuator-token-8765={TOKEN}"}
+        assert _ver(local, cookie) == 200
+        assert _ver(local, {**AUTH, "Host": "evil.example:8765"}) == 403
         assert _val(local, {**AUTH, "Origin": "https://evil.example"}).status_code == 403
         for origin in ("https://evil.example", "null"):
-            assert local.get("/v0/version", headers={**cookie, "Origin": origin}).status_code == 401
-        assert local.get("/v0/version", headers={**cookie, "Origin": LOOPBACK}).status_code == 200
+            assert _ver(local, {**cookie, "Origin": origin}) == 401
+        assert _ver(local, {**cookie, "Origin": LOOPBACK}) == 200
 
         remote = _mk_client(store, allow_remote=True, base_url="http://gpu-box.lan:8765")
-        assert remote.get("/v0/version").status_code == 401
-        assert remote.get("/v0/version", headers=AUTH).status_code == 200
-        assert (
-            "access-control-allow-credentials"
-            not in remote.options(
-                "/v0/validate", headers={"Origin": "https://evil.example"}
-            ).headers
-        )
-        assert (
-            remote.options("/v0/validate", headers={"Origin": "tauri://localhost"}).headers.get(
-                "access-control-allow-credentials"
-            )
-            == "true"
-        )
+        assert _ver(remote) == 401 and _ver(remote, AUTH) == 200
+        bad_opt = remote.options("/v0/validate", headers={"Origin": "https://evil.example"})
+        assert "access-control-allow-credentials" not in bad_opt.headers
+        desk_opt = remote.options("/v0/validate", headers={"Origin": "tauri://localhost"})
+        assert desk_opt.headers.get("access-control-allow-credentials") == "true"
         forged = _val(
             remote, {"Origin": "https://evil.example", "Authorization": "Bearer wrong", **cookie}
         )
         assert (
             forged.status_code == 403 and "access-control-allow-credentials" not in forged.headers
         )
-        assert (
-            remote.get(
-                "/v0/version", headers={"Origin": "https://evil.example", **cookie}
-            ).status_code
-            == 401
-        )
+        assert _ver(remote, {"Origin": "https://evil.example", **cookie}) == 401
         legit = _val(remote, {"Origin": "https://studio.example", **AUTH})
         assert legit.status_code == 200 and "access-control-allow-credentials" not in legit.headers
 
@@ -122,21 +115,15 @@ def test_only_a_caller_with_the_key_and_on_this_computer_reaches_the_server(tmp_
             **cookie,
         }
         proxy_remote = _mk_client(store, allow_remote=True, peer=("127.0.0.1", 50000))
-        assert (
-            _val(
-                proxy_remote, {**colab, "X-Forwarded-Host": f"{colab_host}, internal.proxy"}
-            ).status_code
-            == 200
-        )
-        assert proxy_remote.get("/v0/version", headers=colab).status_code == 200
+        chained = {**colab, "X-Forwarded-Host": f"{colab_host}, internal.proxy"}
+        assert _val(proxy_remote, chained).status_code == 200 and _ver(proxy_remote, colab) == 200
         assert _val(proxy_remote, {**colab, "Origin": "https://evil.example"}).status_code == 403
 
         non_loopback = _mk_client(store, allow_remote=True, peer=("198.51.100.10", 50000))
         assert _val(non_loopback, colab).status_code == 403
 
         proxy_local = _mk_client(store, allow_remote=False, peer=("127.0.0.1", 50000))
-        assert _val(proxy_local, colab).status_code == 403
-        assert proxy_local.get("/v0/version", headers=colab).status_code == 401
+        assert _val(proxy_local, colab).status_code == 403 and _ver(proxy_local, colab) == 401
     finally:
         store.close()
 
@@ -152,20 +139,8 @@ def test_the_apps_server_never_writes_its_key_into_its_output(
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        cmd = [
-            sys.executable,
-            "-m",
-            "actuator.cli",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--root",
-            str(tmp_path / "jobs"),
-            "--token",
-            TOKEN,
-        ]
+        base = [sys.executable, "-m", "actuator.cli", "serve", "--host", "127.0.0.1"]
+        cmd = [*base, "--port", str(port), "--root", str(tmp_path / "jobs"), "--token", TOKEN]
         return subprocess.Popen(
             cmd, env=environ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         ), port
@@ -174,12 +149,10 @@ def test_the_apps_server_never_writes_its_key_into_its_output(
     try:
         answered = False
         deadline = time.monotonic() + 60.0
+        probe_req = urllib.request.Request(f"http://127.0.0.1:{port}/v0/version", headers=AUTH)
         while not answered and time.monotonic() < deadline and first.poll() is None:
             try:
-                with urllib.request.urlopen(
-                    urllib.request.Request(f"http://127.0.0.1:{port}/v0/version", headers=AUTH),
-                    timeout=2,
-                ):
+                with urllib.request.urlopen(probe_req, timeout=2):
                     answered = True
             except OSError:
                 time.sleep(0.1)
@@ -214,14 +187,11 @@ def test_removing_a_run_removes_what_was_made_from_it_and_nothing_else(
         ids[name] = jid
         report = out / jid if out is not None else root / jid / "report"
         (report / "export-adapter").mkdir(parents=True)
+        src = str(model) if model is not None else "data.jsonl"
+        req = {"kind": kind, **({"job": ids[job]} if job else {})}
+        again_id = ids[again_from] if again_from else None
         write_job_record(
-            root,
-            kind,
-            job_id=jid,
-            report=report,
-            source=str(model) if model is not None else "data.jsonl",
-            again_from=ids[again_from] if again_from else None,
-            request={"kind": kind, **({"job": ids[job]} if job else {})},
+            root, kind, job_id=jid, report=report, source=src, again_from=again_id, request=req
         )
         return report / "export-adapter"
 
@@ -300,23 +270,20 @@ def test_abliteration_is_locked_server_side_until_enabled_in_settings(
 ) -> None:
     """Abliteration and its heretic add-on stay locked server-side until enabled in settings."""
     monkeypatch.delenv("ACTUATOR_ALLOW_ABLITERATION", raising=False)
-    store = JobStore(tmp_path / "jobs")
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin/uv").symlink_to(shutil.which("true"))  # the add-on's install does nothing
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    try:
-        client = _mk_client(store)
+    with _api(tmp_path / "jobs") as client:
+
+        def post(path: str, payload: Any = None) -> Any:
+            return client.post(path, json=payload, headers=AUTH)
 
         def _heretic() -> dict[str, Any]:
-            return next(
-                a
-                for a in client.get("/v0/addons", headers=AUTH).json()["addons"]
-                if a["name"] == "heretic"
-            )
+            addons = client.get("/v0/addons", headers=AUTH).json()["addons"]
+            return next(a for a in addons if a["name"] == "heretic")
 
         initial = client.get("/v0/settings", headers=AUTH)
-        assert initial.status_code == 200
-        assert initial.json()["allow_abliteration"] == {
+        assert initial.status_code == 200 and initial.json()["allow_abliteration"] == {
             "value": False,
             "saved": None,
             "set_by": None,
@@ -325,48 +292,32 @@ def test_abliteration_is_locked_server_side_until_enabled_in_settings(
         }
 
         abl_job = {"kind": "abliterate", "model": "Qwen/Qwen3-0.6B"}
-        r_job = client.post("/v0/jobs", json=abl_job, headers=AUTH)
+        r_job = post("/v0/jobs", abl_job)
         assert r_job.status_code == 400 and r_job.json()["error"]["code"] == "abliteration_locked"
         heretic = _heretic()
-        assert (
-            heretic["locked"] is True and heretic["locked_reason"] and heretic["available"] is True
-        )
-        r_addon = client.post("/v0/addons/heretic/install", headers=AUTH)
+        assert heretic["locked"] is True and heretic["locked_reason"] and heretic["available"]
+        r_addon = post("/v0/addons/heretic/install")
         assert r_addon.status_code == 400 and r_addon.json()["error"]["code"] == "addon_locked"
-        assert (
-            client.post(
-                "/v0/settings", json={"allow_abliteration": "yes"}, headers=AUTH
-            ).status_code
-            == 400
-        )
+        assert post("/v0/settings", {"allow_abliteration": "yes"}).status_code == 400
 
-        enabled = client.post("/v0/settings", json={"allow_abliteration": True}, headers=AUTH)
-        assert enabled.status_code == 200
+        enabled = post("/v0/settings", {"allow_abliteration": True})
         e_abl = enabled.json()["allow_abliteration"]
-        assert e_abl["value"] is True and e_abl["saved"] is True and e_abl["pending"] is False
+        assert enabled.status_code == 200 and e_abl["value"] is True
+        assert e_abl["saved"] is True and e_abl["pending"] is False
         heretic_open = _heretic()
         assert heretic_open["locked"] is False and heretic_open["locked_reason"] is None
-        assert client.post("/v0/addons/heretic/install", headers=AUTH).status_code == 200
-        unlocked = client.post("/v0/jobs", json={"kind": "abliterate"}, headers=AUTH)
+        assert post("/v0/addons/heretic/install").status_code == 200
+        unlocked = post("/v0/jobs", {"kind": "abliterate"})
         assert (
             unlocked.status_code == 400
             and unlocked.json()["error"]["code"] != "abliteration_locked"
         )
 
-        disabled = client.post("/v0/settings", json={"allow_abliteration": False}, headers=AUTH)
-        assert disabled.status_code == 200
-        assert disabled.json()["allow_abliteration"]["value"] is False
-        assert disabled.json()["allow_abliteration"]["pending"] is False
-        assert (
-            client.post("/v0/jobs", json=abl_job, headers=AUTH).json()["error"]["code"]
-            == "abliteration_locked"
-        )
-        assert (
-            client.post("/v0/addons/heretic/install", headers=AUTH).json()["error"]["code"]
-            == "addon_locked"
-        )
-    finally:
-        store.close()
+        disabled = post("/v0/settings", {"allow_abliteration": False})
+        d_abl = disabled.json()["allow_abliteration"]
+        assert disabled.status_code == 200 and d_abl["value"] is False and d_abl["pending"] is False
+        assert post("/v0/jobs", abl_job).json()["error"]["code"] == "abliteration_locked"
+        assert post("/v0/addons/heretic/install").json()["error"]["code"] == "addon_locked"
 
 
 def _finished_export(write_job_record: Any, root: Path, fill: Any) -> tuple[str, Path]:
@@ -508,56 +459,56 @@ def test_verify_harness_patch_dir_blocks_symlink_sibling_tamper_and_unsealed_zip
     os.symlink("real.md", editable / "skills" / "alias.md")
 
     def _seal(run_dir: Path, art: Path) -> None:
-        tr = SimpleNamespace(
-            kind="pipeline:harness_refine",
-            dataset="harbor:demo",
-            backend="pipeline",
-            reward=None,
-            tools=None,
-            environment="harbor:demo",
-        )
+        tr_kw = {
+            "kind": "pipeline:harness_refine",
+            "dataset": "harbor:demo",
+            "backend": "pipeline",
+            "reward": None,
+            "tools": None,
+            "environment": "harbor:demo",
+        }
         proxy = SimpleNamespace(
-            run=SimpleNamespace(id="p1", seed=42), model="org/tiny", transform=tr
+            run=SimpleNamespace(id="p1", seed=42),
+            model="org/tiny",
+            transform=SimpleNamespace(**tr_kw),
         )
         gate = GateVerdict("passed", True, False, "ok", (), 0.0, 0.05, False, verdict="improved")
+        c1 = {"test_reads": 1}
+        c2 = {"status": "passed", "artifact_kind": "harness_patch"}
         ev = (
             bundle_for(
-                "the untouched model's measurement",
-                root=run_dir,
-                artifacts=[art],
-                comparison={"test_reads": 1},
+                "the untouched model's measurement", root=run_dir, artifacts=[art], comparison=c1
             ),
-            bundle_for(
-                "the ship-gate verdict",
-                root=run_dir,
-                artifacts=[art],
-                comparison={"status": "passed", "artifact_kind": "harness_patch"},
-            ),
+            bundle_for("the ship-gate verdict", root=run_dir, artifacts=[art], comparison=c2),
         )
-        write_receipt(
-            run_dir,
-            build_receipt(
-                recipe=proxy,
-                config={"steps": [{"id": "r", "kind": "harness_refine"}]},
-                outcomes=(),
-                gate=gate,
-                stages=[],
-                evidence=ev,
-                export={"performed": True, "blocked": False, "mode": "harness_patch"},
-                artifact_kind="harness_patch",
-            ),
+        cfg = {"steps": [{"id": "r", "kind": "harness_refine"}]}
+        exp = {"performed": True, "blocked": False, "mode": "harness_patch"}
+        rec = build_receipt(
+            recipe=proxy,
+            config=cfg,
+            outcomes=(),
+            gate=gate,
+            stages=[],
+            evidence=ev,
+            export=exp,
+            artifact_kind="harness_patch",
         )
+        write_receipt(run_dir, rec)
 
     run_dir = tmp_path / "jobs" / "promoted"
+    surface = HarnessSurface(
+        editable_root=editable, allowlisted_paths=("system_prompt.md", "skills")
+    )
+    diff = "--- a/system_prompt.md\n+++ b/system_prompt.md\n+Improved prompt.\n"
+    meta = {"patch_id": "p1", "engine": "gepa"}
+    cand = {"system_prompt.md": "Improved prompt.\n"}
     promoted = _atomic_promote_patch(
         out_dir=run_dir,
-        surface=HarnessSurface(
-            editable_root=editable, allowlisted_paths=("system_prompt.md", "skills")
-        ),
-        candidate_files={"system_prompt.md": "Improved prompt.\n"},
+        surface=surface,
+        candidate_files=cand,
         changed_files=("system_prompt.md",),
-        diff_text="--- a/system_prompt.md\n+++ b/system_prompt.md\n+Improved prompt.\n",
-        metadata={"patch_id": "p1", "engine": "gepa"},
+        diff_text=diff,
+        metadata=meta,
     )
     assert not (promoted / "skills" / "alias.md").is_symlink()
     _seal(run_dir, promoted / "manifest.json")
@@ -603,31 +554,124 @@ def test_verify_harness_patch_dir_blocks_symlink_sibling_tamper_and_unsealed_zip
 def test_validate_source_yaml_catalog_confinement_and_secret_ini_redaction(tmp_path: Path) -> None:
     """/v0/validate returns source_yaml ONLY for built-in catalog files and redacts non-catalog parse errors."""
     with _api(tmp_path / "jobs") as client:
+
+        def val(path: Path) -> Any:
+            return client.post("/v0/validate", json={"source_path": str(path)}, headers=AUTH)
+
         cat_file = Path("recipes/catalog/sft/qwen3-4b-qlora.yaml")
-        r_cat = client.post("/v0/validate", json={"source_path": str(cat_file)}, headers=AUTH)
+        r_cat = val(cat_file)
         assert r_cat.status_code == 200 and r_cat.json()["source_yaml"] == cat_file.read_text(
-            encoding="utf-8"
+            "utf-8"
         )
 
         secret_plain = tmp_path / "secret.txt"
         secret_plain.write_text("SECRET_API_KEY=sk-top-secret-12345\n", encoding="utf-8")
-        r_plain = client.post("/v0/validate", json={"source_path": str(secret_plain)}, headers=AUTH)
+        r_plain = val(secret_plain)
         assert r_plain.json()["source_yaml"] is None and "sk-top-secret-12345" not in r_plain.text
 
         ext_yaml = tmp_path / "external.yaml"
         ext_yaml.write_text(
-            "model: Qwen/Qwen3-4B\nsteps:\n  - id: b\n    kind: company_brain\n", encoding="utf-8"
+            "model: Qwen/Qwen3-4B\nsteps:\n  - id: b\n    kind: company_brain\n", "utf-8"
         )
-        assert (
-            client.post("/v0/validate", json={"source_path": str(ext_yaml)}, headers=AUTH).json()[
-                "source_yaml"
-            ]
-            is None
-        )
+        assert val(ext_yaml).json()["source_yaml"] is None
 
         secret_ini = tmp_path / "aws_creds.ini"
         secret_ini.write_text(
-            "[default]\naws_access_key_id = AKIASECRETKEYVALUE:bad:yaml\n", encoding="utf-8"
+            "[default]\naws_access_key_id = AKIASECRETKEYVALUE:bad:yaml\n", "utf-8"
         )
-        r_ini = client.post("/v0/validate", json={"source_path": str(secret_ini)}, headers=AUTH)
+        r_ini = val(secret_ini)
         assert r_ini.status_code == 400 and "AKIASECRETKEYVALUE" not in r_ini.text
+
+
+def test_public_host_proxy_health_whitespace_token_and_sse_keepalive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject whitespace tokens, enforce HTTPS-only public_hosts & Secure cookies, guard /v0/health, and emit SSE keepalives."""
+    from actuator.server import chat as server_chat, routes_jobs
+    from actuator.server.jobs import Job
+    from actuator.server.web import event_stream
+
+    store = JobStore(tmp_path / "jobs")
+    try:
+        ws = _mk_client(store, token="   ")
+        assert ws.app.state.ctx.token.strip() and len(ws.app.state.ctx.token) >= 32
+        assert ws.get("/?token=%20%20%20", follow_redirects=False).status_code == 401
+        assert ws.get("/v0/events?token=%20%20%20").status_code == 401
+        assert ws.get("/v0/jobs/x/stream?token=%20%20%20").status_code == 401
+        assert _ver(ws, {"Authorization": "Bearer    "}) == 401
+
+        pub = "pod123-8765.proxy.runpod.net"
+        monkeypatch.setenv("ACTUATOR_PUBLIC_HOST", f"https://{pub}/")
+        cookie = {"Cookie": f"actuator-token-8765={TOKEN}"}
+        bridge = _mk_client(store, allow_remote=True, peer=("172.17.0.1", 50000))
+        hdr = {"Host": "127.0.0.1:8765", "Origin": f"https://{pub}", **cookie}
+        assert _val(bridge, hdr).status_code == 200 and _ver(bridge, hdr) == 200
+        assert _val(bridge, {**hdr, "Host": f"{pub}:8765"}).status_code == 200
+        assert _val(bridge, {**hdr, "Origin": f"http://{pub}"}).status_code == 403
+        assert _ver(bridge, {**hdr, "Origin": f"http://{pub}"}) == 401
+        assert _val(bridge, {"Host": pub, "Origin": f"http://{pub}", **cookie}).status_code == 403
+        assert _val(bridge, {**hdr, "Origin": "https://evil.example"}).status_code == 403
+
+        ext = _mk_client(store, allow_remote=True, peer=("198.51.100.10", 50000))
+        xfh = {"X-Forwarded-Host": "evil.org", "Origin": "https://evil.org"}
+        assert _val(ext, {"Host": "127.0.0.1:8765", **xfh, **cookie}).status_code == 403
+
+        def _login(hdrs: dict[str, str]) -> Any:
+            return bridge.get(f"/?token={TOKEN}", headers=hdrs, follow_redirects=False)
+
+        https_c = _login({"Host": "127.0.0.1:8765", "X-Forwarded-Proto": "https"})
+        assert https_c.status_code == 303 and "Secure" in https_c.headers.get("set-cookie", "")
+        ssh_c = _login({"Host": "127.0.0.1:8765"})
+        assert ssh_c.status_code == 303 and "Secure" not in ssh_c.headers.get("set-cookie", "")
+
+        local = _mk_client(store, allow_remote=False)
+        assert _val(local, hdr).status_code == 403
+        h_ok = local.get("/v0/health")
+        assert h_ok.status_code == 200 and h_ok.json() == {"status": "ok"}
+        assert local.get("/v0/health", headers={"Host": "evil.example:8765"}).status_code == 403
+        assert bridge.get("/v0/health").status_code == 200
+        local.app.state.ctx.stopping.trigger()
+        h_stop = local.get("/v0/health")
+        assert h_stop.status_code == 503 and h_stop.json() == {"status": "stopping"}
+
+        ctx = bridge.app.state.ctx
+        ctx.keepalive_seconds = 0.05
+
+        async def _stay() -> bool:
+            return False
+
+        async def _drain(resp: Any) -> list[bytes]:
+            return [chunk async for chunk in resp.body_iterator]
+
+        req = SimpleNamespace(is_disconnected=_stay)
+
+        def _slow() -> Iterator[tuple[str, dict[str, Any]]]:
+            time.sleep(0.15)
+            yield "done", {"message": {"role": "assistant", "content": "ok"}}
+
+        chat_sse = event_stream(server_chat._sent(ctx, _slow(), threading.Event(), req))
+        assert b": keepalive\n\n" in asyncio.run(_drain(chat_sse))
+
+        rep = tmp_path / "stream-job"
+        rep.mkdir()
+        row = Job(
+            "j1", "train", str(rep), "x", [], "1999-01-01T00:00:00Z", status="running"
+        ).summary()
+        calls = [0]
+
+        def _get(_jid: str) -> dict[str, Any]:
+            calls[0] += 1
+            done = calls[0] >= 3
+            return {
+                **row,
+                "status": "finished" if done else "running",
+                "exit_code": 0 if done else None,
+            }
+
+        s = SimpleNamespace(
+            get=_get, log_path=lambda _: rep / "log", refusal_path=lambda _: rep / "r"
+        )
+        jctx = SimpleNamespace(store=s, stopping=ctx.stopping, keepalive_seconds=0.05)
+        assert b": keepalive\n\n" in asyncio.run(_drain(routes_jobs.stream_job(jctx, row, req)))
+    finally:
+        store.close()

@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from actuator.compress._gguf_io import align_up as align_up
 from actuator.recipes.hardware.detect import host_free, host_memory, vram_limit_gib
 
 GIB = 1024**3
@@ -102,10 +103,6 @@ def usable_host_ram(available: int) -> int:
     if available > 24 * GIB:
         return min(int(available * 0.50), available - 16 * GIB)
     return int(available * 0.55) if available > 0 else 16 * GIB
-
-
-def align_up(value: int, step: int) -> int:
-    return -(-value // step) * step
 
 
 def storage_key(tensor: torch.Tensor) -> tuple[Any, ...] | None:

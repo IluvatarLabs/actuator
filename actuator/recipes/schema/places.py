@@ -127,8 +127,9 @@ def owned(method: str) -> dict[str, str]:
     """The library options that a setting of the recipe decides, and that setting."""
     found = {}
     for one in settings(method):
-        if one.path.startswith(("training.", "budget.")):
-            found[f"trainer_args.{one.name}"] = one.path
+        section, _, name = one.path.partition(".")
+        if section in ("training", "budget") and "." not in name:
+            found[f"trainer_args.{name}"] = one.path
         found |= dict.fromkeys(about(one.field).owns, one.path)
     return {key: path for key, path in found.items() if method in _CUTS.get(key, METHODS)}
 

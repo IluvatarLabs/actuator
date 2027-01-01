@@ -267,55 +267,17 @@ function useJobRefusal(job: JobSummary): RefusalRecord | null {
 }
 
 /** Phase names a multi-step `steps:` pipeline emits via `recipes.pipeline.runtime` (`blocks.json`
- * runnable kinds, excluding `"export"` which single-stage runs also emit in `PHASES`). */
-const STEP_PHASES = new Set([
-  "acl_filter",
-  "company_brain",
-  "task_synth",
-  "verifier_hygiene",
-  "qualify",
-  "sft",
-  "dpo",
-  "kto",
-  "orpo",
-  "simpo",
-  "grpo",
-  "reward",
-  "distill",
-  "qat",
-  "circuit_breaker",
-  "harness_adapter",
-  "harness_refine",
-  "coopt",
-  "trace_sft",
-  "trace_repair",
-  "skillopt_sleep",
-  "sdft",
-  "sdpo",
-  "mopd",
-  "decision",
-  "router",
-  "cartridge",
-  "reward_head",
-  "kernel_opt",
-  "abliterate",
-  "lora_soup",
-  "super_adapter",
-  "soft_prompt_compose",
-  "merge_base",
-  "mergekit",
-  "convert",
-  "rotate",
-  "prune_moe",
-  "quantize",
-  "recover_eora",
-  "eval_heldout",
-  "eval_harness",
-  "eval_safety",
-  "eval_epistemic",
-  "eval_quantized",
-  "bundle",
+ * runnable kinds, derived from `PHASE_WORDS` minus single-stage lifecycle phases). */
+const SINGLE_RUN_PHASES = new Set([
+  "download",
+  "measure_original",
+  "train",
+  "measure_trained",
+  "save",
+  "export",
+  "search",
 ]);
+const STEP_PHASES = new Set(Object.keys(PHASE_WORDS).filter((k) => !SINGLE_RUN_PHASES.has(k)));
 
 function stepShare(value: unknown): string | null {
   if (typeof value !== "number") return null;

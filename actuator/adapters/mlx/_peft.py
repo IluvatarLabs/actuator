@@ -15,7 +15,7 @@ from typing import Any
 
 from actuator.errors import ActuatorRefusal
 from actuator.io.atomic import atomic_stage_dir, atomic_write_json, read_json
-from actuator.io.checkpoints import read_safetensors_header
+from actuator.io.checkpoints import read_safetensors_header, safetensors_shards
 from actuator.modeling.probes import (
     extract_lora_pairs,
     parse_lora_key,
@@ -90,31 +90,16 @@ def mlx_adapter_refusal(adapter_dir: str | Path, *, why: str = "") -> ActuatorRe
     )
 
 
-def _collect_shards(directory: Path) -> list[Path]:
-    wmap = (read_json(directory / "model.safetensors.index.json") or {}).get("weight_map")
-    if isinstance(wmap, dict):
-        named = [directory / r for r in dict.fromkeys(wmap.values()) if isinstance(r, str)]
-        shards = [shard for shard in named if shard.is_file()]
-        if shards:
-            return shards
-    return sorted(directory.glob("model*.safetensors")) or sorted(
-        p for p in directory.glob("*.safetensors") if p.name != "adapters.safetensors"
-    )
-
-
 def base_tensor_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
-    return {
-        k: t.shape
-        for s in _collect_shards(Path(directory))
-        for k, t in read_safetensors_header(s).tensors.items()
-    }
+    shards = safetensors_shards(Path(directory), exclude=("adapters.safetensors",))[1]
+    return {k: t.shape for s in shards for k, t in read_safetensors_header(s).tensors.items()}
 
 
 def verify_safetensors_finite(directory: Path) -> None:
     """Verify every float tensor across safetensors shards is finite."""
     import mlx.core as mx
 
-    shards = _collect_shards(Path(directory))
+    shards = safetensors_shards(Path(directory), exclude=("adapters.safetensors",))[1]
     if not shards:
         raise ActuatorRefusal(
             f"Checkpoint {directory} has no safetensors shards. Nothing was exported."

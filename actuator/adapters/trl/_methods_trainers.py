@@ -21,7 +21,6 @@ from typing import Any
 from actuator.adapters.trl import _grpo_shared as _gs, environments
 from actuator.adapters.trl._appliance_checks import _assistant_only_loss
 from actuator.adapters.trl._appliance_data import (
-    _classes,
     _samples_answers,
     rows_to_dataset,
     template_source,
@@ -71,7 +70,9 @@ logger = logging.getLogger(__name__)
 _GIB = 1024**3
 
 
-def vllm_arguments(recipe: ApplianceRecipe, model: Any) -> dict[str, Any]:
+def vllm_arguments(
+    recipe: ApplianceRecipe, model: Any, *, rows: Any = None, tokenizer: Any = None
+) -> dict[str, Any]:
     """What TRL's config is told about vLLM for this run."""
     from actuator.adapters.trl.vllm_shared import get_shared_vllm_handle
 
@@ -82,11 +83,7 @@ def vllm_arguments(recipe: ApplianceRecipe, model: Any) -> dict[str, Any]:
         args["vllm_server_host"] = told.get("vllm_server_host", "127.0.0.1")
         server = os.environ.get("ACTUATOR_VLLM_SERVER")
         port = urllib.parse.urlsplit(server or "").port
-        if (
-            port
-            and not told.get("vllm_server_base_url")
-            and (port != 8000 or environments.trains_on_harness(recipe))
-        ):
+        if port and not told.get("vllm_server_base_url"):
             args["vllm_server_base_url"] = server
     elif s.use_vllm and is_colocated_vllm(s.use_vllm, s.vllm_mode):
         shared = model is not None and get_shared_vllm_handle(model) is not None
@@ -110,7 +107,9 @@ def vllm_arguments(recipe: ApplianceRecipe, model: Any) -> dict[str, Any]:
             "vllm_max_model_length" in _config_fields(recipe)
             and "vllm_max_model_length" not in told
         ):
-            bounded = bounded_vllm_length(recipe, getattr(model, "config", None))
+            bounded = bounded_vllm_length(
+                recipe, getattr(model, "config", None), rows=rows, tokenizer=tokenizer
+            )
             if bounded is not None:
                 args["vllm_max_model_length"] = bounded
     return args
@@ -431,11 +430,14 @@ def _grpo(job: Build) -> type:
 
 
 def load_teacher(recipe: ApplianceRecipe, name: str) -> Any:
+    from actuator.adapters.loading import loaders
+
     source, revision = hub_source(name)
     options = {**trust(recipe), "use_kernels": False}
     if recipe.trainer_settings.dtype is not None or appliance_device(recipe) == "cuda":
         options["dtype"] = default_cuda_dtype_name(recipe.trainer_settings.dtype)
-    loader = _classes(recipe, images=False)[0]
+    # Never load a teacher with the student's architecture class (e.g., dense student + MoE teacher).
+    loader = loaders("distill", None)[0]
     return loader.from_pretrained(source, revision=revision, **options)
 
 
@@ -774,7 +776,9 @@ def _shared_args(job: Build) -> None:
         job.args["beta"] = float(s.beta)
     if _samples_answers(job.recipe):
         job.args["max_completion_length"] = s.max_length
-        job.args.update(vllm_arguments(job.recipe, job.model))
+        job.args.update(
+            vllm_arguments(job.recipe, job.model, rows=job.rows, tokenizer=job.tokenizer)
+        )
     else:
         job.args["max_length"] = s.max_length
     if s.fp8_training is not None:

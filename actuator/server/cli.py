@@ -41,6 +41,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add("--root", default=None, help="jobs and uploads directory (default: ~/Actuator)")
     add("--max-jobs", type=int, default=1, help="concurrent GPU jobs (default: 1)")
     add("--allow-remote", action="store_true", help="opt in to non-loopback bearer-token access")
+    add("--public-host", default=None, help="public HTTPS host(s) (or ACTUATOR_PUBLIC_HOST)")
     add("--token", default=None, help="explicit bearer token (or ACTUATOR_SERVER_TOKEN)")
     add("--open", action="store_true", help="open Studio in the default browser once listening")
     add("--mcp", action="store_true", default=False, help="allow local AI assistants via MCP")
@@ -81,7 +82,7 @@ def run(args: argparse.Namespace) -> int:
 
     name = f"actuator {args.command}"
     given = os.environ.get("ACTUATOR_SERVER_TOKEN") if args.token is None else args.token
-    token = secrets.token_urlsafe(32) if given is None else given
+    token = (given or "").strip() or secrets.token_urlsafe(32)
     if args.mcp and not is_loopback_host(args.host):
         wants = {"--allow-remote": args.allow_remote, "a token (--token)": token.strip()}
         missing = [name for name, given in wants.items() if not given]
@@ -117,9 +118,10 @@ def run(args: argparse.Namespace) -> int:
         server = JobAPIServer(
             (args.host, args.port),
             store,
-            token=token or None,
+            token=token,
             allow_remote=args.allow_remote,
             enable_mcp=args.mcp,
+            public_hosts=getattr(args, "public_host", None),
         )
     except OSError as exc:
         store.close()
@@ -164,6 +166,9 @@ def run(args: argparse.Namespace) -> int:
             said = f"remote attach enabled on {host}:{port}; keep the bearer token private."
             print(f"{name}: {said}", flush=True)
         if not desktop:
+            if server.ctx.public_hosts:
+                pub = _first_address(f"https://{server.ctx.public_hosts[0]}/", server.ctx.token)
+                print(f"{name}: public HTTPS address (keep the key private): {pub}", flush=True)
             _addresses(name, page, first)
         if args.open:
             threading.Thread(target=_browse, args=(name, page, url), daemon=True).start()

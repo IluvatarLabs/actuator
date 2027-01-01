@@ -42,6 +42,7 @@ _OPTIONAL = (
     "integrity_audit",
     "harness_verdict",
     "control_summary",
+    "sparse_attention",
 )
 _ALWAYS = ("training", "heldout", "data", "kl", "refusals")
 _USED = {"pipeline_steps", "trained_reasoning", "vocab_adapt", "export_artifact", "packs"}

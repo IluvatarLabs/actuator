@@ -90,6 +90,14 @@ _MULTIMODAL_KEYS = (
     "image_token_index",
     "audio_config",
 )
+ENCODER_CONFIG_KEYS = ("vision_config", "visual", "visual_config", "vision_tower", "audio_config")
+PROCESSOR_FILES = (
+    "processor_config.json",
+    "preprocessor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+)
 
 
 def _as_mapping(value: Any) -> dict[str, Any]:

@@ -51,6 +51,27 @@ def run_export_sibling(model: Path) -> Path | None:
     return other if _first([other], "config.json", "adapter_config.json") else None
 
 
+def resolve_local_model_dir(artifact: str | Path) -> tuple[Path, Path | None]:
+    """``(model folder, run folder)`` of a run, model, or LoRA adapter folder."""
+    cand = Path(artifact).expanduser()
+    in_run = (cand.parent / "receipt.json").is_file()
+    if any((cand / name).is_file() for name in ("config.json", "adapter_config.json")):
+        return cand, cand.parent if in_run else None
+    if cand.is_dir():
+        found = quantize.kept_model(cand)
+        if found is not None:
+            return found[0], cand
+        if (cand / "receipt.json").is_file():
+            raise ActuatorRefusal(f"The run in {cand} kept no model (`actuator explain {cand}`).")
+    sibling = run_export_sibling(cand)
+    if sibling is not None:
+        raise ActuatorRefusal(
+            f"{cand} does not exist (this run saved {sibling}); "
+            f"pass {cand.parent} or {sibling} instead."
+        )
+    raise ActuatorRefusal(f"{artifact} {NOT_A_MODEL}")
+
+
 def check_empty_out(out: Path, *, noun: str = "a model") -> None:
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ActuatorRefusal(

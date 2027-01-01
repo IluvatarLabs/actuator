@@ -108,10 +108,43 @@ def vram_limit_gib(declared: float | None = None) -> float | None:
     return None
 
 
+def _windows_memory() -> tuple[int, int] | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+    try:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None or not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    total = int(status.ullTotalPhys)
+    avail = int(status.ullAvailPhys)
+    return (total, avail) if total > 0 else None
+
+
 def host_memory() -> int | None:
+    if os.name == "nt":
+        mem = _windows_memory()
+        return mem[0] if mem is not None else None
     try:
         total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         return None
     return total if total > 0 else None
 
@@ -156,6 +189,10 @@ def host_free() -> int | None:
     """The host memory free now, within any container's own limit."""
     if sys.platform == "darwin":
         return mac_available_memory()
+    if os.name == "nt":
+        mem = _windows_memory()
+        if mem is not None:
+            return mem[1]
     readings: list[int] = []
     try:
         meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")

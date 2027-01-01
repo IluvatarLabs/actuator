@@ -22,7 +22,24 @@ PREPARED_DATA = {
     "$company_brain": ("company_brain_dataset", "company_brain_dataset_path"),
     "$company_brain_skills": ("company_brain_skills", "company_brain_skill_cards_dir"),
 }
+PLACEHOLDER_OWNER = {
+    "$task_synth": "task_synth",
+    "$acl_filter": "acl_filter",
+    "$company_brain": "company_brain",
+    "$company_brain_skills": "company_brain",
+}
+_SKILL_PLACEHOLDERS = {
+    "$company_brain_skills": ("$company_brain", "company_brain_skill_cards_dir"),
+}
 PENDING_ROWS = {made: f"local:__{name[1:]}__" for name, (made, _) in PREPARED_DATA.items()}
+
+
+def placeholder_owner(name: str) -> str:
+    """The block kind that produces placeholder ``name`` (with or without leading ``$``)."""
+    key = name if name.startswith("$") else f"${name}"
+    return PLACEHOLDER_OWNER.get(key, key[1:])
+
+
 # What a kind of step starts from where its recipe does not say it.
 _IMPLIED: dict[str, dict[str, Any]] = {
     **{kind: {"lora": {}} for kind in stages.ADAPTER_BY_DEFAULT},
@@ -52,11 +69,11 @@ def _said(value: Any) -> str:
 def reads_placeholder(placeholder: str, step: StepSpec) -> bool:
     """Whether a step reads the output of an earlier data step through ``placeholder``."""
     named = [step.asked(name) for name in ("dataset", "source", "environment")]
-    if placeholder == "$company_brain_skills":
+    if placeholder in _SKILL_PLACEHOLDERS:
         cards = step.asked("skald_skill_cards_dir")
         if cards or not step.asked("skald_enabled"):
             return _said(cards) == placeholder
-        placeholder = "$company_brain"
+        placeholder = _SKILL_PLACEHOLDERS[placeholder][0]
     return placeholder in map(_said, named)
 
 
@@ -65,7 +82,7 @@ def pending_outputs(step: StepSpec, seen: Collection[str]) -> dict[str, Path]:
     return {
         option: Path(f"__{name[1:]}__")
         for name, (_, option) in PREPARED_DATA.items()
-        if name[1:].removesuffix("_skills") in seen and reads_placeholder(name, step)
+        if placeholder_owner(name) in seen and reads_placeholder(name, step)
     }
 
 
@@ -73,11 +90,13 @@ def _fill_data(body: dict[str, Any], filled: Mapping[str, Path], rows: str | Non
     """Name the step's data: ``rows``, and what earlier data steps wrote for their placeholders."""
     said = body["transform"]
     plays = said["kind"] in ("grpo", "sdpo")
-    skills = filled.get("company_brain_skill_cards_dir")
     learns = said.get("skald_enabled") and not said.get("skald_skill_cards_dir")
-    brain = learns and _said(said.get("dataset")) == "$company_brain"
-    if skills and (brain or value_at(body, _CARDS) == "$company_brain_skills"):
-        put(body, _CARDS, str(skills))
+    for placeholder, (data_ref, option) in _SKILL_PLACEHOLDERS.items():
+        skills = filled.get(option)
+        implied = learns and _said(said.get("dataset")) == data_ref
+        if skills and (implied or value_at(body, _CARDS) == placeholder):
+            put(body, _CARDS, str(skills))
+            break
     made = {}
     for name, (_, option) in PREPARED_DATA.items():
         path = filled.get(option)

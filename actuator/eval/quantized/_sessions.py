@@ -376,46 +376,38 @@ class TorchSession(EvalSession):
             )
 
     def ask(self, asked: Ask) -> Reply:
-        import torch
+        from actuator.adapters.inference.transformers import GenSpec, generate
 
         ids = prompt_ids(self.tokenizer, asked.prompt, asked.template_kwargs)
-        length = len(ids)
-        tensor = torch.tensor([ids], device=self._model.device)
-        pad = self.tokenizer.pad_token_id
         marks: list[float] = []
-        streamer = type(
-            "_T",
-            (),
-            {
-                "put": staticmethod(lambda _t: marks.append(self._now())),
-                "end": staticmethod(lambda: None),
-            },
-        )()
+        options: dict[str, Any] = {"do_sample": False, "eos_token_id": sorted(self._stops)}
+        if asked.timed:
+            options["streamer"] = type(
+                "_T",
+                (),
+                {
+                    "put": staticmethod(lambda _t: marks.append(self._now())),
+                    "end": staticmethod(lambda: None),
+                },
+            )()
         started = self._now()
-        with torch.inference_mode():
-            generated = self._model.generate(
-                tensor,
-                attention_mask=torch.ones_like(tensor),
-                max_new_tokens=asked.max_tokens,
-                do_sample=False,
-                pad_token_id=pad if pad is not None else next(iter(self._stops), None),
-                streamer=streamer if asked.timed else None,
-            )
+        gen = generate(
+            self._model, self.tokenizer, [ids], GenSpec(asked.max_tokens, options=options)
+        )[0]
         ended = self._now()
-        new = generated[0, length:].tolist()
-        end = next((i for i, t in enumerate(new) if t in self._stops), len(new))
+        tokens = gen.ids[:-1] if gen.eos else gen.ids
         first = marks[1] if len(marks) >= 2 else None
         reading = None if first is None else first - started
         writing = None if first is None else ended - first
         return Reply(
-            self.tokenizer.decode(new[:end], skip_special_tokens=True),
+            gen.text,
             ended - started,
-            new[:end],
-            end < len(new),
-            length,
-            len(new),
-            length / reading if reading else None,
-            (len(new) - 1) / writing if writing and len(new) > 1 else None,
+            tokens,
+            gen.eos,
+            gen.prompt_tokens,
+            len(gen.ids),
+            gen.prompt_tokens / reading if reading else None,
+            (len(gen.ids) - 1) / writing if writing and len(gen.ids) > 1 else None,
         )
 
 

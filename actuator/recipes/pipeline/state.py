@@ -26,17 +26,23 @@ from actuator.recipes.compat.files import scope_on_disk
 from actuator.recipes.pipeline import types as flow
 from actuator.recipes.schema import hub_source
 from actuator.recipes.stages import PipelineRecipe, StepExecutionResult, StepSpec
-from actuator.recipes.train.steps import PREPARED_DATA
+from actuator.recipes.train.steps import PREPARED_DATA, placeholder_owner
 
 OPTIONS_FILE = "pipeline_options.json"
 STEPS_FILE = "pipeline_steps.json"
 TRY_FILE = "step_provenance.json"
 WEIGHT_KINDS = ("merged", "adapter", "lora_gguf", *flow.QUANT_KINDS)
 MODEL_KINDS = (*flow.SPECIALIST_BUNDLES, *flow.QUANT_KINDS, "lora_gguf", "merged", "adapter")
-DATA_KINDS = ("acl_filtered_dataset", "company_brain_dataset", "synthesized_tasks", "heldout_data")
+DATA_KINDS = (
+    "acl_filtered_dataset",
+    "company_brain_dataset",
+    "synthesized_tasks",
+    "heldout_data",
+)
 BARE_ORDER = (
     *MODEL_KINDS,
     "serving_kit",
+    "sparse_profile",
     "verdict",
     "harness_patch",
     "traces",
@@ -54,6 +60,7 @@ _OPTION_KINDS: dict[str, Collection[str]] = {
     "gpus": {"coopt", *(stages.TRAINING_RECIPE_KINDS - {"abliterate"})},
     "strict_gate": {"coopt", *stages.EVAL_ONLY_BLOCK_KINDS},
     "calibration_data": {
+        "calibrate_sparse_attention",
         "prune_moe",
         "recover_eora",
         "quantize",
@@ -407,7 +414,8 @@ class Run:
             return text
         made = self.latest(PREPARED_DATA[text][0])
         if made is None:
-            raise flow.FlowError(f"dataset={text!r} requires a prior {text[1:]} step.")
+            owner = placeholder_owner(text)
+            raise flow.FlowError(f"dataset={text!r} requires a prior {owner} step.")
         self.use(made, keeps_scope=keeps_scope)
         return f"local:{made.path}" if made.kind == "synthesized_tasks" else str(made.path)
 
@@ -418,7 +426,7 @@ class Run:
         return text or None
 
     def scope(self, step: StepSpec) -> str:
-        vals = (step.asked(k) for k in ("target_acl_scope", "output_acl_scope", "acl_scope"))
+        vals = (step.stated(k) for k in ("target_acl_scope", "output_acl_scope", "acl_scope"))
         return valid_scope(
             next(filter(None, vals), None) or self.pipeline.effective_acl_scope(step)
         )

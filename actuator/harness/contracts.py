@@ -330,7 +330,14 @@ class HarnessSurface:
     readonly_floor_paths: tuple[str, ...] = ()
 
     @classmethod
-    def named(cls, options: Any, default: Sequence[str] = ()) -> HarnessSurface:
+    def named(
+        cls,
+        options: Any,
+        default: Sequence[str] = (),
+        *,
+        seed_dir: Path | None = None,
+        starting_files: Mapping[str, str] | None = None,
+    ) -> HarnessSurface:
         parts = options.surface or {}
 
         def listed(key: str) -> tuple[str, ...]:
@@ -338,11 +345,27 @@ class HarnessSurface:
             return (paths,) if isinstance(paths, str) else tuple(map(str, paths))
 
         editable = listed("editable_paths") or listed("allowlisted_paths") or tuple(default)
+        allowlist = editable or DEFAULT_EDITABLE_ALLOWLIST
         kept = ("readonly_floor", "evaluator", "verifier", "shipgate", "guard")
-        root = parts.get("editable_root") or getattr(options, "editable_root", None)
+        root = str(
+            parts.get("editable_root") or getattr(options, "editable_root", None) or ""
+        ).strip()
+        if root:
+            editable_root = Path(root).expanduser()
+            if seed_dir is not None:
+                editable_root = editable_root.resolve()
+        elif seed_dir is not None:
+            editable_root = (seed_dir / "base_surface").resolve()
+            editable_root.mkdir(parents=True, exist_ok=True)
+            for name, text in (starting_files or {}).items():
+                if any(name == p or name.startswith(p.rstrip("/") + "/") for p in allowlist):
+                    (editable_root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (editable_root / name).write_text(text, encoding="utf-8")
+        else:
+            editable_root = Path("base_surface")
         return cls(
-            Path(root or "base_surface").expanduser(),
-            editable or DEFAULT_EDITABLE_ALLOWLIST,
+            editable_root,
+            allowlist,
             tuple(path for part in kept for path in listed(f"{part}_paths")),
         )
 

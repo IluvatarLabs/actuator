@@ -401,12 +401,39 @@ def _build_loss(model: Any, recipe: Any, loss: str, cfg: Any, load: Mapping[str,
     return losses.MatryoshkaLoss(model, base, matryoshka_dims=list(dict.fromkeys([width, *dims])))
 
 
+def _check_embed_finite(
+    model: Any,
+    *,
+    final_loss: float | None = None,
+    guard: Any = None,
+    label: str = "weights",
+    trainable_only: bool = True,
+) -> None:
+    """Refuse to export an embed/rerank model after non-finite loss or non-finite parameters."""
+    from actuator.control.safety import non_finite_parameters
+
+    msg = guard.failure_message() if guard is not None else None
+    if msg is None and final_loss is not None and not math.isfinite(final_loss):
+        msg = f"Training diverged (non-finite loss {final_loss!r}); stopped without exporting."
+    if msg is None:
+        bad = non_finite_parameters(model, trainable_only=trainable_only)
+        if bad:
+            msg = (
+                f"Training diverged (non-finite {label} in {', '.join(bad)}); "
+                "stopped without exporting."
+            )
+    if msg is not None:
+        raise ActuatorRefusal(msg, code="non_finite_weights")
+
+
 def _train(
     model: Any, recipe: Any, rows: Any, loss: Any, run_dir: Path, options: dict[str, Any]
 ) -> tuple[Any, float | None, bool]:
     import sentence_transformers as st
     from sentence_transformers import cross_encoder as ce
     from transformers import TrainerCallback
+
+    from actuator.adapters.trl.progress import FiniteLossCallback
 
     s = recipe.trainer_settings
     extra = {
@@ -429,6 +456,7 @@ def _train(
         "report_to": list(s.report_to) or "none",
         "num_train_epochs": 1 if recipe.budget.steps else int(recipe.budget.epochs or 1),
         "max_steps": recipe.budget.steps or -1,
+        "logging_nan_inf_filter": False,
         **extra,
         **options,
         **(recipe.trainer_args or {}),
@@ -442,13 +470,18 @@ def _train(
             control.should_training_stop = control.should_training_stop or stop.is_set()
             return control
 
+    finite_guard = FiniteLossCallback(None)
     rerank = recipe.transform.kind == "rerank"
     trainer_cls = ce.CrossEncoderTrainer if rerank else st.SentenceTransformerTrainer
     args_cls = (
         ce.CrossEncoderTrainingArguments if rerank else st.SentenceTransformerTrainingArguments
     )
     trainer = trainer_cls(
-        model=model, args=args_cls(**args), train_dataset=rows, loss=loss, callbacks=[StopAsked()]
+        model=model,
+        args=args_cls(**args),
+        train_dataset=rows,
+        loss=loss,
+        callbacks=[StopAsked(), finite_guard],
     )
     sigs = (
         handled(lambda *_: stop.set(), *(n for n in ("SIGTERM", "SIGUSR1") if hasattr(signal, n)))
@@ -458,7 +491,8 @@ def _train(
     with sigs:
         resume = getattr(s, "resume_from_checkpoint", None)
         final = trainer.train(resume_from_checkpoint=resume).training_loss
-    return trainer.state, final if math.isfinite(final) else None, stop.is_set()
+    _check_embed_finite(model, final_loss=final, guard=finite_guard)
+    return trainer.state, final, stop.is_set()
 
 
 def run_embed_recipe(
@@ -528,6 +562,10 @@ def run_embed_recipe(
         from actuator.adapters.loading import nf4_config
 
         mkw["quantization_config"] = nf4_config(dtype)
+    elif recipe.lora is None:
+        # Full fine-tuning needs fp32 master weights so small updates do not round to zero in bf16
+        # and fp16 GradScaler does not reject fp16 parameters; Trainer bf16/fp16 handles autocast.
+        mkw["dtype"] = torch.float32
     elif precision != "fp32":
         mkw["dtype"] = dtype
     named = {**_source(recipe.model), **load, "model_kwargs": mkw}
@@ -576,6 +614,11 @@ def run_embed_recipe(
         options["batch_sampler"] = BatchSamplers.NO_DUPLICATES
     state, train_loss, stopped = _train(model, recipe, data, loss, run_dir, options)
     after, after_metrics = score()
+    if after is not None and any(v is not None and not math.isfinite(v) for v in after.values):
+        raise ActuatorRefusal(
+            "Training diverged (non-finite held-out predictions); stopped without exporting.",
+            code="non_finite_weights",
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
     as_adapter = recipe.lora is not None and recipe.saved_as == "adapter"
     if recipe.lora is not None and not as_adapter:
@@ -588,6 +631,7 @@ def run_embed_recipe(
                 parent, _, leaf = name.rpartition(".")
                 setattr(inner.get_submodule(parent), leaf, layer.get_base_layer())
         inner._hf_peft_config_loaded = False
+        _check_embed_finite(model, label="merged weights", trainable_only=False)
     model.save_pretrained(str(output_dir))
     artifact = "peft_adapter" if as_adapter else "hf_model"
     vram = (

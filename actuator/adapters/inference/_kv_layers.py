@@ -21,6 +21,7 @@ from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 from transformers.modeling_utils import AttentionInterface, PreTrainedModel
 
 from actuator.adapters.inference.kv_cache import ATTN_IMPL_NAME, resolve_kv_cache_settings
+from actuator.adapters.trl.fastpath._patch import base_of
 from actuator.errors import ActuatorRefusal
 
 NAME = ATTN_IMPL_NAME
@@ -305,7 +306,7 @@ class CompressedKVCache(Cache):
             fused=fused,
         )
         if model is not None:
-            config = _base(model).config
+            config = base_of(model).config
         _refuse_unsupported(model, config)
         self.bits = resolved_bits
         self.mode = "int4" if resolved_bits == 4 else "int3"
@@ -389,10 +390,6 @@ class CompressedKVCache(Cache):
 # --- The attention that reads it ---
 
 
-def _base(model: Any) -> Any:
-    return model.get_base_model() if hasattr(model, "get_base_model") else model
-
-
 def _refuse_unsupported(model: Any, config: Any) -> None:
     text = config.get_text_config(decoder=True) if config is not None else None
     adapters = getattr(model, "peft_config", None)
@@ -434,7 +431,7 @@ def model_uses_compressed_kv_attention(model: Any) -> bool:
     """Return True when ``model`` safely dispatches its text decoder to ``ATTN_IMPL_NAME``."""
     if model is None:
         return False
-    base = _base(model)
+    base = base_of(model)
     if not _reads_packed(base):
         return False
     getter = getattr(base, "get_decoder", None)
@@ -450,7 +447,7 @@ def _use_attention(base: Any, name: str) -> None:
 
 def enable_compressed_kv_attention(model: Any) -> str:
     """Let the text decoder attend over packed tokens; returns the attention it used before."""
-    base = _base(model)
+    base = base_of(model)
     _refuse_unsupported(model, base.config)
     register_compressed_kv_attention()
     before = base.config.get_text_config(decoder=True)._attn_implementation
@@ -462,7 +459,7 @@ def enable_compressed_kv_attention(model: Any) -> str:
 def restore_attn_implementation(model: Any, before: str | None) -> None:
     if model is None or before is None or before == NAME:
         return
-    base = _base(model)
+    base = base_of(model)
     if base.config.get_text_config(decoder=True)._attn_implementation != before:
         _use_attention(base, before)
 

@@ -76,12 +76,21 @@ class MmapFrozenTableEmbedding(nn.Module):
         device: Any = "cuda:0",
         out_dtype: torch.dtype = torch.bfloat16,
         padding_idx: int | None = None,
+        embed_scale: float | None = None,
         vram_limit_bytes: int | None = None,
     ) -> None:
         super().__init__()
         self.num_embeddings, self.embedding_dim = (int(size) for size in shape)
         self.padding_idx = padding_idx
         self.out_dtype = out_dtype
+        self.embed_scale = (
+            None if embed_scale is None or float(embed_scale) == 1.0 else float(embed_scale)
+        )
+        self._embed_scale = (
+            None
+            if self.embed_scale is None
+            else float(torch.tensor(self.embed_scale, dtype=out_dtype).item())
+        )
         self._device = _tiers.run_device(device)
         stored = isinstance(source, TensorTierSpec)
         if stored and source.ggml_type is not None:
@@ -166,6 +175,8 @@ class MmapFrozenTableEmbedding(nn.Module):
             out = out * (scale if self._scale_per_row else scale.view(1, -1))
         if self.padding_idx is not None:
             out = out.masked_fill((rows == self.padding_idx).to(device).unsqueeze(-1), 0)
+        if self._embed_scale is not None:
+            out = out * self._embed_scale
         return out[where.to(device)]
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -184,10 +195,27 @@ class MmapFrozenTableEmbedding(nn.Module):
         return self._look_up(input_ids, device)
 
     def extra_repr(self) -> str:
+        scale = "" if self.embed_scale is None else f", embed_scale={self.embed_scale:g}"
         return (
             f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
-            f"type={self._format}, mode={self.mode}, nbytes={self.nbytes}"
+            f"type={self._format}, mode={self.mode}, nbytes={self.nbytes}{scale}"
         )
+
+
+def _module_embed_scale(module: Any) -> float | None:
+    """Read a scaled word embedding's multiplier (e.g., Gemma 3n / Gemma 4 PLE ``embed_scale``)."""
+    raw = getattr(module, "embed_scale", None)
+    if isinstance(raw, torch.Tensor):
+        if not raw.is_meta and raw.numel() == 1:
+            value = float(raw.item())
+            return None if value == 1.0 else value
+        raw = getattr(module, "scalar_embed_scale", None)
+    elif raw is None:
+        raw = getattr(module, "scalar_embed_scale", None)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        value = float(raw)
+        return None if value == 1.0 else value
+    return None
 
 
 def _spec_for(name: str, specs: Mapping[str, TensorTierSpec]) -> TensorTierSpec | None:
@@ -228,7 +256,13 @@ def install_frozen_tables(
     default = compute or (torch.bfloat16 if card.type == "cuda" else torch.float32)
     tables: dict[str, MmapFrozenTableEmbedding] = {}
 
-    def build(shape: Any, source: Any, dtype: torch.dtype, padding_idx: int | None) -> Any:
+    def build(
+        shape: Any,
+        source: Any,
+        dtype: torch.dtype,
+        padding_idx: int | None,
+        embed_scale: float | None = None,
+    ) -> Any:
         where = asked
         if asked == "none" and isinstance(source, TensorTierSpec):
             where = "gpu" if source.tier == "vram" and card.type == "cuda" else "ram"
@@ -239,6 +273,7 @@ def install_frozen_tables(
             device=card,
             out_dtype=dtype,
             padding_idx=padding_idx,
+            embed_scale=embed_scale,
             vram_limit_bytes=vram_limit_bytes,
         )
 
@@ -253,13 +288,14 @@ def install_frozen_tables(
         weight = getattr(module, "weight", None)
         dense = isinstance(weight, torch.Tensor) and weight.ndim == 2
         padding_idx = getattr(module, "padding_idx", None)
+        embed_scale = _module_embed_scale(module)
         if spec is not None and spec.file_path is not None:
             keep = compute is None and dense and not weight.is_meta and weight.is_floating_point()
             shape = spec.logical_shape or weight.shape
-            table = build(shape, spec, weight.dtype if keep else default, padding_idx)
+            table = build(shape, spec, weight.dtype if keep else default, padding_idx, embed_scale)
         elif asked != "none" and dense and not weight.is_meta and is_table_name(name):
             dtype = weight.dtype if weight.is_floating_point() else default
-            table = build(weight.shape, weight, dtype, padding_idx)
+            table = build(weight.shape, weight, dtype, padding_idx, embed_scale)
         else:
             continue
         model.set_submodule(name, table)

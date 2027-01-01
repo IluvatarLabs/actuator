@@ -30,6 +30,7 @@ _EXPORTS = {
     "cli.compress": ("compress_rotate", "compress_prune", "compress_gguf"),
     "control": ("ControlConfig", "attach_control"),
     "adapters.inference.kv_cache": ("CompressedKVCache",),
+    "adapters.sparse_attn": ("SparseAttentionConfig", "scoped_sparse_attention"),
     "adapters.trl.fastpath.moe": ("patch_chunked_moe_mlp", "unpatch_chunked_moe_mlp"),
     "eval.providers": ("detect_local_clis",),
     "recipes.stages": ("parse_pipeline_recipe",),

@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { PROBLEM_WORDS, PROBLEMS, type AnswerCheck } from "../../answers";
 import { CopyButton } from "../../chat/Markdown";
 import { useApp } from "../../context";
-import { fitWord, type Tone } from "../../run";
+import { fitWord, outcomeWords, type Tone } from "../../run";
 import { errorText, formatNumber, plural, stripPaths, wordList, words } from "../../strings";
 import type {
   BitsPerByte, CanaryResult, HarnessAttributionSummary, HarnessVerdictSummary, IntegrityAudit,
@@ -225,7 +225,7 @@ function AttributionGrid({ attr }: { attr: HarnessAttributionSummary }) {
 
 export function HarnessVerdictCard({ verdict, steps, outcome, trainedFallback }: { verdict: HarnessVerdictSummary; steps: PipelineStepSummary[]; outcome: string | null; trainedFallback: TrainedReasoning | null }) {
   const changed = whatChanged(steps, verdict.attribution), tally = harnessTally(verdict);
-  const tone = outcome === "better" ? "tone-good" : outcome === "worse" ? "tone-bad" : "";
+  const tone = outcome === "better" ? "tone-good" : outcome === "worse" || outcome?.startsWith("better_worse_") || outcome?.startsWith("worse_") ? "tone-bad" : "";
   const trained = verdict.trained_reasoning ?? trainedFallback, reasoning = reasoningRows(trained, verdict.evaluated_reasoning);
   const audit = (verdict.descriptive_metrics?.audit ?? null) as Record<string, unknown> | null;
   const compared = typeof audit?.n_tasks_compared === "number" ? audit.n_tasks_compared : null;
@@ -245,7 +245,19 @@ export function HarnessVerdictCard({ verdict, steps, outcome, trainedFallback }:
       <ReasoningWarning warning={verdict.reasoning_warning} trained={trained} />
       <p className="verdict-prose">
         {compared !== null && compared < verdict.n_test ? `On ${compared} of ${plural(verdict.n_test, "task")} held back` : `On ${plural(verdict.n_test, "task")} held back`}, each tried {verdict.k_attempts === 1 ? "once" : `${verdict.k_attempts} times`}, the agent {changed ? `${CHANGED_WORDS[changed]} ` : ""}succeeded on <strong>{share(verdict.candidate_avg_at_k)}</strong> of tries, against <strong>{share(verdict.base_avg_at_k)}</strong> before ({points(verdict.delta_avg_at_k)}).{" "}
-        {outcome === "better" ? "The gain held up statistically." : outcome === "worse" ? "The drop held up statistically; do not use this change." : outcome === "same" ? "It scored the same on every task." : verdict.infra_errors > 0 ? `${capital(plural(verdict.infra_errors, "try", "tries"))} hit setup errors and were excluded.` : "Too few tasks or too small a difference to call."}
+        {outcome === "better"
+          ? "The gain held up statistically."
+          : outcome?.startsWith("better_worse_")
+            ? `${outcomeWords(outcome, true).headline}.`
+            : outcome === "worse"
+              ? "The drop held up statistically; do not use this change."
+              : outcome?.startsWith("worse_")
+                ? `${outcomeWords(outcome, true).headline}; do not use this change.`
+                : outcome === "same"
+                  ? "It scored the same on every task."
+                  : verdict.infra_errors > 0
+                    ? `${capital(plural(verdict.infra_errors, "try", "tries"))} hit setup errors and were excluded.`
+                    : "Too few tasks or too small a difference to call."}
       </p>
       {tally && <Tally better={tally.better} same={tally.same} worse={tally.worse} n={tally.better + tally.same + tally.worse} outcome={outcome} unit="held-back tasks" />}
       <div className="stats" aria-label="Agent verdict summary">

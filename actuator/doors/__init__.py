@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import dataclasses
-import types
-import typing
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from actuator.cli.declare import schema_fields
 from actuator.errors import ActuatorRefusal
 
 __all__ = ["add_flags", "data_file", "judge", "new_out", "verdict_blocks"]
@@ -19,21 +17,13 @@ def add_flags(
 ) -> None:
     """Add each ``(flag, help, settings)``. An option named after a field of the dataclass
     ``schema`` takes the field's default and its type: a switch for a bool, else a number's."""
-    hints = typing.get_type_hints(schema)
-    defaults = {f.name: f.default for f in dataclasses.fields(schema)}
+    fields = schema_fields(schema)
     for flag, help_text, settings in specs:
-        name = flag.removeprefix("--").replace("-", "_")
-        derived: dict[str, Any] = {}
-        if flag.startswith("--") and name in hints:
-            union = isinstance(hints[name], types.UnionType)
-            kinds = typing.get_args(hints[name]) if union else (hints[name],)
-            number = next((kind for kind in (int, float) if kind in kinds), None)
-            if hints[name] is bool:
-                derived["action"] = "store_true"
-            elif number is not None:
-                derived["type"] = number
-            if defaults[name] is not dataclasses.MISSING:
-                derived["default"] = defaults[name]
+        derived = (
+            fields.get(flag.removeprefix("--").replace("-", "_"), {})
+            if flag.startswith("--")
+            else {}
+        )
         parser.add_argument(flag, **{"help": help_text, **derived, **settings})
 
 

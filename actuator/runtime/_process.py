@@ -214,10 +214,11 @@ def _own_group(proc: subprocess.Popen[Any]) -> int | None:
 
 
 def _signal(proc: subprocess.Popen[Any] | None, pgid: int | None, number: int) -> None:
+    same = proc is not None and pgid is not None and _own_group(proc) == pgid
     if pgid is not None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pgid, number)
-    if proc is not None:
+    if proc is not None and not same:
         with contextlib.suppress(ProcessLookupError):
             proc.send_signal(number)
 
@@ -237,17 +238,18 @@ def terminate_process_group(
     *,
     grace_s: float = 15.0,
     label: str = "Managed server",
+    sig: int = signal.SIGTERM,
 ) -> None:
     if pgid is None and proc is not None:
         pgid = _own_group(proc)
     try:
-        _signal(proc, pgid, signal.SIGTERM)
+        _signal(proc, pgid, sig)
         if _wait_exit(proc, pgid, grace_s):
             return
         logger.warning("%s did not exit within %.1fs; sending SIGKILL.", label, grace_s)
         _signal(proc, pgid, _KILL)
         ended = _wait_exit(proc, pgid, 10.0)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _Stopped):
         _signal(proc, pgid, _KILL)
         if proc is not None:
             proc.wait()
@@ -410,16 +412,19 @@ def run_group(
             pass_fds=foreground.keeps if foreground is not None else (),
         )
         pgid = proc.pid if own else None
+        forwarded: int | None = None
 
         def pass_on(num: int, _f: object) -> None:
-            proc.send_signal(num)
-            signal.signal(num, signal.SIG_DFL)
-            os.kill(os.getpid(), num)
+            nonlocal forwarded
+            forwarded = num
+            raise _Stopped(num)
 
         try:
             with contextlib.ExitStack() as shown:
                 if foreground is not None and own:
-                    shown.enter_context(handled(pass_on, "SIGHUP", "SIGQUIT"))
+                    forward = tuple(n for n in ("SIGHUP", "SIGQUIT") if hasattr(signal, n))
+                    if forward:
+                        shown.enter_context(handled(pass_on, *forward))
                 if foreground is not None and foreground.waiting is not None:
                     shown.enter_context(foreground.waiting)
                 while proc.poll() is None and not pressed:
@@ -442,7 +447,13 @@ def run_group(
                     time.sleep(0.1)
         finally:
             if proc.poll() is None or (pgid is not None and pgid_alive(pgid)):
-                terminate_process_group(proc, pgid, grace_s=grace_s, label=label)
+                terminate_process_group(
+                    proc,
+                    pgid,
+                    grace_s=grace_s,
+                    label=label,
+                    sig=forwarded or signal.SIGTERM,
+                )
     if pressed:
         raise KeyboardInterrupt
     return GroupRun(proc.wait(), timed_out, stopped, time.monotonic() - began)
@@ -505,20 +516,37 @@ def _raise_stopped(signum: int, _frame: object) -> None:
 
 @contextlib.contextmanager
 def stops_on_sigterm() -> Iterator[None]:
-    if not _is_main() or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+    if not _is_main():
+        yield
+        return
+    names = tuple(
+        name
+        for name in ("SIGTERM", "SIGHUP")
+        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) is signal.SIG_DFL
+    )
+    if not names:
         yield
         return
     try:
-        with handled(_raise_stopped, "SIGTERM"):
+        with handled(_raise_stopped, *names):
             yield
-    except _Stopped:
-        os.kill(os.getpid(), signal.SIGTERM)
-        raise SystemExit(128 + signal.SIGTERM) from None
+    except _Stopped as exc:
+        signum = exc.args[0] if exc.args else signal.SIGTERM
+        os.kill(os.getpid(), signum)
+        raise SystemExit(128 + signum) from None
 
 
 @contextlib.contextmanager
 def first_on_sigterm(call: Callable[[], None]) -> Iterator[None]:
-    if not _is_main() or signal.getsignal(signal.SIGTERM) is not _raise_stopped:
+    if not _is_main():
+        yield
+        return
+    names = tuple(
+        name
+        for name in ("SIGTERM", "SIGHUP")
+        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) is _raise_stopped
+    )
+    if not names:
         yield
         return
     left = threading.Event()
@@ -535,7 +563,7 @@ def first_on_sigterm(call: Callable[[], None]) -> Iterator[None]:
             _raise_stopped(signum, frame)
 
     try:
-        with handled(_on_sigterm, "SIGTERM"):
+        with handled(_on_sigterm, *names):
             yield
     finally:
         left.set()

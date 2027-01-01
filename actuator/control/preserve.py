@@ -11,6 +11,7 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from actuator.adapters.trl.fastpath._patch import eval_mode as _eval_mode
 from actuator.control.safety import Stateful, _unwrap_model
 from actuator.recipes.schema.control import PreservationAnchorConfig as PreservationAnchorConfig
 
@@ -38,18 +39,6 @@ _REF_KEYS = (
     "pixel_values_videos",
     "video_grid_thw",
 )
-
-
-@contextlib.contextmanager
-def _eval_mode(module: Any):
-    flipped = [m for m in module.modules() if m.training is True]
-    for m in flipped:
-        m.training = False
-    try:
-        yield
-    finally:
-        for m in flipped:
-            m.training = True
 
 
 def _head_info(model: Any) -> Any:

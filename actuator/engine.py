@@ -205,7 +205,7 @@ def tools_dir() -> Path:
 
 def tools_installed() -> bool:
     tools = tools_dir()
-    return (tools / "convert" / "convert_hf_to_gguf.py").is_file() and program(
+    return (tools / "convert" / "convert_hf_to_gguf.py").is_file() and _gguf_tools().program(
         tools, "llama-quantize"
     ).is_file()
 

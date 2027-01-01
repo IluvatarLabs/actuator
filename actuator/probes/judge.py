@@ -76,7 +76,14 @@ def parse_judge_spec(spec: str, *, max_tokens: int = 256) -> JudgeConfig:
     if not target or target.startswith("@"):
         raise ValueError(f"judge: missing model name in {spec!r}")
     require_capability(target, "rubric_facts", context=Judge.context)
-    prefixes = ("cli:", "local:", "hf:", *(p for s in _spec._SERVICES for p in s.prefixes))
+    prefixes = (
+        "cli:",
+        "local:",
+        "hf:",
+        "http://",
+        "https://",
+        *(p for s in _spec._SERVICES for p in s.prefixes),
+    )
     named = target.startswith(prefixes)
     provider = parse_provider_spec(
         target if named or _spec._is_local_guard_model(target) else f"openai/{target}",
@@ -88,11 +95,7 @@ def parse_judge_spec(spec: str, *, max_tokens: int = 256) -> JudgeConfig:
         else provider.base_url
     )
     key_env = query.get("api_key_env", "")
-    key = (
-        _spec._first_env((key_env,), provider.api_key)
-        if named
-        else _spec._first_env(("ACTUATOR_JUDGE_API_KEY", key_env, "OPENAI_API_KEY"))
-    )
+    key = _spec.resolve_api_key(url, key_env=key_env, default=provider.api_key)
     model = (
         provider.model.removeprefix("openai/")
         if not named and url == _spec.DEFAULT_OPENAI_BASE_URL

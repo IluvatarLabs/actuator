@@ -103,6 +103,8 @@ run.export(gguf="q4_k_m", out="my-model-gguf")
 
 ## Capabilities
 
+Actuator is built like Lego blocks for post-training: download a ready-made recipe and press start with sensible defaults, or pick your own engine, training method, loss, optimizer, quantizer, and evaluator whenever you want full control. Multiple methods live side by side because different tasks and hardware favor different tradeoffs.
+
 | Area | What is supported |
 | --- | --- |
 | **Training methods** | SFT (LoRA, QLoRA, full weights, packed-GGUF 3-tier streaming), Vision SFT, DPO, KTO, ORPO, SimPO, GRPO and Async RL, On-Policy Distillation, Embeddings and Rerankers, Compression, and Directional Surgery |

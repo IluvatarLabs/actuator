@@ -16,10 +16,35 @@ from actuator.compress.lora_gguf import _HF_MODEL_TYPE_TO_GGUF_ARCH
 from actuator.doors.mergekit import merge_onto
 from actuator.recipes.pipeline import types as flow
 from actuator.recipes.schema import ApplianceRecipe
-from actuator.recipes.traits import inspect_model_traits
+from actuator.recipes.traits import ENCODER_CONFIG_KEYS, PROCESSOR_FILES, inspect_model_traits
 
 _BLEND = ".blend"
 _MERGED = "export-native"
+
+
+def _copy_missing_processor_files(model: Any, path: Path) -> None:
+    """Copy base processor configs into a saved multimodal checkpoint (never adapters)."""
+    if not (path / "config.json").is_file():
+        return
+    cfg = getattr(model, "config", None)
+    if cfg is None or not any(getattr(cfg, key, None) for key in ENCODER_CONFIG_KEYS):
+        return
+    ref = getattr(cfg, "_name_or_path", None) or getattr(model, "name_or_path", None)
+    if not isinstance(ref, str) or not ref.strip():
+        return
+    src = Path(ref).expanduser()
+    if not src.is_dir():
+        with contextlib.suppress(Exception):
+            from actuator.adapters.trl.methods import pinned_snapshot
+
+            src = pinned_snapshot(ref, ())
+    if not src.is_dir():
+        return
+    for name in PROCESSOR_FILES:
+        file = src / name
+        target = path / name
+        if file.is_file() and not target.exists():
+            shutil.copy2(file, target)
 
 
 def _shares_storage(model: Any) -> bool:
@@ -67,6 +92,7 @@ def save_model_and_tokenizer(source: tuple[Any, Any], path: Path) -> None:
         chosen["state_dict"] = materialize_shared_state_dict(model)
     model.save_pretrained(path, max_shard_size="5GB", **chosen)
     tokenizer.save_pretrained(path)
+    _copy_missing_processor_files(model, path)
 
 
 def discard_scored(run_dir: Path) -> None:

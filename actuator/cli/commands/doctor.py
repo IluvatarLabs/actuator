@@ -16,10 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from actuator import engine, version as own
-from actuator.actuators._gguf_tools import locate_tools
-from actuator.adapters.embed import refuse_unavailable_embed
-from actuator.adapters.mlx import mlx_missing, mlx_unavailable
-from actuator.adapters.specialist import refuse_unavailable_specialist
+from actuator.actuators._gguf_tools import locate_tools, program as gguf_program
+from actuator.adapters.mlx import mlx_unavailable
 from actuator.adapters.trl.unsloth import (
     REPAIR,
     environment_problem,
@@ -27,12 +25,12 @@ from actuator.adapters.trl.unsloth import (
     unsloth_unavailable as _unsloth_problem,
 )
 from actuator.cli._render import show
-from actuator.engine import refusal
 from actuator.errors import ActuatorRefusal
 from actuator.eval.providers import detect_local_clis
 from actuator.harness.contracts import container_runs_refusal, container_runtime_refusal
 from actuator.recipes import hardware, named
-from actuator.recipes.schema import HEADS, flags
+from actuator.recipes.pipeline.types import refuse_unavailable_recipe
+from actuator.recipes.schema import flags
 
 logger = logging.getLogger(__name__)
 PROCESSOR_NOTE = (
@@ -127,27 +125,7 @@ def nothing_written() -> Iterator[None]:
 def refuse_unavailable(recipe: Any, *, runs: bool = True, read_hub: bool = True) -> None:
     """Refuse a recipe this computer cannot run, naming the presets/flags responsible."""
     try:
-        kind = recipe.transform.kind
-        named_engine = recipe.trainer_settings.engine
-        if kind in ("embed", "rerank"):
-            if runs:
-                refuse_unavailable_embed(recipe)
-            return
-        if kind in HEADS:
-            if runs:
-                refuse_unavailable_specialist(recipe)
-            return
-        if named_engine == "mlx":
-            problem = mlx_unavailable(recipe, read_hub=read_hub)
-            if problem:
-                raise mlx_missing(recipe) or ActuatorRefusal(problem)
-        if engine.trl_missing():
-            if named_engine == "mlx" or not runs:
-                return
-            raise refusal(named_engine)
-        from actuator.adapters.trl.appliance import refuse_unavailable as refuse_trl
-
-        refuse_trl(recipe, read_hub=read_hub)
+        refuse_unavailable_recipe(recipe, runs=runs, read_hub=read_hub, check_trl_with_mlx=True)
     except ActuatorRefusal as exc:
         text = str(exc)
         composed = recipe.named_recipes
@@ -230,7 +208,7 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
     tools = locate_tools()
     needed = {
         "GGUF converter": tools / "convert" / "convert_hf_to_gguf.py",
-        "llama-quantize": engine.program(tools, "llama-quantize"),
+        "llama-quantize": gguf_program(tools, "llama-quantize"),
     }
     missing = [f"llama.cpp's {n} (looked for {p})" for n, p in needed.items() if not p.is_file()]
     gguf_msg = (

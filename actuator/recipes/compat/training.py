@@ -20,6 +20,7 @@ from actuator.recipes.schema import (
     MANAGED_ENV_PREFIXES,
     OPENENV,
     TRL_GRPO_LOSSES,
+    moves_base,
     vllm_lora_rank,
 )
 
@@ -187,10 +188,36 @@ def values(run: Step) -> Iterator[CompatFinding]:
     if s.vllm_sync == "adapter" and lora and vllm_lora_rank(lora.r) is None:
         said = f"vLLM serves adapters up to rank 512, and `lora.r` is {lora.r}."
         yield refuse("rank_too_large", said, "Lower `lora.r`, or remove `training.vllm_sync`.")
+    sa = s.sparse_attention
+    if sa and sa.method == "quest":
+        fix = "Use `block_topk` or `sliding_sink` to train, or pass `quest` to `eval`/`chat`."
+        yield refuse("sparse_attention_inference_only", "`quest` is inference-only.", fix)
+    if sa and sa.method == "duo_heads" and not sa.profile_path:
+        fix = "Run `calibrate_sparse_attention` first and set `profile_path`."
+        yield refuse("duo_heads_requires_profile", "`duo_heads` needs `profile_path`.", fix)
+    if sa and (
+        run.method in ("grpo", "sdpo", "self_distill", "mopd", "dapo", "gkd")
+        or (run.method == "distill" and s.distill_on_policy)
+    ):
+        msg = "Left-padded rollout batches corrupt sparse block routing."
+        yield refuse("sparse_attention_with_rollout_sampling", msg, "Use `sft`, `dpo`, or `kto`.")
+    later = () if run.asked is None else run.asked.steps[len(run.before) + 1 :]
+    if sa and (
+        bool({"gguf", "lora-gguf"} & set(run.recipe.formats))
+        or any(st.kind in ("quantize", "quantize_gguf") for st in later)
+    ):
+        msg = "Weights export to GGUF, but stock llama.cpp/Ollama serves dense."
+        yield warn("sparse_attention_with_gguf_export", msg, "Serve via Actuator for sparse.")
+    if run.recipe.eval.kv_cache and (sa or run.recipe.eval.sparse_attention):
+        msg = "`eval.sparse_attention` clashes with `eval.kv_cache`."
+        yield refuse("sparse_attention_with_kv_cache", msg, "Keep one of the two.")
     if run.recipe.model_args.get("attn_implementation"):
         ours = run.has_part("fast_attention")
-        if ours or (s.padding_free and run.engine != "actuator"):
-            taken = "engine_args.fast_attention" if ours else "training.padding_free"
+        taken = (
+            "training.sparse_attention" if sa else ("engine_args.fast_attention" if ours else "")
+        )
+        if taken or (s.padding_free and run.engine != "actuator"):
+            taken = taken or "training.padding_free"
             said = f"`model_args.attn_implementation` is set by `{taken}`."
             yield refuse("option_owned", said, f"Set `{taken}: false`, or remove it.")
     if run.engine == "actuator":
@@ -571,12 +598,50 @@ def exported_as(run: Step) -> Iterator[CompatFinding]:
         )
 
 
+def safety_audit_base(run: Step) -> Iterator[CompatFinding]:
+    """Fast-mode paired safety audit disables the adapter after training to recover the base."""
+    ev = run.recipe.eval
+    asks = ev.safety_audit or "safety" in run.recipe.canary_suites
+    if not (asks and ev.mode == "fast"):
+        return
+    init = next(
+        (
+            one.get("init_lora_weights")
+            for one in run.adapters
+            if moves_base(one.get("init_lora_weights"))
+        ),
+        None,
+    )
+    if run.recipe.lora is None and not run.s.route_flagged:
+        why = "full fine-tuning (`lora: null`) modifies the base weights in place"
+    elif run.recipe.rewrites_base or init is not None:
+        shown = init or run.recipe.lora_args.get("init_lora_weights")
+        why = f"`lora_args.init_lora_weights: {shown}` modifies the base weights at initialization"
+    elif any(one.get("bias") in ("all", "lora_only") for one in run.adapters):
+        why = "`lora_args.bias` trains base-model bias weights in place"
+    else:
+        return
+    buttons = (
+        (fix("Turn off in-training safety audit", safety_audit=False),) if ev.safety_audit else ()
+    )
+    yield refuse(
+        "safety_audit_requires_toggleable_adapter",
+        f"Paired safety audit in `eval.mode: fast` needs an adapter that can be switched off, "
+        f"and {why}.",
+        "Train with plain LoRA, or remove `eval.safety_audit` / `safety` from `eval.canary` and "
+        "run `actuator eval RUN --against BASE --eval safety` (or an `eval_safety` step) after "
+        "training.",
+        *buttons,
+    )
+
+
 RULES = (
     installed,
     missing,
     alone,
     losses,
     values,
+    safety_audit_base,
     small_epsilon,
     high_rate,
     shared_adapter,

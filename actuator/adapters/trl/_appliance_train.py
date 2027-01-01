@@ -26,6 +26,7 @@ from transformers.trainer_pt_utils import AcceleratorConfig
 from trl import SFTConfig
 from trl.trainer import utils as trl_utils
 
+from actuator.adapters import sparse_attn as sa
 from actuator.adapters.trl import environments, progress
 from actuator.adapters.trl._appliance_data import (
     _classes,
@@ -57,7 +58,7 @@ from actuator.adapters.trl._methods_lora import embedding_layers_problem
 from actuator.adapters.trl._methods_trainers import Build, build
 from actuator.adapters.trl.antidoom import without_doom_loops
 from actuator.adapters.trl.fastpath import compile as _compile_mod
-from actuator.adapters.trl.fastpath import install, lean_step_arguments
+from actuator.adapters.trl.fastpath import install
 from actuator.adapters.trl.fastpath._patch import base_of
 from actuator.adapters.trl.fastpath.actgra import (
     ActGRAConfig,
@@ -219,8 +220,8 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         args["chat_template_kwargs"] = {"enable_thinking": s.enable_thinking}
     if recipe.lora is not None and int(os.environ.get("WORLD_SIZE", "1")) > 1:
         args["ddp_find_unused_parameters"] = False
-    if s.engine == "actuator":
-        args.update(lean_step_arguments(recipe))
+    if "logging_nan_inf_filter" in _config_fields(recipe):
+        args["logging_nan_inf_filter"] = False
     args.update(told)
     if device == "cuda":
         accelerator = told.get("accelerator_config") or {}
@@ -344,7 +345,7 @@ def build_trainer(
     if s.engine == "unsloth":
         model = load(recipe, tokenizer, before_change, images=images)
     else:
-        model = _load_model(recipe, tokenizer, images=images)
+        model = _load_model(recipe, tokenizer, images=images, rows=rows)
         _compile_mod.snapshot_rotary(model)
         if getattr(model, "_actuator_prevent_device_move", False):
             _install_device_move_guard()
@@ -466,6 +467,9 @@ def _install_hooks(recipe: ApplianceRecipe, trainer: Any) -> None:
         trainer.actuator_record["moe_chunk"] = patch_chunked_moe_mlp(
             model, chunk_size=int(s.moe_chunk_size)
         )
+    if s.sparse_attention is not None:
+        rec = trainer.actuator_record
+        rec["sparse_attention"] = sa.enable_sparse_attention(model, s.sparse_attention)
     if s.engine == "actuator":
         told = recipe
         if recipe.vocab_adapt is not None:  # its added rows train outside the fused loss
@@ -522,9 +526,11 @@ def saved_dir(trainer: Any) -> Path:
 
 
 def unhook_actgra(trainer: Any) -> None:
-    """Give the model back its plain backward pass, which exports and merges read."""
+    """Give the model back its plain backward pass and attention backend for exports and merges."""
     if getattr(trainer, "actuator_custom_optim", None) == "actgra":
         uninstall_actgra(trainer.model)
+    if "sparse_attention" in getattr(trainer, "actuator_record", ()):
+        sa.disable_sparse_attention(trainer.model)
 
 
 def discard_scratch(trainer: Any) -> None:

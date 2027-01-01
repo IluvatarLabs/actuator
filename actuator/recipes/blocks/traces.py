@@ -184,7 +184,7 @@ def run_skillopt_sleep(run: Run, step: StepSpec, out: Path) -> Outcome:
     config = common.settings_from(
         SkillOptSleepConfig,
         step,
-        target_acl_scope=run.pipeline.effective_acl_scope(step),
+        target_acl_scope=run.scope(step),
         reflection_lm=common.reflection_config(step.options, run.opts),
     )
     split = _sleep_split(run, step, source, traces, config.proposal_only)

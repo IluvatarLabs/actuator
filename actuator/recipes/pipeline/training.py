@@ -44,17 +44,7 @@ _UNPLANNED: Any = object()
 
 def _prepare(recipe: ApplianceRecipe) -> ApplianceRecipe:
     recipe = resolve_auto_lr_recipe(_check.validate_document(recipe)[0])
-    flow.refuse_unavailable_engine(recipe)
-    kind = recipe.transform.kind
-    if kind in EMBED_KINDS:
-        from actuator.adapters.embed import refuse_unavailable_embed as refuse
-    elif kind in flow.HEADS:
-        from actuator.adapters.specialist import refuse_unavailable_specialist as refuse
-    elif recipe.trainer_settings.engine != "mlx":
-        from actuator.adapters.trl.appliance import refuse_unavailable as refuse
-    else:
-        return recipe
-    refuse(recipe)
+    flow.refuse_unavailable_recipe(recipe)
     return recipe
 
 

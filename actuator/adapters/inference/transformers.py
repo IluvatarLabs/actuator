@@ -6,7 +6,6 @@ import contextlib
 import json
 import math
 import platform
-import resource
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
@@ -16,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from actuator.actuators.export import ExportArtifact, inspect_artifact
+from actuator.adapters import sparse_attn as sa
+from actuator.adapters.inference import kv_cache as kvc
 from actuator.adapters.loading import LoadSpec, eos_ids, load, load_config
 from actuator.audit.provenance import config_digest
 from actuator.errors import ActuatorDefect, ActuatorRefusal
@@ -101,23 +102,6 @@ class NoRoom(ActuatorRefusal):
         )
 
 
-def _apply_chat_template(
-    tokenizer: Any, turns: Any, *, enable_thinking: bool | None = None, **kwargs: Any
-) -> Any:
-    """Thin ``render_chat`` bridge kept for external ``data/synth.py`` callers."""
-    tokenize = bool(kwargs.pop("tokenize", False))
-    ret_dict = bool(kwargs.pop("return_dict", False))
-    out = render_chat(
-        tokenizer,
-        turns,
-        add_generation_prompt=bool(kwargs.pop("add_generation_prompt", True)),
-        tokenize=tokenize,
-        thinking=enable_thinking,
-        template_kwargs=kwargs or None,
-    )
-    return {"input_ids": out} if ret_dict and tokenize else out
-
-
 @dataclass(frozen=True)
 class GenSpec:
     """How :func:`generate` decodes. ``options`` are ``model.generate`` arguments over the model's
@@ -129,6 +113,7 @@ class GenSpec:
     chat: bool = True
     thinking: bool | None = None
     kv_cache: str | None = None
+    sparse_attention: Any = None
     device: str | None = None
     options: Mapping[str, Any] = field(default_factory=dict)
 
@@ -166,8 +151,8 @@ def generate(
     length, which pad less. ``kv_stats`` accumulates the compressed cache's call counters."""
     import torch
 
-    from actuator.adapters.inference.kv_cache import scoped_compressed_kv_attention
-
+    raw_sa = spec.sparse_attention or sa.active_sparse_config(model)
+    sparse = sa.normalize_sparse_attention(raw_sa, kv_cache=spec.kv_cache)
     stops = spec.options.get("eos_token_id")
     stops = eos_ids(model, tokenizer) if stops is None else stops
     stops = [stops] if isinstance(stops, int) else list(stops)
@@ -182,7 +167,9 @@ def generate(
     made: dict[int, Generation] = {}
     with torch.inference_mode(), contextlib.ExitStack() as stack:
         if spec.kv_cache is not None:
-            stack.enter_context(scoped_compressed_kv_attention(model))
+            stack.enter_context(kvc.scoped_compressed_kv_attention(model))
+        if sparse is not None:
+            stack.enter_context(sa.scoped_sparse_attention(model, sparse, mode="eval"))
         for batch in batches:
             rows = _new_tokens(model, [encoded[i] for i in batch], spec, told, kv_stats)
             for i, row in zip(batch, rows, strict=True):
@@ -197,6 +184,12 @@ def _width(prompt: Any) -> int:
     return prompt["input_ids"].shape[-1] if isinstance(prompt, Mapping) else len(prompt)
 
 
+def _gen_cache(model: Any, kv_cache: str | None, sparse: Any) -> Any:
+    if kv_cache is not None:
+        return kvc.CompressedKVCache(mode=kv_cache, model=model)
+    return sa.maybe_duo_cache(model, sa.active_sparse_config(model) or sparse)
+
+
 def _new_tokens(
     model: Any, prompts: list[Any], spec: GenSpec, told: Mapping[str, Any], stats: Any
 ) -> list[list[int]]:
@@ -204,11 +197,10 @@ def _new_tokens(
     where the longest leaves less than was asked of :func:`room`."""
     import torch
 
-    from actuator.adapters.inference import kv_cache as kvc
-
+    sp = sa.active_sparse_config(model)
     asked = spec.max_new_tokens
     groups = [list(range(len(prompts)))]
-    if spec.kv_cache is not None and isinstance(prompts[0], list):
+    if (spec.kv_cache or sp is not None) and isinstance(prompts[0], list):
         groups = kvc.partition_equal_length_groups(prompts)
     elif room(model.config, max(map(_width, prompts)), asked) < asked:
         groups = [[i] for i in range(len(prompts))]
@@ -229,8 +221,8 @@ def _new_tokens(
                 mask[row, span] = 1
             batch = {"input_ids": ids, "attention_mask": mask}
         kwargs = {"max_new_tokens": left, **told}
-        if spec.kv_cache is not None:
-            cache = kvc.CompressedKVCache(mode=spec.kv_cache, model=model)
+        cache = _gen_cache(model, spec.kv_cache, sp)
+        if cache is not None:
             kwargs.update(use_cache=True, cache_implementation=None)
             kwargs[kvc.cache_generate_kwarg(model)] = cache
         inputs = {name: value.to(at) for name, value in batch.items()}
@@ -297,6 +289,7 @@ def generate_rows(
             batch=len(probes),
             chat=bool(templated),
             kv_cache=profile.kv_cache,
+            sparse_attention=profile.sparse_attention,
             options=extra,
         )
         began = _now(profile.device)
@@ -338,6 +331,11 @@ def generate_rows(
     }
     if profile.kv_cache is not None:
         timing["kv_cache"] = {"mode": profile.kv_cache, **kv_stats}
+    if profile.sparse_attention is not None:
+        sa_s = profile.sparse_attention
+        timing["sparse_attention"] = (
+            sa_s.model_dump(exclude_none=True) if hasattr(sa_s, "model_dump") else dict(sa_s)
+        )
     return rows, timing
 
 
@@ -393,6 +391,15 @@ def evaluate_transformers(
 def _verify_identity(asked: Mapping[str, Any]) -> None:
     if inspect_artifact(asked["path"], format_name=asked["format"]).digest != asked["digest"]:
         raise ValueError(f"artifact identity changed: {asked['path']}")
+
+
+def _peak_process_rss_bytes() -> int | None:
+    try:
+        import resource
+    except ImportError:
+        return None
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss if platform.system() == "Darwin" else rss * 1024
 
 
 def _measure(report: dict[str, Any]) -> None:
@@ -464,14 +471,13 @@ def _measure(report: dict[str, Any]) -> None:
         for name, pack in packs.items()
     }
     seconds = sorted(r["seconds"] for r in rows)
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     serving = timing["serving_seconds"]
     report["metrics"] = {
         "p50_request_seconds": seconds[math.ceil(0.50 * len(rows)) - 1],
         "p95_request_seconds": seconds[math.ceil(0.95 * len(rows)) - 1],
         "requests_per_second": len(rows) / serving,
         "output_tokens_per_second": sum(r["output_tokens"] for r in rows) / serving,
-        "peak_process_rss_bytes": rss if platform.system() == "Darwin" else rss * 1024,
+        "peak_process_rss_bytes": _peak_process_rss_bytes(),
         "peak_device_memory_bytes": torch.cuda.max_memory_allocated() if dev == "cuda" else None,
     }
     report["measurement_scope"] = _SCOPE

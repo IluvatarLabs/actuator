@@ -240,6 +240,8 @@ class Context:
     model_meta: Learned
     open_file: Path | None = None
     info_file: Path | None = None
+    public_hosts: tuple[str, ...] = ()
+    keepalive_seconds: float = 15.0
 
 
 async def _context(request: Request) -> Context:

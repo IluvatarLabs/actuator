@@ -68,22 +68,16 @@ def _call(
     return resp.json()["result"]
 
 
+def _ping(client: TestClient, path: str = "/mcp", headers: dict[str, str] | None = None) -> Any:
+    return client.post(path, json=_rpc("ping"), headers=headers or {})
+
+
 def test_only_this_computer_with_the_key_reaches_mcp(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
-        assert client.post("/mcp", json=_rpc("ping")).status_code == 401
-        assert (
-            client.post(
-                "/mcp", json=_rpc("ping"), headers={"Authorization": "Bearer wrong"}
-            ).status_code
-            == 401
-        )
-        assert client.post(f"/mcp?token={TOKEN}", json=_rpc("ping")).status_code == 401
-        assert (
-            client.post(
-                "/mcp", json=_rpc("ping"), headers={"Cookie": f"actuator-token-8765={TOKEN}"}
-            ).status_code
-            == 401
-        )
+        assert _ping(client).status_code == 401
+        assert _ping(client, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert _ping(client, f"/mcp?token={TOKEN}").status_code == 401
+        assert _ping(client, headers={"Cookie": f"actuator-token-8765={TOKEN}"}).status_code == 401
         for headers in (
             {"Origin": "https://evil.example"},
             {"Origin": "null"},
@@ -94,33 +88,22 @@ def test_only_this_computer_with_the_key_reaches_mcp(tmp_path: Path) -> None:
             {"Host": "127.0.0.1:abc"},
             {"Host": "[::1]:99999"},
         ):
-            assert (
-                client.post("/mcp", json=_rpc("ping"), headers={**AUTH, **headers}).status_code
-                == 403
-            )
-        assert client.post("/mcp", json=_rpc("ping"), headers=AUTH).json()["result"] == {}
+            assert _ping(client, headers={**AUTH, **headers}).status_code == 403
+        assert _ping(client, headers=AUTH).json()["result"] == {}
 
     with _client(tmp_path, peer=("198.51.100.10", 50000)) as remote:
-        assert (
-            remote.post(
-                "/mcp", json=_rpc("ping"), headers={**AUTH, "X-Forwarded-For": "127.0.0.1"}
-            ).status_code
-            == 403
-        )
+        assert _ping(remote, headers={**AUTH, "X-Forwarded-For": "127.0.0.1"}).status_code == 403
 
     with _client(tmp_path, enable_mcp=False) as off:
-        assert off.post("/mcp", json=_rpc("ping"), headers=AUTH).status_code == 404
+        assert _ping(off, headers=AUTH).status_code == 404
 
 
 def test_mcp_config_never_holds_the_key(tmp_path: Path) -> None:
     for enable_mcp in (False, True):
         with _client(tmp_path, enable_mcp=enable_mcp) as client:
             resp = client.get("/v0/mcp/config", headers=AUTH)
-            assert (
-                resp.status_code == 200
-                and TOKEN not in resp.text
-                and resp.json()["enabled"] is enable_mcp
-            )
+            ok = resp.status_code == 200 and TOKEN not in resp.text
+            assert ok and resp.json()["enabled"] is enable_mcp
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -38,6 +40,20 @@ def base_of(model: Any) -> Any:
 def model_and_base(model: Any) -> list[Any]:
     base = base_of(model)
     return [model] if base is model else [model, base]
+
+
+@contextlib.contextmanager
+def eval_mode(target: Any) -> Iterator[None]:
+    """Temporarily flip ``.training`` off on ``target`` (a module or iterable of modules)."""
+    items = target.modules() if hasattr(target, "modules") else target
+    flipped = [m for m in items if m.training is True]
+    for m in flipped:
+        m.training = False
+    try:
+        yield
+    finally:
+        for m in flipped:
+            m.training = True
 
 
 def unwrapped_forward(forward: Any) -> Any:

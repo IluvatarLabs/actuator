@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import textwrap
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
@@ -313,6 +313,26 @@ class _Placed:
     streamed: int = 0
 
 
+def resident_layers(
+    sizes: Sequence[int], asked: str | int, budget: int, forced: Collection[int] = ()
+) -> set[int]:
+    """Layer indices that stay on the GPU for the whole run."""
+    everyone = set(range(len(sizes)))
+    pinned = set(forced)
+    if asked == "none" or (asked == "auto" and not pinned and 0 < budget and sum(sizes) <= budget):
+        return everyone
+    if isinstance(asked, int):
+        last_first = sorted(everyone - pinned, reverse=True)
+        return everyone - pinned - set(last_first[: max(0, asked - len(pinned))])
+    room = budget - 2 * max(sizes, default=0)
+    resident: set[int] = set()
+    for i in sorted(everyone - pinned):
+        if sizes[i] <= room:
+            resident.add(i)
+            room -= sizes[i]
+    return resident
+
+
 def _place(run: Load, fixed: int, layers: list[int], other: int) -> _Placed:
     """Put the frozen tables and the layers that do not fit the GPU in host memory, then disk."""
     from actuator.recipes import hardware
@@ -334,22 +354,16 @@ def _place(run: Load, fixed: int, layers: list[int], other: int) -> _Placed:
     if not streams:
         return held
     fixed = held.gpu - sum(layers)
-    beside = 2 * max(layers)
-    if not isinstance(run.s.offload_layers, str):
-        held.resident = max(0, len(layers) - run.s.offload_layers)
-    elif card is None:
-        held.resident = 0
-    elif held.gpu + other > int(card * 0.90):
-        left = int(card * 0.90) - fixed - other - beside
-        fits = [sum(layers[: n + 1]) <= left for n in range(len(layers))]
-        held.resident = sum(fits)
+    budget = -1 if card is None else int(card * 0.90) - fixed - other
+    kept = resident_layers(layers, run.s.offload_layers, budget)
+    held.resident = len(kept)
     held.streamed = len(layers) - held.resident
     if held.streamed:
-        away = sum(layers[held.resident :])
+        away = sum(layers[i] for i in range(len(layers)) if i not in kept)
         ram = away if host is None else min(away, max(0, int(host * 0.75) - held.ram))
         held.ram += ram
         held.ssd += away - ram
-        held.gpu = fixed + sum(layers[: held.resident]) + beside
+        held.gpu = fixed + sum(layers[i] for i in kept) + 2 * max(layers)
     return held
 
 

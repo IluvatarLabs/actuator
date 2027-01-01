@@ -14,6 +14,7 @@ _BUILTIN_BLOCK_PATHS: dict[str, str] = {
     "abliterate": "transform:run_abliterate",
     "acl_filter": "data_prep:run_acl_filter",
     "bundle": "delivery:run_bundle",
+    "calibrate_sparse_attention": "transform:run_calibrate_sparse_attention",
     "company_brain": "data_prep:run_company_brain",
     "convert": "transform:run_convert",
     "coopt": "coopt:run_coopt",
@@ -52,7 +53,16 @@ MODEL_AFTER: dict[str, str] = {
     **dict.fromkeys(("recover_eora", "rotate", "soft_prompt_compose", "super_adapter"), "new"),
     "trace_sft": "new",
     **dict.fromkeys(("acl_filter", "company_brain", "qualify", "task_synth"), "none"),
-    **dict.fromkeys(("harness_refine", "kernel_opt", "skillopt_sleep", "trace_repair"), "none"),
+    **dict.fromkeys(
+        (
+            "calibrate_sparse_attention",
+            "harness_refine",
+            "kernel_opt",
+            "skillopt_sleep",
+            "trace_repair",
+        ),
+        "none",
+    ),
     **dict.fromkeys(("eval_epistemic", "eval_harness", "eval_heldout", "eval_quantized"), "none"),
     **dict.fromkeys(("eval_safety", "verifier_hygiene"), "none"),
 }

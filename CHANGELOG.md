@@ -4,6 +4,42 @@ Notable user-facing changes to Actuator (`actuator-train` and `actuator-studio`)
 
 ---
 
+## v0.4.2
+
+> **If you trained with v0.4.1, please read this.** Some runs gave a damaged model without an error.
+>
+> **Train again:**
+> - Quantization-aware training and FP8 training, on any NVIDIA card.
+> - Any other training on an NVIDIA card with Actuator's own engine and gradient checkpointing (on by default). About 1 run in 3 took one corrupted step in our tests. If the loss or gradient size jumped suddenly, or you are not sure, train again.
+> - Embedding models and rerankers trained without LoRA in the default 16-bit format (most weights never changed).
+> - On-policy distillation with vLLM, if the teacher is a different kind of model than the student or prompts are longer than 512 tokens.
+> - Gemma 4 E2B/E4B and Gemma 3n trained with `ple_cpu_offload`. Packed Gemma 2 and 3 27B may be affected too.
+> - Reward heads trained on texts longer than `max_length`.
+>
+> **Export again (no training needed):** LoRA adapters saved as GGUF for Llama, Mistral, Granite, or SmolLM.
+>
+> **Check:** If the loss ever showed NaN, do not use that model.
+>
+> **Before you train again:** On a Mac (MLX), multi-turn chat training (`messages`) trains only the last answer (use single-turn rows or Linux NVIDIA until v0.4.3), and **Use Template** in Studio loads only part of a recipe (use `actuator run <recipe>` instead).
+>
+> **API key notice:** Earlier versions could send `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` to OpenRouter or custom judge/reflection endpoints when no dedicated key was set. If you ran an OpenRouter or custom-URL judge or reflection model with only `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` set, consider rotating that key.
+
+- **Windows & desktop startup:** Fixed Windows startup crashes and compression-tool path lookup; isolated the Linux AppImage Python environment, added ad-hoc macOS signing and macOS 14 minimum requirement, included real stderr output in Copy Diagnostics, documented Windows SmartScreen and macOS Gatekeeper steps, and added a 3-OS (`Windows`, `macOS`, `Linux`) wheel startup check before release.
+- **Clean run shutdown:** Fixed Ctrl-C, Studio Cancel, and terminal hang-up so managed vLLM servers stop and release the GPU during both startup and training.
+- **Training correctness:** Fixed the NVIDIA activation-checkpoint gradient race; fixed cross-family distillation teachers, Gemma 4 per-layer table offloading, full-weight embedding/reranker updates, packed Gemma 27B attention scaling, reward-head truncation on long texts, GGUF LoRA export for Llama/Mistral/Granite/SmolLM, long-prompt on-policy distillation, and serving joined LoRA adapters; stopped diverging runs from exporting broken weights across TRL, KTO, embedding, reranker, and MLX runs while letting single bad gradient steps neutralized by the safety guard be skipped; accepted `trainer_args.top_p` and refused `select_best` with `vllm_mode: async` up front.
+- **Honest verdicts & Studio fixes:** Prevented multi-step pipelines from certifying a model whose training regressed; treated unreachable judges as unscored instead of `0`; removed the strict-mode shortcut that could score a different baseline model; clearly noted in CLI and Studio when general skills regressed or were not checked; fixed small-sample intervals, unclosed thinking-block canary scoring, generation-warning chain outcomes, and audit-only summaries; refused full fine-tuning with fast-mode paired safety audits before loading weights; fixed Studio **Make the Smaller Copy** for LoRA runs.
+- **Privacy, access control & polish:** Fixed API key routing across evaluation judges, reward judges, harness reflection models, and `--vllm-url` data filtering so `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `OPENROUTER_API_KEY` are only sent to their own service or matching `*_BASE_URL` (explicit `api_key`, `?api_key_env=`, `ACTUATOR_JUDGE_API_KEY`, and `ACTUATOR_REFLECTION_API_KEY` continue to work, missing-key errors name the variable to set, and keyless reflection servers on another machine can set `ACTUATOR_REFLECTION_API_KEY=EMPTY`); kept `skillopt_sleep` skills inside their team's access scope; refused `allow_classifications` on `company_brain` instead of silently ignoring it; fixed soft-prompt merging, adapterless agent-harness runs, two-card GRPO port collisions, and text-tuned VLM GGUF export; added a one-time warning when sparse attention falls back to full attention; removed two unready recipes from the catalog (now 98 recipes).
+- **Known limitations in v0.4.2 (scheduled for v0.4.3):**
+  - **Slower evaluation with managed vLLM:** Runs that launch their own vLLM server score the original baseline separately through Transformers to guarantee an uncontaminated baseline until v0.4.3 reuses the verified vLLM server.
+  - **Mac multi-turn conversations (`messages`):** On Apple Silicon (MLX), multi-turn chat training masks earlier assistant turns and trains only the last assistant response. Train single-turn rows on Mac, or train multi-turn conversations on Linux NVIDIA, until v0.4.3.
+  - **Studio "Use Template":** Clicking **Use Template** on single-run catalog recipes loads only a subset of settings into the form. Run catalog recipes with `actuator run <recipe>` to apply every setting.
+  - **Pipeline `quantize`, packed `export`, and `convert` step options:** Unused shared step keys (`dataset`, `eval_data`, `weight_eligible`, `*_acl_scope`) placed inside `config:` of these steps are not caught before training and raise a `TypeError` when that step runs. Keep `eval_data:` at the top level of the recipe for `convert` and omit unused shared keys from those steps' `config:`.
+  - **Two-GPU async / sequential GRPO sampling overrides:** `vllm_mode: async` ignores `trainer_args.repetition_penalty` and fails after loading on `top_k` or `min_p`; `vllm_mode: sequential` ignores several sampling overrides. Use default sampling settings or `vllm_mode: colocate` until v0.4.3.
+  - **DPO with `control.adaptive_kl`:** Without `control.preserve`, adaptive KL on DPO changes `beta` without steering KL. Use a fixed `beta` on DPO or configure `control.preserve`.
+  - **Compressed model verdicts without limits:** `eval_quantized` can mark a heavily degraded compressed model as passed when no quality threshold is set. Check the reported KL divergence and top-token agreement numbers before deploying a compressed model.
+
+---
+
 ## v0.4.1
 
 - **Modular single-path core:** Consolidated internal compatibility checks, single-step and multi-step `steps:` pipelines, vLLM and `llama.cpp` server launching, GRPO trainers, evaluation providers, and receipt summaries onto clean shared primitives while keeping all 97 catalog recipes, 45 Studio blocks, 16 Colab notebooks, 12 built-in RL environments, and full CLI, SDK, and Studio compatibility intact.

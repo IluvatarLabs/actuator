@@ -7,6 +7,7 @@ import http.client
 import json
 import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn
@@ -394,3 +395,14 @@ class LoopbackHTTPClient(PinnedHTTPClient):
     """Pinned HTTP client restricted strictly to loopback addresses."""
 
     loopback_only = True
+
+
+def head_content_length(url: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> int | None:
+    """Return the integer ``Content-Length`` from an HTTP HEAD request, or ``None``."""
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "actuator"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as answer:
+            length = answer.headers.get("Content-Length")
+    except (OSError, ValueError, EOFError, http.client.HTTPException):
+        return None
+    return int(length) if length is not None and str(length).isdigit() else None

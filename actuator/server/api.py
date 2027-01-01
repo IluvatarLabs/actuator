@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from http import cookies
 from importlib import resources
@@ -99,6 +99,12 @@ addons = Routes("Add-ons")
 pages = Routes("Pages")
 _doc_lock = threading.Lock()
 _doc_cache: list[Any] = [float("-inf"), {}]
+
+
+@system.get("/v0/health")
+def get_health(ctx: Ctx) -> Response:
+    stop = ctx.stopping.flag.is_set()
+    return Answer({"status": "stopping" if stop else "ok"}, status_code=503 if stop else 200)
 
 
 @system.get("/v0/version")
@@ -273,7 +279,13 @@ def get_asset(path: str) -> Response:
     return _page(f"assets/{path}", "public, max-age=31536000, immutable")
 
 
-def _same_origin(origin: str, host: str) -> bool:
+def _public_host(raw: str) -> str:
+    item = raw.strip().lower().removeprefix("https://").rstrip("/")
+    bad = not item or any(c.isspace() or c in "/\\@?#" for c in item)
+    return "" if bad or not host_in(f"https://{item}") else item.removesuffix(":443")
+
+
+def _same_origin(origin: str, host: str, *, https_only: bool = False) -> bool:
     try:
         parsed = urlsplit(origin)
     except ValueError:
@@ -281,8 +293,11 @@ def _same_origin(origin: str, host: str) -> bool:
     default = {"http": ":80", "https": ":443"}.get(parsed.scheme.lower())
     return (
         default is not None
+        and (not https_only or default == ":443")
+        and bool(parsed.netloc)
         and "@" not in parsed.netloc
-        and parsed.netloc.lower() in (host.lower(), host.lower().removesuffix(default))
+        and not (parsed.path or parsed.query or parsed.fragment)
+        and parsed.netloc.lower().removesuffix(default) == host.lower().removesuffix(default)
     )
 
 
@@ -304,14 +319,19 @@ def _check_access(request: Request, ctx: Context) -> tuple[Response | None, str 
         proxied = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip()
         if proxied and not any(c.isspace() or c in "/\\@" for c in proxied):
             hosts.append(proxied)
+    pub = ctx.public_hosts
+    hosts = [h for h in hosts if h.lower().removesuffix(":80").removesuffix(":443") not in pub]
     trusted = origin in DESKTOP_ORIGINS or (
-        origin is not None and any(_same_origin(origin, h) for h in hosts)
+        origin is not None
+        and any(_same_origin(origin, h, https_only=h in pub) for h in (*hosts, *pub))
     )
     if request.method == "OPTIONS" and (origin in DESKTOP_ORIGINS or (origin and ctx.allow_remote)):
         return Response(status_code=204), origin
     if not ctx.allow_remote and not is_loopback_host(host_in(f"http://{host}")):
         msg = f"Host {host!r} is not a loopback name and this server is bound to loopback"
         return _error(403, "refused", msg), origin
+    if request.method == "GET" and request.url.path == "/v0/health":
+        return None, origin
     bearer = verify_bearer_token(request.headers, ctx.token)
     if (
         request.method != "GET"
@@ -329,7 +349,9 @@ def _check_access(request: Request, ctx: Context) -> tuple[Response | None, str 
         and constant_time_equal(query.get("token") or "", ctx.token)
     ):
         jar = cookies.SimpleCookie({ctx.cookie_name: ctx.token})
-        jar[ctx.cookie_name].update({"httponly": True, "samesite": "Lax", "path": "/"})
+        proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        secure = {"secure": True} if pub and proto == "https" else {}
+        jar[ctx.cookie_name].update({"httponly": True, "samesite": "Lax", "path": "/", **secure})
         hdr = {"Set-Cookie": jar[ctx.cookie_name].OutputString()}
         return RedirectResponse("/", status_code=303, headers=hdr), origin
     pairs = (c.partition("=") for c in request.headers.get("cookie", "").split(";"))
@@ -427,6 +449,7 @@ def create_app(
     port: int = 8765,
     allow_remote: bool = False,
     enable_mcp: bool = False,
+    public_hosts: Sequence[str] | str | None = None,
 ) -> FastAPI:
     sessions = chat.Chat(store.admission_lock, store.has_active_jobs, store.root)
     stopping = ShutdownSignal()
@@ -464,9 +487,12 @@ def create_app(
         redoc_url=None,
         lifespan=lifespan,
     )
+    raw_hosts = os.environ.get("ACTUATOR_PUBLIC_HOST") if public_hosts is None else public_hosts
+    items = raw_hosts.split(",") if isinstance(raw_hosts, str) else (raw_hosts or ())
+    pub_hosts = tuple(dict.fromkeys(filter(None, (_public_host(str(x)) for x in items))))
     ctx = Context(
         store=store,
-        token=token or secrets.token_urlsafe(32),
+        token=(token or "").strip() or secrets.token_urlsafe(32),
         cookie_name=f"actuator-token-{port}",
         allow_remote=allow_remote,
         enable_mcp=enable_mcp,
@@ -483,6 +509,7 @@ def create_app(
             stopping.flag,
             retry_if=lambda known: known is None or known["retry"],
         ),
+        public_hosts=pub_hosts if allow_remote else (),
     )
     app.state.ctx = ctx
     described = app.openapi

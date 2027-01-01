@@ -20,23 +20,17 @@ from typing import Any
 from actuator.server.jobs import JobStore, _started
 
 
-def _running(
-    write_job_record: Any,
-    root: Path,
-    process: dict[str, Any],
-    *,
-    job_id: str | None = None,
-    command: list[str] | None = None,
-) -> str:
+def _running(write_job_record: Any, root: Path, process: dict[str, Any], **kw: Any) -> str:
+    cmd = kw.pop("command", None) or [sys.executable, "-m", "actuator.cli", "train"]
     ident, _ = write_job_record(
         root,
         "train",
-        job_id=job_id,
-        command=command or [sys.executable, "-m", "actuator.cli", "train"],
+        command=cmd,
         status="running",
         exit_code=None,
         finished_at=None,
         process=process,
+        **kw,
     )
     return ident
 
@@ -95,17 +89,9 @@ def test_a_process_that_is_not_the_jobs_runner_is_never_taken_up_or_signalled(
 ) -> None:
     root = tmp_path / "jobs"
     spoof_id = str(uuid.uuid4())
-    other = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import time; time.sleep(120)",
-            "-m",
-            "actuator.server.runner",
-            str(root / spoof_id / "exit_code"),
-        ],
-        start_new_session=True,
-    )
+    spoof_cmd = [sys.executable, "-c", "import time; time.sleep(120)", "-m"]
+    spoof_cmd += ["actuator.server.runner", str(root / spoof_id / "exit_code")]
+    other = subprocess.Popen(spoof_cmd, start_new_session=True)
     leader = subprocess.Popen(
         ["sh", "-c", "sleep 120 & echo $!"],
         stdout=subprocess.PIPE,
@@ -117,15 +103,9 @@ def test_a_process_that_is_not_the_jobs_runner_is_never_taken_up_or_signalled(
     try:
         started = _started(other.pid)
         assert started is not None
-        ident = _running(
-            write_job_record, root, {"pid": other.pid, "started": started, "tasks": None}
-        )
-        _running(
-            write_job_record,
-            root,
-            {"pid": other.pid, "started": started, "tasks": None},
-            job_id=spoof_id,
-        )
+        proc = {"pid": other.pid, "started": started, "tasks": None}
+        ident = _running(write_job_record, root, proc)
+        _running(write_job_record, root, proc, job_id=spoof_id)
         left = _running(
             write_job_record,
             root,

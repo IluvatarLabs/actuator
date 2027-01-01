@@ -382,8 +382,14 @@ def apply_canary(
     record_when_held: bool = False,
 ) -> GateVerdict:
     data = as_mapping(canary)
-    reg = bool(data and (data.get("significant_regression") or data.get("regressed")))
-    if data is None or not (reg or record_when_held):
+    if data is None:
+        return gate
+    reg = bool(data.get("significant_regression") or data.get("regressed"))
+    san = dict(submap(data, "generation_sanity")) or None
+    san_bad = bool(san and san.get("passed") is False)
+    collapsed = bool(data.get("thinking_collapse") or data.get("generation_warning"))
+    unscored_all = data.get("n_paired") == 0
+    if not (reg or san_bad or collapsed or unscored_all or record_when_held):
         return gate
     bef = submap(data, "original")
     aft = submap(data, "trained")
@@ -396,7 +402,6 @@ def apply_canary(
     p = finite(st.get("p_one_sided"))
     cnt = f"{hits}/{n} -> {aft.get('hits', 0)}/{aft.get('n', 0)}"
     score = f"{cnt} ({100 * delta:+.1f}%{'' if p is None else f', exact one-sided p={p:.3g}'})"
-    san = dict(submap(data, "generation_sanity")) or None
     lbl = head = ""
     if reg:
         v = "regressed"
@@ -409,11 +414,18 @@ def apply_canary(
             else f"{domain_label[:1].upper()}{domain_label[1:]} regressed significantly"
         )
         head = f"{lead} ({probe_name}: {cnt}{'' if p is None else f', p={p:.3g}'})."
-    elif san and san.get("passed") is False:
+    elif collapsed:
+        v = "generation_warning"
+        why = str(data.get("warning") or f"{probe_name} collapsed into unclosed thinking ({score})")
+        lbl = f"{probe_name} generation warning"
+    elif san_bad:
         v = "generation_warning"
         ws = "; ".join(map(str, filter(None, san.get("warnings") or ()))) or "sanity check failed"
         why = f"{probe_name} generation sanity failed: {ws} ({score})"
         lbl = f"{probe_name} generation warning"
+    elif unscored_all:
+        v = "indeterminate"
+        why = str(data.get("warning") or f"{probe_name}: 0/{n} paired answers could be scored")
     elif not (n and _st.significant_regression(better=0, worse=hits)):
         v = "indeterminate"
         why = (
@@ -426,7 +438,7 @@ def apply_canary(
     won = v == "held" and bool(data.get("improved"))
     chk = GateCheck(probe_name, ref, fin, delta, v, why, won, st or None, san)
     gated = replace(gate, canary_regressed=gate.canary_regressed or reg)
-    return fold_check(gated, chk, label=lbl, headline=head)
+    return fold_check(gated, chk, label=lbl, headline=head, unclear_blocks=unscored_all)
 
 
 def _audit_check(

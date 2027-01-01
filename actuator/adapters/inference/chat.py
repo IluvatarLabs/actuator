@@ -14,8 +14,9 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
-from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
-from actuator.adapters.inference.transformers import NoRoom, adapter_base, named, room
+from actuator.adapters import sparse_attn as sa
+from actuator.adapters.inference import kv_cache as kvc
+from actuator.adapters.inference.transformers import NoRoom, _gen_cache, adapter_base, named, room
 from actuator.adapters.loading import (
     LoadSpec,
     holds_processor,
@@ -41,7 +42,11 @@ _IMPORTING = threading.Lock()  # two first imports of transformers at once break
 
 
 def require_settings(
-    temperature: Any = None, max_tokens: Any = None, thinking: Any = None, kv_cache: Any = None
+    temperature: Any = None,
+    max_tokens: Any = None,
+    thinking: Any = None,
+    kv_cache: Any = None,
+    sparse_attention: Any = None,
 ) -> None:
     if temperature is not None and (
         isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature < 0
@@ -53,7 +58,7 @@ def require_settings(
         )
     if thinking is not None and not isinstance(thinking, bool):
         raise ActuatorRefusal(f"thinking {thinking!r}: pass --thinking, --no-thinking, or omit.")
-    normalize_kv_cache_mode(kv_cache)
+    sa.normalize_sparse_attention(sparse_attention, kv_cache=kvc.normalize_kv_cache_mode(kv_cache))
 
 
 def chat_images(
@@ -122,6 +127,7 @@ class ChatSession:
     max_tokens: int | None = None
     thinking: bool | None = None
     kv_cache: str | None = None
+    sparse_attention: Any = None
     adapter: bool | None = None
     mlx: bool = False
     context_limit: int | None = None
@@ -130,7 +136,9 @@ class ChatSession:
     last_truncated: int | None = None
 
     def __post_init__(self) -> None:
-        self.kv_cache = normalize_kv_cache_mode(self.kv_cache)
+        self.kv_cache = kvc.normalize_kv_cache_mode(self.kv_cache)
+        s = self.sparse_attention
+        self.sparse_attention = sa.normalize_sparse_attention(s, kv_cache=self.kv_cache)
 
     def _adapter_ctx(self, on: bool | None) -> contextlib.AbstractContextManager[Any]:
         if on is not False or (
@@ -237,14 +245,11 @@ class ChatSession:
             prompt = inputs["input_ids"][0].tolist()
             turn = copy.deepcopy(self.model.generation_config)
             cache: dict[str, Any] = {}
-            if self.kv_cache is not None:
-                from actuator.adapters.inference import kv_cache as kvc
-
+            built = _gen_cache(self.model, self.kv_cache, self.sparse_attention)
+            if built is not None:
                 turn.cache_implementation = turn.cache_config = None
                 turn.use_cache = True
-                cache[kvc.cache_generate_kwarg(self.model)] = kvc.CompressedKVCache(
-                    mode=self.kv_cache, model=self.model
-                )
+                cache[kvc.cache_generate_kwarg(self.model)] = built
             limit = self._room_limit(
                 len(prompt), asked or max(turn.max_new_tokens or 0, MAX_NEW_TOKENS_FLOOR)
             )
@@ -353,6 +358,7 @@ def _open_mlx(
     checks = (
         (first.images, "MLX chat is text-only and cannot take --image"),
         (first.kv_cache is not None, "PyTorch --kv-cache is unavailable on MLX"),
+        (first.sparse_attention is not None, "PyTorch --sparse-attention is unavailable on MLX"),
         (chat_template is not None, "custom chat_template cloning requires PEFT"),
         (find_spec("mlx_lm") is None, "mlx-lm is not installed"),
     )
@@ -381,6 +387,7 @@ def _use_mlx_fallback(
         or find_spec("mlx_lm") is None
         or first.images
         or first.kv_cache is not None
+        or first.sparse_attention is not None
         or chat_template is not None
     ):
         return False
@@ -443,9 +450,9 @@ def _open(
     dressed = None if chat_template is None else dress
     loaded = load(spec, tokenizer=encoder, spread="disk", dress=dressed).model
     if sessions[0].kv_cache is not None:
-        from actuator.adapters.inference.kv_cache import enable_compressed_kv_attention
-
-        enable_compressed_kv_attention(loaded)
+        kvc.enable_compressed_kv_attention(loaded)
+    if sessions[0].sparse_attention is not None:
+        sa.enable_sparse_attention(loaded, sessions[0].sparse_attention, mode="eval")
     for session in sessions:
         session.model = loaded.eval()
         session.encoder.chat_template = session.encoder.chat_template or encoder.chat_template

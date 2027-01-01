@@ -172,6 +172,9 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         told["qat_warmup_steps"] = record["qat"]["warmup_steps"]
         told["qat_prepared"] = record["qat"]["prepared"]
     told.update({name: dict(record[name]) for name in _RECORDS if name in record})
+    if "sparse_attention" in record:
+        sa = record["sparse_attention"]
+        told["sparse_attention"] = {**sa, **dict(sa.get("stats") or {})}
     return told
 
 

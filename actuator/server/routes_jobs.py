@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,7 @@ def stream_job(ctx: Ctx, job: Job, request: Request, log_offset: int = 0) -> Res
     async def events() -> Events:
         feed = _Feed(ctx, job, log_offset)
         last: Payload = {}
+        last_sent = time.monotonic()
         while not await request.is_disconnected():
             current = await asyncio.to_thread(ctx.store.get, job["id"])
             if current is None:
@@ -214,14 +216,20 @@ def stream_job(ctx: Ctx, job: Job, request: Request, log_offset: int = 0) -> Res
             shown = await asyncio.to_thread(shown_job, ctx.store, current)
             ended = shown["status"] == "finished"
             snap = {key: shown.get(key) for key in _WATCHED}
+            news = await asyncio.to_thread(feed.news, ended=ended)
             if last != snap:
                 last = snap
-                yield "status", {"job": shown}
-            for news in await asyncio.to_thread(feed.news, ended=ended):
-                yield news
+                news = [("status", {"job": shown}), *news]
+            for item in news:
+                yield item
             if ended:
                 yield "done", {"job": shown}
                 return
+            if news:
+                last_sent = time.monotonic()
+            elif time.monotonic() - last_sent >= ctx.keepalive_seconds:
+                last_sent = time.monotonic()
+                yield "ping", None
             await ctx.stopping.wait(timeout=0.25)
 
     return event_stream(events())

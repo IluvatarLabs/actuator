@@ -113,13 +113,13 @@ def check_pipeline(run: Run) -> tuple[str, ...]:
     return report.warnings
 
 
-def refuse_without_docker() -> None:
+def refuse_without_docker(*, what: str = "run") -> None:
     for reason, code in (
         (contracts.container_runs_refusal(), stages.AGENT_TASKS_PLATFORM_CODE),
         (contracts.container_runtime_refusal(), contracts.DOCKER_UNAVAILABLE_CODE),
     ):
         if reason is not None:
-            raise ActuatorRefusal(f"{reason} Nothing was run.", code=code)
+            raise ActuatorRefusal(f"{reason} Nothing was {what}.", code=code)
 
 
 def validate_document(

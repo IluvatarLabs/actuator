@@ -249,14 +249,18 @@ class StepSpec(_StrictStageModel):
         step._notes = (*self.notes, *step.notes)
         return step
 
-    def asked(self, name: str, default: Any = None) -> Any:
+    def stated(self, name: str) -> Any:
+        """Value written by the user in config or recipe (never class defaults)."""
         from actuator.recipes.schema.places import bare_names, value_at
 
         method = method_of(self.kind)
         place = name if "." in name or method is None else bare_names(method).get(name, name)
+        val = self.config.get(name)
+        return val if val is not None else value_at(self.recipe or {}, place)
+
+    def asked(self, name: str, default: Any = None) -> Any:
         candidates = (
-            self.config.get(name),
-            value_at(self.recipe or {}, place),
+            self.stated(name),
             default,
             None if "." in name else getattr(self.options, name, None),
         )

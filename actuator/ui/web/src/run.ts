@@ -223,6 +223,7 @@ export const PHASE_WORDS: Record<string, string> = {
   convert: "Converting to hybrid long-context",
   rotate: "Rotating weights",
   prune_moe: "Pruning experts",
+  calibrate_sparse_attention: "Calibrating sparse attention heads",
   quantize: "Quantizing model",
   recover_eora: "Recovering quality (EoRA)",
   eval_heldout: "Scoring on held-back examples",
@@ -302,7 +303,36 @@ function plainWords(raw: string): string {
   return text ? text[0].toUpperCase() + text.slice(1) : raw;
 }
 
+const REGRESSED_LABELS: Record<string, string> = {
+  canary: "general skills",
+  science: "scientific skills",
+  safety: "safety",
+  epistemic: "honesty",
+  redteam: "red-team checks",
+  behavioral: "behavior checks",
+  training: "held-back examples",
+  harness: "agent tasks",
+  other: "other checks",
+};
+
+function regressedLabels(raw: string): string {
+  const parts = raw
+    .split("+")
+    .filter(Boolean)
+    .map((tag) => REGRESSED_LABELS[tag] ?? plainWords(tag).toLowerCase());
+  return parts.length > 0 ? listed(parts) : "other checks";
+}
+
 export function outcomeWords(outcome: string, harness = false): { headline: string; word: string; tone: Tone } {
+  if (outcome.startsWith("better_worse_")) {
+    const what = regressedLabels(outcome.slice("better_worse_".length));
+    const lead = harness ? "Better at your tasks" : "Better at your examples";
+    return { headline: `${lead}, worse at ${what}`, word: "Regressed", tone: "bad" };
+  }
+  if (outcome.startsWith("worse_")) {
+    const what = regressedLabels(outcome.slice("worse_".length));
+    return { headline: `Worse at ${what}`, word: "Worse", tone: "bad" };
+  }
   return (harness ? HARNESS_OUTCOMES[outcome] : undefined) ?? OUTCOMES[outcome] ?? { headline: plainWords(outcome), word: plainWords(outcome), tone: "neutral" };
 }
 

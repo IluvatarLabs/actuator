@@ -1,0 +1,38 @@
+{
+  "name": "Actuator Studio (CUDA 13.0 Blackwell + vLLM)",
+  "image": "<your-registry>/actuator-studio:cu130",
+  "category": "NVIDIA",
+  "disk": 30,
+  "ports": [
+    "8765/http",
+    "22/tcp"
+  ],
+  "mounts": {
+    "persistent": {
+      "size": 50,
+      "path": "/workspace"
+    }
+  },
+  "env": {
+    "HF_HOME": "/workspace/.cache/huggingface",
+    "XDG_CACHE_HOME": "/workspace/.cache",
+    "UV_CACHE_DIR": "/workspace/.cache/uv",
+    "TRITON_CACHE_DIR": "/workspace/.cache/triton",
+    "TORCHINDUCTOR_CACHE_DIR": "/workspace/.cache/torchinductor",
+    "FLASHINFER_WORKSPACE_DIR": "/workspace/.cache/flashinfer",
+    "HF_XET_HIGH_PERFORMANCE": "1",
+    "DO_NOT_TRACK": "1",
+    "ACTUATOR_HOME": "/workspace/runs",
+    "PORT": "8765",
+    "HF_TOKEN": "",
+    "ACTUATOR_SERVER_TOKEN": "",
+    "ACTUATOR_VRAM_LIMIT_GB": ""
+  },
+  "serverless": false,
+  "public": false,
+  "startSsh": true,
+  "startJupyter": false,
+  "allowedCudaVersions": [
+    "13.0"
+  ]
+}

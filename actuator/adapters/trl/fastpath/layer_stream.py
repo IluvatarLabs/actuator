@@ -234,9 +234,10 @@ class LayerStream:
 
     def _allocate(self, count: int) -> None:
         size = max((pack.nbytes for pack in self._packs), default=0)
-        for _ in range(min(count, len(self._packs))):
-            buffer = torch.empty(size, dtype=torch.uint8, device=self.device)
-            self._slots.append(_Slot(buffer, torch.cuda.Event(), torch.cuda.Event()))
+        with torch.cuda.stream(self._copies):
+            for _ in range(min(count, len(self._packs))):
+                buffer = torch.empty(size, dtype=torch.uint8, device=self.device)
+                self._slots.append(_Slot(buffer, torch.cuda.Event(), torch.cuda.Event()))
 
     def _free_slot(self) -> _Slot | None:
         """An unused slot: an empty one, else one no layer waits in, else one kept over a turn."""
@@ -277,7 +278,9 @@ class LayerStream:
         if not slot.arrived.query():
             self._waits += 1
             self._reach_further()
-        torch.cuda.current_stream(self.device).wait_event(slot.arrived)
+        main = torch.cuda.current_stream(self.device)
+        slot.buffer.record_stream(main)
+        main.wait_event(slot.arrived)
         slot.in_use = True
         self._packs[position].enter(slot.buffer)
         return slot

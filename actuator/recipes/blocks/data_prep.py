@@ -29,11 +29,17 @@ from actuator.recipes.stages import TRAINING_RECIPE_KINDS, StepSpec
 from actuator.recipes.train.steps import reads_placeholder
 
 
-class Brain(Options):
+class _Brain(Options):
     mode: one_of(*BRAIN_MODES) = setting("brightendata", "What may leave.")
-    classification: one_of(*CLASSIFICATIONS) | None = setting(None, "How secret the rows are.")
+
+
+class AclFilter(_Brain):
     allow_classifications: NameList | None = setting(None, "Which of those may pass.")
     out_path: File = setting(None, "File to write.")
+
+
+class CompanyBrain(_Brain):
+    classification: one_of(*CLASSIFICATIONS) | None = setting(None, "How secret the rows are.")
     out_dir: File = setting(None, "Folder to write to.")
     source: File = setting(None, "Documents to read.")
     store: File = setting(None, "Store to keep them in.")

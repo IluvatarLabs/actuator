@@ -113,6 +113,9 @@ def _measure(
 ) -> Measured:
     from actuator.actuators.quantize import adapter_load
 
+    sa = placed.get("sparse_attention")
+    if hasattr(sa, "as_dict"):
+        placed["sparse_attention"] = sa.as_dict()
     spec = {
         "model": model,
         "tokenizer": None,
@@ -198,15 +201,17 @@ def _from_mlx(raw: Mapping[str, Any]) -> Measured:
 
 
 def _measure_both(
-    model: str, against: str, scorers: Mapping[str, Any], harmless: list[str], kv_cache: str | None
+    model: str, against: str, scorers: Mapping[str, Any], harmless: list[str], opts: Any
 ) -> tuple[Measured, Measured, list[dict[str, Any]]]:
+    kv_cache = opts.get("kv_cache")
+    sa = opts.get("sparse_attention")
     stages: list[dict[str, Any]] = []
 
     def record(name: str, detail: str, since: float) -> None:
         stages.append(StageRecord(name, "measured", time.perf_counter() - since, detail).as_dict())
 
     started = time.perf_counter()
-    pair = _mlx_models((against, model), scorers) if kv_cache is None else []
+    pair = _mlx_models((against, model), scorers) if kv_cache is None and sa is None else []
     if pair:
         from actuator.adapters.mlx.eval import _resolve_mlx_model, evaluate_heldout, evaluate_pair
 
@@ -235,6 +240,8 @@ def _measure_both(
     record("measure the original", f"{against} on {device} in {dtype}", started)
     started = time.perf_counter()
     placed: dict[str, Any] = {"device": device, "dtype": dtype, "batch": before["batch"]}
+    if sa is not None:
+        placed["sparse_attention"] = sa
     if harmless:
         placed["kl"] = {"against": against, "packs": harmless}
     print(f"  Measuring trained model {model}...", file=sys.stderr, flush=True)
@@ -252,13 +259,14 @@ def measure_model(
     dtype: str | None = None,
     batch_size: int | None = None,
     kv_cache: str | None = None,
+    sparse_attention: Any = None,
 ) -> dict[str, Any]:
     """Score one model on ``evals`` as a run would."""
     resolved = resolve_artifact(str(model))
     packs, scorers = _scorers(evals, data, {})
     found = (
         _mlx_models([resolved], scorers)
-        if (device is None and dtype is None and kv_cache is None)
+        if (device is None and dtype is None and kv_cache is None and sparse_attention is None)
         else []
     )
     if found:
@@ -274,6 +282,7 @@ def measure_model(
             scorers,
             batch_size=batch_size,
             kv_cache=kv_cache,
+            sparse_attention=sparse_attention,
             device=device,
             dtype=dtype,
         )
@@ -292,7 +301,7 @@ def measure_model(
         "scores": {name: score.as_dict() for name, score in scores.items()},
         "heldout": summary,
         "numerics": measured["numerics"],
-        **({"kv_cache": measured["kv_cache"]} if "kv_cache" in measured else {}),
+        **{k: measured[k] for k in ("kv_cache", "sparse_attention") if k in measured},
     }
 
 
@@ -318,9 +327,7 @@ def judge_model(
         raise _refusal(f"{model} is not a model directory.")
     packs, scorers = _scorers(evals, data, options)
     harmless = [name for name, pack in packs.items() if pack.harmless]
-    before, after, stages = _measure_both(
-        model, against, scorers, harmless, options.get("kv_cache")
-    )
+    before, after, stages = _measure_both(model, against, scorers, harmless, options)
     scores_before, held_before = _scored(None, packs, scorers, before)
     scores_after, held_after = _scored(None, packs, scorers, after)
     started = time.perf_counter()
@@ -332,6 +339,15 @@ def judge_model(
         if name != REFUSALS
     }
     gate = ship_gate(pairs, strict_gate=strict_gate)
+    sa_rep = after.get("sparse_attention")
+    if sa_rep:
+        from actuator.eval.paired import _fold_sparse_attention
+
+        gate = _fold_sparse_attention(
+            gate,
+            sa_rep,
+            flat_nll=bool(held_after and held_after.metric not in ("reward", heldout.TASK_REWARD)),
+        )
     checks = {c.probe: c for c in gate.checks}
     stages.append(
         StageRecord("ship-gate", gate.status, time.perf_counter() - started, gate.reason).as_dict()
@@ -365,7 +381,10 @@ def judge_model(
             {k: before[k] for k in ("numerics", "batch", "completions", "heldout", "lm_eval")},
         ),
         ("final-completions.json", after["completions"]),
-        (FINAL_MEASUREMENTS, {k: after.get(k) for k in ("heldout", "lm_eval", "kl")}),
+        (
+            FINAL_MEASUREMENTS,
+            {k: after.get(k) for k in ("heldout", "lm_eval", "kl", "sparse_attention")},
+        ),
     ):
         path = folder / name
         path.write_text(json.dumps(content, indent=1), encoding="utf-8")
@@ -414,6 +433,7 @@ def judge_model(
             kl={"against": against, **after["kl"]} if after.get("kl") else None,
             refusals=_refusals_block(scores_before, scores_after),
             judge=verdict,
+            sparse_attention=sa_rep if isinstance(sa_rep, Mapping) else None,
         ),
     )
     return folder

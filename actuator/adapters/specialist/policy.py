@@ -11,18 +11,19 @@ import hashlib
 import json
 import math
 import random
-import re
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from actuator.audit.evidence import finite as _finite
 from actuator.data.rows.splitting import Name, linked
 from actuator.errors import ActuatorRefusal
 from actuator.io.atomic import atomic_write_json
 from actuator.io.safe_tree import open_sealed, seal_tree
 from actuator.modeling.probes import primary_layer_stack, render_chat
+from actuator.recipes.gguf_header import is_commit_sha as is_immutable_commit_sha
 from actuator.recipes.schema import ApplianceRecipe, hub_source
 
 BUNDLE_MANIFEST_SCHEMA = "actuator.specialist-bundle/v1"
@@ -35,7 +36,6 @@ BUNDLE_FILES = {
 }
 LAYER_NORM_EPS = 1e-5
 _TEMPERATURES = sorted({1.0, *(0.05 * 400 ** (i / 120) for i in range(121))})
-_COMMIT = re.compile(r"[0-9a-fA-F]{40}")
 _CONTEXT_KEYS = ("max_position_embeddings", "n_positions", "seq_length", "max_seq_len")
 
 
@@ -72,7 +72,7 @@ def clean_str(v: Any) -> str | None:
 
 
 def is_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    return _finite(v) is not None
 
 
 def positive_int(v: Any) -> int | None:
@@ -286,10 +286,6 @@ def compute_tokenizer_fingerprint(tok: Any) -> str:
     if isinstance(chat_template, str) and chat_template:
         facts["chat_template_sha256"] = hashlib.sha256(chat_template.encode()).hexdigest()
     return sha256_json(facts)
-
-
-def is_immutable_commit_sha(rev: str | None) -> bool:
-    return bool(_COMMIT.fullmatch(rev or ""))
 
 
 def extract_hub_snapshot_commit(source: str | Path | None) -> str | None:

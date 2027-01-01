@@ -364,13 +364,42 @@ def write_run_refused(folder: Path | None, message: str) -> None:
             (folder / REFUSED_FILE).write_text(text + "\n", encoding="utf-8")
 
 
-def refuse_unavailable_engine(recipe: ApplianceRecipe) -> None:
-    if recipe.trainer_settings.engine == "mlx":
+def refuse_unavailable_recipe(
+    recipe: ApplianceRecipe,
+    *,
+    runs: bool = True,
+    read_hub: bool = True,
+    check_trl_with_mlx: bool = False,
+) -> None:
+    """Refuse a recipe this machine cannot run across embed, specialist, MLX, and TRL backends."""
+    from actuator import engine
+
+    kind = recipe.transform.kind
+    named_engine = recipe.trainer_settings.engine
+    if kind in ("embed", "rerank") or kind in HEADS:
+        if not runs:
+            return
+        if kind in ("embed", "rerank"):
+            from actuator.adapters.embed import refuse_unavailable_embed as refuse
+        else:
+            from actuator.adapters.specialist import refuse_unavailable_specialist as refuse
+        refuse(recipe)
+        return
+    if named_engine == "mlx":
         from actuator.adapters.mlx import mlx_missing, mlx_unavailable
 
-        reason = mlx_unavailable(recipe)
-        if reason is not None:
-            raise mlx_missing(recipe) or not_run(reason)
+        problem = mlx_unavailable(recipe, read_hub=read_hub)
+        if problem:
+            raise mlx_missing(recipe) or not_run(problem)
+        if not check_trl_with_mlx or engine.trl_missing():
+            return
+    elif engine.trl_missing():
+        if runs:
+            raise engine.refusal(named_engine)
+        return
+    from actuator.adapters.trl.appliance import refuse_unavailable as refuse_trl
+
+    refuse_trl(recipe, read_hub=read_hub)
 
 
 @contextlib.contextmanager

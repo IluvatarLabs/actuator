@@ -413,26 +413,15 @@ def describing(verdict: Any, **facts: Any) -> Any:
 def editable_surface(
     step: StepSpec, out: Path, split: Any, tasks: Mapping[str, Path], default: Sequence[str] = ()
 ) -> Any:
-    surface = contracts.HarnessSurface.named(step.options, default)
-    if surface.editable_root:
-        root = surface.editable_root.resolve()
-    else:
-        root = out / "base_surface"
-        root.mkdir(parents=True, exist_ok=True)
-        for name, text in _STARTING_FILES.items():
-            if any(
-                name == p or name.startswith(p.rstrip("/") + "/") for p in surface.allowlisted_paths
-            ):
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text(text, encoding="utf-8")
+    surface = contracts.HarnessSurface.named(
+        step.options, default, seed_dir=out, starting_files=_STARTING_FILES
+    )
     flow.write_json(out / "floor_split.json", split.to_dict())
     ids = (*split.train_ids, *split.dev_ids, *split.test_ids)
     folders = (tasks[t] for t in ids if t in tasks)
     graders = (f / "tests" if (f / "tests").is_dir() else f for f in folders)
     floor = (*surface.readonly_floor_paths, out / "floor_split.json", *graders)
-    return replace(
-        surface, editable_root=root, readonly_floor_paths=tuple(dict.fromkeys(map(str, floor)))
-    )
+    return replace(surface, readonly_floor_paths=tuple(dict.fromkeys(map(str, floor))))
 
 
 def refine_config(run: Run, step: StepSpec, **chosen: Any) -> Any:

@@ -45,7 +45,13 @@ _BACKING = (
     "adapter_config.json",
     "adapter_composition.json",
 )
-_DATA_KINDS = ("task_synth", "acl_filter", "company_brain", "verifier_hygiene", "qualify")
+_DATA_KINDS = (
+    "task_synth",
+    "acl_filter",
+    "company_brain",
+    "verifier_hygiene",
+    "qualify",
+)
 _SOURCES = ("dataset", "traces", "source")
 _EVALS_THAT_JUDGE = ("eval_safety", "eval_epistemic", "eval_quantized", "eval_heldout")
 
@@ -133,7 +139,12 @@ def with_choices(recipe: PipelineRecipe, options: Mapping[str, Any]) -> Pipeline
     steps = []
     for step in recipe.steps:
         choices: dict[str, Any] = {}
-        if cal and step.kind in ("quantize", "prune_moe", "recover_eora"):
+        if cal and step.kind in (
+            "quantize",
+            "prune_moe",
+            "recover_eora",
+            "calibrate_sparse_attention",
+        ):
             choices["calibration_data"] = cal
         elif cal and step.kind in stages.TRAINING_RECIPE_KINDS and not step.asked("dataset"):
             choices["dataset"] = cal
@@ -164,6 +175,109 @@ def _invoke_block(run: state.Run, step: StepSpec, out: Path) -> state.Outcome:
     if "ctx" in inspect.signature(executor).parameters:
         return executor(step.options, out, ctx=StepContext(run, step, step.inputs))
     return executor(run, step, out)
+
+
+def _pos_int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _max_rank_with_pattern(base: int, pattern: Any) -> int:
+    if not isinstance(pattern, Mapping):
+        return base
+    return max((base, *map(_pos_int, pattern.values())))
+
+
+def _adapter_dir_rank(path: Any) -> int:
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        return 0
+    cfg = flow.read_json(Path(str(path)).expanduser() / "adapter_config.json")
+    return (
+        _max_rank_with_pattern(_pos_int(cfg.get("r")), cfg.get("rank_pattern"))
+        if isinstance(cfg, Mapping)
+        else 0
+    )
+
+
+def _combined_rank(part_ranks: Sequence[int], method: Any, target: Any) -> int:
+    if not part_ranks:
+        return 0
+    if str(method or "cat").strip().lower() == "svd":
+        return _pos_int(target) or max(part_ranks)
+    return sum(part_ranks)
+
+
+def _pipeline_max_lora_rank(steps: Sequence[StepSpec]) -> int:
+    """Compute vLLM ``max_lora_rank`` across training, composed, and pre-existing adapters."""
+    from actuator.runtime.vllm_server import round_vllm_lora_rank
+
+    ranks: list[int] = []
+    step_rank: dict[str, int] = {}
+    skip_keys = {"split", "qualified_split", "dataset", "data", "quarantine"}
+    skip_arts = {"split", "qualified_split", "verdict", "quarantine_report"}
+    for s in steps:
+        explicit = _pos_int(s.config.get("max_lora_rank"))
+        if explicit:
+            ranks.append(explicit)
+        r = _pos_int(s.asked("lora.r") or s.asked("r") or s.asked("lora_r"))
+        if r:
+            r = _max_rank_with_pattern(r, s.asked("lora_args.rank_pattern"))
+            init = s.asked("lora_args.init_lora_weights") or s.asked("init_lora_weights")
+            step_rank[s.id] = r * 2 if moves_base(init) else r
+            ranks.append(step_rank[s.id])
+        elif s.kind in stages.TRAINING_RECIPE_KINDS and not (
+            s.recipe and "lora" in s.recipe and s.recipe["lora"] is None
+        ):
+            step_rank.setdefault(s.id, 16)
+        init_r = _adapter_dir_rank(
+            s.asked("transform.init_adapter_path") or s.asked("init_adapter_path")
+        )
+        uni = s.asked("transform.uni_mopd_init_adapters")
+        uni_r = (
+            _combined_rank(
+                [rk for rk in map(_adapter_dir_rank, uni) if rk],
+                s.asked("transform.uni_mopd_merge_method") or "svd",
+                s.asked("transform.uni_mopd_target_rank"),
+            )
+            if isinstance(uni, (list, tuple))
+            else 0
+        )
+        for extra in (init_r, uni_r):
+            if extra:
+                step_rank[s.id] = max(step_rank.get(s.id, 0), extra)
+                ranks.append(extra)
+        if s.kind in COMPOSE_KINDS:
+            parts: list[int] = []
+            for key, ref in s.inputs.items():
+                if state.key_of(key) in skip_keys:
+                    continue
+                parsed = stages.parse_step_input_ref(ref)
+                if parsed and parsed[0] == "step":
+                    if parsed[2] not in skip_arts:
+                        parts.append(step_rank.get(str(parsed[1]), 16))
+                elif rk := _adapter_dir_rank(parsed[1] if parsed else ref):
+                    parts.append(rk)
+            if not parts and isinstance(s.config.get("adapters"), (list, tuple)):
+                parts = [rk for rk in map(_adapter_dir_rank, s.config["adapters"]) if rk]
+            joined = _combined_rank(
+                parts,
+                s.config.get("method") or s.config.get("combination_type") or "cat",
+                s.config.get("svd_rank"),
+            )
+            if joined:
+                step_rank[s.id] = joined
+                ranks.append(joined)
+        else:
+            lit_refs = [
+                parsed[1] if parsed else ref
+                for key, ref in s.inputs.items()
+                if state.key_of(key) not in skip_keys
+                and not ((parsed := stages.parse_step_input_ref(ref)) and parsed[0] == "step")
+            ]
+            for cfg_key in ("adapter", "adapters"):
+                val = s.config.get(cfg_key)
+                lit_refs.extend(val if isinstance(val, (list, tuple)) else ([val] if val else []))
+            ranks.extend(rk for rk in map(_adapter_dir_rank, lit_refs) if rk)
+    return round_vllm_lora_rank(max(ranks, default=16), min_rank=8)
 
 
 def _shared_server(stack: contextlib.ExitStack, run: state.Run) -> str | None:
@@ -201,16 +315,8 @@ def _shared_server(stack: contextlib.ExitStack, run: state.Run) -> str | None:
         url, why = find_model_server(models, url, adapters=adapters)
     if url or not (rollouts or (shared and base and detect().kind == "cuda")):
         return None
-    from actuator.runtime.vllm_server import round_vllm_lora_rank
-
-    ranks = [int(s.config.get("max_lora_rank") or 0) for s in steps]
-    for s in steps:
-        r = s.asked("lora.r") or s.asked("r") or s.asked("lora_r")
-        if isinstance(r, int) and not isinstance(r, bool) and r > 0:
-            init = s.asked("lora_args.init_lora_weights") or s.asked("init_lora_weights")
-            ranks.append(r * 2 if moves_base(init) else r)
     opts: dict[str, Any] = {
-        "max_lora_rank": round_vllm_lora_rank(max(ranks, default=16), min_rank=8),
+        "max_lora_rank": _pipeline_max_lora_rank(steps),
         "enable_sleep_mode": "sleep_wake_1gpu" in modes and not shared,
     }
     for key, opt, cast in (
@@ -449,10 +555,31 @@ def _gate(
         chk = state.gate_check("coopt:paired_vs_baseline", "regressed", why, **scores)
         ruled = {"blocks_export": strict, "checks": [chk], "strict_gate": strict}
         base = state.gate_verdict("blocked" if strict else "regressed", "regressed", why, **ruled)
-    if run.gates:
-        return _fold_gates(run, run.gates, base, "" if base else _unjudged(run, delivered))
-    if base is not None:
-        return base
+    base_gate = (
+        _fold_gates(run, run.gates, base, "" if base else _unjudged(run, delivered))
+        if run.gates
+        else base
+    )
+    if base_gate is not None:
+        if not run.train_gates:
+            return base_gate
+        folded = _fold_gates(run, run.train_gates, base_gate, "", train=True)
+        warn = any("generation_warning" in (g.verdict, g.status) for _, g in run.train_gates)
+        verdict = "regressed" if warn or folded.verdict == "regressed" else folded.verdict
+        status = (
+            "blocked"
+            if folded.blocks_export
+            else ("regressed" if verdict == "regressed" else folded.status)
+        )
+        canary_bad = folded.canary_regressed or any(g.canary_regressed for _, g in run.train_gates)
+        reason = (
+            folded.reason.replace("INCONCLUSIVE —", "REGRESSED —", 1)
+            if warn and folded.verdict != "regressed"
+            else folded.reason
+        )
+        return replace(
+            folded, status=status, verdict=verdict, reason=reason, canary_regressed=canary_bad
+        )
     if run.train_gates:
         gap = _unjudged(run, delivered, train=True)
         return _fold_gates(run, run.train_gates, None, gap, train=True)

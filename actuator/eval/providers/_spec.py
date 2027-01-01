@@ -20,6 +20,13 @@ CapabilityName = Literal["safety_refusal", "pairwise", "rubric_facts", "generati
 ProviderKind = Literal["local_hf", "cli", "ollama", "vllm", "anthropic", "openai_compat"]
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+_COMPANY_ENDPOINTS: dict[str, tuple[str, str, str]] = {
+    "OPENAI_API_KEY": ("OpenAI", DEFAULT_OPENAI_BASE_URL, "OPENAI_BASE_URL"),
+    "ANTHROPIC_API_KEY": ("Anthropic", DEFAULT_ANTHROPIC_BASE_URL, "ANTHROPIC_BASE_URL"),
+    "OPENROUTER_API_KEY": ("OpenRouter", DEFAULT_OPENROUTER_BASE_URL, "OPENROUTER_BASE_URL"),
+}
 _LOCAL = "local://transformers"
 LOCAL_JUDGES = {
     "qwen3guard-0.6b": "Qwen/Qwen3Guard-Gen-0.6B",
@@ -96,17 +103,17 @@ _SERVICES: tuple[_Service, ...] = (
         "anthropic",
         ("anthropic/",),
         ("ANTHROPIC_BASE_URL",),
-        "https://api.anthropic.com/v1",
+        DEFAULT_ANTHROPIC_BASE_URL,
         ("ANTHROPIC_API_KEY", "ACTUATOR_JUDGE_API_KEY"),
         "",
-        False,
+        True,
     ),
     _Service(
         "openai_compat",
         ("openrouter/",),
         ("OPENROUTER_BASE_URL",),
-        "https://openrouter.ai/api/v1",
-        ("OPENROUTER_API_KEY", "ACTUATOR_JUDGE_API_KEY", "OPENAI_API_KEY"),
+        DEFAULT_OPENROUTER_BASE_URL,
+        ("OPENROUTER_API_KEY", "ACTUATOR_JUDGE_API_KEY"),
         "",
         False,
     ),
@@ -330,6 +337,110 @@ def _same_url(a: str, b: str) -> bool:
     )
 
 
+def _same_endpoint(a: str, b: str) -> bool:
+    return bool(a.strip() and b.strip()) and (
+        _same_url(a, b) or _same_url(_with_v1(a), _with_v1(b))
+    )
+
+
+def allowed_key_envs(
+    url: str, candidates: Sequence[str], *, allow_role: bool = True
+) -> tuple[str, ...]:
+    """Return ``candidates`` allowed for ``url``: company keys stay on their own endpoint or ``*_BASE_URL``."""
+    out: list[str] = []
+    for name in candidates:
+        if not name:
+            continue
+        spec = _COMPANY_ENDPOINTS.get(name)
+        if spec is None:
+            if allow_role:
+                out.append(name)
+            continue
+        _, official, url_env = spec
+        configured = (os.environ.get(url_env) or "").strip()
+        if _same_endpoint(url, official) or (configured and _same_endpoint(url, configured)):
+            out.append(name)
+    return tuple(out)
+
+
+def resolve_api_key(
+    url: str,
+    *,
+    explicit: str | None = None,
+    key_env: str = "",
+    candidates: Sequence[str] = (),
+    default: str = "",
+    allow_role: bool = True,
+) -> str:
+    """Resolve one API key for ``url`` under a single host-bound key rule."""
+    if explicit is not None:
+        return explicit
+    if key_env and os.environ.get(key_env):
+        return os.environ[key_env]
+    return _first_env(allowed_key_envs(url, candidates, allow_role=allow_role), default)
+
+
+def provider_key_candidates(parsed: ParsedProvider) -> tuple[str, ...]:
+    if parsed.kind == "anthropic":
+        return ("ANTHROPIC_API_KEY", "ACTUATOR_JUDGE_API_KEY")
+    raw = parsed.raw_spec.strip().removeprefix("judge:").strip()
+    if raw.startswith("openrouter/") or _same_endpoint(
+        parsed.base_url, DEFAULT_OPENROUTER_BASE_URL
+    ):
+        return ("OPENROUTER_API_KEY", "ACTUATOR_JUDGE_API_KEY")
+    if parsed.kind == "vllm":
+        return ("ACTUATOR_JUDGE_API_KEY",)
+    return ("ACTUATOR_JUDGE_API_KEY", "OPENAI_API_KEY") if parsed.kind == "openai_compat" else ()
+
+
+def provider_allows_role(parsed: ParsedProvider) -> bool:
+    """Whether ``ACTUATOR_JUDGE_API_KEY`` is eligible for ``parsed`` under the inline URL rule."""
+    raw = parsed.raw_spec.strip().removeprefix("judge:").strip()
+    judge_url = os.environ.get("ACTUATOR_JUDGE_BASE_URL") or ""
+    for _, prefixes, url_env, _, _, _, _ in _SERVICES:
+        for prefix in prefixes:
+            if raw.startswith(prefix):
+                rest = raw.removeprefix(prefix).strip()
+                if prefix.endswith("//") and _HOST_PORT_RE.match(rest):
+                    rest = f"http://{rest}"
+                if not rest.startswith(("http://", "https://")):
+                    return True
+                role_envs = ("ACTUATOR_JUDGE_BASE_URL",) if judge_url else url_env
+                return any(
+                    _same_endpoint(parsed.base_url, os.environ[v])
+                    for v in role_envs
+                    if os.environ.get(v)
+                )
+    if raw.startswith(("http://", "https://")) or re.search(r"@(?=https?://)", raw):
+        return _same_endpoint(parsed.base_url, judge_url)
+    return True
+
+
+def missing_key_advice(
+    url: str, *, candidates: Sequence[str], allow_role: bool = True, extra: str = ""
+) -> str:
+    """Tell a caller without a key which env var to set for ``url``."""
+    allowed = allowed_key_envs(url, candidates, allow_role=allow_role)
+    blocked = [name for name in candidates if name in _COMPANY_ENDPOINTS and name not in allowed]
+    if allowed and not blocked:
+        ordered = sorted(allowed, key=lambda n: n not in _COMPANY_ENDPOINTS)
+        return f"Set {' or '.join(ordered)}{extra}"
+    role = next((name for name in allowed if name not in _COMPANY_ENDPOINTS), "")
+    if role:
+        via = f"Set {role}"
+    elif not allow_role and "ACTUATOR_JUDGE_API_KEY" in candidates:
+        via = "Set ACTUATOR_JUDGE_BASE_URL to this address with ACTUATOR_JUDGE_API_KEY, or pass an explicit API key"
+    else:
+        via = "Pass an explicit API key"
+    if blocked:
+        company, _, url_env = _COMPANY_ENDPOINTS[blocked[0]]
+        return (
+            f"{via}{extra}, or set {url_env} to this address with {blocked[0]} "
+            f"({blocked[0]} is only sent to {company} or {url_env})"
+        )
+    return f"{via}{extra}"
+
+
 def make_provider(
     spec: str, kind: ProviderKind, model: str, url: str, key: str = "", named: str = ""
 ) -> ParsedProvider:
@@ -354,15 +465,20 @@ def _openai_provider(
 ) -> ParsedProvider:
     judge_url = os.environ.get("ACTUATOR_JUDGE_BASE_URL") or ""
     openai_url = os.environ.get("OPENAI_BASE_URL") or ""
-    url = (url or judge_url or openai_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
-    if api_key is None:
-        if not inline or _same_url(url, judge_url):
-            api_key = _first_env(("ACTUATOR_JUDGE_API_KEY", "OPENAI_API_KEY"))
-        elif _same_url(url, DEFAULT_OPENAI_BASE_URL) or _same_url(url, openai_url):
-            api_key = os.environ.get("OPENAI_API_KEY") or ""
-        else:
-            api_key = ""
-    return make_provider(spec, "openai_compat", model.strip(), url, api_key, model or spec)
+    resolved = (url or judge_url or openai_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    allow_role = (not inline) or _same_endpoint(resolved, judge_url)
+    candidates = (
+        ("ACTUATOR_JUDGE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+        if _same_endpoint(resolved, DEFAULT_OPENROUTER_BASE_URL)
+        else ("ACTUATOR_JUDGE_API_KEY", "OPENAI_API_KEY")
+    )
+    key = resolve_api_key(
+        resolved,
+        explicit=api_key,
+        candidates=candidates,
+        allow_role=allow_role,
+    )
+    return make_provider(spec, "openai_compat", model.strip(), resolved, key, model or spec)
 
 
 def _without_openai(target: str) -> str:
@@ -419,21 +535,28 @@ def parse_provider_spec(
                         srv = srv.rstrip("/").removesuffix(f"/{path}")
                         model = path
                     url = _with_v1(base_url or srv)
-                    env_urls = [_with_v1(os.environ[v]) for v in url_env if os.environ.get(v)]
-                    key = (
-                        _first_env(key_env, def_key)
-                        if any(_same_url(url, u) for u in env_urls)
-                        else def_key
+                    role_envs = (
+                        ("ACTUATOR_JUDGE_BASE_URL",)
+                        if os.environ.get("ACTUATOR_JUDGE_BASE_URL")
+                        else url_env
+                    )
+                    allow_role = any(
+                        _same_endpoint(url, os.environ[v]) for v in role_envs if os.environ.get(v)
                     )
                 else:
                     model = rest
                     raw_url = base_url or _first_env(url_env, def_url)
                     url = _with_v1(raw_url) if adds_v1 else raw_url.rstrip("/")
-                    key = _first_env(key_env, def_key)
-                model = model.strip()
-                return make_provider(
-                    spec, kind, model, url, key if api_key is None else api_key, model or spec
+                    allow_role = True
+                key = resolve_api_key(
+                    url,
+                    explicit=api_key,
+                    candidates=key_env,
+                    default=def_key,
+                    allow_role=allow_role,
                 )
+                model = model.strip()
+                return make_provider(spec, kind, model, url, key, model or spec)
     if target.startswith(("http://", "https://")):
         url, _, model = target.partition("#")
         return _openai_provider(spec, model, url, api_key, inline=True)

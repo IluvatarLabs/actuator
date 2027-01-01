@@ -30,6 +30,10 @@ def split_revision(spec: str) -> tuple[str, str | None]:
     return (name, revision) if (at and name and revision and "@" not in name) else (spec, None)
 
 
+def is_commit_sha(revision: str | None) -> bool:
+    return isinstance(revision, str) and bool(re.fullmatch(r"[0-9a-fA-F]{40}", revision))
+
+
 def cached_file(repo: str, name: str, revision: str | None = None) -> Path | None:
     """A file of a Hub repository that is in its cache here, also where the library is not."""
     try:

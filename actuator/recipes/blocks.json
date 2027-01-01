@@ -85,7 +85,7 @@
       "mode": "brightendata"
     },
     "options": [
-      "actuator.recipes.blocks.data_prep:Brain"
+      "actuator.recipes.blocks.data_prep:AclFilter"
     ]
   },
   {
@@ -112,7 +112,7 @@
       "scrub_secrets": true
     },
     "options": [
-      "actuator.recipes.blocks.data_prep:Brain"
+      "actuator.recipes.blocks.data_prep:CompanyBrain"
     ]
   },
   {
@@ -1473,6 +1473,40 @@
     "summary": "Permanent baking of a steering vector into weights or a LoRA adapter.",
     "accepts": [
       "merged"
+    ]
+  },
+  {
+    "kind": "calibrate_sparse_attention",
+    "place": "4c",
+    "title": "Calibrate Sparse Attention",
+    "summary": "Learn per-head retrieval vs. streaming gates (DuoAttention) without modifying model weights.",
+    "studio_summary": "Calibrate DuoAttention per-head sparsity profile for lower KV-cache memory during long-context inference.",
+    "runnable": true,
+    "accepts": [
+      "merged"
+    ],
+    "devices": [
+      "cuda"
+    ],
+    "cuda_gpus": 1,
+    "inputs_hint": [
+      "merged (16-bit model)",
+      "calibration_data (optional)"
+    ],
+    "outputs_hint": [
+      "sparse_profile"
+    ],
+    "sort_key": 62,
+    "order_rank": 50,
+    "shows": {
+      "method": "duo_heads",
+      "sparsity": 0.5,
+      "sink_tokens": 16,
+      "window_size": 256,
+      "steps": 100
+    },
+    "options": [
+      "actuator.recipes.blocks.transform:CalibratesSparseAttention"
     ]
   },
   {

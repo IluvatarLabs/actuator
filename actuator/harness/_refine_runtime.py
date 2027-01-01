@@ -32,6 +32,7 @@ from actuator.eval.providers import (
     ParsedProvider,
     ProviderAmbiguousError,
     ProviderHTTPError,
+    _spec as provider_spec,
     complete,
     estimate_token_count,
 )
@@ -197,24 +198,40 @@ class ReflectionLMConfig:
             host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
             return host if host.endswith("/v1") else f"{host}/v1"
         if self.model.strip().lower().startswith("claude"):
-            return "https://api.anthropic.com/v1"
-        return (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+            return provider_spec._with_v1(
+                os.environ.get("ANTHROPIC_BASE_URL") or provider_spec.DEFAULT_ANTHROPIC_BASE_URL
+            )
+        return (os.environ.get("OPENAI_BASE_URL") or provider_spec.DEFAULT_OPENAI_BASE_URL).rstrip(
+            "/"
+        )
 
     def targets_anthropic(self) -> bool:
+        url = self.resolved_base_url()
         is_claude = self.model.strip().lower().startswith("claude")
-        return is_claude or "api.anthropic.com" in self.resolved_base_url().lower()
+        return is_claude or provider_spec._same_endpoint(
+            url, provider_spec.DEFAULT_ANTHROPIC_BASE_URL
+        )
 
     def resolved_model(self) -> str:
         return self.model[len("ollama/") :] if self._on_ollama else self.model
 
+    def _key_candidates(self) -> tuple[str, ...]:
+        company = "ANTHROPIC_API_KEY" if self.targets_anthropic() else "OPENAI_API_KEY"
+        return ("ACTUATOR_REFLECTION_API_KEY", company)
+
     def key_variable(self) -> str:
-        return "ANTHROPIC_API_KEY" if self.targets_anthropic() else "OPENAI_API_KEY"
+        allowed = provider_spec.allowed_key_envs(self.resolved_base_url(), self._key_candidates())
+        return next(
+            (n for n in allowed if n != "ACTUATOR_REFLECTION_API_KEY"),
+            "ACTUATOR_REFLECTION_API_KEY",
+        )
 
     def resolved_api_key(self) -> str:
         if self.api_key or self._on_ollama:
             return self.api_key or "ollama"
-        own = os.environ.get("ACTUATOR_REFLECTION_API_KEY")
-        return own or os.environ.get(self.key_variable()) or ""
+        return provider_spec.resolve_api_key(
+            self.resolved_base_url(), candidates=self._key_candidates()
+        )
 
     def is_local(self) -> bool:
         return is_loopback_host(urllib.parse.urlsplit(self.resolved_base_url()).hostname or "")
@@ -281,13 +298,14 @@ def validate_reflection_credentials(cfg: ReflectionLMConfig) -> None:
             "was run."
         )
     if not cfg.is_local() and not cfg.resolved_api_key().strip():
+        hint = provider_spec.missing_key_advice(url, candidates=cfg._key_candidates())
         raise ActuatorRefusal(
             f"The reflection model {model} runs on a hosted service ({parsed.hostname}) and needs "
-            f"its API key, which Actuator was not started with. Set {cfg.key_variable()} (or "
-            "ACTUATOR_REFLECTION_API_KEY) where Actuator starts, or use a model served on this "
-            "computer instead: through Ollama (for example ollama/qwen3:8b) or any "
-            "OpenAI-compatible server on this computer, named with reflection_api_base, which "
-            "needs no key. Nothing was run."
+            f"its API key, which Actuator was not started with. {hint} where Actuator starts (if "
+            "your own server on another machine needs no key, set "
+            "ACTUATOR_REFLECTION_API_KEY=EMPTY), or use a model served on this computer instead: "
+            "through Ollama (for example ollama/qwen3:8b) or any OpenAI-compatible server on this "
+            "computer, named with reflection_api_base, which needs no key. Nothing was run."
         )
 
 

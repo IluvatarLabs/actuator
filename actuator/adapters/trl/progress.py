@@ -16,6 +16,7 @@ import torch
 from transformers import TrainerCallback
 
 from actuator.adapters._time_left import TimeLeft
+from actuator.audit.evidence import finite as _finite
 from actuator.recipes.pipeline.types import PHASES_FILE
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,111 @@ class StopFileCallback(TrainerCallback):
         return control
 
 
+_NON_FINITE_ROLLBACK_REASONS = frozenset(
+    {"repeated_non_finite_gradients", "repeated_non_finite_loss"}
+)
+
+
+class FiniteLossCallback(TrainerCallback):
+    """Stops training on NaN/Inf loss or non-finite weights so a diverged run exports nothing.
+
+    When ``control.safety.interlock`` actually neutralizes a step's non-finite gradients, that
+    step is skipped and counted by :class:`SafetyGuard`. Any un-neutralized non-finite loss,
+    halting non-finite rollback, or non-finite parameter at training end blocks export.
+    """
+
+    def __init__(self, accelerator: Any, *, safety_guard: Any = None) -> None:
+        self.accelerator = accelerator
+        self.safety_guard = safety_guard
+        self.diverged: tuple[int, float] | None = None
+        self._rollback_reason: str | None = None
+        self._bad_weights: list[str] = []
+
+    def attach_safety_guard(self, guard: Any) -> None:
+        self.safety_guard = guard
+
+    def _step_was_neutralized(self, state: Any) -> bool:
+        guard = self.safety_guard
+        if guard is None or not getattr(getattr(guard, "interlock", None), "armed", False):
+            return False
+        ns = getattr(guard, "_neutralized_step", None)
+        if ns is None:
+            return False
+        step = int(getattr(state, "global_step", 0))
+        return step in (ns, ns + 1)
+
+    def _check_guard_rollback(self) -> bool:
+        guard = self.safety_guard
+        req = getattr(guard, "rollback_request", None) if guard is not None else None
+        if req is None or req.reason not in _NON_FINITE_ROLLBACK_REASONS:
+            return False
+        cfg = getattr(guard, "config", None)
+        halt = True if cfg is None else bool(getattr(cfg, "halt_on_rollback", True))
+        interlock = getattr(guard, "interlock", None)
+        all_prevented = interlock is not None and interlock.breaching_update_applied is False
+        if not halt and all_prevented:
+            return False
+        if self.diverged is None:
+            self.diverged = (int(req.step), math.nan)
+            self._rollback_reason = req.reason
+        return True
+
+    def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **kw: Any) -> Any:
+        if self._check_guard_rollback():
+            if self.accelerator is None or self.accelerator.num_processes == 1:
+                control.should_training_stop = True
+            return control
+        if self.diverged is None and isinstance(logs, dict):
+            keys = ("train_loss",) if self._step_was_neutralized(state) else ("loss", "train_loss")
+            for key in keys:
+                raw = logs.get(key)
+                if _numeric(raw) and not math.isfinite(raw):
+                    self.diverged = (int(state.global_step), float(raw))
+                    if self.accelerator is None or self.accelerator.num_processes == 1:
+                        control.should_training_stop = True
+                    break
+        return control
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kw: Any) -> Any:
+        self._check_guard_rollback()
+        asked = self.diverged is not None
+        if self.accelerator is not None:
+            asked = _on_any_process(self.accelerator, asked)
+        if asked:
+            control.should_training_stop = True
+        return control
+
+    def on_train_end(
+        self, args: Any, state: Any, control: Any, model: Any = None, **kw: Any
+    ) -> Any:
+        if self.diverged is None and model is not None:
+            from actuator.control.safety import non_finite_parameters
+
+            bad = non_finite_parameters(model)
+            if bad:
+                self.diverged = (int(getattr(state, "global_step", 0)), math.nan)
+                self._bad_weights = bad
+        return control
+
+    def failure_message(self) -> str | None:
+        self._check_guard_rollback()
+        asked = self.diverged is not None
+        if self.accelerator is not None:
+            asked = _on_any_process(self.accelerator, asked)
+        if not asked:
+            return None
+        if self._bad_weights:
+            names = ", ".join(self._bad_weights)
+            return f"Training diverged (non-finite weights in {names}); stopped without exporting."
+        if self.diverged is not None:
+            step, value = self.diverged
+            if self._rollback_reason is not None:
+                reason = self._rollback_reason.replace("non_finite", "non-finite").replace("_", " ")
+                return f"Training diverged ({reason} at step {step}); stopped without exporting."
+            return f"Training diverged (non-finite loss {value!r} at step {step}); stopped without exporting."
+        return "Training diverged (non-finite loss); stopped without exporting."
+
+
 class RouterConfigCallback(TrainerCallback):
     """Puts back what TRL changes in an expert model's config to read its router."""
 
@@ -338,7 +444,3 @@ def _at(values: list[Any], index: int) -> Any:
 
 def _numeric(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _finite(value: Any) -> float | None:
-    return float(value) if _numeric(value) and math.isfinite(value) else None

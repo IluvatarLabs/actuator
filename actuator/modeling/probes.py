@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from actuator.errors import ActuatorRefusal, install_command
-from actuator.io.atomic import read_json
-from actuator.io.checkpoints import read_safetensors_header
+from actuator.io.checkpoints import read_safetensors_header, safetensors_shards
 
 _LOGGER = logging.getLogger(__name__)
 _LORA_KEY = re.compile(
@@ -483,19 +482,11 @@ def load_lora_tensors(
 
 
 def index_safetensors_dir(weights_dir: Path) -> dict[str, Path]:
-    index = read_json(weights_dir / "model.safetensors.index.json") or {}
-    listed = index.get("weight_map")
-    if isinstance(listed, Mapping):
-        there = {
-            str(k): weights_dir / str(f)
-            for k, f in listed.items()
-            if (weights_dir / str(f)).is_file()
-        }
-        if there:
-            return there
-    single = weights_dir / "model.safetensors"
+    weight_map, shards = safetensors_shards(weights_dir)
+    if weight_map:
+        return weight_map
     found: dict[str, Path] = {}
-    for shard in [single] if single.is_file() else sorted(weights_dir.glob("*.safetensors")):
+    for shard in shards:
         try:
             found |= dict.fromkeys(read_safetensors_header(shard).tensors, shard)
         except ActuatorRefusal as exc:

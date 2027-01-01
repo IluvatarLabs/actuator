@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-import http.client
+import functools
 import importlib.metadata
 import importlib.util
 import json
@@ -19,7 +19,6 @@ import tempfile
 import threading
 import tomllib
 import urllib.parse
-import urllib.request
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +32,7 @@ from actuator.adapters import llmcompressor
 from actuator.adapters.trl import unsloth
 from actuator.doors import heretic
 from actuator.errors import ActuatorRefusal, install_command, installer_command
+from actuator.net.http import head_content_length
 from actuator.server import settings
 from actuator.server.web import EventBus, Learned, ShutdownSignal
 
@@ -233,16 +233,7 @@ def _pick_artifact(package: dict[str, Any], order: dict[Any, int]) -> dict[str, 
 def _sizes(urls: list[str]) -> list[int | None]:
     if not urls:
         return []
-
-    def head_size(url: str) -> int | None:
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "actuator"})
-        try:
-            with urllib.request.urlopen(req, timeout=HEAD_TIMEOUT) as answer:
-                length = answer.headers.get("Content-Length")
-        except (OSError, ValueError, EOFError, http.client.HTTPException):
-            return None
-        return int(length) if length is not None and str(length).isdigit() else None
-
+    head_size = functools.partial(head_content_length, timeout=HEAD_TIMEOUT)
     with ThreadPoolExecutor(max_workers=min(len(urls), 8)) as pool:
         return list(pool.map(head_size, urls))
 

@@ -143,10 +143,16 @@ def evaluate_reward_ship_gate(
     return verdict("certified", why)
 
 
+def _tail_ids(tok: Any, text: str, limit: int) -> list[int]:
+    """Keep the trailing ``limit`` tokens so the response at the end is never truncated away."""
+    ids = list(tok.encode(text, add_special_tokens=True))
+    return ids[-limit:] if limit > 0 else ids
+
+
 def _read_texts(model: Any, tok: Any, texts: Iterable[str], limit: int) -> Any:
     import torch
 
-    prompts = (tok(text, truncation=True, max_length=limit)["input_ids"] for text in texts)
+    prompts = (_tail_ids(tok, text, limit) for text in texts)
     return torch.stack([h for h, _ in pol.read_states(model, prompts)])
 
 

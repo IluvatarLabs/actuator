@@ -19,10 +19,22 @@
 # ///
 """Run ``actuator train`` on Hugging Face Jobs via ``hf jobs uv run``.
 
-Example:
-    hf jobs uv run --flavor a10g-small --secrets HF_TOKEN -- \\
+Examples:
+    # Train on a built-in example (pass --timeout so jobs exceed the 30-minute default):
+    hf jobs uv run --flavor a10g-small --timeout 2h --secrets HF_TOKEN -- \\
         deploy/hf_jobs_train.py [--push-repo owner/model] [--push-public] \\
         example:tiny-sft --model Qwen/Qwen3-4B --fast
+
+    # Mount a local dataset folder (-v) and persist runs to an HF Storage Bucket:
+    hf jobs uv run --flavor a10g-small --timeout 2h --secrets HF_TOKEN \\
+        -v ./data:/data -v hf://buckets/your-user/actuator-runs:/runs -- \\
+        deploy/hf_jobs_train.py --out /runs/qwen3-4b-sft \\
+        /data/train.jsonl --model Qwen/Qwen3-4B
+
+    # Or run a prebuilt container built from deploy/Dockerfile with ``hf jobs run``:
+    hf jobs run --flavor a10g-small --timeout 2h --secrets HF_TOKEN \\
+        <your-registry>/actuator-studio:cu126 \\
+        actuator train example:tiny-sft --model Qwen/Qwen3-4B --out /workspace/runs/run
 
 All other flags forward verbatim to ``actuator train`` (default ``--out ./actuator-run``).
 """
@@ -30,6 +42,7 @@ All other flags forward verbatim to ``actuator train`` (default ``--out ./actuat
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import shutil
 import subprocess
@@ -60,6 +73,7 @@ def _run(cmd: list[str], *, lead_newline: bool = False) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     raw = list(sys.argv[1:] if argv is None else argv)
     if not raw or raw in (["-h"], ["--help"]):
         print(__doc__ or "")

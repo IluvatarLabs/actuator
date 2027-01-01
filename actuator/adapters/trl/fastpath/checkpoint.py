@@ -30,7 +30,7 @@ _LAST_LAYERS: weakref.WeakSet[Any] = weakref.WeakSet()
 _PLANNERS: weakref.WeakKeyDictionary[Any, _SkipPlanner] = weakref.WeakKeyDictionary()
 _STATE = threading.local()
 _FORWARDING = 0
-_POOL: list[torch.Tensor] = []
+_POOL: dict[int, list[torch.Tensor]] = {}
 _STREAMS: dict[int, Any] = {}
 _STAGING: dict[int, _DeviceStaging] = {}
 _COUNTS = {"offloaded": 0, "replayed": 0, "skipped_replays": 0, "torch_checkpoint": 0}
@@ -335,14 +335,17 @@ def _marked(name: str, value: Any) -> Iterator[None]:
 
 
 def clear_staging() -> None:
+    for stream in _STREAMS.values():
+        stream.synchronize()
     _POOL.clear()
     _STAGING.clear()
 
 
 def _copy_stream(device: torch.device) -> Any:
-    if device.index not in _STREAMS:
-        _STREAMS[device.index] = torch.cuda.Stream(device=device)
-    return _STREAMS[device.index]
+    index = device.index or 0
+    if index not in _STREAMS:
+        _STREAMS[index] = torch.cuda.Stream(device=device)
+    return _STREAMS[index]
 
 
 class _DeviceStaging:
@@ -358,19 +361,21 @@ class _DeviceStaging:
     def reload(self, host: torch.Tensor, shape: Any, dtype: Any, nbytes: int) -> tuple[Any, int]:
         slot = self._slot
         self._slot ^= 1
+        main = torch.cuda.current_stream(self._device)
         stream = _copy_stream(self._device)
         if self._used[slot] is not None:
             stream.wait_event(self._used[slot])
-        buf = self._buffers[slot]
-        if buf is None or buf.numel() < nbytes:
-            buf = self._buffers[slot] = torch.empty(
-                nbytes + nbytes // 4, dtype=torch.uint8, device=self._device
-            )
-        view = buf[:nbytes].view(dtype).view(shape)
         with torch.cuda.stream(stream):
+            buf = self._buffers[slot]
+            if buf is None or buf.numel() < nbytes:
+                buf = self._buffers[slot] = torch.empty(
+                    nbytes + nbytes // 4, dtype=torch.uint8, device=self._device
+                )
+            view = buf[:nbytes].view(dtype).view(shape)
             view.copy_(host, non_blocking=True)
             self._ready[slot].record(stream)
-        torch.cuda.current_stream(self._device).wait_event(self._ready[slot])
+        buf.record_stream(main)
+        main.wait_event(self._ready[slot])
         return view, slot
 
     def done(self, slot: int) -> None:
@@ -385,14 +390,16 @@ class HostOffload:
     def __init__(self, x: torch.Tensor) -> None:
         self._like = (x.shape, x.dtype, x.device)
         self._nbytes = x.nbytes
-        fits = [i for i, held in enumerate(_POOL) if held.numel() >= x.nbytes]
+        pool = _POOL.setdefault(x.device.index or 0, [])
+        fits = [i for i, held in enumerate(pool) if held.numel() >= x.nbytes]
         self._buffer: torch.Tensor | None = (
-            _POOL.pop(min(fits, key=lambda i: _POOL[i].numel()))
+            pool.pop(min(fits, key=lambda i: pool[i].numel()))
             if fits
             else torch.empty(x.nbytes + x.nbytes // 4, dtype=torch.uint8, pin_memory=True)
         )
         stream = _copy_stream(x.device)
         stream.wait_stream(torch.cuda.current_stream(x.device))
+        x.record_stream(stream)
         with torch.cuda.stream(stream):
             self._host().copy_(x, non_blocking=True)
         _COUNTS["offloaded"] += 1
@@ -414,7 +421,7 @@ class HostOffload:
 
     def release(self) -> None:
         if self._buffer is not None:
-            _POOL.append(self._buffer)
+            _POOL.setdefault(self._like[2].index or 0, []).append(self._buffer)
             self._buffer = None
 
     def __del__(self) -> None:

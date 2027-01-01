@@ -11,6 +11,7 @@ import torch
 from actuator.adapters.trl.fastpath import _tiers
 from actuator.compress._gguf_contracts import TensorTierSpec, TierKind, is_packed_expert_param
 from actuator.modeling.probes import primary_layer_stack
+from actuator.recipes.memory.estimate import resident_layers
 
 _SLAB_ALIGN = 16
 _EXPERT_SCALES = ("scales", "packed_scales", "weight_scale", "scale", "extra_scales")
@@ -227,30 +228,12 @@ def _to_disk(streamed: list[int], layouts: Sequence[LayerLayout], ram: int) -> s
     return disk
 
 
-def _stay_resident(asked: str | int, layouts: Sequence[LayerLayout], budget: int) -> set[int]:
-    """The layers that keep their weights on the GPU for the whole run."""
-    sizes = [layout.nbytes for layout in layouts]
-    everyone = set(range(len(layouts)))
-    forced = {i for i in everyone if layouts[i].file_only}
-    if asked == "none" or (asked == "auto" and not forced and 0 < budget and sum(sizes) <= budget):
-        return everyone
-    if isinstance(asked, int):
-        last_first = sorted(everyone - forced, reverse=True)
-        return everyone - forced - set(last_first[: max(0, asked - len(forced))])
-    room = budget - 2 * max(sizes)
-    resident = set()
-    for i in sorted(everyone - forced):
-        if sizes[i] <= room:
-            resident.add(i)
-            room -= sizes[i]
-    return resident
-
-
 def place_layers(
     asked: str | int, layouts: Sequence[LayerLayout], budget: int, ram: int
 ) -> tuple[TierKind, ...]:
     """Where each layer's weights live, given the bytes there are for them on the GPU and the host."""
-    resident = _stay_resident(asked, layouts, budget)
+    forced = {i for i, layout in enumerate(layouts) if layout.file_only}
+    resident = resident_layers([layout.nbytes for layout in layouts], asked, budget, forced)
     streamed = [i for i in range(len(layouts)) if i not in resident]
     disk = _to_disk(streamed, layouts, ram) if streamed else ()
     return tuple(

@@ -80,6 +80,7 @@ _HF_MODEL_TYPE_TO_GGUF_ARCH = {
     "cohere": "command-r",
     "gpt_oss": "gpt-oss",
     "glm4_moe": "glm4moe",
+    "granitemoehybrid": "granitehybrid",
 }
 _IN_LAYER = {
     "self_attn.qkv_proj": "attn_qkv.weight",
@@ -163,6 +164,8 @@ class _Base:
     arch: str = ""
     shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     heads: _ValueHeads | None = None
+    q_heads: Any = None
+    kv_heads: Any = None
 
     @classmethod
     def read(cls, path: str | Path | None) -> _Base:
@@ -179,6 +182,10 @@ class _Base:
             if arch:
                 base.arch = base.arch or arch
                 base.heads = base.heads or cls._value_heads(hdr, arch)
+                if base.q_heads is None:
+                    base.q_heads = kv_get(hdr, f"{arch}.attention.head_count")
+                if base.kv_heads is None:
+                    base.kv_heads = kv_get(hdr, f"{arch}.attention.head_count_kv")
                 keys = ("output_lora_rank", "output_group_count")
                 grouped = grouped or [kv_get(hdr, f"{arch}.attention.{k}", 0) for k in keys]
         if grouped and grouped[0] > 0 and grouped[1] > 1:
@@ -209,15 +216,64 @@ class _Factors:
     parameter: bool = False
 
 
+def _read_hf_heads(config: Mapping[str, Any]) -> tuple[Any, Any]:
+    raw = str(config.get("base_model_name_or_path") or "").strip()
+    if not raw:
+        return None, None
+    local = Path(raw).expanduser() / "config.json"
+    cfg = _read_json_dict(local)
+    if cfg is None and not local.parent.exists():
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached = try_to_load_from_cache(raw, "config.json")
+            if isinstance(cached, str):
+                cfg = _read_json_dict(Path(cached))
+        except Exception:
+            cfg = None
+    if not cfg:
+        return None, None
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else cfg
+    q = text.get("num_attention_heads") or cfg.get("num_attention_heads")
+    kv = text.get("num_key_value_heads") or cfg.get("num_key_value_heads") or q
+    return q, kv
+
+
+def _permute_qk_rows(values: Any, heads: int) -> Any:
+    """Permute HF split-half RoPE Q/K rows into llama.cpp's interleaved order along axis 0."""
+    if heads < 1 or values.shape[0] % (2 * heads):
+        _refuse(
+            f"Cannot apply interleaved-RoPE Q/K permutation: {values.shape[0]} rows "
+            f"is not divisible by 2 * {heads}."
+        )
+    head_half = values.shape[0] // heads // 2
+    return (
+        values.reshape(heads, 2, head_half, *values.shape[1:]).swapaxes(1, 2).reshape(values.shape)
+    )
+
+
 class _LoraWriter:
     """Gathers an adapter's factors under the names and shapes of the base's own tensors."""
 
     def __init__(
-        self, config: Mapping[str, Any], base: _Base, manifest: GgufBaseManifest | None
+        self,
+        config: Mapping[str, Any],
+        base: _Base,
+        manifest: GgufBaseManifest | None,
+        *,
+        arch: str = "",
     ) -> None:
         self.config = config
         self.base = base
         self.manifest = manifest or GgufBaseManifest()
+        self.arch = (arch or self.manifest.architecture or self.base.arch or "").strip().lower()
+        hf_q, hf_kv = (None, None) if self.base.q_heads is not None else _read_hf_heads(config)
+        self.q_heads = self.base.q_heads if self.base.q_heads is not None else hf_q
+        self.kv_heads = (
+            self.base.kv_heads
+            if self.base.kv_heads is not None
+            else (hf_kv if hf_kv is not None else self.q_heads)
+        )
         self.alpha = float(config.get("lora_alpha", config.get("r", 16))) or 1.0
         self.transposed = {_TOKENS, *self.manifest.transposed_lora_a}
         self.out: dict[str, tuple[Any, Any]] = {}
@@ -313,9 +369,42 @@ class _LoraWriter:
         scale = resolve_lora_scale(module, self.config, rank, strict_rank=True)[2]
         return factors.b * np.float32(scale * stored_rank / self.alpha)
 
+    def _qk_head_count(self, *, is_k: bool, layer: int) -> int:
+        raw = self.kv_heads if (is_k and self.kv_heads is not None) else self.q_heads
+        if isinstance(raw, (list, tuple)):
+            if not raw:
+                return 0
+            raw = raw[layer] if 0 <= layer < len(raw) else raw[0]
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
+
     def _reorder(self, module: str, factors: _Factors) -> None:
         import numpy as np
 
+        from actuator.adapters.trl.fastpath.gguf_archs import INTERLEAVED_ROPE_ARCHS
+
+        if self.arch in INTERLEAVED_ROPE_ARCHS:
+            name = self.gguf_name(module) or ""
+            is_q = (
+                module == "self_attn.q_proj"
+                or module.endswith(".self_attn.q_proj")
+                or name.endswith(".attn_q.weight")
+            )
+            is_k = (
+                module == "self_attn.k_proj"
+                or module.endswith(".self_attn.k_proj")
+                or name.endswith(".attn_k.weight")
+            )
+            if is_q or is_k:
+                layer_match = _LAYER.fullmatch(module)
+                layer = int(layer_match[1]) if layer_match else 0
+                heads = self._qk_head_count(is_k=is_k, layer=layer)
+                if heads < 1:
+                    _refuse(
+                        f"Interleaved-RoPE architecture {self.arch!r} requires attention head "
+                        "counts to permute q_proj/k_proj LoRA rows; pass --base-gguf or ensure "
+                        "the base model's config.json is available."
+                    )
+                factors.b = _permute_qk_rows(factors.b, heads)
         _, linear, part = module.rpartition(".linear_attn.")
         heads = self.base.heads
         if not linear or heads is None:
@@ -542,7 +631,7 @@ def export_peft_to_lora_gguf(
         base_gguf = trained_on
     base = _Base.read(base_gguf)
     arch = architecture or _architecture(config, manifest, base)
-    writer = _LoraWriter(config, base, manifest)
+    writer = _LoraWriter(config, base, manifest, arch=arch)
     pairs = writer.gather(writer.read(load_lora_tensors(source, framework="numpy")[0]))
     tensors = [
         (f"{name}.lora_{side}", *_encode(factor, kind))

@@ -105,6 +105,18 @@ class AsyncOptions:
 
 def async_config(args: Any, options: AsyncOptions) -> AsyncGRPOConfig:
     """``GRPOConfig`` arguments as TRL's ``AsyncGRPOConfig``."""
+    eval_strategy = str(getattr(args, "eval_strategy", "no")).strip().lower()
+    if getattr(args, "load_best_model_at_end", False) or eval_strategy not in (
+        "",
+        "no",
+        "intervalstrategy.no",
+    ):
+        raise ActuatorRefusal(
+            "training.select_best is not supported with vllm_mode: async (TRL's AsyncGRPOTrainer "
+            "does not run in-loop evaluation). Set training.select_best: false or use vllm_mode: "
+            "colocate/server.",
+            code="compat_conflict",
+        )
     if not getattr(args, "vllm_importance_sampling_correction", True):
         raise ActuatorRefusal(
             "vllm_importance_sampling_correction: false cannot run with vllm_mode: async.",

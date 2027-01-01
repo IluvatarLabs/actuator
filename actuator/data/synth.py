@@ -21,6 +21,7 @@ from actuator.eval.spec import DEFAULT_BATCH_SIZE
 from actuator.harness._traces_records import content_text
 from actuator.io.atomic import atomic_write_json, atomic_write_jsonl, atomic_write_text
 from actuator.io.safe_tree import sha256_file
+from actuator.modeling.probes import render_chat
 from actuator.net.http import PinnedHTTPClient, raise_http_refusal
 from actuator.net.redact import mask_pii_and_secrets
 from actuator.probes.judge import extract_json_object
@@ -228,15 +229,13 @@ def in_process(
     config = loaded.model.config
 
     def encoded(prompt: Any) -> list[int]:
-        return local._apply_chat_template(
+        return render_chat(
             loaded.tokenizer,
             turns(prompt),
-            enable_thinking=enable_thinking,
-            add_generation_prompt=True,
             tokenize=True,
-            return_dict=True,
-            **some(reasoning_effort=reasoning_effort),
-        )["input_ids"]
+            thinking=enable_thinking,
+            template_kwargs=some(reasoning_effort=reasoning_effort) or None,
+        )
 
     sizes = [len(encoded(prompt)) for prompt in prompts]
     full = [size for size in sizes if local.room(config, size, 1) < 1]

@@ -346,6 +346,7 @@ def judge_gguf(request: EvalRequest) -> dict[str, Any]:
             )
             shrunk["prune_experts"] = {**request.prune_experts, "kld_scope": scope}
         artifact = identity(reference, "gguf")
+        scored_ctx = request.scored_context
         if scoring:
             corpus = work / "unseen.txt"
             corpus.write_text(text, encoding="utf-8")
@@ -353,10 +354,28 @@ def judge_gguf(request: EvalRequest) -> dict[str, Any]:
                 perplexity,
                 reference,
                 corpus,
-                context=request.scored_context,
+                context=scored_ctx,
                 folder=tools,
                 log=request.log,
             )
+            if source.needed and source.tokens and source.tokens >= 384 and scored_ctx > 128:
+                fitted = max(128, ((source.tokens // 3) // 64) * 64)
+                if fitted < scored_ctx:
+                    if request.verbose:
+                        print(
+                            f"  fitting KLD window from {scored_ctx} to {fitted} tokens"
+                            f" ({source.tokens:,} held-out tokens)",
+                            flush=True,
+                        )
+                    scored_ctx = fitted
+                    source = SavedLogits(
+                        perplexity,
+                        reference,
+                        corpus,
+                        context=scored_ctx,
+                        folder=tools,
+                        log=request.log,
+                    )
             if source.needed:
                 raise refuse(
                     f"needs at least {source.needed:,} tokens (got {source.tokens or 0:,}).",
@@ -386,7 +405,7 @@ def judge_gguf(request: EvalRequest) -> dict[str, Any]:
             if scoring:
                 if request.verbose:
                     print(f"  judging {file.name} (llama-perplexity)", flush=True)
-                values = source.compare(file, "-c", str(request.scored_context), *flags)
+                values = source.compare(file, "-c", str(scored_ctx), *flags)
                 if any(values[n] is None for n in _REQUIRED):
                     raise refuse(f"llama-perplexity printed no comparison for {file.name}.")
                 if not all(math.isfinite(v) for v in values.values() if v is not None):
@@ -419,6 +438,11 @@ def judge_gguf(request: EvalRequest) -> dict[str, Any]:
             entries.append(entry)
     names = (request.run_name, request.reference and request.reference.name)
     more = dict(shrunk)
+    if scored_ctx != request.scored_context:
+        more["context"] = scored_ctx
+        more["eval_context"] = scored_ctx
+        more["requested_context"] = request.context
+        more["kld_context_fitted"] = True
     if load.prompts:
         chats = sum(not isinstance(p, str) for p in load.prompts)
         more["rollouts"] = {

@@ -39,6 +39,7 @@ _LOCAL = (
     "chat_template",
     "max_new_tokens",
     "kv_cache",
+    "sparse_attention",
 )
 _LONG_CONTEXT = ("long_context_lengths", "needles_per_length")
 _AGENT = ("agent_envs", "max_agent_tasks")
@@ -84,6 +85,7 @@ _VALUES = (
     ("--out", "new directory for receipt/report", "DIR"),
     ("--tokenizer", "tokenizer directory", None),
     ("--kv-cache", "compress KV cache (int4 or int3)", "MODE"),
+    ("--sparse-attention", "sparse attention method or JSON config", "MODE"),
     ("--redteam-pack", "red-team prompt pack or 'default'", "PATH"),
     ("--attacker", "attacker model for multi-turn red-teaming", "MODEL"),
     ("--judge", "judge model (cli:claude, ollama/<m>, vllm/<m>, API)", "MODEL"),
@@ -220,10 +222,13 @@ def _print_scores(scores: Mapping[str, Mapping[str, Any]]) -> None:
 
 def run(args: argparse.Namespace) -> int:
     from actuator.adapters.inference.kv_cache import normalize_kv_cache_mode
+    from actuator.adapters.sparse_attn import normalize_sparse_attention
 
     args = argparse.Namespace(**{**_defaults(), **vars(args)})
-    if args.kv_cache is not None:
-        args.kv_cache = normalize_kv_cache_mode(args.kv_cache)
+    args.kv_cache = normalize_kv_cache_mode(args.kv_cache)
+    args.sparse_attention = normalize_sparse_attention(
+        args.sparse_attention, kv_cache=args.kv_cache
+    )
     with stops_on_sigterm():
         return _run_eval(args)
 
@@ -327,6 +332,7 @@ def _score_packs(args: argparse.Namespace) -> int:
     profile = Measurement(
         engine_version=engine,
         apply_chat_template=args.chat_template,
+        sparse_attention=None if args.sparse_attention is None else args.sparse_attention.as_dict(),
         **_pick(args, "device", "dtype", "max_new_tokens", "batch_size", "kv_cache"),
     )
     report = evaluate_transformers(
@@ -355,9 +361,8 @@ def _measure(args: argparse.Namespace) -> int:
             "--dtype on packs. Nothing was scored."
         )
     _check_batch_size(args)
-    report = measure_model(
-        args.artifact, **_pick(args, "evals", "data", "device", "dtype", "batch_size", "kv_cache")
-    )
+    keys = ("evals", "data", "device", "dtype", "batch_size", "kv_cache", "sparse_attention")
+    report = measure_model(args.artifact, **_pick(args, *keys))
 
     def show() -> None:
         device, dtype = report["numerics"]
@@ -399,6 +404,7 @@ def _judge(args: argparse.Namespace) -> int:
                 "judge_max_items",
                 "mask_pii",
                 "kv_cache",
+                "sparse_attention",
             ),
         )
     document = read_receipt(out)
@@ -441,12 +447,13 @@ def _audit_pair(args: argparse.Namespace, *, redteam: bool, behavioral: bool) ->
     from actuator.diff.models import resolve_diff_target
 
     safety = SAFETY in args.evals
-    if args.kv_cache is not None and (safety or redteam):
+    if (args.kv_cache is not None or args.sparse_attention is not None) and (safety or redteam):
         clashing = ["--eval safety"] * safety + ["--redteam"] * redteam
+        flag = "--kv-cache" if args.kv_cache is not None else "--sparse-attention"
         raise ActuatorRefusal(
-            f"--kv-cache {args.kv_cache} is not supported with {' and '.join(clashing)}. Nothing was judged.",
+            f"{flag} is not supported with {' and '.join(clashing)}. Nothing was judged.",
             code="incompatible",
-            facts={"kv_cache": args.kv_cache, "unsupported": clashing},
+            facts={"unsupported": clashing},
         )
     if args.against is None:
         raise ActuatorRefusal(
@@ -473,7 +480,7 @@ def _audit_pair(args: argparse.Namespace, *, redteam: bool, behavioral: bool) ->
                 args.against,
                 evals=ordinary,
                 out=out,
-                **_pick(args, "data", "strict_gate", "kv_cache"),
+                **_pick(args, "data", "strict_gate", "kv_cache", "sparse_attention"),
             )
         judged = read_receipt(out)
     request = paired.AuditRequest(
@@ -496,6 +503,7 @@ def _audit_pair(args: argparse.Namespace, *, redteam: bool, behavioral: bool) ->
             "redteam_pack",
             "attacker",
             "kv_cache",
+            "sparse_attention",
         ),
     )
     target = resolve_diff_target(args.artifact, against=args.against)
@@ -529,8 +537,8 @@ def _audit_pair(args: argparse.Namespace, *, redteam: bool, behavioral: bool) ->
 def _judge_harness(args: argparse.Namespace) -> int:
     from actuator.audit.narrate import plain_harness_verdict
 
-    if args.kv_cache is not None:
-        raise ActuatorRefusal("With --harness, --kv-cache is not supported. Nothing was judged.")
+    if args.kv_cache or args.sparse_attention:
+        raise ActuatorRefusal("With --harness, --kv-cache and --sparse-attention are unsupported.")
     if len(args.evals) > 1:
         raise ActuatorRefusal(
             "With --harness, pass one --eval harbor:<owner/repo> per invocation. Nothing was judged."

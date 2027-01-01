@@ -77,7 +77,9 @@ def _newcombe(both: int, ref_only: int, cand_only: int, neither: int, alpha: flo
     ref_low, ref_high = wilson_interval(ref, n, alpha=alpha)
     cand_low, cand_high = wilson_interval(cand, n, alpha=alpha)
     spread = ref * (n - ref) * cand * (n - cand)
-    phi = (both * neither - ref_only * cand_only) / math.sqrt(spread) if spread > 0 else 0.0
+    num = both * neither - ref_only * cand_only
+    corr = max(0.0, num - n / 2.0) if num > 0 else num
+    phi = corr / math.sqrt(spread) if spread > 0 else 0.0
 
     def width(a: float, b: float) -> float:
         return math.sqrt(max(0.0, a**2 - 2.0 * phi * a * b + b**2))

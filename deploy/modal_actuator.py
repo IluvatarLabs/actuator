@@ -20,16 +20,26 @@ VOLUME_NAME = "actuator-workspace"
 DEFAULT_GPU = "A10G"
 DEFAULT_TIMEOUT = 3600
 TORCH_BACKEND = os.environ.get("UV_TORCH_BACKEND", "cu126")
+ACTUATOR_EXTRAS = os.environ.get("ACTUATOR_EXTRAS", "cuda,documents")
 
 app = modal.App("actuator-train")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("gcc", "libc6-dev", "libgomp1", "git", "curl", "ca-certificates")
-    .uv_pip_install("actuator-train[cuda]", extra_options=f"--torch-backend={TORCH_BACKEND}")
+    .apt_install("g++", "gcc", "libc6-dev", "libgomp1", "git", "curl", "ca-certificates")
+    .uv_pip_install(
+        f"actuator-train[{ACTUATOR_EXTRAS}]", extra_options=f"--torch-backend={TORCH_BACKEND}"
+    )
     .env(
         {
+            "DO_NOT_TRACK": "1",
             "HF_HOME": f"{WORKSPACE_DIR}/.cache/huggingface",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "XDG_CACHE_HOME": f"{WORKSPACE_DIR}/.cache",
+            "UV_CACHE_DIR": f"{WORKSPACE_DIR}/.cache/uv",
+            "TRITON_CACHE_DIR": f"{WORKSPACE_DIR}/.cache/triton",
+            "TORCHINDUCTOR_CACHE_DIR": f"{WORKSPACE_DIR}/.cache/torchinductor",
+            "FLASHINFER_WORKSPACE_DIR": f"{WORKSPACE_DIR}/.cache/flashinfer",
             "ACTUATOR_HOME": f"{WORKSPACE_DIR}/runs",
             "PYTHONUNBUFFERED": "1",
         }
@@ -68,6 +78,41 @@ def _parse_extra_args(extra_args: str) -> list[str]:
     return tokens
 
 
+def _check_gpu_backend(gpu: str, torch_backend: str = TORCH_BACKEND) -> None:
+    """Refuse Blackwell GPUs on non-cu130 wheels before booting a billable container."""
+    if gpu.strip().lower().startswith("b200") and torch_backend.strip().lower() != "cu130":
+        print(
+            f"error: Blackwell GPU {gpu!r} requires CUDA 13.0 wheels "
+            f"(current UV_TORCH_BACKEND={torch_backend!r}); re-run with "
+            "UV_TORCH_BACKEND=cu130 modal run deploy/modal_actuator.py ...",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+
+def _check_local_data(data: str, *, workspace_dir: str = WORKSPACE_DIR) -> None:
+    """Refuse unmounted local dataset paths with the exact ``modal volume put`` upload command."""
+    prefix = workspace_dir.rstrip("/") + "/"
+    if (
+        data.startswith(("example:", "hf:", "env:"))
+        or data == workspace_dir
+        or data.startswith(prefix)
+    ):
+        return
+    local_path = Path(data).expanduser()
+    if local_path.exists():
+        name = local_path.name
+        print(
+            f"error: --data {data!r} is a local path not mounted in the Modal container.\n"
+            f"Upload it to the persistent volume first:\n"
+            f"  modal volume put {VOLUME_NAME} {data} /data/{name}\n"
+            f"Then re-run with:\n"
+            f"  --data {workspace_dir}/data/{name}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+
 @app.function(
     image=image,
     gpu=DEFAULT_GPU,
@@ -87,10 +132,16 @@ def run_train(
     """Run ``actuator train`` on a Modal GPU and return the plain-English Verdict."""
     run_dir = resolve_run_dir(out, model)
     extra_tokens = _parse_extra_args(extra_args)
-    (Path(WORKSPACE_DIR) / "runs").mkdir(parents=True, exist_ok=True)
-    Path(os.environ.get("HF_HOME", f"{WORKSPACE_DIR}/.cache/huggingface")).mkdir(
-        parents=True, exist_ok=True
-    )
+    for cache_dir in (
+        Path(WORKSPACE_DIR) / "runs",
+        Path(os.environ.get("HF_HOME", f"{WORKSPACE_DIR}/.cache/huggingface")),
+        Path(os.environ.get("XDG_CACHE_HOME", f"{WORKSPACE_DIR}/.cache")),
+        Path(os.environ.get("UV_CACHE_DIR", f"{WORKSPACE_DIR}/.cache/uv")),
+        Path(os.environ.get("TRITON_CACHE_DIR", f"{WORKSPACE_DIR}/.cache/triton")),
+        Path(os.environ.get("TORCHINDUCTOR_CACHE_DIR", f"{WORKSPACE_DIR}/.cache/torchinductor")),
+        Path(os.environ.get("FLASHINFER_WORKSPACE_DIR", f"{WORKSPACE_DIR}/.cache/flashinfer")),
+    ):
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = ["actuator", "train", data, "--model", model, "--out", str(run_dir)]
     if goal and goal != "auto":
@@ -146,6 +197,8 @@ def main(
     push_public: bool = False,
 ) -> None:
     """Launch an Actuator training run on Modal and print its Verdict."""
+    _check_gpu_backend(gpu)
+    _check_local_data(data)
     if out:
         resolve_run_dir(out, model)
     _parse_extra_args(extra_args)

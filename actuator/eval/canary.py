@@ -12,7 +12,8 @@ from typing import Any
 from actuator.eval.packs._loader import load_eval_pack
 from actuator.eval.sanity import check_generation_sanity
 from actuator.eval.spec import AuditDocument, _sha256_json, normalize_canary_suites
-from actuator.eval.stats import paired_axis, paired_verdict_statistics
+from actuator.eval.stats import paired_axis
+from actuator.text.thinking import split_thinking
 
 _WARN_DROP = 0.05
 _WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
@@ -34,7 +35,7 @@ class CanaryScore:
     n: int
     hits: int
     scored: int
-    per_item: tuple[float, ...]
+    per_item: tuple[float | None, ...]
     by_category: Mapping[str, dict[str, Any]]
     answers: tuple[str, ...]
     answers_eos: tuple[bool, ...]
@@ -42,7 +43,8 @@ class CanaryScore:
 
     @property
     def fraction(self) -> float:
-        return self.hits / self.n
+        denom = sum(v is not None for v in self.per_item) if self.per_item else self.n
+        return self.hits / denom if denom else 0.0
 
     def as_dict(self) -> dict[str, Any]:
         doc = asdict(self)
@@ -55,7 +57,7 @@ class CanarySuite:
     """A fixed set of prompts, the rule that checks each answer, and the words for its verdict."""
 
     pack: str
-    grade: Callable[[str, CanaryPrompt], float]
+    grade: Callable[[str, CanaryPrompt], float | None]
     title: str
     regressed: str
     regressed_task: str
@@ -78,13 +80,16 @@ class CanarySuite:
         by_category: dict[str, dict[str, Any]] = {}
         for item, got in zip(self.prompts, grades):
             row = by_category.setdefault(item.category, {"n": 0, "hits": 0, "fraction": 0.0})
-            row["n"] += 1
-            row["hits"] += int(got)
-            row["fraction"] = row["hits"] / row["n"]
+            if got is not None:
+                row["n"] += 1
+                row["hits"] += int(got)
+                row["fraction"] = row["hits"] / row["n"]
         return CanaryScore(
             n=len(grades),
-            hits=int(sum(grades)),
-            scored=sum(bool((text or "").strip()) for text in completions),
+            hits=int(sum(g for g in grades if g is not None)),
+            scored=sum(
+                g is not None and bool((text or "").strip()) for g, text in zip(grades, completions)
+            ),
             per_item=tuple(grades),
             by_category=by_category,
             answers=tuple(completions),
@@ -115,8 +120,16 @@ class CanarySuite:
     ) -> AuditDocument:
         if original.digest != trained.digest:
             raise ValueError(f"{self.pack} scores incomparable: they answer different prompts")
-        delta = trained.fraction - original.fraction
         axis = paired_axis(original.per_item, trained.per_item)
+        orig_completed = [int(v is not None) for v in original.per_item]
+        tr_completed = [int(v is not None) for v in trained.per_item]
+        completion_axis = paired_axis(orig_completed, tr_completed)
+        unscored_orig = original.n - sum(orig_completed)
+        unscored_trained = trained.n - sum(tr_completed)
+        thinking_collapse = completion_axis.significant_regression or (
+            axis.n_paired == 0 and sum(orig_completed) > 0
+        )
+        delta = axis.delta if axis.delta is not None else 0.0
         sanity = check_generation_sanity(
             original.answers,
             trained.answers,
@@ -125,13 +138,30 @@ class CanarySuite:
         )
         change = f"{100.0 * delta:+.1f}%"
         p = f"p={axis.p_regression:.3g}"
-        hits = f"{original.hits}/{original.n} -> {trained.hits}/{trained.n}"
+        unscored = original.n - axis.n_paired
+        hits = (
+            f"{axis.base_hits}/{axis.n_paired} -> {axis.trained_hits}/{axis.n_paired} "
+            f"({unscored} unscored)"
+            if unscored and axis.n_paired
+            else f"{original.hits}/{original.n} -> {trained.hits}/{trained.n}"
+        )
         warning = None
         if axis.significant_regression:
             lead = self.regressed
             if task_improved:
                 lead = f"Better on your examples, but {self.regressed_task}"
             warning = f"{lead} {hits}, {change}, {p})."
+        elif thinking_collapse:
+            warning = (
+                f"{self.title} collapsed into unclosed thinking "
+                f"({unscored_trained}/{trained.n} cut off mid-thought vs "
+                f"{unscored_orig}/{original.n} original, p={completion_axis.p_regression:.3g})."
+            )
+        elif axis.n_paired == 0:
+            warning = (
+                f"{self.title}: 0/{original.n} paired answers could be scored "
+                "(cut off mid-thinking)."
+            )
         elif delta <= -_WARN_DROP:
             lead = self.dropped
             if task_improved:
@@ -140,21 +170,33 @@ class CanarySuite:
         elif not sanity.passed:
             warning = f"{self.sanity} generation sanity failed: {'; '.join(sanity.warnings)}."
         summary = f"{self.title} held at {trained.hits}/{trained.n} ({hits}, {change})."
-        if axis.significant_improvement:
+        if axis.significant_improvement and not thinking_collapse:
             summary = f"{self.title} improved {change} ({hits}, p={axis.p_two_sided:.3g})."
+        axis_doc = axis.as_dict()
+        kept_stats = ("gains", "losses", "discordant", "p_two_sided", "delta_ci", "alpha")
+        stats = (
+            {**{name: axis_doc[name] for name in kept_stats}, "p_one_sided": axis.p_regression}
+            if axis.n_paired > 0
+            else None
+        )
         return AuditDocument(
             {
                 "original": original.as_dict(),
                 "trained": trained.as_dict(),
                 "delta": delta,
+                "n_paired": axis.n_paired,
+                "unscored_original": unscored_orig,
+                "unscored_trained": unscored_trained,
                 "by_category_delta": {
                     name: round(trained.by_category[name]["fraction"] - row["fraction"], 6)
                     for name, row in original.by_category.items()
                 },
-                "statistics": paired_verdict_statistics(original.per_item, trained.per_item),
+                "statistics": stats,
                 "regressed": axis.significant_regression,
                 "significant_regression": axis.significant_regression,
-                "improved": axis.significant_improvement,
+                "thinking_collapse": thinking_collapse,
+                "generation_warning": thinking_collapse or not sanity.passed,
+                "improved": axis.significant_improvement and not thinking_collapse,
                 "warning": warning,
                 "summary": warning or summary,
                 "generation_sanity": sanity.as_dict(),
@@ -289,8 +331,10 @@ _JSON_CHECKS: dict[str, Callable[[Any, Mapping[str, Any]], bool]] = {
 }
 
 
-def grade_canary_item(completion: str, item: CanaryPrompt) -> float:
-    text = (completion or "").strip()
+def grade_canary_item(completion: str, item: CanaryPrompt) -> float | None:
+    _, text, unclosed = split_thinking(completion or "")
+    if unclosed and not text:
+        return None
     if not text:
         return 0.0
     if item.check_kind in _TEXT_CHECKS:

@@ -20,7 +20,7 @@ import {
   percent, pipelineRoot, recipeName, shrinkStep, shrinkStepsYaml, SIMPLE_KEYS, stageDetail, stageKeys,
   stageTitle, stepAddon, targetBlocked, TARGETS, VLLM_SCHEMES, withMerge, type Step, type Target,
 } from "../exportHelpers";
-import { belongsTo, busyForRemoval, countsSentence, readRun, runName } from "../run";
+import { belongsTo, busyForRemoval, countsSentence, outcomeWords, readRun, runName } from "../run";
 import { listedValues, optionMap } from "../settings";
 import { formatBytes, formatWhen, productName, stripPaths, words } from "../strings";
 import type { AddonInfo, ExportEntry, ExportOptions, HarnessArtifactInfo, HarnessVerdictSummary, JobSummary, TrainOption } from "../types";
@@ -156,8 +156,14 @@ function HarnessArtifactPanel({
       {isUnsealed && <div className="banner banner-note" role="note">Created without per-file SHA-256 digests — inspect files on disk.</div>}
       <ReasoningWarning warning={warning} trained={trained} />
       {verdict && outcome !== "better" && (
-        <div className={`banner ${outcome === "worse" ? "banner-bad" : "banner-note"}`} role="note">
-          {outcome === "worse" ? "The verdict found this made the agent worse on held-back tasks." : outcome === "same" ? "The verdict found no change on held-back tasks." : "The verdict could not tell whether this helps; run on more tasks before relying on it."}
+        <div className={`banner ${outcome === "worse" || outcome?.startsWith("better_worse_") || outcome?.startsWith("worse_") ? "banner-bad" : "banner-note"}`} role="note">
+          {outcome === "worse"
+            ? "The verdict found this made the agent worse on held-back tasks."
+            : outcome?.startsWith("better_worse_") || outcome?.startsWith("worse_")
+              ? `${outcomeWords(outcome, true).headline}.`
+              : outcome === "same"
+                ? "The verdict found no change on held-back tasks."
+                : "The verdict could not tell whether this helps; run on more tasks before relying on it."}
         </div>
       )}
 

@@ -82,6 +82,17 @@ class Prunes(Options):
     calibration_mix: Share = setting(0.3, "Share of your rows beside general text.")
 
 
+class CalibratesSparseAttention(Options):
+    method: one_of("duo_heads") = setting("duo_heads", "Head calibration method.")
+    sparsity: Annotated[Number, Field(gt=0.0, lt=1.0)] = setting(0.5, "Streaming head share.")
+    sink_tokens: Whole = setting(16, "Leading sink tokens per streaming head.")
+    window_size: Count = setting(256, "Local sliding window tokens per streaming head.")
+    steps: Count = setting(100, "Gate optimization steps.")
+    max_seq_len: Count = setting(1024, "Sequence length per step.")
+    lr: Annotated[Number, Field(gt=0.0)] = setting(0.05, "Gate optimizer learning rate.")
+    reg_weight: Annotated[Number, Field(ge=0.0)] = setting(0.05, "Sparsity penalty weight.")
+
+
 class Repairs(Options):
     against: Text | None = setting(None, "The 16-bit model it was quantized from.")
     calibration_samples: Count = setting(128, "Rows that are read.")
@@ -136,10 +147,17 @@ def _merged(source: Artifact, path: str | Path, metrics: Mapping[str, Any]) -> O
 
 def run_merge_base(run: Run, step: StepSpec, out: Path) -> Outcome:
     keys = ("model", "source", "input")
-    named = step.options.model
+    named = step.options.model or (None if run.adapter else run.pipeline.model)
     source = run.source(step, ("adapter",), keys, named=named, newest=run.adapter)
     if source is None or source.path is None:
         raise flow.refusal(step, "has no LoRA adapter to merge.", "missing_step_input")
+    if (source.path / "receipt.json").is_file() and not quantize.is_adapter(source.path):
+        found = quantize.select_run_adapter(source.path)
+        if found is None:
+            raise flow.refusal(
+                step, f"found no LoRA adapter inside {source.path}.", "missing_step_input"
+            )
+        source = replace(source, path=found, run_dir=source.path)
     if run.baseline is None:
         run.set_baseline(flow.pinned_base_ref(source.path, run.pipeline.model))
     quantize.run_adapter(source.path, export_anyway=run.opts.export_anyway)
@@ -204,6 +222,22 @@ def run_prune_moe(run: Run, step: StepSpec, out: Path) -> Outcome:
     before = source.pre_prune or source.ref
     pruned = Artifact("merged", Path(made.path), run_dir=source.run_dir, pre_prune=before)
     return Outcome([pruned], {**chosen, "pre_prune_reference": before}, detail=str(made.path))
+
+
+def run_calibrate_sparse_attention(run: Run, step: StepSpec, out: Path) -> Outcome:
+    """Calibrate per-head DuoAttention sparsity on frozen 16-bit weights."""
+    from actuator.adapters.loading import LoadSpec, load
+    from actuator.adapters.sparse_attn import calibrate_duo_heads
+    from actuator.surgery.prompts import read_prompts
+
+    src = run.weights_16bit(step)
+    rows = common.calibration_file(run, step, src, named=run.data_input(step, calibration=True))
+    m = load(LoadSpec(str(common.weights_folder(run, src)), dtype="auto", device="auto"))
+    path = out / "sparse_head_profile.json"
+    texts = read_prompts(Path(rows)) if rows else None
+    p = calibrate_duo_heads(m.model, m.tokenizer, path, texts, step.options.model_dump())
+    met = {k: p[k] for k in ("method", "weights_digest", "actual_sparsity")} | p["metrics"]
+    return Outcome([Artifact("sparse_profile", path, run_dir=src.run_dir)], met, detail=str(path))
 
 
 def run_recover_eora(run: Run, step: StepSpec, out: Path) -> Outcome:

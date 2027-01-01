@@ -46,6 +46,7 @@ def _text(said: Any) -> Any:
 class JudgesHeldout(Judges):
     eval: NameList = setting(("heldout",), "Checks to compare with, by name.")
     criteria: Text | None = setting(None, "What the judge should prefer.")
+    sparse_attention: Any = setting(None, "Sparse attention method or config for evaluation.")
 
 
 class JudgesSafety(Judges):
@@ -73,7 +74,7 @@ class JudgesQuantized(Judges):
 
 
 _SKILLS = (("canary", "general skills"), ("science_canary", "scientific skills"))
-_BAD = frozenset({"regressed", "failed", "blocked"})
+_BAD = frozenset({"regressed", "failed", "blocked", "generation_warning"})
 _RULED = {
     "regressed": ("regressed", "regressed", "regressed"),
     "unclear": ("indeterminate", "inconclusive", "indeterminate"),
@@ -260,10 +261,17 @@ def run_eval_heldout(run: Run, step: StepSpec, out: Path) -> Outcome:
     o = step.options
     evals = [*o.eval]
     judge = _clean_judge(step.config.get("judge"))
+    sp = run.take(step, ("sparse_profile",))
+    sa_cfg = o.sparse_attention
+    if sp is not None:
+        bc = dict(sa_cfg) if isinstance(sa_cfg, Mapping) else {"method": str(sa_cfg or "duo_heads")}
+        sa_cfg = {**bc, "profile_path": str(sp.path)}
+    ref = str(weights_folder(run, target)) if sp and not Path(target.ref).exists() else target.ref
+    against = ref if against == target.ref else against
     folder = out / "judgement"
     shutil.rmtree(folder, ignore_errors=True)
     judge_model(
-        target.ref,
+        ref,
         against,
         evals=evals,
         data=_rows(run, step),
@@ -271,6 +279,7 @@ def run_eval_heldout(run: Run, step: StepSpec, out: Path) -> Outcome:
         strict_gate=_strict(run, step),
         judge_spec=judge,
         criteria=o.criteria,
+        sparse_attention=sa_cfg,
     )
     file = folder / "receipt.json"
     gate = paired._recorded_gate(flow.read_json(file) or {})
