@@ -69,6 +69,8 @@ def print_dry_run(recipe: Any, notes: Sequence[str], warnings: Sequence[str]) ->
         mde = pipeline_mde_line(recipe)
         if mde:
             lines.append(mde)
+    elif recipe.transform.external_agent is not None:
+        lines.append("Your agent is started once when the run begins.")
     lines.append("Dry run (read-only): nothing was written to disk.")
     print("\n".join(f"# {line}" for line in lines))
 

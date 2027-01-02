@@ -216,9 +216,9 @@ def _unset_variables(named: str, folders: Sequence[Path]) -> str | None:
     return f"Tasks of {named} need unset host env vars: {', '.join(sorted(unset))}."
 
 
-def task_set_unavailable(recipe: ApplianceRecipe) -> str | None:
+def task_set_unavailable(recipe: ApplianceRecipe, *, runs: bool = True) -> str | None:
     if recipe.transform.external_agent is not None:
-        return external_agent_unavailable(recipe)
+        return external_agent_unavailable(recipe, try_start=runs)
     if trains_on_openenv(recipe):
         return openenv_unavailable(str(recipe.transform.environment))
     if _plays(recipe, VERIFIERS):

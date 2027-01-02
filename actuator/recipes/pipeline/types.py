@@ -399,7 +399,7 @@ def refuse_unavailable_recipe(
         return
     from actuator.adapters.trl.appliance import refuse_unavailable as refuse_trl
 
-    refuse_trl(recipe, read_hub=read_hub)
+    refuse_trl(recipe, runs=runs, read_hub=read_hub)
 
 
 @contextlib.contextmanager

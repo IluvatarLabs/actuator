@@ -544,7 +544,9 @@ def _refuse_devices(recipe: ApplianceRecipe) -> None:
         CudaUtils()  # triton's own refusal names the compiler it needs
 
 
-def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
+def refuse_unavailable(
+    recipe: ApplianceRecipe, *, runs: bool = True, read_hub: bool = True
+) -> None:
     """Refuse, before anything loads, what this machine, model or data cannot train.
 
     ``read_hub=False`` checks only what is already on this machine."""
@@ -602,12 +604,14 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     _refuse_rows(recipe, read_hub=read_hub)
     _refuse_teachers(recipe, read_hub=read_hub)
     why = (
-        task_set_unavailable(recipe)
+        task_set_unavailable(recipe, runs=runs)
         or tools_unavailable(recipe, read_hub=read_hub)
         or template_tokens_problem(recipe, read_hub=read_hub)
         or vllm_weights_unavailable(recipe, read_hub=read_hub)
     )
     if why:
+        if why.endswith("Training was not started."):
+            raise FlowError(why)
         raise FlowError(f"{why} Nothing was run.")
     cards = (recipe.transform.skald_skill_cards_dir or "").strip()
     if cards and not cards.startswith("$") and cards != "__company_brain_skills__":

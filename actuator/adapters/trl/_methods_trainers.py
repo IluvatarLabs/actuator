@@ -304,7 +304,11 @@ def _play(job: Build) -> list[Any]:
     if agent is not None:
         asked = (agent.tasks, agent.command)
         make = functools.partial(
-            environments.ExternalAgentEnvironment, *asked, timeout=agent.timeout
+            environments.ExternalAgentEnvironment,
+            *asked,
+            timeout=agent.timeout,
+            folders=agent.folders,
+            pass_env=agent.pass_env,
         )
     elif environments.trains_on_scored_env(recipe):
         from actuator.probes.envs import load_environment

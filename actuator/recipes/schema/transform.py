@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import urlsplit
 
@@ -52,10 +53,49 @@ class MergeBack(Section):
     weight: Share = setting(..., "Share of the trained model; the rest stays the original's.")
 
 
+_ENV_VAR = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_AGENT_ENV = frozenset(
+    (
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_API_KEY",
+        "ACTUATOR_MODEL",
+        "ACTUATOR_TASK",
+        "PYTHONUNBUFFERED",
+        "PYTHONNOUSERSITE",
+        "_ACTUATOR_AGENT_TRIAL_OK",
+    )
+)
+
+
+def validate_agent_pass_env(values: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    names = tuple(dict.fromkeys(str(raw).strip() for raw in values))
+    for name in names:
+        if not _ENV_VAR.fullmatch(name):
+            raise ValueError(f"pass_env: invalid environment variable name {name!r}")
+        if name in _RESERVED_AGENT_ENV:
+            raise ValueError(f"pass_env: cannot pass reserved sandbox variable {name!r}")
+    return names
+
+
 class ExternalAgentSection(Section):
     tasks: Text = setting(..., "Folder of tasks, each with a task.md and a check.")
     command: Text = setting(..., "Command that starts the agent on one task.")
     timeout: Positive | None = setting(None, "Seconds one task may take.")
+    folders: Annotated[tuple[Text, ...], Names] = setting(
+        (), "Extra host folders to mount read-only inside the agent sandbox."
+    )
+    pass_env: Annotated[tuple[Text, ...], Names] = setting(
+        (), "Host environment variable names to pass into the agent sandbox."
+    )
+
+    @field_validator("pass_env")
+    @classmethod
+    def _valid_pass_env(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return validate_agent_pass_env(value)
 
 
 class SurgerySection(Section):

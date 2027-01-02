@@ -109,30 +109,36 @@ def relaunch(args: Any, recipe: Any, *, plan: Plan | None = None, apart: bool = 
         _, cards, fitting = preflight(
             recipe, gpus, offload=args.fsdp_offload, log=Path(os.devnull) if plain else None
         )
+        trial_env: dict[str, str] = {}
+        if getattr(getattr(recipe, "transform", None), "external_agent", None) is not None:
+            from actuator.adapters.trl.external_agent import agent_trial_env
+
+            trial_env = agent_trial_env(recipe)
         notice = dataset_download_notice(recipe, plain=plain)
         if notice:
             print(notice, flush=True)
         held = pipeline.plan_held_out(recipe)
         if plan is not None:
             plan(held)
-        if apart or needs_processes(recipe, gpus):
-            return _in_processes(args, recipe, held, cards, fitting)
-        pipeline.refuse_claimed(run_dir, overwrite=args.overwrite, recipe=recipe)
-        args.claimed = run_dir
-        before = tempfile.tempdir
-        tempfile.tempdir = str(folder) if folder is not None else before
-        try:
-            with pipeline.scoped_env(**process.playing()):
-                return pipeline.run_pipeline(
-                    recipe,
-                    out_dir=run_dir,
-                    overwrite=args.overwrite,
-                    use_cache=not args.no_cache,
-                    verbose=args.verbose,
-                    held=held,
-                ).exit_code
-        finally:
-            tempfile.tempdir = before
+        with pipeline.scoped_env(**trial_env):
+            if apart or needs_processes(recipe, gpus):
+                return _in_processes(args, recipe, held, cards, fitting)
+            pipeline.refuse_claimed(run_dir, overwrite=args.overwrite, recipe=recipe)
+            args.claimed = run_dir
+            before = tempfile.tempdir
+            tempfile.tempdir = str(folder) if folder is not None else before
+            try:
+                with pipeline.scoped_env(**process.playing()):
+                    return pipeline.run_pipeline(
+                        recipe,
+                        out_dir=run_dir,
+                        overwrite=args.overwrite,
+                        use_cache=not args.no_cache,
+                        verbose=args.verbose,
+                        held=held,
+                    ).exit_code
+            finally:
+                tempfile.tempdir = before
 
 
 def _in_processes(args: Any, recipe: Any, held: Any, cards: list[fit.Card], fitting: Any) -> int:
